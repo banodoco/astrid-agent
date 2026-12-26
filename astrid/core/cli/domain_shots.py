@@ -220,13 +220,38 @@ def _cmd_plan_convert(parsed: argparse.Namespace) -> int:
 
     return print_result(shot_plan.convert_plan(
         parsed.client, parsed.project, parsed.timeline, parsed.shot, message=parsed.message,
-        idempotency_key=parsed.idempotency_key), as_json=parsed.json)
+        input_ids=parsed.input_ids, idempotency_key=parsed.idempotency_key), as_json=parsed.json)
+
+
+def _cmd_plan_reference(parsed: argparse.Namespace) -> int:
+    from astrid.core.pack.relationships import SHARED_CALLER_FIXTURE
+    from astrid.sdk import reference_edits, shot_plan
+
+    if parsed.value is None and not parsed.reset:
+        if parsed.provider or parsed.selection_revision or parsed.replace_provider or parsed.idempotency_key:
+            return print_result(shot_plan._failure("validation_error", "a provider choice needs --value"),
+                                as_json=parsed.json)
+        result = reference_edits.preview_reference(
+            parsed.client, parsed.project, parsed.timeline, parsed.shot, parsed.input_id, parsed.component,
+            expected_revision=parsed.expected_revision, as_reference=parsed.as_reference)
+    else:
+        edit = {"shot_occurrence": parsed.shot, "input_id": parsed.input_id, "component": parsed.component,
+                "operation": SHARED_CALLER_FIXTURE.operation, "version": SHARED_CALLER_FIXTURE.version,
+                "expected_revision": parsed.expected_revision, "request_id": parsed.idempotency_key}
+        if not parsed.reset:
+            edit.update(value=parsed.value, provider=parsed.provider, selection_revision=parsed.selection_revision)
+        elif parsed.provider or parsed.selection_revision or parsed.replace_provider or parsed.as_reference:
+            return print_result(shot_plan._failure("validation_error", "reset does not change providers"), as_json=parsed.json)
+        result = reference_edits.edit_reference(
+            parsed.client, parsed.project, parsed.timeline, edit, reset=parsed.reset,
+            as_reference=parsed.as_reference, replace_provider=parsed.replace_provider)
+    return print_result(result, as_json=parsed.json)
 
 
 def _configure_plan(subparser: argparse.ArgumentParser) -> None:
     children = subparser.add_subparsers(dest="plan_command", required=True)
     for verb, handler in (("set", _cmd_plan_set), ("show", _cmd_plan_show), ("list", _cmd_plan_list),
-                          ("convert", _cmd_plan_convert)):
+                          ("convert", _cmd_plan_convert), ("reference", _cmd_plan_reference)):
         command = children.add_parser(verb)
         _add_project_arg(command)
         command.add_argument("--timeline", required=True, help="Timeline id or name whose shot(s) carry the plan.")
@@ -238,7 +263,22 @@ def _configure_plan(subparser: argparse.ArgumentParser) -> None:
                 command.add_argument("shot", nargs="?", help=shot_help + " Omit for keyed --json-file batch writes.")
             else:
                 command.add_argument("shot", help=shot_help)
+        if verb == "reference":
+            command.add_argument("--input-id", required=True, help="Stable reference placement in this occurrence.")
+            command.add_argument("--component", required=True, choices=("image", "video", "audio", "soundtrack"))
+            command.add_argument("--expected-revision", help="Timeline revision from the preview, required to edit.")
+            command.add_argument("--provider", help="Explicit provider ID offered by the preview.")
+            command.add_argument("--selection-revision", help="Selection returned by the host preview.")
+            command.add_argument("--replace-provider", action="store_true", help="Move every active row to this choice.")
+            command.add_argument("--as-reference", action="store_true", help="Use a blockout as a video reference.")
+            command.add_argument("--idempotency-key", help="Required for edits. Retry with the identical request.")
+            action = command.add_mutually_exclusive_group()
+            action.add_argument("--value", type=float, help="Set strength. Omit value and reset to preview choices.")
+            action.add_argument("--reset", action="store_true", help="Remove this value, even if the provider is gone.")
+            continue
         if verb == "convert":
+            command.add_argument("--input-ids", action="store_true",
+                                 help="Upgrade to version 2 with stable IDs for each input placement.")
             command.add_argument("--message", help="Revision label for the converted plan.")
             _add_idempotency_key(command)
             continue
@@ -400,7 +440,7 @@ def _configure_reorder(subparser: argparse.ArgumentParser) -> None:
 
 COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec("text", help="Read or update canonical shot narration, prompts, and transcripts.", configure=_configure_text),
-    CommandSpec("plan", help="Set, show, list, or convert per-shot plans (metadata.plan) on a timeline's shots.",
+    CommandSpec("plan", help="Manage per-shot plans and preview or edit a reference by occurrence.",
                 configure=_configure_plan),
     CommandSpec(
         "list",

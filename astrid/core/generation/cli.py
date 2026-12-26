@@ -1074,6 +1074,16 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
                     resolved = asset_map.get(occurrence['media']) if isinstance(asset_map, dict) else None
                     template_source['resolved_asset'] = resolved or occurrence['media']
             document = templates.fill(templates.find(parsed.template), parsed.set, shot)
+            if shot is not None and isinstance(shot["shot"], dict) and shot["shot"].get("controls"):
+                from astrid.core.pack.relationships import SHARED_CALLER_FIXTURE
+                from astrid.sdk.reference_edits import project_controls
+
+                if parsed.entry != SHARED_CALLER_FIXTURE.entry:
+                    raise ValueError("the saved reference operation belongs to a different generation entry")
+                with _open_client() as client:
+                    document = project_controls(
+                        client, parsed.project, parsed.timeline, occurrence["occurrence_id"],
+                        bundle["base_parent"]["revision_id"], document)
             serialized = json.dumps(document, indent=2, ensure_ascii=False) + '\n'
             if parsed.write:
                 Path(parsed.write).expanduser().write_text(serialized, encoding='utf-8')
