@@ -499,7 +499,7 @@ def structural_reasons(
     *,
     allow_audio_reactive: bool = True,
     allow_elements: bool = False,
-    element_adapter: Callable[[Mapping[str, Any]], str] | None = None,
+    element_claim: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> list[str]:
     """Return semantic rejections that do not require filesystem probing.
 
@@ -629,20 +629,20 @@ def structural_reasons(
             active_elements = [item for item in active_elements if item[0] > start]
             if is_element:
                 if active_elements:
-                    if element_adapter is None:
+                    if element_claim is None:
                         from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import (
-                            clip_adapter,
+                            renderer_for,
                         )
 
-                        element_adapter = clip_adapter
+                        element_claim = renderer_for
                     try:
-                        adapter = element_adapter(clip)
+                        claim = element_claim(clip)
                         for _, other in active_elements:
-                            other_adapter = element_adapter(other)
-                            if adapter != other_adapter:
+                            other_claim = element_claim(other)
+                            if claim.id != other_claim.id:
                                 reasons.append(
                                     f"Visual overlap on track {track_id!r}: clip {other.get('id')!r} "
-                                    f"({other_adapter}) and {clip.get('id')!r} ({adapter}) use different renderers"
+                                    f"({other_claim.id}) and {clip.get('id')!r} ({claim.id}) use different renderers"
                                 )
                     except Exception as exc:  # noqa: BLE001 - support returns refusal evidence
                         reasons.append(f"Clip {clip.get('id')!r}: {exc}")
@@ -1298,6 +1298,14 @@ def _embedded_audio_is_silent(
         return False
 
 
+def _default_element_claim(clip: Mapping[str, Any]) -> Any:
+    """The claim of ``clip`` when the caller supplies no resolver (host default)."""
+
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import renderer_for
+
+    return renderer_for(clip)
+
+
 def support(
     request: RenderRequest,
     timeline_data: Mapping[str, Any],
@@ -1306,20 +1314,21 @@ def support(
     probe: Probe | None = None,
     which: BinaryResolver | None = None,
     element_runtime_problem: Callable[[], str | None] | None = None,
-    element_adapter: Callable[[Mapping[str, Any]], str] | None = None,
+    element_claim: Callable[[Mapping[str, Any]], Any] | None = None,
     element_resolution_problem: Callable[[Mapping[str, Any]], str | None] | None = None,
     python_runtime_problem: Callable[[], str | None] | None = None,
     silence_probe: SilenceProbe | None = None,
 ) -> SupportReport:
     """Return strict support evidence for one already-decoded request.
 
-    Element clips are accepted when the runtime of their adapter for the
-    element pass is usable: ``element_runtime_problem`` reports on Remotion
-    (the default adapter) and ``python_runtime_problem`` on the ``python``
-    adapter, each returning ``None`` when usable.  ``element_adapter`` names
-    a clip's adapter (``remotion`` when omitted); ``element_resolution_problem``
-    says why a clip's pinned element reference does not resolve, which is
-    reported instead of letting the clip pass for a Remotion element.
+    Element clips are accepted when the runtime their bound runner requires is
+    usable: ``element_runtime_problem`` reports on the Remotion capture runtime
+    and ``python_runtime_problem`` on admitted pack renderer code, each
+    returning ``None`` when usable.  ``element_claim`` resolves a clip's
+    renderer claim (its runner states the requirement, so no adapter name is
+    compared); ``element_resolution_problem`` says why a clip's pinned element
+    reference does not resolve, which is reported instead of letting the clip
+    pass for a Remotion element.
     """
 
     reasons: list[str] = []
@@ -1349,7 +1358,7 @@ def support(
         reasons.append(str(exc))
     else:
         reasons.extend(_theme_canvas_reasons(request, timeline_data))
-    reasons.extend(structural_reasons(timeline_data, allow_elements=True, element_adapter=element_adapter))
+    reasons.extend(structural_reasons(timeline_data, allow_elements=True, element_claim=element_claim))
     elements = element_clips(timeline_data)
     if elements:
         from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
@@ -1362,20 +1371,24 @@ def support(
             if why:
                 unresolved[id(clip)] = why
                 reasons.append(f"Clip {clip.get('id')!r}: {why}")
+        from astrid.packs.rendering.rendering.renderers import clip_runner
+
         resolved = [clip for clip in elements if id(clip) not in unresolved]
         python_clips = []
         remotion_clips = []
         for clip in resolved:
             try:
-                adapter = element_adapter(clip) if element_adapter is not None else "remotion"
+                claim = element_claim(clip) if element_claim is not None else _default_element_claim(clip)
+                # The bound runner, not the adapter's spelling, states the runtime.
+                runner = clip_runner.bind(claim)
             except Exception as exc:  # noqa: BLE001 - report invalid renderer claims
                 reasons.append(f"Clip {clip.get('id')!r}: {exc}")
                 continue
-            if adapter == "python" or "." in adapter:
+            if clip_runner.CAPTURE_RUNTIME in runner.requirements:
+                remotion_clips.append(clip)
+            else:
                 reasons.extend(pack_renderer_clip_reasons(clip))
                 python_clips.append(clip)
-            else:
-                remotion_clips.append(clip)
         problem = (
             None if not remotion_clips
             else "rendering.ffmpeg was given no Remotion runtime for its element pass"

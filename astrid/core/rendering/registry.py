@@ -441,7 +441,12 @@ class _RenderingRegistry(CapabilityRegistry[str, RenderingCandidate[ManifestT]],
 
 @dataclass(frozen=True)
 class ClipRendererClaim:
-    """One runtime id, one owner, one runner family (no executable imports)."""
+    """One runtime id, one owner, one internal runner family (no executable imports).
+
+    ``runner`` names the family bound by
+    ``astrid.packs.rendering.rendering.renderers.clip_runner``; the claim
+    itself stays data and never imports the code it names.
+    """
 
     id: str
     runner: str
@@ -495,7 +500,10 @@ class ClipRendererRegistry:
         runtime = getattr(element, "runtime", None)
         adapter = runtime.get("adapter") if isinstance(runtime, Mapping) else None
         adapter = adapter or "remotion"
-        if adapter in ("remotion", "python"):
+        # A plain runtime id names an already claimed runner (built-in or
+        # lookup-supplied) directly; only a qualified id is resolved through
+        # its owning pack.
+        if isinstance(adapter, str) and adapter in self._claims:
             return self.resolve(adapter)
         if not isinstance(adapter, str) or "." not in adapter:
             raise RendererRegistryError(f"clip {clip.get('id')!r}: unknown clip renderer {adapter!r}")
