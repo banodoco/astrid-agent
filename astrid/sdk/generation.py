@@ -1256,11 +1256,8 @@ def _apply_destination(result: Any, prepared: _PreparedDestination | None, *, cl
                 "status": destinations.TIMELINE_FAILED, "clip_id": None, "revision_id": None,
                 "reason": code or destinations.TIMELINE_EDIT_FAILED, "retry": None,
             }}
-    try:
-        result.destination = block
-    except AttributeError:
-        # ``InvocationResult`` is frozen; its callers read the same block.
-        object.__setattr__(result, "destination", block)
+    # ``InvocationResult`` is frozen, so set its declared ``destination`` field directly.
+    object.__setattr__(result, "destination", block)
     return result
 
 
@@ -3171,6 +3168,19 @@ class GenerationFacade:
             )
         kind.check_explicit_target(recovery_path=recovery_path, resume=resume, wait=wait)
         if kind.speech_mode is not None and resolved_mode == kind.speech_mode:
+            if prepared_destination is not None:
+                # The speech route has no lineage to append to and no placement to
+                # commit, so a destination is refused by name rather than resolved and
+                # dropped (R2.1). Refusal style matches _speech_inputs_from_audio_request.
+                from astrid.core.generation.destination import DESTINATION_UNSUPPORTED_FOR_MODE
+
+                raise CapabilityValidationError(
+                    "generate.audio(mode='tts') does not accept a destination; the "
+                    "exact-text speech route has no generation to append a variant to and "
+                    "no managed output to place on a timeline; pass destination only for "
+                    "image, video or non-speech audio generation.",
+                    details={"code": DESTINATION_UNSUPPORTED_FOR_MODE},
+                )
             return _speech_invoke(
                 self, inputs=inputs, client=client, out=out, project=project,
                 project_root=project_root, extra_pack_roots=extra_pack_roots,

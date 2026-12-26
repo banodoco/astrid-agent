@@ -301,6 +301,19 @@ def test_one_call_makes_a_promoted_variant_and_places_it(rt):
     assert {clip["id"] for clip in _clips(rt, head)} == {placed[0]["id"], room_clip}
 
 
+def test_no_wait_variant_destination_survives_to_dict(rt):
+    """R2.2 — the ``destination`` block a ``wait=False`` result carries reaches ``to_dict()``."""
+    source = _seed_generation(rt, slug="to-dict")
+    with _generator(rt):
+        result = _generate(rt, wait=False, destination={"variant_of": _lineage(source)})
+
+    block = result.destination
+    assert block["variant"] == {"generation_id": source["generation_id"],
+                               "variant_id": None, "primary": "preserve"}
+    assert block["timeline"]["status"] == "not_requested"
+    assert result.to_dict()["destination"] == block
+
+
 def test_new_generation_placed_without_lineage(rt):
     """G4 — a destination naming only a timeline places the new generation's output."""
     with _generator(rt):

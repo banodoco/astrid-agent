@@ -37,6 +37,7 @@ __all__ = [
     "UNKNOWN_GENERATION",
     "UNKNOWN_VARIANT",
     "OTHER_PROJECT",
+    "DESTINATION_UNSUPPORTED_FOR_MODE",
     "UNKNOWN_TIMELINE",
     "UNKNOWN_TRACK",
     "TRACK_KIND_MISMATCH",
@@ -54,6 +55,12 @@ PROMOTE_NEEDS_VARIANT_OF = "promote_needs_variant_of"
 UNKNOWN_GENERATION = "unknown_generation"
 UNKNOWN_VARIANT = "unknown_variant"
 OTHER_PROJECT = "other_project"
+
+# A route that cannot apply a destination at all. The exact-text speech route
+# (``generate.audio(mode='tts')``) has no generation lineage to append to and
+# no timeline placement, so a destination there is refused by name instead of
+# being resolved and dropped.
+DESTINATION_UNSUPPORTED_FOR_MODE = "destination_unsupported_for_mode"
 
 # Timeline refusals (G3). Same stable codes and the same exception family as the
 # lineage refusals above; G6 sets their final wording.
