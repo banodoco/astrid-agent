@@ -30,6 +30,12 @@ class Backend:
         self.fail_polls = 0
         self.claim_entries = 0
         self.uncertain = False
+        # Optional cap on how many tasks one serving slot may claim. A finite
+        # run stops as soon as it has collected ``max_tasks`` results, so an
+        # uncapped slot can race ahead and claim a lagging sibling's task
+        # before that sibling reaches its own next attempt. Capping each slot
+        # keeps the per-slot backoff schedule observable under load.
+        self.max_claims_per_slot = None
 
     def wait(self, predicate):
         with self.condition:
@@ -62,6 +68,9 @@ class Client:
             times.append(time.monotonic())
             if len(times) <= backend.fail_polls:
                 raise RuntimeError("fixture claim transport failure")
+            if (backend.max_claims_per_slot is not None
+                    and len(self.attempts) >= backend.max_claims_per_slot):
+                return None
             if not backend.tasks:
                 return None
             task_id = backend.tasks.popleft()
@@ -202,6 +211,10 @@ def test_single_slot_and_once_keep_synchronous_compatibility(world, once, limit)
 def test_failed_claims_back_off_per_slot_without_losing_the_other_slot(world, capsys):
     backend = Backend(2)
     backend.fail_polls = 2
+    # One task per slot: both slots must exhaust their failed claims and reach
+    # their next attempt, so neither can be starved by a sibling claiming both
+    # tasks before the run's finite result allowance is met.
+    backend.max_claims_per_slot = 1
     backend.release.set()
     host = host_for(world, backend)
     try:
