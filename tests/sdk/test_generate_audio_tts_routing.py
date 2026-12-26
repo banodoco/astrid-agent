@@ -40,7 +40,7 @@ def test_typed_audio_facade_routes_tts_without_music_registry(monkeypatch):
     monkeypatch.setattr(generation.GenerationFacade, "_invoke", fake_invoke)
     monkeypatch.setattr(
         generation,
-        "_resolve_invoke_destination",
+        "_resolve_invoke_project",
         lambda **kwargs: (None, "demo"),
     )
     monkeypatch.setattr(generation, "_reconstruct_generation_result", lambda value: value)

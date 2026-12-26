@@ -221,8 +221,8 @@ def test_invalid_project_scope_rejected_at_invocation(monkeypatch):
 
 
 def test_generation_destination_uses_connected_runtime():
-    from astrid.sdk.generation import _resolve_invoke_destination
+    from astrid.sdk.generation import _resolve_invoke_project
     client = SimpleNamespace(projects=SimpleNamespace(current=lambda: DomainResult.success(
         {"project": {"project_id": "P-selected"}}
     )))
-    assert _resolve_invoke_destination(out=None, project=None, project_root=None, client=client) == (None, "P-selected")
+    assert _resolve_invoke_project(out=None, project=None, project_root=None, client=client) == (None, "P-selected")

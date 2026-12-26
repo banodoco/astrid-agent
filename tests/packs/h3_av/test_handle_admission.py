@@ -75,7 +75,7 @@ def admission(monkeypatch):
     from astrid.sdk import generation
 
     selected = "selected-project"
-    monkeypatch.setattr(generation, "_resolve_invoke_destination",
+    monkeypatch.setattr(generation, "_resolve_invoke_project",
                         lambda **kwargs: (kwargs.get("out"), selected))
     calls = []
 

@@ -145,8 +145,8 @@ def _deliver(payload, rows, *, client, out, managed, project):
     root.mkdir(parents=True, exist_ok=True)
     project = next((row['project_id'] for row in rows if row.get('project_id')), project)
     if managed and project is None:
-        from astrid.sdk.generation import _resolve_invoke_destination
-        _, project = _resolve_invoke_destination(client=client, out=out, project=None, project_root=None)
+        from astrid.sdk.generation import _resolve_invoke_project
+        _, project = _resolve_invoke_project(client=client, out=out, project=None, project_root=None)
     paths = []
     with TemporaryDirectory(prefix='.astrid-delivery-', dir=root) as scratch:
         def open_verified(reference, digest, *, size=None, slot):
