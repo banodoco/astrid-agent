@@ -11774,8 +11774,16 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                 except BaseException as exc:
                     task_read_wait = time.monotonic() - task_read_started
                     log_lease_pump_event("task_read_gate", reason="read_failed", wait_seconds=task_read_wait)
-                    log_lease_pump_event("heartbeat_skipped", reason="task_read_failed")
                     if lease_transport_fault("task_read_exception", exc):
+                        # A read fault is not evidence about the lease: renew on
+                        # the same guard a served read uses, then re-read.
+                        try:
+                            renew_progress(liveness=True)
+                        except BaseException as renew_exc:
+                            if lease_transport_fault("heartbeat_exception", renew_exc):
+                                continue
+                            force_abort("timeout" if lifetime.expired() else "lease_lost")
+                            return
                         continue
                     force_abort("timeout" if lifetime.expired() else "lease_lost")
                     return
