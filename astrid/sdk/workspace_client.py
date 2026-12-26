@@ -334,6 +334,14 @@ class WorkspaceClient:
     This facade translates its exceptions into Astrid's stable error type.
     """
 
+    # Verified connection state, unset until read: ``_last_handshake`` is the
+    # explicit Astrid handshake and ``_last_health`` the last health this
+    # connection read.  Bound reads carry the handshake's actor and realm with
+    # health's Runtime instance and boot session; a facade built without
+    # ``__init__`` has verified nothing and carries no authority.
+    _last_handshake: Any = None
+    _last_health: Any = None
+
     def __init__(self, endpoint: str, token: str):
         self.endpoint, self.token = resolve_runtime_connection(endpoint, token)
         self._generated = GeneratedWorkspaceClient(
@@ -350,7 +358,6 @@ class WorkspaceClient:
         # Populated after the explicit Astrid handshake.  On-demand local
         # Runtime work must use the authenticated actor as its executor.
         self.actor_id: str | None = None
-        self._last_handshake: Any | None = None
 
     def _call_generated(self, operation: str, *args: Any, **kwargs: Any) -> Any:
         """Invoke one generated operation and normalize its typed value."""
@@ -525,12 +532,39 @@ class WorkspaceClient:
     # product adapter's typed vocabulary and keep generated operation names in
     # one explicit mapping.
     def health(self) -> Any:
-        return self._call_generated("health")
+        value = self._call_generated("health")
+        self._last_health = value
+        return value
 
     def handshake(self, client_name: str, client_version: str, requested_scopes: list[str]) -> Any:
         value = self._call_generated("handshake", client_name, client_version, requested_scopes)
         self._last_handshake = value
         return value
+
+    def expected_authority(self) -> dict[str, str] | None:
+        """The frozen receiving authority this connection has verified, or ``None``.
+
+        The contract (``workspace-v1`` parameter ``ExpectedAuthority``) requires
+        the bound enumeration and lifecycle-event reads (``listProjects``,
+        ``listProjectTasks``, ``listTimelines``, ``listRunEvents``, ``listEvents``)
+        to carry ``expected_authority``: the verified handshake's actor and realm
+        plus the Runtime instance and boot session reported by health.  The Runtime
+        refuses an omitted condition with 400; the read never becomes an ordinary
+        authenticated read.  A connection that has not verified both a handshake
+        and a health identity carries none.
+        """
+        handshake, health = self._last_handshake, self._last_health
+        if not isinstance(handshake, Mapping) or not isinstance(health, Mapping):
+            return None
+        authority = {
+            "actor_id": handshake.get("actor_id"),
+            "realm_id": handshake.get("realm_id"),
+            "runtime_instance_id": health.get("runtime_instance_id"),
+            "runtime_session_id": health.get("runtime_session_id"),
+        }
+        if any(not isinstance(value, str) or not value.strip() for value in authority.values()):
+            return None
+        return authority
 
     @property
     def supports_verified_timeline_head(self) -> bool:
@@ -603,7 +637,9 @@ class WorkspaceClient:
         )
 
     def list_projects(self, *, cursor: str | None = None, limit: int = 50) -> Any:
-        return self._call_generated("list_projects", cursor=cursor, limit=limit)
+        return self._call_generated(
+            "list_projects", cursor=cursor, limit=limit, expected_authority=self.expected_authority()
+        )
 
     def select_project(self, project: str, *, scope: str = "workspace", idempotency_key: str | None = None) -> Any:
         return self._call_generated("select_project", project, scope=scope, idempotency_key=idempotency_key)
@@ -682,7 +718,9 @@ class WorkspaceClient:
         return self._call_generated("update_timeline_document", project_id, timeline_id, expected_version=expected_version, config=config, registry=registry, slug=slug, name=name, idempotency_key=idempotency_key)
 
     def list_timelines(self, project_id: str, *, cursor: str | None = None, limit: int = 50) -> Any:
-        return self._call_generated("list_timelines", project_id, cursor=cursor, limit=limit)
+        return self._call_generated(
+            "list_timelines", project_id, cursor=cursor, limit=limit, expected_authority=self.expected_authority()
+        )
 
     def commit_timeline(
         self,
@@ -1338,7 +1376,13 @@ class WorkspaceClient:
         return self._call_generated("control_remote_credential", task_id, control)
 
     def list_project_tasks(self, project_id: str, *, cursor: str | None = None, limit: int = 50) -> Any:
-        return self._call_generated("list_project_tasks", project_id, cursor=cursor, limit=limit)
+        return self._call_generated(
+            "list_project_tasks",
+            project_id,
+            cursor=cursor,
+            limit=limit,
+            expected_authority=self.expected_authority(),
+        )
 
     def list_managed_outputs(self, task_id: str) -> Any:
         """Read Runtime-owned managed output associations for one task."""
@@ -1386,11 +1430,18 @@ class WorkspaceClient:
         from_: str | None = None,
     ) -> Any:
         return self._call_generated(
-            "list_events", cursor=cursor, limit=limit, aggregate_id=aggregate_id, from_=from_
+            "list_events",
+            cursor=cursor,
+            limit=limit,
+            aggregate_id=aggregate_id,
+            from_=from_,
+            expected_authority=self.expected_authority(),
         )
 
     def list_run_events(self, run_id: str, *, cursor: str | None = None, limit: int = 50) -> Any:
-        return self._call_generated("list_run_events", run_id, cursor=cursor, limit=limit)
+        return self._call_generated(
+            "list_run_events", run_id, cursor=cursor, limit=limit, expected_authority=self.expected_authority()
+        )
 
     def list_generations(
         self,

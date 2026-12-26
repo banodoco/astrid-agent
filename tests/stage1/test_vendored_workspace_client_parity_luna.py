@@ -116,7 +116,8 @@ def test_astrid_event_wrapper_passes_latest_to_generated_client() -> None:
     client = object.__new__(AstridWorkspaceClient)
     client._generated = SimpleNamespace(list_events=lambda **kwargs: (calls.append(kwargs), ([], "cursor"))[1])
     assert client.list_events(from_="latest") == [[], "cursor"]
-    assert calls == [{"cursor": None, "limit": 50, "aggregate_id": None, "from_": "latest"}]
+    # A facade that verified no handshake and health carries no authority.
+    assert calls == [{"cursor": None, "limit": 50, "aggregate_id": None, "from_": "latest", "expected_authority": None}]
 
 
 @pytest.mark.parametrize("identity", [

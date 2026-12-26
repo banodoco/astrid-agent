@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 from functools import partial
+from urllib.parse import parse_qsl, urlencode
 
 import pytest
 
@@ -23,6 +24,34 @@ HISTORICAL_PUBLICATION = "publication-1"
 SCOPE = f"/v1/projects/{PROJECT}/timelines/{TIMELINE}"
 VERIFIED_HEAD = f"{SCOPE}/verified-head"
 HISTORY = f"{SCOPE}/commits"
+
+
+EXPECTED_AUTHORITY = {
+    "actor_id": "actor",
+    "realm_id": "realm",
+    "runtime_instance_id": "instance",
+    "runtime_session_id": "session",
+}
+# Mirror the client's bound-read encoding (astrid_runtime_client.generated
+# ``_authority_query``): one compact, key-sorted JSON query value percent-encoded
+# into the path.
+EXPECTED_AUTHORITY_QUERY = json.dumps(EXPECTED_AUTHORITY, separators=(",", ":"), sort_keys=True)
+
+
+def _recorded_call(path: str) -> str:
+    """The request path as this suite has always recorded it.
+
+    A bound read carries ``expected_authority``: the verified handshake/health
+    proof the transport asserts on the parsed query.  It is not part of the
+    route identity the call log compares, so it is stripped when recording.
+    """
+    route, _, raw_query = path.partition("?")
+    pairs = [
+        (key, value)
+        for key, value in parse_qsl(raw_query, keep_blank_values=True)
+        if key != "expected_authority"
+    ]
+    return route if not pairs else f"{route}?{urlencode(pairs)}"
 
 
 @pytest.fixture
@@ -47,7 +76,9 @@ def wire(monkeypatch):
     def connect(*, advertised=True, response=None):
         def request(method, path, headers, body):
             assert headers["Authorization"] == "Bearer local-test"
-            calls.append((method, path))
+            calls.append((method, _recorded_call(path)))
+            route, _, raw_query = path.partition("?")
+            query = dict(parse_qsl(raw_query, keep_blank_values=True))
             if path == "/v1/health":
                 value = {
                     "status": "ok", "protocol": PROTOCOL, "schema_digest": SCHEMA_DIGEST,
@@ -63,7 +94,8 @@ def wire(monkeypatch):
                     "session_id": "session", "actor_id": "actor", "realm_id": "realm",
                     "scopes": json.loads(body)["requested_scopes"], "capabilities": capabilities,
                 }
-            elif path in (f"/v1/projects/{PROJECT}/timelines?limit=50", "/v1/projects/project-slug/timelines?limit=50"):
+            elif route in (f"/v1/projects/{PROJECT}/timelines", "/v1/projects/project-slug/timelines"):
+                assert query == {"limit": "50", "expected_authority": EXPECTED_AUTHORITY_QUERY}
                 value = {"items": [{**scope, "slug": "film", "head_revision_id": REVISION,
                                     "head_publication_id": HISTORICAL_PUBLICATION}], "next_cursor": None}
             elif path == VERIFIED_HEAD:
