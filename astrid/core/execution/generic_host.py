@@ -2239,6 +2239,24 @@ def _command_worker_pythonpath(record: 'CapabilityRecord', existing: str) -> str
     return existing
 
 
+def _name_child_capture_area(environment: dict[str, str], control: Mapping[str, Any]) -> None:
+    """Name the host support root for a relocated ``--pack-command`` child.
+
+    The child re-checks that a control's verified relocation sits in the private
+    capture area below ``resolve_runtime_data_root()``. Its launch environment is
+    narrowed to safe process variables, so without this name the child resolves
+    the fallback ``~/.astrid-data`` and refuses a genuine relocation. Only the
+    path is named; every custody check still runs in the child.
+    """
+    if not control.get("verified_relocations"):
+        return
+    from astrid.sdk.storage_root import resolve_runtime_data_root
+
+    data_root = resolve_runtime_data_root()
+    if data_root is not None:
+        environment["ASTRID_RUNTIME_DATA_ROOT"] = str(data_root)
+
+
 def _resolve_credential_value(
     source: Mapping[str, str], name: str, *, explicit: bool = False
 ) -> str | None:
@@ -10399,8 +10417,10 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                 raise HostError("captured external commands require the admitted Python interpreter")
             inherited_fds += (source_channel.fileno(),)
             if child_bridge is None:
+                control = pack_command_control(record, pack_root, argv[1:])
+                _name_child_capture_area(env, control)
                 argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker",
-                        "--pack-command", json.dumps(pack_command_control(record, pack_root, argv[1:]))]
+                        "--pack-command", json.dumps(control)]
             worker_index = argv.index("astrid.core.execution.generic_host_worker") + 1
             argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
             # The descriptor proves Runtime selection/custody; execution reads raw source.
@@ -10409,6 +10429,7 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
         if selected_command:
             control = pack_command_control(record, pack_root, selected_arguments,
                                            selected_map=selected_map, relocations=selected_relocations)
+            _name_child_capture_area(env, control)
             # pack_command_args accepts a leading -u; only the interpreter can
             # apply it (the worker re-applies -B itself), so carry it over.
             leading = list(selected_arguments)

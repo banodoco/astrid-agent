@@ -219,6 +219,67 @@ def test_pack_command_without_a_descriptor_still_names_its_captured_relocation(t
         os.environ.update(environ)
 
 
+def test_pack_command_child_names_the_capture_area_in_its_launch_environment(tmp_path, monkeypatch):
+    """The host names its support root in a relocated worker's environment.
+
+    The worker re-checks a verified relocation's custody from its own
+    ``resolve_runtime_data_root()``, but it is launched with the host's
+    narrowed environment, which carries no support root. Without the host
+    naming the same root it captured the snapshot under, the child resolves
+    another one and refuses a genuine relocation.
+    """
+    import astrid.packs as packs_namespace
+
+    installed, collection, snapshot = _byte_copy_layout(tmp_path)
+    data_root = tmp_path / "runtime-data"
+    capture_area = data_root / "runtime" / "pack-captures"
+    assert snapshot.parent.parent == capture_area
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(data_root))
+    monkeypatch.setattr(packs_namespace, "_PERSONAL_ROOT", collection)
+    monkeypatch.setattr(host_module, "_runtime_external_sources", None)
+    host = host_module.GenericPackHost(pack_roots=[collection])
+    record = next(item for item in host.discover() if item.id == "granted.echo")
+    relocated = host_module._relocate_pack_record(record, record.source_root, snapshot)
+    assert relocated.captured_from is not None
+
+    launched = {}
+
+    def capture_launch(argv, **kwargs):
+        launched["argv"] = argv
+        launched.update(kwargs)
+        raise LaunchCaptured(argv)
+
+    monkeypatch.setattr(host_module, "spawn_task_scope", capture_launch)
+    monkeypatch.setattr(host, "_child_environment", lambda *args, **kwargs: ({}, {}))
+    attempt = tmp_path / "attempt"
+    (attempt / "outputs").mkdir(parents=True)
+    with pytest.raises(LaunchCaptured):
+        host._run_command_definition(relocated, {}, attempt / "outputs", attempt)
+
+    control = json.loads(launched["argv"][launched["argv"].index("--pack-command") + 1])
+    assert control["verified_relocations"]
+    # The child resolves the capture area from this environment; the host must
+    # name the same support root it captured the snapshot under.
+    assert launched["env"]["ASTRID_RUNTIME_DATA_ROOT"] == str(data_root)
+
+    environ, meta_path = os.environ.copy(), list(sys.meta_path)
+    try:
+        monkeypatch.setattr(sys, "argv", [])
+        # The worker refuses the relocation when it resolves any other root...
+        monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "other-data"))
+        with pytest.raises(ValueError, match="private host custody"):
+            worker._run_pack_command(json.dumps(control))
+        # ...and accepts it when launched with the root the host named.
+        os.environ["ASTRID_RUNTIME_DATA_ROOT"] = launched["env"]["ASTRID_RUNTIME_DATA_ROOT"]
+        assert worker._run_pack_command(json.dumps(control)) == 0
+        assert os.environ["ASTRID_PACKS_PATH"] == str(collection)
+    finally:
+        sys.meta_path[:] = meta_path
+        os.environ.clear()
+        os.environ.update(environ)
+
+
 def test_selected_command_control_without_relocations_is_repaired_from_the_descriptor(tmp_path, monkeypatch):
     """A control map that names the snapshot is still relocated, not trusted.
 
