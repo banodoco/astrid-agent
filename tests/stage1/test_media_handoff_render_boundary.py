@@ -25,6 +25,7 @@ from tests.helpers.remotion_runtime import (
     configure_remotion_runtime,
     remotion_install_problems,
 )
+from tests.helpers.remotion_validation import issue_remotion_launch_validation
 from tests.packs.rendering._helpers import _execution_env
 
 
@@ -248,6 +249,9 @@ def remotion_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         )
     with _execution_env():
         configure_remotion_runtime(monkeypatch)
+        # The renderer refuses a launch it did not validate, so the fixture must
+        # issue the same launch proof the Runtime publishes (tests/packs/conftest.py).
+        issue_remotion_launch_validation(tmp_path, monkeypatch)
         yield REMOTION
 
 
@@ -259,7 +263,11 @@ def test_host_derived_registry_reaches_canonical_remotion_executor_process(tmp_p
     source = tmp_path / "bounded.mp4"
     ffmpeg = shutil.which("ffmpeg")
     assert ffmpeg, "the Remotion proof needs ffmpeg to emit a valid artifact"
-    subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=1280x720:r=24:d=1", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-shortest", "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-video_track_timescale", "90000", str(source)], check=True)
+    # The renderer emits opaque frames through Remotion's full-range JPEG
+    # pipeline (astrid/packs/rendering/rendering/renderers/remotion/run.py), so
+    # the handed-off source is encoded full-range too: a limited-range source
+    # decodes one level off the renderer's output and cannot match it exactly.
+    subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=1280x720:r=24:d=1", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-shortest", "-vf", "format=yuvj420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "pc", "-c:v", "libx264", "-pix_fmt", "yuvj420p", "-c:a", "aac", "-video_track_timescale", "90000", str(source)], check=True)
     payload = source.read_bytes()
     digest = hashlib.sha256(payload).hexdigest()
     theme_payload = json.dumps(builtin_theme(), sort_keys=True).encode("utf-8")

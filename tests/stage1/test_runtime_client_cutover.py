@@ -671,7 +671,12 @@ def test_retired_public_commands_are_absent():
     from astrid.core.pack.cli_parser import build_parser
 
     pack_commands = next(action for action in build_parser()._actions if isinstance(getattr(action, "choices", None), dict)).choices
-    assert not {"install", "update", "rollback", "uninstall"} & set(pack_commands)
+    # `install`/`uninstall` were retired in favour of `add`/`remove`; the pack
+    # transaction framework retains `update`/`rollback` as public verbs
+    # (astrid/core/pack/cli_parser.py, driven end to end by
+    # tests/core/pack/test_r8_prod_cli_discovery.py).
+    assert not {"install", "uninstall"} & set(pack_commands)
+    assert {"add", "remove", "update", "rollback"} <= set(pack_commands)
     media_commands = next(action for action in media_parser(None)._actions if isinstance(getattr(action, "choices", None), dict)).choices
     assert "relocate" not in media_commands
 
