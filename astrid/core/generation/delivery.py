@@ -45,15 +45,64 @@ def _sha256(value: Any) -> str:
     return digest
 
 
-def deliver_generation(result: Any, *, client: Any, out: str | Path | None, project: str | None = None) -> Any:
+def destination_lines(payload: Any) -> list[str]:
+    """The ``destination`` result block as plain lines; empty when the request named none.
+
+    ``placed`` reports the clip and revision; ``failed`` reports the reason and
+    the exact ``generate land`` line that retries only the timeline step.
+    """
+    block = payload.get('destination') if isinstance(payload, Mapping) else None
+    if not isinstance(block, Mapping):
+        return []
+    variant = block.get('variant') if isinstance(block.get('variant'), Mapping) else {}
+    timeline = block.get('timeline') if isinstance(block.get('timeline'), Mapping) else {}
+    lines = []
+    generation_id, variant_id = variant.get('generation_id'), variant.get('variant_id')
+    if generation_id or variant_id:
+        role = 'main result' if variant.get('primary') == 'promote' else 'variant'
+        lines.append(f"destination: saved generation {generation_id}, variant {variant_id} ({role})")
+    status = timeline.get('status')
+    if status == 'placed':
+        lines.append(f"destination: placed clip {timeline.get('clip_id')} "
+                     f"on timeline revision {timeline.get('revision_id')}")
+    elif status == 'failed':
+        lines.append(f"destination: timeline placement failed ({timeline.get('reason')})")
+        if timeline.get('retry'):
+            lines.append(f"retry: {timeline['retry']}")
+    return lines
+
+
+def destination_failed(result: Any) -> bool:
+    """Whether a settled generation kept its result but could not place it on the timeline."""
+    payload = result.to_dict() if hasattr(result, 'to_dict') else result
+    block = payload.get('destination') if isinstance(payload, Mapping) else None
+    timeline = block.get('timeline') if isinstance(block, Mapping) else None
+    return isinstance(timeline, Mapping) and timeline.get('status') == 'failed'
+
+
+def print_destination(result: Any, *, output: Any = None) -> bool:
+    """Print a settled generation's ``destination`` block; return whether its timeline step failed."""
+    payload = result.to_dict() if hasattr(result, 'to_dict') else result
+    if output is not None:
+        for line in destination_lines(payload):
+            print(line, file=output)
+    return destination_failed(payload)
+
+
+def deliver_generation(result: Any, *, client: Any, out: str | Path | None,
+                       project: str | None = None, output: Any = None) -> Any:
     """Return JSON with verified caller-local paths; never expose worker paths.
 
     SDK results retain durable Runtime references. Only this synchronous CLI
     boundary adds a local export, while its Runtime connection is still open.
+    When *output* is given, the result's ``destination`` block is printed there.
     """
     if getattr(result, 'ok', True) is False:
         return result
     payload = result.to_dict() if hasattr(result, 'to_dict') else result
+    if output is not None:
+        for line in destination_lines(payload):
+            print(line, file=output)
     if not isinstance(payload, dict):
         return payload
     manifest = payload.get('manifest') or {}

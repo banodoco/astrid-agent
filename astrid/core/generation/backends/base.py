@@ -171,6 +171,11 @@ class GenerationResult:
     #: Per-output backend metadata, aligned with image_paths.
     output_metadata: list[dict[str, Any]] = field(default_factory=list)
 
+    #: Plan 37 ``destination`` result block, attached by the facade when the
+    #: request named one: the saved variant's identity and the timeline step's
+    #: ``placed``/``failed``/``not_requested`` outcome. ``None`` without one.
+    destination: dict[str, Any] | None = None
+
     @property
     def ok(self) -> bool:
         """A generation succeeded exactly when it carries no :class:`ExecError`."""
@@ -214,6 +219,7 @@ class GenerationResult:
             "logs": self.logs,
             "backend_metadata": self.backend_metadata,
             "diagnostics_path": str(self.diagnostics_path) if self.diagnostics_path else None,
+            "destination": self.destination,
         }
         return result
 
@@ -266,6 +272,7 @@ class GenerationResult:
             logs=list(data.get('logs', [])),
             backend_metadata=dict(data.get("backend_metadata") or {}),
             diagnostics_path=Path(diagnostics_raw) if diagnostics_raw else None,
+            destination=data.get("destination"),
         )
 
 

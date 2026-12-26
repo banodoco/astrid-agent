@@ -115,6 +115,57 @@ To cancel a stuck or unwanted generation, run
 over MCP, use the `tasks_cancel` tool. It removes only Astrid's own job from the user's ComfyUI queue;
 other jobs there are untouched.
 
+## Say where the result goes
+
+One optional `destination` says where a generation goes, in the request itself:
+as a **variant** of an existing generation, **promoted** to that generation's
+main result, and **placed** on a timeline at a time and track. Every part is
+checked before any work starts, so a typo costs nothing, and it is applied once
+the outputs land. No follow-up call is needed.
+
+```python
+from astrid.sdk import generate
+
+out = generate.generate(
+    "z-image", {"prompt": "warmer light"},
+    placement="local",
+    destination={
+        "variant_of": "GEN",           # or {"generation_id": "…", "variant_id": "…"}
+        "primary": "promote",          # default "preserve" keeps the current main result
+        "timeline": {"timeline": "TL", "track": "V1", "at": 12.5, "for": 5.0},
+    },
+)
+out.destination   # {"variant": {…}, "timeline": {"status": "placed", "clip_id": …}}
+```
+
+The CLI spells the same request as flags:
+
+```sh
+"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate image "warmer light" \
+  --entry z-image --variant-of GEN --promote --timeline TL --track V1 --at 12.5 --for 5.0
+```
+
+- `--variant-of GEN` appends the new result as a variant of that generation's
+  main variant; `--variant-of GEN:VARIANT` names one variant exactly.
+- `--promote` makes the new variant the generation's main result; without it the
+  current main result is kept.
+- `--at` is a time in timeline seconds, or `end` for the end of that track.
+  `--for` sets the clip's length; the default is the output's own duration, or 5
+  seconds for a still image.
+- `--destination-json FILE` reads the whole object from a file instead; it cannot
+  be combined with the flags above.
+
+The generation is kept even if its placement cannot be made — the timeline moved,
+or the track was removed while it ran. The result then says
+`timeline.status: failed`, the command exits with status `4`, and it prints the
+saved ids and the exact retry, which runs only the timeline step:
+
+```sh
+"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate land TASK_ID --timeline TL --track V1 --at 12.5
+```
+
+`generate land` is idempotent by task: running it again adds no second clip.
+
 ## Placement
 
 A placement is where a generation runs. Three kinds:

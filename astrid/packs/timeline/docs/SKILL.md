@@ -24,6 +24,9 @@ with the same Python that runs Astrid.
 Tracks are named like `V1`, `V2`, `A1`, and `titles`. Clip times are timeline
 seconds; video and audio also have source-file seconds. One commit is one undo.
 
+A generation can be placed on a timeline as it is made: see the generation
+skill's [Say where the result goes](../../generation/docs/SKILL.md#say-where-the-result-goes).
+
 ## Open and edit
 
 ```python

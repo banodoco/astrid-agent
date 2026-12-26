@@ -212,6 +212,18 @@ def _requested_variant(variant_of: Any) -> tuple[str, str | None]:
     return generation_id, variant_id
 
 
+def _variant_is_primary(row: Mapping[str, Any]) -> bool:
+    """Whether one variant resource is its generation's primary result.
+
+    The Runtime records the flag in the variant's ``metadata``; a resource that
+    carries it (or the ordinal) at the top level is honoured too.
+    """
+    metadata = row.get("metadata")
+    if isinstance(metadata, Mapping) and metadata.get("is_primary") is True:
+        return True
+    return row.get("is_primary") is True or row.get("ordinal") == 0
+
+
 def resolve_variant(
     client: Any | None, project: str | None, destination: Destination | None
 ) -> dict[str, Any] | None:
@@ -294,12 +306,7 @@ def resolve_variant(
         raise CapabilityPreconditionError("generation variant lookup returned an invalid page")
     if requested_variant_id is None:
         source = next(
-            (
-                row
-                for row in rows
-                if isinstance(row, Mapping)
-                and (row.get("is_primary") is True or row.get("ordinal") == 0)
-            ),
+            (row for row in rows if isinstance(row, Mapping) and _variant_is_primary(row)),
             None,
         )
     else:

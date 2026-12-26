@@ -1972,6 +1972,7 @@ class GenerationFacade:
         self, *,
         workflow: WorkflowFile | None = None,
         placement: str | None = None,
+        destination: Mapping[str, Any] | None = None,
         inputs: Mapping[str, Any] | None = None,
         mode: str | None = None,
         engine: str | None = None,
@@ -2022,6 +2023,12 @@ class GenerationFacade:
         """
         controls = _generation_controls(engine=engine, consent=consent)
         _reject_claim_controls(inputs or {})
+        if destination is not None:
+            # Plan 37: the workflow route carries the same destination as the one
+            # ``generate``; it is resolved and checked read-only before admission.
+            if placement is None:
+                raise CapabilityValidationError("a destination requires an explicit placement")
+            controls['destination'] = destination
         if placement is not None:
             from astrid.core.generation.entries import resolve_workflow_inputs
             if align is not None:
@@ -2184,6 +2191,7 @@ class GenerationFacade:
         _preview: Mapping[str, Any] | None = None,
         _discovery: Any = None,
         _destination: _PreparedDestination | None = None,
+        destination: Mapping[str, Any] | None = None,
         **controls: Any,
     ) -> Any:
         """Bind a catalog template and admit it through the workflow facade.
@@ -2224,6 +2232,18 @@ class GenerationFacade:
             raise CapabilityValidationError(
                 "shot_generation_recipe requires the generation image action"
             )
+        if destination is not None and _destination is None:
+            # Plan 37: parse, resolve and preflight the whole destination before
+            # any task is admitted, exactly as the one ``generate`` does.
+            _, destination_project = _resolve_invoke_project(
+                client=controls.get('client'), out=controls.get('out'),
+                project=controls.get('project'), project_root=controls.get('project_root'),
+                dry_run=dry_run)
+            _destination = _prepare_destination(
+                destination, client=controls.get('client'), project=destination_project,
+                modality=modality, output_count=_destination_output_count(inputs),
+                wait=controls.get('wait', True))
+            controls['project'] = destination_project
         # Catalog priority is explicit, stable and per modality/mode. Unknown
         # catalog entries and user entries remain eligible in lexical order.
         from astrid.core.generation import defaults as generation_defaults
