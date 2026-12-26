@@ -2439,9 +2439,13 @@ def _cmd_render(parsed: argparse.Namespace) -> int:
     inputs: dict[str, Any] = {}
     clip = getattr(parsed, "clip", None)
     if clip is not None:
-        if parsed.range is not None or getattr(parsed, "draft", None) is not None:
+        if (
+            parsed.range is not None
+            or getattr(parsed, "draft", None) is not None
+            or getattr(parsed, "audio_only", None)
+        ):
             return print_result(DomainResult.failure(ErrorObject(
-                "validation_error", "--clip is exclusive with --range and --draft", {},
+                "validation_error", "--clip is exclusive with --range, --draft and --audio-only", {},
             )), as_json=parsed.json)
         inputs["clip"] = clip
     if parsed.ref not in (None, ""):
@@ -2450,6 +2454,9 @@ def _cmd_render(parsed: argparse.Namespace) -> int:
         value = getattr(parsed, name, None)
         if value not in (None, ""):
             inputs[name] = value
+    if getattr(parsed, "audio_only", None):
+        # The bounce switch. Dropped here, it would render a video instead.
+        inputs["audio_only"] = True
     if parsed.range is not None:
         inputs["range"] = parsed.range
     if parsed.backend not in (None, ""):

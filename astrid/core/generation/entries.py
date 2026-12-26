@@ -10,6 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
+from astrid.core.contracts.errors import AstridValueError
+
 if TYPE_CHECKING:
     from astrid.core.generation.workflows import InputRequirements
 
@@ -1817,6 +1819,16 @@ def runpod_engines() -> tuple[str, ...]:
     return tuple(entry.engine for entry in load_recipe_index().entries if entry.platform == RUNPOD_PLATFORM)
 
 
+class DuplicateEngineError(AstridValueError):
+    """Two ``generation.engine`` contributions claim one engine name (Plan 12 E1).
+
+    The registry-level refusal: :func:`engine_table` raises it, and each boundary
+    translates it into its own typed error (``GenerationInputError`` in the SDK,
+    ``HostError`` in the execution host) rather than every registry caller importing
+    the SDK exception.
+    """
+
+
 @lru_cache(maxsize=1)
 def engine_table() -> dict[str, Any]:
     """Engines by name, built from the generation.engine contributions."""
@@ -1827,7 +1839,7 @@ def engine_table() -> dict[str, Any]:
         engine = registry.entry(contribution)
         name = getattr(engine, "name", contribution.id.rsplit(".", 1)[-1])
         if name in table:  # Plan 12 E1: one admitted owner per engine name, never the last loaded
-            raise ValueError(f"two generation.engine contributions claim engine {name!r}")
+            raise DuplicateEngineError(f"two generation.engine contributions claim engine {name!r}")
         table[name] = engine
     return table
 

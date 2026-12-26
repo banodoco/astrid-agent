@@ -73,7 +73,9 @@ to inspect holes and their sources. These installed JSON recipes are starting
 points, not snippets to copy into the skill:
 
 - [source-free](recipes/source-free.json): generate a whole audiovisual shot.
-- [references](recipes/references.json): generate with reference media.
+- [references](recipes/references.json): generate with reference media, including
+  a previs or blocking video as a `<Video 1>` reference for camera move and
+  timing, with the move also written out ("pushes in continuously, no cut").
 - [character-swap](recipes/character-swap.json): use a video performance and
   replacement image with the Character Swap adapter.
 - [continuation](recipes/continuation.json): keep a captured prefix and extend it.

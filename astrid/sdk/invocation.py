@@ -24,6 +24,7 @@ from typing import Any
 
 from astrid.core.contracts.binding import (
     BindingError,
+    _is_truthy_flag,
     assert_provided_inputs_bound,
     expand_command,
 )
@@ -907,6 +908,42 @@ def _validate_explicit_render_profile(profile: Any) -> None:
         ) from exc
 
 
+def _audio_only_bounce(values: dict[str, Any]) -> str | None:
+    """Resolve an audio-only bounce in place and name its container; ``None`` for a picture render.
+
+    ``audio_only`` asks for the mix alone, and so does an explicit profile naming
+    a lossless audio container. A bounce is always ``rendering.ffmpeg``'s (it
+    launches no Remotion or Chromium), so a request naming another renderer is
+    refused rather than re-routed, and an unnamed output becomes
+    ``hype.<container>``.
+    """
+
+    from astrid.core.rendering.contracts import AUDIO_ONLY_CODECS, FFMPEG_RENDERER_ID
+    from astrid.core.rendering.profile import audio_only_container
+
+    profile = values.get("profile")
+    switch = values.get("audio_only")
+    if (switch in (None, "") or not _is_truthy_flag(switch)) and not (
+        isinstance(profile, Mapping)
+        and profile.get("container") in AUDIO_ONLY_CODECS
+    ):
+        return None
+    selector = values.get("selector")
+    if selector not in (None, "", FFMPEG_RENDERER_ID):
+        raise CapabilityValidationError(
+            "audio_only bounces the mix with rendering.ffmpeg and launches no "
+            "Remotion or Chromium; omit the selector or select rendering.ffmpeg"
+        )
+    values["selector"] = FFMPEG_RENDERER_ID
+    try:
+        container = audio_only_container(profile, str(values.get("output_name") or ""))
+    except ValueError as exc:
+        raise CapabilityValidationError(str(exc)) from exc
+    if values.get("output_name") in (None, ""):
+        values["output_name"] = f"hype.{container}"
+    return container
+
+
 def _validate_managed_profile_theme_compatibility(
     profile: Mapping[str, Any] | None,
     *,
@@ -1718,6 +1755,7 @@ def _prepare_managed_render_inputs(
             except ValueError as exc:
                 raise CapabilityValidationError(str(exc)) from exc
         _validate_explicit_render_profile(values.get("profile"))
+        _audio_only_bounce(values)
         values.pop("timeline_ref", None)
         if destination != "local":
             raise CapabilityValidationError(
@@ -1725,6 +1763,7 @@ def _prepare_managed_render_inputs(
                 "render timeline_ref mode, or render locally"
             )
         return values, None
+    bounce = _audio_only_bounce(values)
     timeline_ref = values.get("timeline_ref")
     expected_version = values.get("expected_version")
     if _client is not None:
@@ -1982,6 +2021,23 @@ def _prepare_managed_render_inputs(
         raise CapabilityValidationError(str(exc), details=exc.details) from exc
     except ValueError as exc:
         raise CapabilityValidationError(str(exc)) from exc
+    if bounce is not None:
+        from astrid.core.rendering.profile import resolve_audio_only_profile
+
+        # The bounce's profile is the canonical one of its container, resolved
+        # against the pinned timeline, so the range, the output policy and the
+        # canvas check all read the same clock a picture render does.
+        try:
+            values["profile"] = resolve_audio_only_profile(
+                snapshot.config,
+                snapshot.registry,
+                container=bounce,
+                requested=values.get("profile"),
+            ).to_dict()
+        except (TypeError, ValueError) as exc:
+            raise CapabilityValidationError(
+                f"invalid render profile for an audio-only bounce: {exc}"
+            ) from exc
     _validate_managed_speech_inputs(values)
     render_window = None
     requested_range = values.pop("range", None)
