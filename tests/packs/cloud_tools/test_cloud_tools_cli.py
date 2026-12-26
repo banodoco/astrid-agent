@@ -520,7 +520,7 @@ def test_the_gateway_route_lists_every_command(capsys):
     assert gateway_main(["cloud_tools", "--help"]) == 0
     out = capsys.readouterr().out
     assert "astrid cloud_tools" in out
-    for name in ("status", "emit-overlay", "deploy", "sync-models"):
+    for name in ("status", "pin", "emit-overlay", "deploy", "sync-models"):
         assert name in out
     assert "approve" not in out
 

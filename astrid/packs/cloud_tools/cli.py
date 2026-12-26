@@ -1,8 +1,11 @@
-"""The ``cloud_tools`` operator CLI: inspect, emit, deploy and sync the pinned Modal worker.
+"""The ``cloud_tools`` operator CLI: inspect, pin, emit, deploy and sync the pinned Modal worker.
 
-Four subcommands, each reached as ``astrid cloud_tools <command>``:
+Five subcommands, each reached as ``astrid cloud_tools <command>``:
 
-``status``       read the deployed worker through the public Modal SDK only;
+``status``       read the deployed worker through the public Modal SDK only, and report the
+                 resolved deployment pin beside the machine's ``deployment_pricing()`` reference;
+``pin``          record one approved deployment build (image, seals and price card) offline, under
+                 ``resolve_runtime_data_root()/deployments`` only; ``deploy`` never auto-pins;
 ``emit-overlay`` compile a resolved requirements plan into an overlay document, offline;
 ``deploy``       print (``--dry-run``) or run the one ``modal deploy`` command for this pack;
 ``sync-models``  print (``--dry-run``) or invoke the CPU-only model sync, and report its digests.
@@ -23,12 +26,15 @@ import os
 import shlex
 import subprocess
 import sys
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from astrid.core.contracts.errors import AstridError
+from astrid.core.generation.placement import PRICE_CARD_FIELDS, compare_pricing
 from astrid.core.util.secrets import load_local_api_key_with_source
+from astrid.packs.cloud_tools import deployment_registry
 from astrid.packs.cloud_tools.overlay import (
     OverlayRefusal,
     load_overlay,
@@ -113,17 +119,20 @@ class CliRefusal(ValueError):
 
 
 def _fail(command: str, code: str, message: str, *, as_json: bool, exit_code: int,
-          pricing: Mapping[str, Any] | None = None) -> int:
+          pricing: Mapping[str, Any] | None = None,
+          pin: Mapping[str, Any] | None = None) -> int:
     """Report one refusal: the envelope on stdout under ``--json``, one line on stderr otherwise.
 
-    ``pricing`` rides beside the error so a read-only ``status`` still answers
-    "is this pin priced?" before any credential is configured.
+    ``pricing`` and ``pin`` ride beside the error so a read-only ``status`` still answers
+    "is this pin priced, and does it match the reference?" before any credential is configured.
     """
     if as_json:
         payload: dict[str, Any] = {"ok": False, "command": command,
                                    "error": {"code": code, "message": message}}
         if pricing is not None:
             payload["pricing"] = pricing
+        if pin is not None:
+            payload["pin"] = pin
         print(json.dumps(payload, sort_keys=True))
     else:
         print(f"error {code}: {message}", file=sys.stderr)
@@ -229,6 +238,52 @@ def deployment_pricing() -> dict[str, Any]:
     return _machine().deployment_pricing()
 
 
+# -- the resolved deployment pin -------------------------------------------------------------------
+
+
+def _selected_profile(profile: str | None) -> str | None:
+    """The profile to report: the one asked for, else the one the environment names, else none."""
+    if profile is not None:
+        return profile
+    named = str(os.environ.get(deployment_registry.PROFILE_ENV, "")).strip()
+    return named or None
+
+
+def pin_report(profile: str | None = None, *,
+               reference: Mapping[str, Any] | None = None,
+               data_root: str | Path | None = None) -> dict[str, Any]:
+    """The resolved deployment pin, beside the machine's ``deployment_pricing()`` reference.
+
+    An unpinned profile is reported honestly (``pinned: false`` with the reason), never as a
+    zero. A pinned profile renders its operator-recorded ``price_card`` side by side with the
+    reference and flags any divergence; a reference with no entry for the profile/GPU is
+    reported as a gap, never silently trusted.
+    """
+    reference = deployment_pricing() if reference is None else reference
+    selected = _selected_profile(profile)
+    if selected is None:
+        return {"pinned": False, "profile": None, "reference": reference,
+                "reason": f"no deployment profile selected (set {deployment_registry.PROFILE_ENV})"}
+    try:
+        record = deployment_registry.select(selected, data_root=data_root)
+        document = deployment_registry.read_document(selected, data_root=data_root)
+    except deployment_registry.DeploymentPinRefused as exc:
+        return {"pinned": False, "profile": selected, "reference": reference, "reason": str(exc)}
+    entry = document["deployments"][deployment_registry.identity_key(record["build_identity"])]
+    price_card = {name: record[name] for name in PRICE_CARD_FIELDS}
+    report = {"pinned": True, "profile": selected, "image_id": record["image_id"],
+              "gpu": record["gpu"], "build_identity": record["build_identity"],
+              "source": entry["source"], "price_card": price_card, "reference": reference}
+    try:
+        report["surface"] = compare_pricing(
+            profile=selected, gpu=record["gpu"], source=entry["source"], pinned_price_card=price_card,
+            reference=reference, max_run_seconds=record["max_run_seconds"]).as_dict()
+    except ValueError as exc:
+        report["surface"] = {"profile": selected, "gpu": record["gpu"], "source": entry["source"],
+                             "reference_missing": str(exc)}
+    return report
+
+
 # -- status ----------------------------------------------------------------------------------------
 
 
@@ -305,7 +360,8 @@ def _status(args: argparse.Namespace) -> int:
                "timeout": run_job["timeout"],
                "autoscaler": _autoscaler_report(modal, client, app, environment, JOB_FUNCTION),
                "functions": functions, "volume": _volume_report(modal, client, environment),
-               "credentials": _provider_binding(), "pricing": deployment_pricing(), "notes": notes}
+               "credentials": _provider_binding(), "pricing": deployment_pricing(),
+               "pin": pin_report(getattr(args, "profile", None)), "notes": notes}
     return _succeed(payload, as_json=args.json, human=_status_human(payload))
 
 
@@ -322,6 +378,7 @@ def _status_human(payload: Mapping[str, Any]) -> str:
         f" scaledown {autoscaler.get('scaledown_window')}s",
         f"  volume {volume['name']}: {listing}",
         f"  {_pricing_human(payload['pricing'])}",
+        f"  {_pin_human(payload.get('pin'))}",
         f"  token id {payload['credentials']['token_id']},"
         f" token secret {payload['credentials']['token_secret']}",
     ]
@@ -334,6 +391,21 @@ def _pricing_human(pricing: Mapping[str, Any]) -> str:
         return "pricing: unpriced (operator pin required)"
     return (f"conservative ceiling ${pricing['conservative_ceiling_usd']:.6f}"
             f" for <={pricing['max_run_seconds']}s")
+
+
+def _pin_human(pin: Mapping[str, Any] | None) -> str:
+    """One line: the resolved pin beside the reference, or the honest unpinned statement."""
+    if not pin or not pin.get("pinned"):
+        reason = (pin or {}).get("reason", "no profile selected")
+        return f"pin: unpinned ({reason})"
+    surface = pin.get("surface") or {}
+    if "reference_missing" in surface:
+        return (f"pin {pin['profile']}: image {pin['image_id']} gpu {pin['gpu']} — "
+                f"reference missing, refusing (source {pin['source']})")
+    diverges = " DIVERGES" if surface.get("diverges") else ""
+    return (f"pin {pin['profile']}: image {pin['image_id']} gpu {pin['gpu']} — "
+            f"pinned {surface['pinned_usd_micros']} vs reference {surface['reference_usd_micros']}"
+            f" micros{diverges} (source {pin['source']})")
 
 
 # -- emit-overlay ----------------------------------------------------------------------------------
@@ -468,6 +540,83 @@ def _deploy(args: argparse.Namespace) -> int:
                     human=f"deployed {DEFAULT_APP}/{environment_name} image {report['image_id']}")
 
 
+# -- pin -------------------------------------------------------------------------------------------
+
+
+def _pin_document(args: argparse.Namespace, profile: str, path: Path) -> dict[str, Any]:
+    """The profile document ``pin`` writes: the new build merged into the profile's existing builds."""
+    if args.replace:
+        document = _pin_header(args, profile)
+    else:
+        try:
+            document = deployment_registry.read_document(profile)
+        except deployment_registry.DeploymentPinRefused:
+            if path.exists():
+                # A malformed profile on disk is the operator's to see, never silently replaced.
+                raise
+            document = _pin_header(args, profile)
+    document["deployments"][deployment_registry.identity_key(args.identity)] = args.entry
+    return document
+
+
+def _pin_header(args: argparse.Namespace, profile: str) -> dict[str, Any]:
+    """One profile document's deployment-wide header, before its builds are filed."""
+    return {"schema": deployment_registry.SCHEMA, "profile": profile, "app": args.app,
+            "environment": args.env, "function": args.function, "cache_volume": args.cache_volume,
+            "max_run_seconds": args.max_run_seconds, "deployments": {}}
+
+
+def _pin(args: argparse.Namespace) -> int:
+    try:
+        path = deployment_registry.profile_path(args.profile)
+        identity = deployment_registry.build_identity(
+            base_engine_revision=args.base_engine_revision, recipe=args.recipe,
+            overlay_code_digest=args.overlay_code_digest, gpu=args.gpu)
+    except deployment_registry.DeploymentPinRefused as exc:
+        return _fail("pin", "invalid_profile", str(exc), as_json=args.json, exit_code=EXIT_USAGE)
+    approved_at = args.approved_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    args.identity = identity
+    args.entry = {
+        "build_identity": identity, "image_id": args.image_id,
+        "baked_manifest_sha256": args.baked_manifest_sha256,
+        "object_info_sha256": args.object_info_sha256,
+        "price_card": {"usd_micros_per_second": args.usd_micros_per_second,
+                       "setup_usd_micros": args.setup_usd_micros,
+                       "storage_usd_micros": args.storage_usd_micros,
+                       "transfer_usd_micros": args.transfer_usd_micros},
+        "approved_at": approved_at,
+        "source": args.source or f"astrid cloud_tools pin --profile {args.profile}",
+    }
+    try:
+        document = _pin_document(args, args.profile, path)
+    except deployment_registry.DeploymentPinRefused as exc:
+        return _fail("pin", "invalid_profile", str(exc), as_json=args.json, exit_code=EXIT_FAILED)
+    rendered = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    payload = {"ok": True, "command": "pin", "profile": args.profile, "path": str(path),
+               "dry_run": bool(args.dry_run), "image_id": args.image_id,
+               "build_identity": identity, "price_card": args.entry["price_card"],
+               "source": args.entry["source"], "document": document}
+    if args.dry_run:
+        return _succeed(payload, as_json=args.json,
+                        human=f"dry run: would record profile {args.profile} at {path}")
+    # The registry is the only path written, and it is validated by reading it back: a document
+    # that is not a valid pin restores whatever was there and refuses.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prior = path.read_bytes() if path.exists() else None
+    try:
+        path.write_text(rendered, encoding="utf-8")
+        deployment_registry.read_document(args.profile)
+    except (deployment_registry.DeploymentPinRefused, OSError) as exc:
+        if prior is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(prior)
+        return _fail("pin", "invalid_pin", str(exc), as_json=args.json, exit_code=EXIT_FAILED)
+    payload["written"] = True
+    return _succeed(payload, as_json=args.json,
+                    human=f"recorded profile {args.profile} at {path}")
+
+
 # -- sync-models -----------------------------------------------------------------------------------
 
 
@@ -517,10 +666,10 @@ def _add_json(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The ``astrid cloud_tools`` parser: the four operator commands and nothing else."""
+    """The ``astrid cloud_tools`` parser: the five operator commands and nothing else."""
     parser = argparse.ArgumentParser(
         prog="astrid cloud_tools",
-        description="Inspect, emit, deploy and sync the pinned Modal worker of the `modal` machine.")
+        description="Inspect, pin, emit, deploy and sync the pinned Modal worker of the `modal` machine.")
     commands = parser.add_subparsers(dest="command", required=True)
 
     status = commands.add_parser("status",
@@ -529,6 +678,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"Deployed app name (default {DEFAULT_APP}).")
     status.add_argument("--env", default=DEFAULT_ENVIRONMENT,
                         help=f"Modal environment (default {DEFAULT_ENVIRONMENT}).")
+    status.add_argument("--profile",
+                        help="Report this allowlisted profile's resolved pin beside the pricing reference.")
     _add_json(status)
     status.set_defaults(handler=_status)
 
@@ -561,6 +712,40 @@ def build_parser() -> argparse.ArgumentParser:
     _add_json(sync)
     sync.set_defaults(handler=_sync_models)
 
+    pin = commands.add_parser(
+        "pin", help="Record one deployment build (image, seals, price card) in the data root.")
+    pin.add_argument("--profile", required=True,
+                     help="Opaque allowlisted profile name (^[a-z0-9][a-z0-9_-]{0,63}$).")
+    pin.add_argument("--image-id", required=True, help="The approved Modal image_id.")
+    pin.add_argument("--base-engine-revision", required=True, help="Pinned base engine revision.")
+    pin.add_argument("--recipe", required=True, help="Pinned image recipe (e.g. linux-x86_64-cu130).")
+    pin.add_argument("--overlay-code-digest", required=True,
+                     help="The overlay's sealed image identity, 'sha256:<64 hex>'.")
+    pin.add_argument("--gpu", required=True, help="The pinned GPU (e.g. L40S).")
+    pin.add_argument("--baked-manifest-sha256", required=True,
+                     help="The baked engine manifest digest, 'sha256:<64 hex>'.")
+    pin.add_argument("--object-info-sha256", required=True,
+                     help="The sealed object_info digest, 'sha256:<64 hex>'.")
+    pin.add_argument("--usd-micros-per-second", type=int, required=True,
+                     help="Approved per-second price in USD micros.")
+    pin.add_argument("--setup-usd-micros", type=int, default=0, help="Approved setup price, USD micros.")
+    pin.add_argument("--storage-usd-micros", type=int, default=0, help="Approved storage price, USD micros.")
+    pin.add_argument("--transfer-usd-micros", type=int, default=0, help="Approved transfer price, USD micros.")
+    pin.add_argument("--app", default=DEFAULT_APP, help=f"Deployed app name (default {DEFAULT_APP}).")
+    pin.add_argument("--env", default=DEFAULT_ENVIRONMENT,
+                     help=f"Modal environment (default {DEFAULT_ENVIRONMENT}).")
+    pin.add_argument("--function", default=JOB_FUNCTION, help=f"Deployed function (default {JOB_FUNCTION}).")
+    pin.add_argument("--cache-volume", default=CACHE_VOLUME, help="Model cache volume name.")
+    pin.add_argument("--max-run-seconds", type=int, default=600, help="The pinned run limit, in seconds.")
+    pin.add_argument("--source", help="Provenance recorded on the build; defaults to this exact command.")
+    pin.add_argument("--approved-at", help="ISO-8601 approval time; defaults to now (UTC).")
+    pin.add_argument("--replace", action="store_true",
+                     help="Record a fresh profile document, dropping its other approved builds.")
+    pin.add_argument("--dry-run", action="store_true",
+                     help="Print the document that would be written; write nothing.")
+    _add_json(pin)
+    pin.set_defaults(handler=_pin)
+
     return parser
 
 
@@ -578,5 +763,7 @@ def main(argv: list[str] | None = None) -> int:
         # cold-start path is "is it priced?", answered with no Modal call.
         pricing = (deployment_pricing() if args.command == "status"
                    and exc.code == "credentials_missing" else None)
+        pin = (pin_report(getattr(args, "profile", None)) if args.command == "status"
+               and exc.code == "credentials_missing" else None)
         return _fail(args.command, exc.code, str(exc), as_json=as_json,
-                     exit_code=EXIT_FAILED, pricing=pricing)
+                     exit_code=EXIT_FAILED, pricing=pricing, pin=pin)

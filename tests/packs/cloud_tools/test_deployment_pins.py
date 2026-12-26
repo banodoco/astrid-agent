@@ -14,6 +14,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import pytest
 
@@ -29,9 +30,14 @@ from astrid.core.generation.baked_object_info import (
     object_info_sha256,
     write_baked_manifest,
 )
-from astrid.core.generation.placement import paid_request_sha256
+from astrid.core.generation.placement import (
+    PaidCallApproval,
+    compare_pricing,
+    paid_request_sha256,
+    price_card_ceiling,
+)
 from astrid.core.pack.identity import pack_digest
-from astrid.packs.cloud_tools import deployment_registry, modal_worker
+from astrid.packs.cloud_tools import cli, deployment_registry, modal_worker
 from astrid.packs.cloud_tools.transport import DEPLOYMENT_FIELDS, check_deployment
 
 PACK_ROOT = Path(modal_worker.__file__).resolve().parent
@@ -437,3 +443,221 @@ def test_a_gpu_device_name_is_normalised_to_the_pin_and_none_is_a_real_value():
     assert modal_worker._normalize_gpu("Acme Magic") == "ACME MAGIC"
     # ``None`` (no device) is a real value the pin must attest, never a skipped check.
     assert modal_worker._normalize_gpu(None) is None and modal_worker._normalize_gpu("") is None
+
+
+# -- DP-2: the operator ``pin`` CLI writes only under the runtime data root -------------------------
+
+
+def _pin_argv(profile: str, **overrides) -> list[str]:
+    """One ``cloud_tools pin`` invocation: every required field, overridable per test."""
+    fields: dict[str, Any] = {
+        "--profile": profile, "--image-id": "im-pinned",
+        "--base-engine-revision": "6bfaacc67c2103481e5f0c84d75257cd0581d86a",
+        "--recipe": "linux-x86_64-cu130", "--overlay-code-digest": _seal("overlay-h3"), "--gpu": "L40S",
+        "--baked-manifest-sha256": _seal("baked"), "--object-info-sha256": _seal("oi"),
+        "--usd-micros-per-second": "1000", "--setup-usd-micros": "5",
+        "--storage-usd-micros": "6", "--transfer-usd-micros": "7",
+    }
+    fields.update(overrides)
+    argv = ["pin"]
+    for flag, value in fields.items():
+        argv.extend([flag] if value is None else [flag, str(value)])
+    return argv
+
+
+def test_pin_writes_only_under_the_runtime_data_root_and_reads_back_valid(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
+    assert cli.main(_pin_argv("h3", **{"--json": None})) == cli.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and payload["profile"] == "h3" and payload["written"] is True
+
+    document_path = tmp_path / "deployments" / "h3.json"
+    assert document_path.is_file() and Path(payload["path"]) == document_path
+    # The one path written is the registry document; nothing else appears under the data root.
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == [document_path]
+    record = deployment_registry.select("h3", data_root=tmp_path)
+    assert record["image_id"] == "im-pinned" and record["gpu"] == "L40S"
+    assert record["usd_micros_per_second"] == 1000 and record["transfer_usd_micros"] == 7
+    assert record["build_identity"]["overlay_code_digest"] == _seal("overlay-h3")
+
+
+def test_pin_merges_a_second_build_without_dropping_the_first(tmp_path, monkeypatch):
+    monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
+    assert cli.main(_pin_argv("h3", **{"--json": None})) == cli.EXIT_OK
+    second = _seal("overlay-mozart")
+    assert cli.main(_pin_argv("h3", **{"--overlay-code-digest": second, "--image-id": "im-mozart",
+                                             "--usd-micros-per-second": "2000", "--json": None})) == 0
+    document = deployment_registry.read_document("h3", data_root=tmp_path)
+    assert len(document["deployments"]) == 2
+    assert deployment_registry.select(
+        "h3", build_identity=deployment_registry.build_identity(
+            base_engine_revision="6bfaacc67c2103481e5f0c84d75257cd0581d86a",
+            recipe="linux-x86_64-cu130", overlay_code_digest=second, gpu="L40S"),
+        data_root=tmp_path)["image_id"] == "im-mozart"
+
+
+@pytest.mark.parametrize("profile", ["H3", "../escape", "images/im-1", "", "x" * 65])
+def test_pin_refuses_an_invalid_profile_name_and_writes_nothing(tmp_path, monkeypatch, profile, capsys):
+    monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
+    assert cli.main(_pin_argv(profile, **{"--json": None})) == cli.EXIT_USAGE
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "invalid_profile"
+    assert not (tmp_path / "deployments").exists()
+
+
+def test_pin_dry_run_writes_nothing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
+    assert cli.main(_pin_argv("h3", **{"--dry-run": None, "--json": None})) == cli.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is True and payload["document"]["profile"] == "h3"
+    assert not (tmp_path / "deployments").exists()
+
+
+def test_pin_refuses_a_bare_digest_and_leaves_no_document(tmp_path, monkeypatch, capsys):
+    """A seal that is not ``sha256:<64 hex>`` is refused, and the failed write leaves nothing."""
+    monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
+    bare = hashlib.sha256(b"baked").hexdigest()
+    assert cli.main(_pin_argv("h3", **{"--baked-manifest-sha256": bare, "--json": None})) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "invalid_pin"
+    assert not (tmp_path / "deployments" / "h3.json").exists()
+
+
+def test_deploy_never_auto_pins(tmp_path, monkeypatch, capsys):
+    """Neither a dry-run nor a real ``deploy`` records a deployment pin."""
+    monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
+    assert cli.main(["deploy", "--dry-run", "--json"]) == cli.EXIT_OK
+    assert json.loads(capsys.readouterr().out)["dry_run"] is True
+    assert not (tmp_path / "deployments").exists()
+
+    monkeypatch.setattr(cli, "run_deploy", lambda command, environment: 0)
+    monkeypatch.setattr(cli, "_modal", lambda: object())
+    monkeypatch.setattr(cli, "_client", lambda modal: object())
+    monkeypatch.setattr(cli, "_function_report", lambda *a, **k: {"image_id": "im-deployed"})
+    monkeypatch.setattr(cli, "_autoscaler_report", lambda *a, **k: {})
+    assert cli.main(["deploy", "--json"]) == cli.EXIT_OK
+    assert json.loads(capsys.readouterr().out)["image_id"] == "im-deployed"
+    assert not (tmp_path / "deployments").exists()
+
+
+# -- DP-2: ``status`` reports the resolved pin beside the pricing reference -------------------------
+
+
+def _reference_pricing(ceiling: int | None = 660_000) -> dict[str, Any]:
+    """The shape ``deployment_pricing()`` returns: priced with a ceiling, or honestly unpriced."""
+    if ceiling is None:
+        return {"priced": False, "conservative_ceiling_usd_micros": None,
+                "conservative_ceiling_usd": None, "max_run_seconds": 600}
+    return {"priced": True, "conservative_ceiling_usd_micros": ceiling,
+            "conservative_ceiling_usd": round(ceiling / 1_000_000, 6), "max_run_seconds": 600}
+
+
+def test_status_reports_the_resolved_pin_beside_the_reference(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
+    monkeypatch.setenv(PROFILE_ENV, "h3")
+    monkeypatch.setattr(cli, "deployment_pricing", lambda: _reference_pricing(660_000))
+    assert cli.main(_pin_argv("h3", **{"--usd-micros-per-second": "1000", "--json": None})) == 0
+    capsys.readouterr()  # drop the pin output
+
+    report = cli.pin_report()
+    assert report["pinned"] is True and report["profile"] == "h3"
+    assert report["image_id"] == "im-pinned" and report["source"].startswith("astrid cloud_tools pin")
+    assert report["surface"]["pinned_usd_micros"] == 1000 * 600 + 5 + 6 + 7
+    assert report["surface"]["reference_usd_micros"] == 660_000
+    assert report["surface"]["effective_usd_micros"] == 660_000
+    assert report["surface"]["diverges"] is True and report["surface"]["source"] == report["source"]
+
+
+def test_status_reports_an_unpinned_profile_honestly(tmp_path, monkeypatch):
+    monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    report = cli.pin_report(reference=_reference_pricing(660_000))
+    assert report["pinned"] is False and report["profile"] is None
+    assert PROFILE_ENV in report["reason"] and "reason" in report
+
+
+def test_status_reports_a_profile_that_is_not_recorded(tmp_path):
+    report = cli.pin_report("ghost", reference=_reference_pricing(660_000), data_root=tmp_path)
+    assert report["pinned"] is False and report["profile"] == "ghost"
+    assert "no deployment profile" in report["reason"]
+
+
+def test_status_envelope_carries_the_pin_when_credentials_are_missing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
+    monkeypatch.setenv(PROFILE_ENV, "h3")
+    monkeypatch.setattr(cli, "deployment_pricing", lambda: _reference_pricing(660_000))
+    assert cli.main(_pin_argv("h3", **{"--json": None})) == 0
+    capsys.readouterr()
+
+    def refuse():
+        raise cli.CliRefusal("no credentials", code="credentials_missing")
+
+    monkeypatch.setattr(cli, "_credentials", refuse)
+    status = cli.main(["status", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert status == cli.EXIT_FAILED and payload["error"]["code"] == "credentials_missing"
+    assert payload["pricing"] == _reference_pricing(660_000)
+    assert payload["pin"]["pinned"] is True and payload["pin"]["surface"]["diverges"] is True
+
+
+# -- DP-2: the budget-safe approval surface enforces ``max(pinned, reference)`` --------------------
+
+
+def _approval(max_usd_micros: int) -> PaidCallApproval:
+    return PaidCallApproval(account_id="account", project_id="project", provider_binding="a" * 64,
+                            request_sha256="b" * 64, expires_at=10_000, max_usd_micros=max_usd_micros,
+                            compute_usd_micros=0, setup_usd_micros=0, storage_usd_micros=0,
+                            transfer_usd_micros=0)
+
+
+CARD = {"usd_micros_per_second": 1000, "setup_usd_micros": 5, "storage_usd_micros": 6,
+        "transfer_usd_micros": 7}
+
+
+def test_a_price_card_ceiling_is_the_pinned_seconds_plus_setup_storage_transfer():
+    assert price_card_ceiling(CARD, 600) == 600_000 + 18
+    with pytest.raises(ValueError, match="non-negative integer"):
+        price_card_ceiling({**CARD, "setup_usd_micros": -1}, 600)
+    with pytest.raises(ValueError, match="declares exactly"):
+        price_card_ceiling({"usd_micros_per_second": 1}, 600)
+
+
+def test_paid_call_approval_renders_pinned_beside_reference_and_flags_divergence():
+    equal = _approval(10_000_000).price_surface(
+        profile="h3", gpu="L40S", source="astrid cloud_tools pin --profile h3",
+        pinned_price_card=CARD, reference=_reference_pricing(600_018), max_run_seconds=600)
+    assert equal["diverges"] is False and equal["effective_usd_micros"] == 600_018
+    assert equal["source"] == "astrid cloud_tools pin --profile h3"
+
+    diverged = _approval(10_000_000).price_surface(
+        profile="h3", gpu="L40S", source="astrid cloud_tools pin --profile h3",
+        pinned_price_card=CARD, reference=_reference_pricing(660_000), max_run_seconds=600)
+    assert diverged["diverges"] is True
+    assert diverged["pinned_usd_micros"] == 600_018 and diverged["reference_usd_micros"] == 660_000
+    assert diverged["effective_usd_micros"] == 660_000
+
+
+def test_a_forged_low_pinned_price_still_trips_the_budget_cap_via_the_reference():
+    """An agent that understates the pinned card cannot slip beneath the cap: the reference holds."""
+    forged = {"usd_micros_per_second": 0, "setup_usd_micros": 0, "storage_usd_micros": 0,
+              "transfer_usd_micros": 0}  # an agent wrote a zero price into the registry
+    with pytest.raises(ValueError, match="above the approved 650000"):
+        _approval(650_000).price_surface(
+            profile="h3", gpu="L40S", source="forged", pinned_price_card=forged,
+            reference=_reference_pricing(660_000), max_run_seconds=600)
+    # The same forged card passes only because the reference itself fits the cap.
+    surface = _approval(660_000).price_surface(
+        profile="h3", gpu="L40S", source="forged", pinned_price_card=forged,
+        reference=_reference_pricing(660_000), max_run_seconds=600)
+    assert surface["pinned_usd_micros"] == 0 and surface["effective_usd_micros"] == 660_000
+
+
+def test_a_profile_with_no_reference_price_fails_closed():
+    """``deployment_pricing()`` with no entry for the profile/GPU refuses; the pin is never trusted alone."""
+    with pytest.raises(ValueError, match="no reference price"):
+        compare_pricing(profile="h3", gpu="L40S", source="s", pinned_price_card=CARD,
+                        reference=_reference_pricing(None), max_run_seconds=600)
+    with pytest.raises(ValueError, match="no reference price"):
+        _approval(10_000_000).price_surface(
+            profile="h3", gpu="L40S", source="s", pinned_price_card=CARD, reference=None,
+            max_run_seconds=600)
