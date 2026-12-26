@@ -1128,7 +1128,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
     mask_claims: list[dict[str, Any]] = []
     parameters_by_owner: dict[str, Any] = {}
     media: list[dict[str, Any]] = []
-    assembly = {'arrangement': arrangement, 'frame_map': list(frame_map),
+    assembly = {'arrangement': arrangement, 'frame_map': list(frame_map), 'canvas_frames': job['canvas']['frames'],
                 'lowerings': lowerings, 'mask_claims': mask_claims, 'parameters': parameters_by_owner,
                 'receipt_labels': _socket_receipt_labels(snapshot)}
     branches = _branch_specs(job.get('branches', ()))
@@ -1353,9 +1353,23 @@ def run_media_socket(assembly: Mapping[str, Any], *, at: str, value: MediaValue,
     return value
 
 
+def pass_audio_input(binding: str, pass_id: str) -> str:
+    """The run input that carries a curve audio binding for one retimed pass."""
+    return f'{binding}::{pass_id}'
+
+
 def _apply_socket_lowerings(assembly: Mapping[str, Any], socket: str, values: Mapping[str, Any], *,
                             anchor: str | None = None, stage: str | None = None,
-                            branch: str | None = None) -> dict[str, Any]:
+                            branch: str | None = None, shared: dict[str, Any] | None = None,
+                            pass_id: str | None = None) -> dict[str, Any]:
+    """Apply one socket's fills to ``values``.
+
+    ``shared`` holds the handle of each asset binding already loaded, so passes
+    that name one provider load its admitted asset once and wire it into each
+    pass. ``pass_id`` marks a retimed pass: its curve audio is its own run input,
+    because the curve follows that pass's composed clock, which exists only after
+    the earlier pass's action has run.
+    """
     from vibecomfy.templates import node
 
     result = dict(values)
@@ -1371,8 +1385,13 @@ def _apply_socket_lowerings(assembly: Mapping[str, Any], socket: str, values: Ma
                 from vibecomfy.workflow_context import active_workflow
 
                 workflow = active_workflow()
-                name = binding['binding']
                 loader = binding.get('loader')
+                name = binding['binding'] if loader is not None or pass_id is None else pass_audio_input(
+                    binding['binding'], pass_id)
+                handle = None if shared is None else shared.get(name)
+                if handle is not None:
+                    bound[port] = handle
+                    continue
                 if loader is None:
                     from vibecomfy.nodes.core import LoadAudio
                     handle = LoadAudio(audio="", _id=name).out('audio')
@@ -1385,6 +1404,8 @@ def _apply_socket_lowerings(assembly: Mapping[str, Any], socket: str, values: Ma
                                        'native_output_names': [output],
                                        'native_output_types': [binding['binding_type']]}, **{field: ''}).out(output)
                     workflow.register_input(name, name, field, '', type='STRING', default='', required=True)
+                if shared is not None:
+                    shared[name] = handle
                 bound[port] = handle
             else:
                 bound[port] = result[binding['source']] if 'source' in binding else binding['value']
@@ -1396,6 +1417,53 @@ def _apply_socket_lowerings(assembly: Mapping[str, Any], socket: str, values: Ma
             **bound)
         result[output_key] = built.out(row['output'])
     return result
+
+
+def write_curve_audio(source: Path, receipt: Mapping[str, Any], slots: Any, target: Path) -> Path:
+    """Write an admitted audio occurrence on a sampled run: one 48 kHz frame block per slot.
+
+    ``slots`` is the clip frame each sampled slot reads; ``None`` (padding) and
+    frames outside the selected range stay silent. A job's curve follows its raw
+    frame map; a retimed pass's curve follows ``clock.delivered`` of its composed
+    clock, so a point keyed at delivered frame N is heard at the same real time
+    in every pass.
+    """
+    import shutil
+    import tempfile
+    import wave
+
+    from .compose import _decode_exact_pcm
+    from .errors import CompilationError
+
+    def digest(path: Path) -> str:
+        sha = hashlib.sha256()
+        with path.open('rb') as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+                sha.update(chunk)
+        return sha.hexdigest()
+
+    name = receipt['binding']
+    # Probe and decode one private, verified copy even if the original media changes.
+    with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
+        isolated = Path(scratch) / 'source'
+        shutil.copyfile(source, isolated)
+        if digest(isolated) != receipt['sha256'] or isolated.stat().st_size != receipt['size']:
+            raise CompilationError(f'{name}: audio changed before decoding')
+        pcm, channels = _decode_exact_pcm(isolated, model_context=True)
+    first, end = receipt['source_samples']
+    if end * channels * 2 > len(pcm):
+        raise CompilationError(f'{name}: selected audio range exceeds verified samples')
+    with wave.open(str(target), 'wb') as out:
+        out.setparams((channels, 2, 48000, 0, 'NONE', 'not compressed'))
+        for frame in slots:
+            block = bytearray(2000 * channels * 2)
+            if frame is not None:
+                start = first + (frame - receipt['clip_frame']) * 2000
+                lo, hi = max(start, first), min(start + 2000, end)
+                if hi > lo:
+                    block[(lo-start)*channels*2:(hi-start)*channels*2] = pcm[lo*channels*2:hi*channels*2]
+            out.writeframesraw(bytes(block))
+    return target
 
 
 def _socket_mask_values(assembly: Mapping[str, Any], stream: str, *, frames: int) -> list[float] | None:

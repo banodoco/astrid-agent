@@ -288,6 +288,41 @@ class SampledClock:
         return pick
 
 
+def job_clock(frame_map: Sequence[int], *, canvas_frames: int, path: str) -> SampledClock:
+    """The job's own sampled run as a clock: raw slots past the canvas are declared padding."""
+    padding = sum(1 for frame in frame_map if frame >= canvas_frames)
+    return SampledClock.from_frame_map(frame_map, canvas_frames=canvas_frames, padding_frames=padding, path=path)
+
+
+def pass_clocks(passes: Sequence[Any], *, base: SampledClock,
+                retimes: Mapping[str, SampledClock] | None = None) -> dict[str, SampledClock]:
+    """Each declared pass's clock on the world canvas.
+
+    A pass without ``init`` samples the job's own clock ``base``. A pass that
+    starts from an earlier pass's output samples that pass's clock, composed
+    with the media map that retimes it (``retimes`` by pass id: the clock a
+    hold-map action emitted). Every clock-typed read of a pass goes through its
+    own entry, so a point keyed at delivered frame N reads the same real time
+    in every pass. A retime is run-time data, so a pass absent from ``retimes``
+    keeps its predecessor's clock.
+    """
+    retimes = dict(retimes or {})
+    ids = [declared.id for declared in passes]
+    if set(retimes) - set(ids):
+        raise ValueError(f"retimed pass {sorted(set(retimes) - set(ids))[0]!r} is not declared")
+    clocks: dict[str, SampledClock] = {}
+    for declared in passes:
+        if declared.init is None:
+            if declared.id in retimes:
+                raise ValueError(f"pass {declared.id!r} has no init, so nothing earlier can be retimed into it")
+            clocks[declared.id] = base
+            continue
+        earlier = clocks[declared.init.pass_id]
+        retime = retimes.get(declared.id)
+        clocks[declared.id] = earlier if retime is None else earlier.compose(retime, path=f"pass {declared.id}")
+    return clocks
+
+
 def convert_clock_parameter(value: Any, declaration: Mapping[str, Any], *,
                             canvas_frames: int, frame_map: tuple[int, ...] | None = None,
                             path: str, kept_frames: tuple[int, ...] = (),

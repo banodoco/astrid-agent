@@ -1488,8 +1488,6 @@ def _validate_declared_passes(passes: Any, sockets: Mapping[str, Any]) -> None:
     by_provider: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows:
         by_provider.setdefault(row['provider'], []).append(row)
-    bound = {row['provider'] for row in rows
-             if any('binding' in binding for binding in row['inputs'].values())}
     named: dict[str, list[str]] = {}
     for declared in passes:
         guiders = 0
@@ -1505,11 +1503,43 @@ def _validate_declared_passes(passes: Any, sockets: Mapping[str, Any]) -> None:
         if provider not in named:
             raise CompilationError(
                 f"provider {provider!r} declares sampler-phase lowerings but no pass names it")
-    for provider in sorted(bound & set(named)):
-        if len(named[provider]) > 1:
-            raise CompilationError(
-                f"provider {provider!r} binds an asset in its sampler-phase lowering, "
-                f"so only one pass may name it")
+
+
+def _retimed_passes(passes: Any) -> dict[str, str]:
+    """Pass id -> the hold-map action whose run-time map retimes it, directly or through ``init``."""
+    retimed: dict[str, str] = {}
+    for declared in passes:
+        action = next((item.id for item in declared.actions if item.emits == 'hold_map'), None)
+        if action is None and declared.init is not None:
+            action = retimed.get(declared.init.pass_id)
+        if action is not None:
+            retimed[declared.id] = action
+    return retimed
+
+
+def _refuse_retimed_literal_clocks(passes: Any, snapshot: Any, retimed: Mapping[str, str]) -> None:
+    """A retimed pass cannot take a clock-typed value as a compile-time graph literal.
+
+    Its composed clock exists only once the earlier pass's action has emitted
+    its hold map, so only a curve carried as audio can follow it (one run input
+    per retimed pass, written from that clock with ``write_curve_audio``).
+    """
+    providers = {row['id']: row['fields'] for row in snapshot.as_dict()['providers']}
+    for declared in passes:
+        if declared.id not in retimed:
+            continue
+        for provider in declared.providers:
+            fields = providers.get(provider, {})
+            clocks = fields.get('clocks', {})
+            for record in fields.get('lowerings', ()):
+                for port, binding in record['inputs'].items():
+                    if binding.get('parameter') in clocks:
+                        raise CompilationError(
+                            f"pass {declared.id!r} is retimed by the hold map of action {retimed[declared.id]!r}, "
+                            f"which exists only after that action runs; provider {provider} lowers clock-typed "
+                            f"parameter {binding['parameter']!r} to the graph literal {record['id']}.{port} at "
+                            "compile time. Carry the curve as audio instead")
+
 
 
 def _refuse_repeat_windows(passes: Any, snapshot: Any, *, continuation: bool,
@@ -1591,6 +1621,17 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
     outputs: dict[str, Handle] = {}
     receipts: list[dict[str, Any]] = []
     repeated: set[str] = set()
+    binding_handles: dict[str, Any] = {}
+    retimed = _retimed_passes(state['passes'])
+
+    def clock_record(declared: Any) -> dict[str, Any]:
+        """What the receipt says about a retimed pass: its clock is run-time data, its curve its own input."""
+        from .generation import pass_audio_input
+
+        names = sorted({pass_audio_input(binding['binding'], declared.id)
+                        for row in sockets.get('lowerings', ()) if row['provider'] in declared.providers
+                        for binding in row['inputs'].values() if 'binding' in binding and 'loader' not in binding})
+        return {'clock': {'source': 'action', 'action': retimed[declared.id], 'run_inputs': names}}
     v2v_inputs = ["latent", "model", "vae", "audio_vae", "source_frames", "source_audio", "source_fps",
                   "mode", "global_strength", "inside_strength", "outside_strength", "audio_strength",
                   "source_fit", "crop", "mask_temporal_reduce", "invert_mask", "source_mask"]
@@ -1648,8 +1689,9 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                 pass_sockets = {**sockets, 'lowerings': [
                     {**row, 'node_id': f"{row['node_id']}::{window_id}"}
                     for row in sockets.get('lowerings', ()) if row['provider'] in declared.providers]}
-                model = _apply_socket_lowerings(pass_sockets, 'model', {'model': model_source},
-                                                anchor='before_sample')['model']
+                audio_pass = declared.id if declared.id in retimed else None
+                model = _apply_socket_lowerings(pass_sockets, 'model', {'model': model_source}, anchor='before_sample',
+                                                shared=binding_handles, pass_id=audio_pass)['model']
                 if (declared.denoise is None and declared.sampling['steps'] == shared['steps']
                         and declared.sampling['scheduler'] == shared['scheduler'] and model == model0):
                     sigmas = Handle(schedule_id, 0, 'SIGMAS')
@@ -1664,7 +1706,8 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                 else:
                     selected = KSamplerSelect(sampler_name=declared.sampling['sampler'],
                                               _id=f'sampler::{window_id}').out('SAMPLER')
-                selected = _apply_socket_lowerings(pass_sockets, 'sampler_wrap', {'sampler': selected})['sampler']
+                selected = _apply_socket_lowerings(pass_sockets, 'sampler_wrap', {'sampler': selected},
+                                                   shared=binding_handles, pass_id=audio_pass)['sampler']
                 if seed == shared['seed']:
                     noise = Handle(noise_id, 0, 'NOISE')
                 else:
@@ -1674,7 +1717,8 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                 else:
                     built = BasicGuider(model=model, conditioning=conditioning0, _id=f'guider::{window_id}')
                     guider = _apply_socket_lowerings(pass_sockets, 'guider',
-                        {'model': model, 'conditioning': conditioning0, 'guider': built.out('GUIDER')})['guider']
+                        {'model': model, 'conditioning': conditioning0, 'guider': built.out('GUIDER')},
+                        shared=binding_handles, pass_id=audio_pass)['guider']
                 if reuse:
                     for name, handle in (('guider', guider), ('latent_image', latent), ('noise', noise),
                                          ('sampler', selected), ('sigmas', sigmas)):
@@ -1697,7 +1741,8 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                                                                       carry=declared.edit is not None)
                 output = sample_window(window_id, declared.sampling['seed'], latent, model_source, index == 0)
                 outputs[ident] = output
-                receipt = {**declared.record(), 'sampler_node': output.node_id}
+                receipt = {**declared.record(), 'sampler_node': output.node_id,
+                           **(clock_record(declared) if declared.id in retimed else {})}
                 if edit_evidence is not None and (declared.init is None or declared.edit):
                     receipt['edit_evidence'] = edit_evidence
                 if init_encoding is not None:
@@ -1767,6 +1812,7 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
             outputs[ident] = window_outputs[-1]
             repeated.add(ident)
             receipt = {**declared.record(), 'sampler_node': window_outputs[-1].node_id,
+                       **(clock_record(declared) if declared.id in retimed else {}),
                        'repeat': {**plan.record(), 'windows': [
                            {**window.record(), 'sampler_node': window_outputs[position].node_id,
                             **({'init_encoding': encodings[position]} if encodings[position] is not None else {})}
@@ -1981,10 +2027,7 @@ def _add_typed_bindings(path: Path, previous: Any,
 
 
 def _bind_snapshot_files(manifest, snapshot, assets, assembly, destination):
-    import tempfile
-    import wave
-
-    from .compose import _decode_exact_pcm
+    from .generation import write_curve_audio
 
     paths, identities = {}, {}
     for name, receipt in snapshot.document.get('asset_bindings', {}).items():
@@ -1994,27 +2037,7 @@ def _bind_snapshot_files(manifest, snapshot, assets, assembly, destination):
             raise CompilationError(f'{name}: prepared file differs from its admitted asset')
         digest, size = receipt['sha256'], receipt['size']
         if receipt['kind'] == 'audio':
-            # Probe and decode one private, verified copy even if the original media changes.
-            with tempfile.TemporaryDirectory(dir=destination) as scratch:
-                isolated = Path(scratch) / 'source'
-                shutil.copyfile(path, isolated)
-                if _sha256(isolated) != digest or isolated.stat().st_size != size:
-                    raise CompilationError(f'{name}: audio changed before decoding')
-                pcm, channels = _decode_exact_pcm(isolated, model_context=True)
-            first, end = receipt['source_samples']
-            if end * channels * 2 > len(pcm):
-                raise CompilationError(f'{name}: selected audio range exceeds verified samples')
-            target = destination / (name + '.wav')
-            with wave.open(str(target), 'wb') as out:
-                out.setparams((channels, 2, 48000, 0, 'NONE', 'not compressed'))
-                for frame in assembly['frame_map']:
-                    start = first + (frame - receipt['clip_frame']) * 2000
-                    block = bytearray(2000 * channels * 2)
-                    lo, hi = max(start, first), min(start + 2000, end)
-                    if hi > lo:
-                        block[(lo-start)*channels*2:(hi-start)*channels*2] = pcm[lo*channels*2:hi*channels*2]
-                    out.writeframesraw(block)
-            path = target
+            path = write_curve_audio(path, receipt, assembly['frame_map'], destination / (name + '.wav'))
             digest, size = _sha256(path), path.stat().st_size
         paths[name] = path
         identities[name] = {'sha256': digest, 'size': size, 'binding_type': receipt['binding_type']}
@@ -2180,6 +2203,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         except ValueError as exc:
             raise CompilationError(str(exc)) from exc
         _refuse_repeat_windows(passes, snapshot, continuation=continuation, bridge=bridge)
+        _refuse_retimed_literal_clocks(passes, snapshot, _retimed_passes(passes))
     destination.mkdir(parents=True, exist_ok=True)
     if adapters:
         # Preserve the admitted adapter's authored-control refusals before any

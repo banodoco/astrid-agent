@@ -1,0 +1,110 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "dial-across-passes",
+    "purpose": "Steer a clip with a Dial Rack time curve through a de-rope: generate a clip, then re-denoise a time-stretched copy of its fast motion with the same dial. The curve is the supplied audio; each pass reads it on its own clock, so a point keyed at delivered frame N is heard at the same real time in both passes. Needs the dials and mainodes_derope provider packs installed and admitted by the host, with the dial chosen in the host's provider selection.",
+    "holes": [
+      {
+        "name": "duration",
+        "type": "number",
+        "help": "Total output duration in seconds.",
+        "source": {
+          "set": "duration"
+        }
+      },
+      {
+        "name": "prompt",
+        "type": "string",
+        "help": "Describe the action and sound; both passes read the same prompt.",
+        "source": {
+          "set": "prompt"
+        }
+      },
+      {
+        "name": "denoise_start",
+        "type": "number",
+        "help": "Where the second pass starts on the noise schedule, above 0 and at most 1; lower keeps more of the first pass.",
+        "source": {
+          "set": "denoise_start"
+        }
+      },
+      {
+        "name": "max_frames",
+        "type": "integer",
+        "help": "The most frames the stretched second pass may sample. A stretch can run well past the clip: the dry run shows the planned frames against this ceiling.",
+        "source": {
+          "set": "max_frames"
+        }
+      },
+      {
+        "name": "max_model_calls",
+        "type": "integer",
+        "help": "The most model calls the second pass may make; this is the ceiling you consent to.",
+        "source": {
+          "set": "max_model_calls"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": {
+      "$hole": "duration"
+    },
+    "prompt": {
+      "$hole": "prompt"
+    },
+    "media": [
+      {
+        "id": "curve",
+        "asset": "curve.wav",
+        "role": "reference",
+        "modality": "audio"
+      }
+    ],
+    "settings": {
+      "turbo": {
+        "enabled": false
+      }
+    },
+    "passes": [
+      {
+        "id": "base",
+        "providers": [
+          "dials.rack"
+        ]
+      },
+      {
+        "id": "derope",
+        "init": {
+          "pass": "base",
+          "output": "decoded"
+        },
+        "denoise": {
+          "start": {
+            "$hole": "denoise_start"
+          }
+        },
+        "providers": [
+          "dials.rack"
+        ],
+        "budget": {
+          "max_frames": {
+            "$hole": "max_frames"
+          },
+          "max_model_calls": {
+            "$hole": "max_model_calls"
+          }
+        },
+        "actions": [
+          {
+            "id": "jerk",
+            "action": "mainodes_derope.jerk_oracle",
+            "after": "base",
+            "emits": "hold_map"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -86,6 +86,8 @@ points, not snippets to copy into the skill:
   gets the source occurrence, line and selected voice slice from a shot plan.
 - [de-rope](recipes/de-rope.json), [refine](recipes/refine.json),
   [edit-then-extend](recipes/edit-then-extend.json): two passes in one job; only de-rope needs a pack.
+- [dial-across-passes](recipes/dial-across-passes.json): a Dial Rack curve carried through a de-rope;
+  needs the dials and de-rope packs.
 
 Recipes are JSON files with a `template` and a v2 `request`; each hole marker
 is a whole value, `{"$hole": "name"}`. Fill `--set NAME=JSON` with JSON values,
@@ -117,4 +119,9 @@ each pass's ceiling of frames and model calls against its planned work, and
 `build_plan.resolved_job_view.media_transforms` marks each transform exact or
 soft. A stretch can grow a pass far past the clip: set the ceiling you will pay
 for. Kept frames come from the source; recovered audio is soft, an approximation
-of the first pass's sound, so listen to it before use.
+of the first pass's sound, so listen to it before use. A provider that carries a time
+curve as audio (the Dial Rack) may be named by every pass: its dial loads once, and a
+pass that a hold map stretches reads the curve on its own clock, so a point keyed at
+delivered frame N is heard at the same real time in each pass. That pass's curve is a
+run input of its own (named in its receipt's clock record), written once the map exists;
+a clock-typed value that compiles to a graph literal cannot follow it and is refused.
