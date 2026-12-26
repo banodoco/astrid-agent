@@ -27,11 +27,45 @@ from astrid.core.pack.transaction import install_group, read_group
 ATTEMPT = "a" * 32
 
 
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(root), *args], check=True, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
+
+
+class Repository:
+    """A published local Git source with one root-level pack directory per id."""
+
+    def __init__(self, root: Path):
+        self.work = root / "work"
+        self.bare = root / "source.git"
+        self.work.mkdir(parents=True)
+        git(self.work, "init", "-b", "main")
+        git(self.work, "config", "user.name", "Pack Management Test")
+        git(self.work, "config", "user.email", "pack-management@example.invalid")
+        self.write_pack("seed", "seed\n")
+        self.commit = self.publish()
+        git(root, "clone", "--bare", str(self.work), str(self.bare))
+
+    def write_pack(self, pack_id: str, payload: str) -> None:
+        pack = self.work / pack_id
+        pack.mkdir(parents=True, exist_ok=True)
+        (pack / "pack.yaml").write_text(
+            f"schema_version: 3\nid: {pack_id}\nname: {pack_id}\nversion: 1.0.0\n"
+            'pack_api: "2.0"\ndocumentation: {kind: none, reason: Fixture.}\n', encoding="utf-8")
+        (pack / "payload.txt").write_text(payload, encoding="utf-8")
+
+    def publish(self) -> str:
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-m", "fixture")
+        self.commit = git(self.work, "rev-parse", "HEAD")
+        if self.bare.exists():
+            git(self.work, "push", str(self.bare), "HEAD:refs/heads/main")
+        return self.commit
+
+
 @pytest.fixture
 def world(tmp_path: Path) -> SimpleNamespace:
     """A release whose host recommends nkd and ramp and requires core_dep."""
-    from tests.core.pack.test_defaults import Repository
-
     repo = Repository(tmp_path / "source")
     repo.write_pack("host", "host v1\n")
     repo.write_pack("core_dep", "core\n")
@@ -123,6 +157,45 @@ def test_commit_forwards_declines_and_reuses_the_receipt_on_an_identical_retry(w
     assert second["replayed"] is True
     assert (second["transaction_id"], second["revision"]) == (first["transaction_id"], first["revision"])
     assert read_group(world.root).revision == snapshot.revision
+
+
+@pytest.mark.parametrize("attempt_id", ["pack-attempt-1", "A" * 32, "a" * 31, "a" * 33, "a" * 31 + "g",
+                                        "a" * 32 + "\n", "", None, 7])
+def test_attempt_id_must_be_32_lowercase_hex(world: SimpleNamespace, attempt_id) -> None:
+    before = read_group(world.root)
+    request = _commit_request(_preview(world, selected=["nkd"], declined=["ramp"]), attempt_id)
+    for action_request in (request, {"version": 1, "action": "cancel", "attempt_id": attempt_id}):
+        with pytest.raises(PackInstallError) as refusal:
+            _call(world, action_request)
+        assert refusal.value.code == "invalid_request"
+    after = read_group(world.root)
+    assert (after.revision, after.transaction_id) == (before.revision, before.transaction_id)
+
+
+def test_retry_after_an_ambiguous_helper_failure_reconciles_the_exact_request(
+        world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    from astrid.core.pack import pack_management, release_manifest
+
+    request = _commit_request(_preview(world, selected=["nkd"], declined=["ramp"]), ATTEMPT)
+    commit_group = release_manifest.install_release_manifest
+
+    def committed_then_lost(**options):
+        commit_group(**options)
+        raise OSError("helper reply was lost after the group committed")
+
+    monkeypatch.setattr(release_manifest, "install_release_manifest", committed_then_lost)
+    with pytest.raises(OSError):
+        _call(world, request)
+    committed = read_group(world.root)
+    monkeypatch.undo()
+
+    # The caller cannot know whether the commit published, so it resends the exact
+    # unresolved request with the same attempt ID; it reconciles to the committed receipt.
+    retry = _call(world, dict(request))["receipt"]
+    assert retry["replayed"] is True
+    assert (retry["transaction_id"], retry["revision"]) == (committed.transaction_id, committed.revision)
+    assert read_group(world.root).revision == committed.revision
+    assert pack_management.PACK_MANAGEMENT_VERSION == 1
 
 
 def test_commit_refuses_a_stale_preview(world: SimpleNamespace) -> None:
