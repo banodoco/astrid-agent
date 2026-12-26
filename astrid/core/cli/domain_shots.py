@@ -18,7 +18,7 @@ contract.
 Verbs (one SDK call each):
 
 - ``text list/show/set`` — read immutable shot text and edit it with expected-head protection;
-- ``plan set/show/list`` — the per-shot plan at ``payload.metadata.plan`` on a timeline's
+- ``plan set/show/list/convert`` — the per-shot plan at ``payload.metadata.plan`` on a timeline's
   shots (:mod:`astrid.sdk.shot_plan`): validated, merged, committed as a timeline revision;
 
 - ``list`` — ``client.shots.list(project)`` (sort_key, then id order);
@@ -50,8 +50,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from astrid.pack_api import print_result
-from astrid.pack_api import CommandSpec, register_product_commands
+from astrid.pack_api import CommandSpec, print_result, register_product_commands
 
 __all__ = ["COMMANDS", "build_parser"]
 
@@ -189,7 +188,7 @@ def _cmd_plan_set(parsed: argparse.Namespace) -> int:
                 idempotency_key=parsed.idempotency_key), as_json=parsed.json)
         if loaded is not None:
             patch.update(loaded)
-        # --set lays over --json-file with the plan's own merge rule (inputs.voice key by key).
+        # --set replaces whole top-level fields supplied by --json-file.
         patch = shot_plan.combine_patches(patch, shot_plan.apply_assignments(parsed.assignments or []))
         takes = list(parsed.add_take or [])
     except (OSError, UnicodeError, json.JSONDecodeError, shot_plan.ShotPlanError) as exc:
@@ -216,9 +215,18 @@ def _cmd_plan_list(parsed: argparse.Namespace) -> int:
                                              revision_id=parsed.revision_id), as_json=parsed.json)
 
 
+def _cmd_plan_convert(parsed: argparse.Namespace) -> int:
+    from astrid.sdk import shot_plan
+
+    return print_result(shot_plan.convert_plan(
+        parsed.client, parsed.project, parsed.timeline, parsed.shot, message=parsed.message,
+        idempotency_key=parsed.idempotency_key), as_json=parsed.json)
+
+
 def _configure_plan(subparser: argparse.ArgumentParser) -> None:
     children = subparser.add_subparsers(dest="plan_command", required=True)
-    for verb, handler in (("set", _cmd_plan_set), ("show", _cmd_plan_show), ("list", _cmd_plan_list)):
+    for verb, handler in (("set", _cmd_plan_set), ("show", _cmd_plan_show), ("list", _cmd_plan_list),
+                          ("convert", _cmd_plan_convert)):
         command = children.add_parser(verb)
         _add_project_arg(command)
         command.add_argument("--timeline", required=True, help="Timeline id or name whose shot(s) carry the plan.")
@@ -230,6 +238,10 @@ def _configure_plan(subparser: argparse.ArgumentParser) -> None:
                 command.add_argument("shot", nargs="?", help=shot_help + " Omit for keyed --json-file batch writes.")
             else:
                 command.add_argument("shot", help=shot_help)
+        if verb == "convert":
+            command.add_argument("--message", help="Revision label for the converted plan.")
+            _add_idempotency_key(command)
+            continue
         if verb != "set":
             command.add_argument("--revision-id", dest="revision_id", default=None,
                                  help="Read a saved revision instead of the head.")
@@ -237,11 +249,10 @@ def _configure_plan(subparser: argparse.ArgumentParser) -> None:
         command.add_argument("--json-file", dest="json_file", type=Path, default=None,
                              help="A plan object (or part of one) to merge in.")
         command.add_argument("--set", dest="assignments", action="append", default=None, metavar="PATH=VALUE",
-                             help="Set one field: method=LM,R  status=planned  line=...  intent=...  check=...  "
-                                  "on_screen=A,B  inputs.references=ID,ID  inputs.masks=ID  "
-                                  "inputs.voice.media=ID  inputs.voice.range=START,END (repeatable).")
-        command.add_argument("--unset", action="append", default=None, metavar="PATH",
-                             help="Remove one field (e.g. inputs.voice; repeatable).")
+                             help="Set a field, for example method=LM,R or intent=... (the shot's overall note). "
+                                  "inputs and steps each take a complete JSON list.")
+        command.add_argument("--unset", action="append", default=None, metavar="FIELD",
+                             help="Remove a whole field, for example inputs or steps (repeatable).")
         command.add_argument("--add-take", dest="add_take", action="append", type=_parse_json_object, default=None,
                              metavar="JSON", help='Append a take: \'{"generation": "...", "media": "...", "note": "..."}\'.')
         command.add_argument("--replace", action="store_true", default=False,
@@ -389,7 +400,7 @@ def _configure_reorder(subparser: argparse.ArgumentParser) -> None:
 
 COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec("text", help="Read or update canonical shot narration, prompts, and transcripts.", configure=_configure_text),
-    CommandSpec("plan", help="Set, show, or list per-shot plans (metadata.plan) on a timeline's shots.",
+    CommandSpec("plan", help="Set, show, list, or convert per-shot plans (metadata.plan) on a timeline's shots.",
                 configure=_configure_plan),
     CommandSpec(
         "list",
