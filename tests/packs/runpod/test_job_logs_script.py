@@ -86,10 +86,10 @@ def test_generation_script_finishes_logs_once_on_early_and_generation_failures()
     assert "find " not in command and "-mmin" not in command
     assert "/failure" not in command and "FAILURE_MANIFEST" not in command
     failure = command.index("if [ $rc -ne 0 ]")
-    assert command.index("finish_logs\n", command.index("rc=$?")) < failure
+    assert command.index("finish_logs | pod_mark\n", command.index("rc=$?")) < failure
     assert command.count("|| { finish_logs; exit 3; }") == 3
     frame_writer = machine.Path(machine.__file__).with_name("failure_diagnostics.py").read_text(encoding="utf-8")
-    assert command.index("finish_logs\n", command.index("rc=$?")) < command.index(shlex.quote(frame_writer))
+    assert command.index("finish_logs | pod_mark\n", command.index("rc=$?")) < command.index(shlex.quote(frame_writer))
 
 
 @pytest.mark.parametrize("declarations", ["valid", "malformed"])
