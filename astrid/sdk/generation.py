@@ -526,6 +526,16 @@ def _validate_workflow_build_inputs(entry: dict[str, Any], inputs: Mapping[str, 
 class _WorkflowAdmissionState:
     documents: dict[tuple[str, str], Any] = field(default_factory=dict)
     entries: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
+    operation_selections: tuple[Mapping[str, Any], ...] = ()
+    operation_shot: Mapping[str, Any] | None = None
+
+    def operation_bindings(self, entry):
+        from astrid.core.pack.capabilities import recheck_workflow_operations
+
+        try:
+            return recheck_workflow_operations(entry, self.operation_selections, shot=self.operation_shot)
+        except ValueError as exc:
+            raise CapabilityValidationError(str(exc)) from exc
 
 
 def _admit_workflow_inputs(
@@ -587,15 +597,23 @@ def _admit_workflow_inputs(
         if isinstance(exc, AstridError):
             raise
         raise CapabilityValidationError(str(exc)) from exc
+    context = dict(controls.get("idempotency_context") or {})
+    if requirements is not None and requirements.operation_selections != ():
+        from copy import deepcopy
+
+        if state.operation_selections:
+            raise CapabilityValidationError("a selected operation cannot switch entries; preview again")
+        state.operation_selections = deepcopy(requirements.operation_selections)
+        state.operation_shot = deepcopy(requirements.operation_shot)
+        context["operation_bindings"] = state.operation_bindings(entry)
     if requirements is None or not requirements.handle_ids:
-        return {"inputs": values}
+        return {"inputs": values, **({"idempotency_context": context} if state.operation_selections else {})}
 
     client = controls.get("client")
     _, project = _resolve_invoke_destination(client=client, out=controls.get("out"),
         project=controls.get("project"), project_root=controls.get("project_root"), dry_run=True)
     if client is None or not project:
         raise CapabilityValidationError("media handles require a project and Runtime connection")
-    context = dict(controls.get("idempotency_context") or {})
     if "media_handles" in context:
         raise CapabilityValidationError("media_handles is reserved for resolved media lineage")
     port = requirements.file_map_port
@@ -2123,6 +2141,8 @@ class GenerationFacade:
 
         job_dirs: list[Path] = []
         state = _WorkflowAdmissionState()
+        if "operation_bindings" in (kwargs.get("idempotency_context") or {}):
+            raise CapabilityValidationError("operation bindings come only from the inspected host request")
         try:
             # ``dry_run`` and ``placement`` are optional for direct callers (for
             # example the pack handle tests), so read them with ``.get`` and admit
@@ -2139,7 +2159,7 @@ class GenerationFacade:
                 if row is not None:
                     kwargs.update(_admit_workflow_inputs(
                         row, kwargs.get("inputs") or {}, kwargs, job_dirs, state))
-            else:
+            if kwargs.get("model") is None or state.operation_selections:
                 kwargs["_admission_state"] = state
             if not kwargs.get("dry_run", False) and admitted is not None and admitted.contribution is not None:
                 # The local preflight and the live call share placement, selected entry and engine.
@@ -2766,6 +2786,8 @@ class GenerationFacade:
                 lineage=transport.lineage, source_video=transport.preflight_source_video,
                 approved_files=approved_files)
             readiness['entry'].update(preview)
+            if state.operation_selections:
+                readiness['entry']['operation_bindings'] = state.operation_bindings(candidate)
             if _selection is not None:
                 # The tool, owner and implementation this dry run resolved; submission carries the same record.
                 readiness['entry']['selection'] = dict(_selection)
@@ -2872,6 +2894,12 @@ class GenerationFacade:
             metadata = {"model": entry_id, "mode": mode, "code_approvals": code_approvals,
                         **({"align": requested_align} if requested_align is not None else {}),
                         **({"selection": dict(_selection)} if _selection is not None else {})}
+            # A preview is not authority to submit after an inventory or host change.
+            # Recheck before any ownership transfer or task invocation.
+            if state.operation_selections:
+                current = state.operation_bindings(candidate)
+                if current != (controls.get("idempotency_context") or {}).get("operation_bindings"):
+                    raise CapabilityValidationError("operation bindings changed; preview again or reset the effect")
             if pending is not None:
                 from .invocation import _paid_machine_key, _paid_machine_request
 

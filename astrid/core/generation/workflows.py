@@ -32,6 +32,10 @@ class InputRequirements:
     handle_ids: tuple[str, ...] = ()
     file_map_port: str | None = None
     lineage_port: str | None = None
+    # The host reads its own authored request. Supply only explicit PK-5
+    # selections and the current shot context, never a default provider.
+    operation_selections: tuple[Mapping[str, Any], ...] = ()
+    operation_shot: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
