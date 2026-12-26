@@ -14,7 +14,38 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.helpers.pod_jobs_runtime import LoopbackPod, png_bytes
+from tests.helpers.pod_jobs_runtime import LoopbackPod as _LoopbackPod, png_bytes
+
+
+class _AdmittedJobs(dict):
+    """The agent's job map, counting every record the pod stages."""
+
+    def __init__(self):
+        super().__init__()
+        self.admitted = 0
+
+    def __setitem__(self, job_id, job):
+        if job_id not in self:
+            self.admitted += 1
+        super().__setitem__(job_id, job)
+
+
+class LoopbackPod(_LoopbackPod):
+    """The loopback pod, counting every job record the pod stages.
+
+    The agent evicts drained replay records as later IDs arrive, so the size of
+    its job map is not the number of records the pod staged; the runner's budget
+    charges one record per staged job, so this counts admissions.
+    """
+
+    def factory(self, pod_id, token):
+        transport = super().factory(pod_id, token)
+        self.agent.jobs = _AdmittedJobs()
+        return transport
+
+    @property
+    def record_count(self):
+        return self.agent.jobs.admitted if self.agent else 0
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/pod_session.py"
