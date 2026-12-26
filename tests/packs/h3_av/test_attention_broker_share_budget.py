@@ -150,8 +150,8 @@ def test_single_budget_conservation():
     assert math.isclose(sum(ramp), 1.0, abs_tol=1e-9)
     assert math.isclose(sum(broker), 1.0, abs_tol=1e-9)
 
-    # The per-key allocation differs: this is the discrepancy, exactly and only
-    # in the first key (which the broker lifts) and the free key (which it lowers).
+    # The per-key allocation differs: every key moves — the two held keys rise
+    # (key 0 the most) and the free key falls.
     per_key_delta = [b - r for r, b in zip(_r4(ramp), _r4(broker))]
     assert _r4(per_key_delta) == [0.0976, 0.0175, -0.1151]
     assert _r4(ramp) != _r4(broker)
