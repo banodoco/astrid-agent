@@ -26,15 +26,15 @@
     },
     "tests/fixtures/runtime-responses/events_page_1_200.json": {
       "from": "conformance/responses/events_page_1_200.json",
-      "sha256": "sha256:235b4de800c6a234d537c2607682f0ba9a03331af76c664e4bbf890acba285fb"
+      "sha256": "sha256:b1203ddba6d798ad6afb904ca5311120ec81bfea5237da6f89259fa6beb2b12c"
     },
     "tests/fixtures/runtime-responses/events_page_2_200.json": {
       "from": "conformance/responses/events_page_2_200.json",
-      "sha256": "sha256:d5bffdc93e9939779c92a18c047e70df21711f12e16c345f43f3cbdec5b27eb2"
+      "sha256": "sha256:616383de6084cd1aa6f938cc6b6ec6409b5f619c679a7ca947437b0f1eb0d8c5"
     },
     "tests/fixtures/runtime-responses/invalid_cursor_400.json": {
       "from": "conformance/responses/invalid_cursor_400.json",
-      "sha256": "sha256:16a1db399e06b8d059472f567a091b4bd579d13d8885595376f61835646bfbff"
+      "sha256": "sha256:2d7162a9d6beb8b5e85675bda4644d4c15df3ec8145aa7381d4d92c5d920608d"
     },
     "tests/fixtures/runtime-responses/managed_outputs_200.json": {
       "from": "conformance/responses/managed_outputs_200.json",
@@ -67,6 +67,6 @@
   },
   "manifest": "contract/artifacts.json",
   "producer": "astrid-runtime",
-  "producer_version": "sha256:7bfc0ab05800168117e604a5998831360a315608079f732619a0173a5330e12d",
-  "source_commit": "48c07e9a2944ce731d61542ddce479d6639e433d"
+  "producer_version": "sha256:317a58d02c6e3b8dc346a0aeef0886068aec74e978e07d1f2bf1565585e58474",
+  "source_commit": "603972c9bdbd4001eb8cab32b4352b83fd481e0a"
 }
