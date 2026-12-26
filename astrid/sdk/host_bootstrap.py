@@ -342,6 +342,10 @@ _DARWIN_SERVICE_LAUNCH_FD = "ASTRID_RUNTIME_CUSTODY_SERVICE_LAUNCH_FD"
 _CUSTODY_EXCHANGE_TIMEOUT_SECONDS = 60.0
 _CUSTODY_MAX_FRAME_BYTES = 65536
 
+# The foreground pack host serves at most one Runtime custody exchange; the host
+# loop reports each helper it creates through this handle.
+_DARWIN_CUSTODY_PEER: "_DarwinCustodyPeer | None" = None
+
 
 def _darwin_pack_host_service() -> bool:
     """Whether this process is the Runtime's Darwin pack-host service attempt."""
@@ -474,8 +478,25 @@ class _DarwinCustodyPeer:
             raise PackHostBootstrapError("Runtime custody exchange is out of order")
 
 
+def admit_darwin_custody_helper(process: subprocess.Popen) -> None:
+    """Admit one helper the pack host created into its Darwin custody exchange.
+
+    The Runtime tracks every helper of its foreground pack host so teardown can
+    reap a bound child. Off Darwin, and whenever no custody peer is being served,
+    admission is a strict no-op so the ordinary host loop is unaffected.
+    """
+    if sys.platform != "darwin":
+        return
+    peer = _DARWIN_CUSTODY_PEER
+    if peer is None:
+        return
+    identity = _capture_native_host_launch_identity(process.pid)
+    peer.admit(process.pid, os.getpid(), identity["start_sec"], identity["start_usec"])
+
+
 def _start_darwin_custody_peer(*, state_path: Path, attempt: str | None) -> None:
     """Bind the Runtime's inherited custody channel and serve its teardown machine."""
+    global _DARWIN_CUSTODY_PEER
     channel = _darwin_custody_channel()
     try:
         if not attempt or not re.fullmatch(r"[0-9a-f]{32}", attempt):
@@ -491,6 +512,7 @@ def _start_darwin_custody_peer(*, state_path: Path, attempt: str | None) -> None
     except BaseException:
         channel.close()
         raise
+    _DARWIN_CUSTODY_PEER = peer
     # The ordinary host loop must run unblocked; teardown is answered off it.
     threading.Thread(target=_serve_darwin_custody, args=(peer,),
                      name="darwin-custody", daemon=True).start()
@@ -2792,4 +2814,4 @@ def run_pack_host_foreground(value: Mapping[str, Any]) -> int:
     raise PackHostBootstrapError("foreground pack host requires a complete Runtime worker handoff")
 
 
-__all__ = ["PACK_HOST_ACTOR", "PACK_HOST_SCOPES", "PackHostBootstrapError", "ensure_pack_host", "run_pack_host_foreground"]
+__all__ = ["PACK_HOST_ACTOR", "PACK_HOST_SCOPES", "PackHostBootstrapError", "admit_darwin_custody_helper", "ensure_pack_host", "run_pack_host_foreground"]

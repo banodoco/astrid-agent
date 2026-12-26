@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -316,3 +317,147 @@ def test_serve_maps_the_exchange_status_to_the_process_exit(monkeypatch, capsys)
     host_bootstrap._serve_darwin_custody(_Peer(host_bootstrap.PackHostBootstrapError("broken")))
     assert exits == [1]
     assert "PackHostBootstrapError" in capsys.readouterr().err
+
+
+def _child_start(pid: int) -> tuple[int, int]:
+    """The child's real start (sec, usec), read from the running OS."""
+    if sys.platform == "darwin":  # pragma: no cover - exercised on Darwin CI
+        identity = host_bootstrap._capture_native_host_launch_identity(pid)
+        assert identity is not None
+        return identity["start_sec"], identity["start_usec"]
+    stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    ticks = int(stat.rsplit(")", 1)[1].split()[19])
+    boot = float(Path("/proc/stat").read_text(encoding="ascii").split("\nbtime ")[1].split()[0])
+    seconds = boot + ticks / os.sysconf("SC_CLK_TCK")
+    # The peer admits only strictly positive start fields; keep the real value
+    # but never let a whole-second tick round to an inadmissible zero.
+    return int(seconds), max(1, int((seconds % 1) * 1_000_000))
+
+
+def test_wired_helper_is_admitted_and_settles(monkeypatch, tmp_path):
+    from astrid.core.execution.generic_host import GenericPackHost
+
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    host = GenericPackHost(pack_roots=[])
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        start_sec, start_usec = _child_start(child.pid)
+        monkeypatch.setattr(
+            host_bootstrap, "_capture_native_host_launch_identity",
+            lambda pid: {"pid": pid, "uid": os.getuid(), "pgid": pid,
+                         "start_sec": start_sec, "start_usec": start_usec})
+        monkeypatch.setattr(sys, "platform", "darwin")
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        monkeypatch.setattr(host_bootstrap, "_DARWIN_CUSTODY_PEER", peer)
+        outcome: dict[str, object] = {}
+
+        def run() -> None:
+            try:
+                peer.bind()
+                host._track_process(child)
+                outcome["status"] = peer.serve()
+            except BaseException as exc:  # surfaced to the test thread, never swallowed
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        runtime = _RuntimeSide(server)
+        runtime.expect(["bind", ATTEMPT, digest])
+        runtime.send(["ack", ATTEMPT, "bind"])
+        runtime.expect(["admit", ATTEMPT, [child.pid, os.getpid(), start_sec, start_usec]])
+        runtime.send(["ack", ATTEMPT, "admit"])
+        runtime.send(["freeze", ATTEMPT, NONCE, digest])
+        runtime.expect(["sealed", ATTEMPT, NONCE])
+        runtime.expect(["wait", ATTEMPT, [child.pid, os.getpid(), start_sec, start_usec, 0]])
+        runtime.send(["ack", ATTEMPT, "wait"])
+        runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
+        assert not path.exists(), "settle must drop the attempt's registration"
+        runtime.send(["exit", ATTEMPT, NONCE])
+        worker.join(5)
+        assert not worker.is_alive()
+        assert outcome == {"status": 0}
+        assert child.pid in {process.pid for process in host._active_processes}
+    finally:
+        child.terminate()
+        child.wait()
+        server.close()
+        client.close()
+
+
+def test_peer_refuses_a_repeated_admission(tmp_path):
+    path, digest = _registration(tmp_path)
+    peer = host_bootstrap._DarwinCustodyPeer(
+        object(), attempt=ATTEMPT, registration=path, digest=digest)
+    peer.phase = "running"
+    peer.admissions[4242] = [4242, os.getpid(), 17, 23]
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="own child"):
+        peer.admit(4242, os.getpid(), 17, 23)
+
+
+def test_peer_refuses_a_non_positive_admission(tmp_path):
+    path, digest = _registration(tmp_path)
+    peer = host_bootstrap._DarwinCustodyPeer(
+        object(), attempt=ATTEMPT, registration=path, digest=digest)
+    peer.phase = "running"
+    for value in ((0, os.getpid(), 17, 23), (4242, os.getpid(), 0, 23), (4242, os.getpid(), 17, 0)):
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="own child"):
+            peer.admit(*value)
+    assert peer.admissions == {}
+
+
+def test_refused_admission_leaves_nothing_tracked_and_settle_removes_registration(tmp_path):
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    outcome: dict[str, object] = {}
+    refusals: list[BaseException] = []
+    try:
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+
+        def run() -> None:
+            try:
+                peer.bind()
+                try:
+                    peer.admit(4242, os.getpid() + 1, 17, 23)
+                except host_bootstrap.PackHostBootstrapError as exc:
+                    refusals.append(exc)
+                outcome["status"] = peer.serve()
+            except BaseException as exc:  # surfaced to the test thread, never swallowed
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        runtime = _RuntimeSide(server)
+        runtime.expect(["bind", ATTEMPT, digest])
+        runtime.send(["ack", ATTEMPT, "bind"])
+        runtime.send(["freeze", ATTEMPT, NONCE, digest])
+        runtime.expect(["sealed", ATTEMPT, NONCE])
+        runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
+        runtime.send(["exit", ATTEMPT, NONCE])
+        worker.join(5)
+        assert not worker.is_alive()
+        assert len(refusals) == 1 and isinstance(refusals[0], host_bootstrap.PackHostBootstrapError)
+        assert peer.admissions == {}, "a refused admission must not be tracked"
+        assert not path.exists(), "settle must drop the attempt's registration"
+        assert outcome == {"status": 0}
+    finally:
+        server.close()
+        client.close()
+
+
+def test_admission_is_a_strict_no_op_off_darwin(monkeypatch):
+    class _Recording:
+        def admit(self, *args):  # pragma: no cover - must never run off Darwin
+            raise AssertionError("admission must not reach the peer off Darwin")
+
+    monkeypatch.setattr(host_bootstrap, "_DARWIN_CUSTODY_PEER", _Recording())
+    monkeypatch.setattr(sys, "platform", "linux")
+    host_bootstrap.admit_darwin_custody_helper(SimpleNamespace(pid=os.getpid()))
+
+
+def test_admission_without_a_served_peer_is_a_no_op(monkeypatch):
+    monkeypatch.setattr(host_bootstrap, "_DARWIN_CUSTODY_PEER", None)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    host_bootstrap.admit_darwin_custody_helper(SimpleNamespace(pid=os.getpid()))

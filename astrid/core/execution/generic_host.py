@@ -6389,6 +6389,12 @@ def _align_admission(task: Mapping[str, Any]) -> dict[str, str]:
     return admitted
 
 
+def _admit_darwin_custody_helper(process: subprocess.Popen) -> None:
+    """Report one owned helper to the Darwin custody peer, when one is served."""
+    from astrid.sdk.host_bootstrap import admit_darwin_custody_helper
+    admit_darwin_custody_helper(process)
+
+
 class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
     """Discover, register, preflight, and execute pack capabilities."""
 
@@ -6931,6 +6937,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
             raise
 
     def _track_process(self, process: subprocess.Popen) -> None:
+        _admit_darwin_custody_helper(process)
         with self._process_lock:
             self._active_processes.add(process)
         # A signal can arrive between Popen and registration in the set.  Do
@@ -6944,6 +6951,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
             self._active_processes.discard(process)
 
     def _track_host_lifetime_process(self, process: subprocess.Popen) -> None:
+        _admit_darwin_custody_helper(process)
         with self._process_lock:
             self._host_lifetime_processes.add(process)
         if self._shutdown.is_set():
