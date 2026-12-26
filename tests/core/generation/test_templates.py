@@ -157,3 +157,64 @@ def test_write_refuses_marker_in_supplied_array(tmp_path):
         cli.main(['video', '--entry', 'h3', '--template', 'h3:references', '--set', 'duration=1',
                   '--set', 'prompt="hello"', '--set', 'references=[{"$hole":"unknown"}]', '--write', str(path)])
     assert not path.exists()
+
+
+def tagged_recipe(selector, *, array=False, projections=None):
+    hole = {'name': 'reference', 'source': {'shot': selector},
+            'help': 'Shot reference', 'type': 'array' if array else 'string'}
+    if projections is not None:
+        hole['tag_items'] = projections
+    return {'template': {'holes': [hole]}, 'request': {'media': {'$hole': 'reference'}}}
+
+
+def tagged_shot(*entries):
+    return {'shot': {'inputs': list(entries)}, 'occurrence': {'shot_id': 's22'}}
+
+
+def test_tag_selector_is_strict_with_a_shot_and_manual_without_one():
+    doc = tagged_recipe('inputs[use=character,for=lead].media')
+    manual = ['reference="manual"']
+    row = {'use': 'character', 'for': 'lead', 'media': 'portrait', 'note': 'Lead.'}
+    other = {**row, 'for': 'understudy'}
+    assert templates.fill(doc, manual) == {'media': 'manual'}
+    assert templates.fill(doc, shot=tagged_shot(other, row)) == {'media': 'portrait'}
+    with pytest.raises(ValueError, match=r"shot 's22'.*character.*cannot be filled by --set"):
+        templates.fill(doc, manual, tagged_shot(row))
+    with pytest.raises(ValueError, match=r"shot 's22'.*character.*ambiguous"):
+        templates.fill(doc, shot=tagged_shot(row, row))
+    with pytest.raises(ValueError, match=r"shot 's22'.*character.*missing"):
+        templates.fill(doc, shot=tagged_shot(other))
+
+
+def test_tag_order_uses_authored_positions_and_refuses_ties():
+    doc = tagged_recipe('inputs[use=keyframe][0/2].media')
+    late = {'use': 'keyframe', 'media': 'late', 'at': 42, 'note': 'Late.'}
+    early = {'use': 'keyframe', 'media': 'early', 'at': 14, 'note': 'Early.'}
+    assert templates.fill(doc, shot=tagged_shot(late, early)) == {'media': 'early'}
+    with pytest.raises(ValueError, match=r"shot 's22'.*keyframe.*ambiguous"):
+        templates.fill(doc, shot=tagged_shot(late, {**early, 'at': 42}))
+
+
+def test_tag_array_preserves_authored_order_and_recipe_owns_projection():
+    doc = tagged_recipe('inputs[use=character|look]', array=True, projections={
+        'character': {'asset': {'field': 'media'}, 'for': {'field': 'for'},
+                      'modality': {'field': 'range', 'optional': True, 'literal': 'video'},
+                      'range': {'field': 'range', 'optional': True}},
+        'look': {'asset': {'field': 'media'}, 'modality': 'image'},
+    })
+    portrait = {'use': 'character', 'media': 'actor', 'for': 'lead', 'note': 'Lead.'}
+    motion = {**portrait, 'range': [0, 3]}
+    look = {'use': 'look', 'media': 'lighting', 'note': 'Palette.'}
+    result = templates.fill(doc, shot=tagged_shot(motion, look, portrait))
+    assert result == {'media': [{'asset': 'actor', 'for': 'lead', 'modality': 'video', 'range': [0, 3]},
+                                {'asset': 'lighting', 'modality': 'image'},
+                                {'asset': 'actor', 'for': 'lead'}]}
+    result['media'][0]['range'][0] = 9
+    assert motion['range'] == [0, 3]
+
+
+@pytest.mark.parametrize('link', [{'clip': 'unfinished'}, {'from': {'shot': 'other', 'take': 'approved'}}])
+def test_tagged_links_require_explicit_resolution_before_template_fill(link):
+    doc = tagged_recipe('inputs[use=look]', array=True, projections={'look': {'asset': {'field': 'media'}}})
+    with pytest.raises(ValueError, match=r"shot 's22'.*look.*cannot be resolved"):
+        templates.fill(doc, shot=tagged_shot({'use': 'look', **link, 'note': 'Colour.'}))
