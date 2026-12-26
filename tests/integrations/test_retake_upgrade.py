@@ -321,6 +321,28 @@ def test_a_new_checklist_is_written_once_under_the_retake_kind():
     assert len(documents.rows) == 1 and len(documents.created) == 1
 
 
+@pytest.mark.timeout(300)
+def test_a_new_checklist_round_trips_through_the_real_runtime(real_runtime, monkeypatch):
+    from tests.editing_conformance.test_commit_runtime_m1 import open_client
+    from tests.helpers.runtime import runtime_checkout, use_runtime
+
+    monkeypatch.setenv("ASTRID_RUNTIME_CHECKOUT", str(runtime_checkout()))
+    use_runtime()
+    daemon = real_runtime(authoring_profile="astrid")
+    project = daemon.service.create_project({"slug": "proj-checklist", "name": "Scene 12"})["id"]
+    # A display title is arbitrary text. It cannot be used as a wire idempotency key.
+    title = "Scene 12: reprise / 🎬 " + "x" * 256
+    identity = retake.checklist_document_id(project, title)
+    with open_client(daemon) as client:
+        created = retake.ensure_checklist(client.documents, project, title=title, content={"title": title})
+        assert (created.status, created.document_id) == ("created", identity), created
+        reopened = retake.ensure_checklist(client.documents, project, title=title, content={})
+        assert (reopened.status, reopened.document_id) == ("reuse", identity)
+        rows = client.documents.list(project, kind=retake.CHECKLIST_KIND)
+        assert rows.ok and len(rows.data) == 1
+        assert rows.data[0]["version"] == 1
+
+
 def test_an_interrupted_create_replays_into_the_same_document():
     documents = FakeDocuments(lag=True)
     first = retake.ensure_checklist(documents, "proj-126", title="Scene 12", content={"title": "Scene 12"})
