@@ -168,6 +168,11 @@ class AttentionTerm:
     row. Two shares whose rows intersect are two competing redistributions of
     one mass and are refused; declaring both under one ``joint`` id at one
     ``amount`` says they are one redistribution, which is admitted.
+
+    A control that needs disjoint groups to retain different fractions of
+    their original mass may explicitly mark every share ``partitioned=True``.
+    The freed mass goes only to unheld rows. Other controls can still add
+    pulls, but no other share may compete for this redistribution.
     """
 
     control: str
@@ -175,6 +180,9 @@ class AttentionTerm:
     rows: Selector
     amount: float = 0.0
     joint: str | None = None
+    # Opt in to a single redistribution over one control's disjoint groups.
+    # Independent controls keep their existing host-ordered composition.
+    partitioned: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.control, str) or not self.control:
@@ -183,6 +191,9 @@ class AttentionTerm:
                 or not math.isfinite(self.amount):
             _refuse(self.control, f'amount {self.amount!r} is not a finite number')
         object.__setattr__(self, 'amount', float(self.amount))
+        if type(self.partitioned) is not bool or self.partitioned and (
+                self.mode != 'share' or self.joint is not None or not 0 <= self.amount < 1):
+            _refuse(self.control, 'a partition requires disjoint shares with gains in [0, 1)')
 
 
 @dataclass(frozen=True)
@@ -208,6 +219,7 @@ class AttentionPlan:
 
     pulls: tuple[tuple[frozenset[int], float], ...]
     shares: tuple[tuple[frozenset[int], float], ...]
+    partitioned: bool = False
 
 
 def _one_redistribution_per_row(shares: Sequence[ResolvedTerm]) -> tuple[tuple[frozenset[int], float], ...]:
@@ -232,6 +244,7 @@ def plan_attention(layout: PackedLayout, terms: Sequence[AttentionTerm]) -> Atte
     one remedy. The plan is finished before the first row is read, which is what
     makes the refusal a refusal *before loading*.
     """
+    terms = tuple(terms)
     resolved: list[ResolvedTerm] = []
     for term in terms:
         if term.mode not in ATTENTION_MODES:
@@ -240,6 +253,14 @@ def plan_attention(layout: PackedLayout, terms: Sequence[AttentionTerm]) -> Atte
         resolved.append(ResolvedTerm(term.control, term.mode, resolve(layout, term.rows),
                                      term.amount, term.joint))
     shares = [term for term in resolved if term.mode == 'share']
+    partitioned = any(term.partitioned for term in terms)
+    if partitioned:
+        owner = next(term.control for term in terms if term.partitioned)
+        for term in terms:
+            if term.mode == 'share' and (not term.partitioned or term.control != owner):
+                _refuse_pair(owner, term.control, 'one partition cannot include a competing redistribution')
+        if any(not term.rows for term in shares):
+            _refuse(owner, 'an empty share does not select a packed row')
     for index, first in enumerate(shares):
         for second in shares[index + 1:]:
             if not first.rows & second.rows:
@@ -252,7 +273,23 @@ def plan_attention(layout: PackedLayout, terms: Sequence[AttentionTerm]) -> Atte
             _refuse_pair(first.control, second.control,
                          f'{first.control} and {second.control} both share the {ATTENTION} rows')
     return AttentionPlan(tuple((term.rows, term.amount) for term in resolved if term.mode == 'pull'),
-                         _one_redistribution_per_row(shares))
+                         _one_redistribution_per_row(shares), partitioned)
+
+
+def _partition_weights(weights: list[float], shares: tuple[tuple[frozenset[int], float], ...]) -> list[float]:
+    """Scale held groups against one baseline and distribute only to unheld rows."""
+    gain = {row: value for rows, value in shares for row in rows}
+    held = math.fsum(weights[i] * value for i, value in gain.items())
+    free = math.fsum(weight for i, weight in enumerate(weights) if i not in gain)
+    # If all live rows are held, final normalization renormalizes those rows.
+    remaining = max(0.0, math.fsum(weights) - held)
+    result = []
+    for i, weight in enumerate(weights):
+        if i in gain:
+            result.append(weight * gain[i])
+        else:
+            result.append((weight / free) * remaining if free else 0.0)
+    return result
 
 
 def compose(layout: PackedLayout, terms: Sequence[AttentionTerm], *, logits: Sequence[float],
@@ -278,13 +315,16 @@ def compose(layout: PackedLayout, terms: Sequence[AttentionTerm], *, logits: Seq
         weights.append(math.exp(values[row] + biases[row]
                                 + math.fsum(amount for rows, amount in plan.pulls if row in rows)))
 
-    for rows, gain in plan.shares:
-        held = math.fsum(weight for row, weight in enumerate(weights) if row in rows)
-        rest = math.fsum(weight for row, weight in enumerate(weights) if row not in rows)
-        if not rest:
-            continue  # no mass outside the shared rows: there is nothing to move
-        other = (held + rest - gain * held) / rest if gain < 1 else 1.0
-        weights = [weight * (gain if row in rows else other) for row, weight in enumerate(weights)]
+    if plan.partitioned:
+        weights = _partition_weights(weights, plan.shares)
+    else:
+        for rows, gain in plan.shares:
+            held = math.fsum(weight for row, weight in enumerate(weights) if row in rows)
+            rest = math.fsum(weight for row, weight in enumerate(weights) if row not in rows)
+            if not rest:
+                continue  # no mass outside the shared rows: there is nothing to move
+            other = (held + rest - gain * held) / rest if gain < 1 else 1.0
+            weights = [weight * (gain if row in rows else other) for row, weight in enumerate(weights)]
 
     total = math.fsum(weights)
     if not total:
