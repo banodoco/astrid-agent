@@ -326,7 +326,8 @@ def test_engine_install_schema_and_argv_including_defaults():
     assert schema["required"] == ["engine"]
     assert {key: value["type"] for key, value in schema["properties"].items()} == {
         "engine": "string", "platform": "string", "placement": "string", "root": "string",
-        "deadline": "number", "dry_run": "boolean", "apply": "string", "models_root": "string"}
+        "deadline": "number", "dry_run": "boolean", "apply": "string", "models_root": "string",
+        "selection_sha256": "string"}
     # The declared deadline type is the one the CLI parses (float seconds), so schema and argv agree.
     assert schema["properties"]["deadline"]["type"] == "number"
     assert schema["properties"]["placement"]["enum"] == ["local", "runpod"]
@@ -336,12 +337,16 @@ def test_engine_install_schema_and_argv_including_defaults():
     assert argv == ["engines", "install", "engine-a", "--platform", "linux-x86_64-cu130", "--placement", "runpod",
                     "--root", "/engine", "--deadline", "30.5", "--dry-run", "--models-root", "/cache"]
     assert (parsed.platform, parsed.placement, parsed.deadline, parsed.dry_run) == ("linux-x86_64-cu130", "runpod", 30.5, True)
+    argv_pin, parsed_pin = _parse_tool(tool, {"engine": "e", "selection_sha256": "a" * 64})
+    assert argv_pin == ["engines", "install", "e", "--selection-sha256", "a" * 64]
+    assert parsed_pin.selection_sha256 == "a" * 64
     assert mcp_server.argv_for(tool, {"engine": "e"}) == ["engines", "install", "e"]
     _, defaults = _parse_tool(tool, {"engine": "e"})
     assert (defaults.platform, defaults.placement, defaults.deadline, defaults.dry_run) == (
         "linux-x86_64-cu130", "local", 3600.0, False)
     assert (defaults.root, defaults.models_root) == (None, None)
     assert defaults.apply is None
+    assert defaults.selection_sha256 is None
     for invalid in ([], ["e", "--placement", "invalid"], ["e", "--dry-run", "--apply", "a" * 64]):
         with pytest.raises(SystemExit) as exc:
             _real_leaf(tool).parse_args(invalid)
@@ -554,8 +559,14 @@ def test_engine_install_success_and_coded_error_envelopes(monkeypatch):
     class Recipe(dict):
         models_lock = None
 
-    monkeypatch.setattr(engine_cli, "load_recipe", lambda engine, platform: Recipe(id=engine, platform=platform))
-    monkeypatch.setattr(engine_cli, "_root", lambda args: "/fake/engine")
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.engine = kwargs.get('id')
+
+    monkeypatch.setattr(engine_cli, "load_recipe", lambda engine, platform, **kwargs: Recipe(id=engine, platform=platform))
+    monkeypatch.setattr(engine_cli, "load_recipe_selection",
+                        lambda engine, platform, **kwargs: (Recipe(id=engine, platform=platform), 'a' * 64))
+    monkeypatch.setattr(engine_cli, "_root", lambda args, engine: "/fake/engine")
     monkeypatch.setattr(engine_cli, "plan_install", lambda recipe, root, placement, models_root=None: Plan(
         root=root, platform=recipe["platform"], placement=placement, engine=recipe["id"]))
     monkeypatch.setattr(engine_cli, "_disk_anchor", lambda root: ("/", 1, 1, 100 * 1024 ** 3))
@@ -595,6 +606,7 @@ def test_engine_install_success_and_coded_error_envelopes(monkeypatch):
     assert dry_run["structuredContent"] == {
         "plan": {"root": "/fake/engine", "platform": "linux-x86_64-cu130", "placement": "local", "engine": "e"},
         "recipe": {"id": "e", "platform": "linux-x86_64-cu130"},
+        "selection_sha256": "a" * 64,
         "disk_check": {"required_bytes": engine_cli.ENGINE_INSTALL_MIN_FREE_BYTES, "free_bytes": 100 * 1024 ** 3,
                        "status": "ok", "basis": "minimum_free_space_floor"},
         "managed_offer": {

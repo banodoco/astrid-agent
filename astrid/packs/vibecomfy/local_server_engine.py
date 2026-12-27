@@ -397,6 +397,50 @@ def _project_native_attempt(path: Path, destination: Path, *, alignment: Any, pr
     write_json_atomic(path, attempt)
 
 
+def _managed_result_reason(result: Any) -> str | None:
+    """The reason a run gives for carrying no managed result file, if it gives one."""
+    managed = getattr(result, "managed_generation_result", None)
+    if managed is None:
+        return None
+    reason = managed.get("reason") if isinstance(managed, Mapping) else getattr(managed, "reason", None)
+    return reason.strip() if isinstance(reason, str) and reason.strip() else None
+
+
+def _managed_result_artifacts(result: Any) -> tuple[str, ...]:
+    """The artifacts a refused run reports, named the way the producer named them."""
+    managed = getattr(result, "managed_generation_result", None)
+    artifacts = managed.get("artifacts") if isinstance(managed, Mapping) else getattr(managed, "artifacts", None)
+    if not isinstance(artifacts, (list, tuple)):
+        return ()
+    named = []
+    for item in artifacts:
+        name = item.get("reported_path") if isinstance(item, Mapping) else item
+        if isinstance(name, str) and name:
+            named.append(name)
+    return tuple(named)
+
+
+def _managed_result_error(result: Any) -> ProductionEngineError:
+    """Why this run carries no managed result: the producer's own reason, else the ``/view`` hint.
+
+    A refused VibeComfy run reports its outcome in place of a result file, and that outcome's
+    ``reason`` is the exact, actionable answer, so it is what a person must read. The generic
+    hint is only for a run that names no reason at all; any artifacts the producer reported are
+    kept beside the reason as a note.
+    """
+    reason = _managed_result_reason(result)
+    if reason is None:
+        return ProductionEngineError(
+            "local_server requires VibeComfy managed_generation_result_path; "
+            "check that the selected target exposes /view and declares its final output nodes"
+        )
+    error = ProductionEngineError(reason)
+    artifacts = _managed_result_artifacts(result)
+    if artifacts:
+        error.add_note("producer artifacts: " + ", ".join(artifacts))
+    return error
+
+
 def run_local_server(
     resolved: Any, destination: Path, *, comfy_url: str, comfy_output_dir: str,
     task_identity: str, attempt_identity: str | None, run_inputs: Mapping[str, Any] | None,
@@ -531,10 +575,7 @@ def run_local_server(
                             raise
                         original_error.add_note(f"native attempt projection failed: {projection_error}")
             if not getattr(result, "managed_generation_result_path", None):
-                raise ProductionEngineError(
-                    "local_server requires VibeComfy managed_generation_result_path; "
-                    "check that the selected target exposes /view and declares its final output nodes"
-                )
+                raise _managed_result_error(result)
             result_path = Path(result.managed_generation_result_path)
             _custody_file(result_path, destination, "managed result")
             # The pinned producer reports public-input defaults in metadata.

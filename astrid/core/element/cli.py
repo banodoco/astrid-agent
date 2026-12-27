@@ -23,6 +23,28 @@ from .registry import ElementRegistryError, load_default_registry
 from .schema import ElementDefinition, ElementValidationError, to_capability_handle
 
 
+def route_argv(rest: list[str]) -> list[str] | None:
+    """Return the element CLI argv for a launcher ``rest`` (``astrid <family> ...``), or None.
+
+    ``project-pack`` is a dedicated family name and always routes, with its tail
+    unchanged. ``elements`` routes only when the next token is a real element CLI
+    subcommand (read from the parser), so prompts such as ``elements are broken``
+    still fall through to the agent.
+    """
+    if not rest:
+        return None
+    if rest[0] == "project-pack":
+        return list(rest)
+    if rest[0] == "elements" and len(rest) > 1:
+        choices: set[str] = set()
+        for action in build_parser()._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                choices.update(action.choices)
+        if rest[1] in choices:
+            return list(rest[1:])
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)

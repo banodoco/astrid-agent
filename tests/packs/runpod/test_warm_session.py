@@ -1367,6 +1367,39 @@ def test_manual_claim_retries_after_definite_capacity_rejection(small_lease, mon
     assert not c.pods and not c.deletes
 
 
+def test_capacity_rejection_preserves_provider_reason(small_lease, monkeypatch):
+    """RunPod's own no-instances reason must not collapse into Astrid's label.
+
+    The provider uses the same sentence for a stock-out and for a request no
+    host can satisfy, so the refusal carries the provider status and message
+    as typed fields instead of asserting a definite stock exhaustion.
+    """
+    import runpod_lifecycle
+    from runpod_lifecycle.errors import ProviderCapacityUnavailable
+
+    provider_message = ("There are no longer any instances available with the "
+                        "requested specifications. Please refresh and try again.")
+
+    async def reject(*args, **kwargs):
+        raise runpod_lifecycle.LaunchFailure("no capacity") from ProviderCapacityUnavailable(
+            200, provider_message)
+
+    monkeypatch.setattr(runpod_lifecycle, "launch_when_available", reject)
+    c = small_lease
+    owner = c.fresh()
+    owner.start_fresh_claim()
+    with pytest.raises(target_selection.CapacityExhaustedError) as raised:
+        owner.claim(manual_claim_grant(c, wait_for_capacity=False), requested_idle_seconds=600)
+    exc = raised.value
+    assert exc.provider_status_code == 200
+    assert exc.provider_message == provider_message
+    assert exc.gate == "capacity" and exc.retryable is True and exc.custody == "none"
+    assert "requested specifications" in str(exc)
+    assert "one definite capacity rejection" not in str(exc)
+    assert c.read()["state"] == "capacity_retry_ready"
+    assert c.read()["capacity_rejection"] == "ProviderCapacityUnavailable"
+
+
 @pytest.mark.parametrize("deadline_seconds,expected_seconds", [(7200, 7200), (20000, 10800)])
 def test_capacity_retry_success_carries_and_journals_paid_bound(small_lease, monkeypatch, deadline_seconds, expected_seconds):
     import runpod_lifecycle

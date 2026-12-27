@@ -54,13 +54,14 @@ def build_generation_manifest(
     """
     extras: dict[str, Any] = {
         "modality": modality,
-        "model": model,
         "mode_used": mode_used,
         "model_actual": model_actual,
         "execution": execution,
         "request": request,
         "seed": seed,
     }
+    if model:
+        extras["model"] = model
     if dropped_features:
         extras["dropped_features"] = dropped_features
     if applied_features:

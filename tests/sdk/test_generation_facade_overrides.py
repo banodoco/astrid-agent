@@ -56,3 +56,79 @@ def test_typed_command_respects_class_media_request_override(monkeypatch):
     monkeypatch.setattr(GenerationFacade, "_media_request", custom)
     assert GenerationFacade()._typed_command("image", object())(entry="chosen") == "override"
     assert calls == [("image", "chosen")]
+
+
+# Plan 12 E1: an explicit engine is resolved against the admitted generation.engine contributions.
+from pathlib import Path  # noqa: E402
+
+from astrid.core.generation import entries as _entries  # noqa: E402
+from astrid.sdk import generation as _sdk_generation  # noqa: E402
+from astrid.sdk.generation import GenerationInputError  # noqa: E402
+
+_STUB_PACKS = Path(__file__).resolve().parents[1] / "fixtures" / "engines"
+
+
+@pytest.fixture
+def stub_engine(monkeypatch):
+    from astrid.core.pack.discovery import ASTRID_PACKS_PATH_ENV
+
+    monkeypatch.setenv(ASTRID_PACKS_PATH_ENV, str(_STUB_PACKS))
+    _entries.engine_table.cache_clear()
+    yield _entries.engine_table()["stub"]
+    _entries.engine_table.cache_clear()
+
+
+def test_engine_control_resolves_admitted_contributions_not_a_comfyui_literal(stub_engine):
+    assert _sdk_generation._generation_controls(engine="stub", consent=()) == {"engine": "stub"}
+    assert _sdk_generation._generation_controls(engine="comfyui", consent=()) == {"engine": "comfyui"}
+    with pytest.raises(GenerationInputError, match="no admitted generation.engine contribution implements 'absent'"):
+        _sdk_generation._generation_controls(engine="absent", consent=())
+
+
+def test_engine_override_is_refused_on_comfyui_only_paths(stub_engine):
+    """Plan 12 E1: launch, RunPod describe and a workflow with no explicit target
+    address ComfyUI directly, so another admitted engine is refused before any
+    work rather than silently dropped and run on ComfyUI."""
+    facade = GenerationFacade()
+    for call in (
+        lambda: facade.launch(engine="stub"),
+        lambda: facade.describe(placement="runpod", engine="stub"),
+        lambda: facade.workflow(engine="stub"),
+    ):
+        with pytest.raises(GenerationInputError, match=r"implements only 'comfyui'"):
+            call()
+
+
+def test_engine_mismatch_fails_before_provisioning(stub_engine, monkeypatch):
+    provisioned = []
+    monkeypatch.setattr(_sdk_generation, "_admit_generation_placement",
+                        lambda *a, **k: provisioned.append(1) or pytest.fail("provisioned"))
+    with pytest.raises(GenerationInputError, match="has no 'stub' implementation; nothing was provisioned"):
+        GenerationFacade().image(entry="z-image", mode="t2i", placement="managed", engine="stub",
+                                 dry_run=True, prompt="a studio test image")
+    assert provisioned == []
+
+
+def test_explicit_engine_survives_describe_preview_and_execute(stub_engine, monkeypatch):
+    """describe validates the engine; the preview target carries it; execute refuses any other engine."""
+    controls = _sdk_generation._modality_controls(engine="comfyui", consent=(), align=None)
+    assert controls["engine"] == "comfyui"
+    preview = {"target": {"engine": "comfyui"}, "entry": {"id": "z-image"}}
+    seen = []
+    monkeypatch.setattr(_sdk_generation, "_admit_generation_placement",
+                        lambda *a, **k: seen.append(1) or pytest.fail("provisioned"))
+    with pytest.raises(GenerationInputError, match="engine changed after preview"):
+        GenerationFacade()._generate_on_target_impl(
+            _job_dirs=[], registry=None, model="z-image", mode="t2i", modality="image", placement="managed",
+            execution=None, inputs={}, dry_run=False, _preview=preview, engine="stub")
+    assert seen == []
+
+
+def test_unpinned_default_video_stays_h3_beside_a_second_engine(stub_engine):
+    from astrid.core.generation import defaults, settings
+
+    snapshot = settings.Snapshot(content={}, version=0, source="unavailable")
+    for mode in ("i2v", "v2v"):
+        pinned, preferred = defaults.dispatch_ids("video", mode, snapshot, discovery=_entries._EntryDiscovery(),
+                                                  automatic=True)
+        assert pinned is None and preferred[0] == "h3"

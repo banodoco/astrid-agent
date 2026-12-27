@@ -411,6 +411,44 @@ def test_clip_labels_and_cuts_use_canonical_renderer_frames(fps):
     assert not by_frame[end]['clips']
 
 
+def test_contact_clips_tiles_are_one_per_cut_with_consecutive_indices():
+    # A full film in one occurrence: bed (plate) clips back to back with one
+    # gap between them, a title layer starting inside the second bed clip,
+    # and a VO clip. The contact sheet (one tile per cut) must label tiles
+    # with consecutive cut indices, and each bed tile's cut start must equal
+    # its clip's start -- a layer entering mid-cut must not duplicate the
+    # cut, and the gap cut must not be skipped (banodoco/astrid-dev#2677).
+    bed = [
+        dict(id='bed1', kind='visual', track='plate', at=0, hold=2, duration=2),
+        dict(id='bed2', kind='visual', track='plate', at=2, hold=3, duration=3),
+        dict(id='bed3', kind='visual', track='plate', at=6, hold=2, duration=2),
+        dict(id='bed4', kind='visual', track='plate', at=8, hold=2, duration=2),
+    ]
+    clips = bed + [
+        dict(id='title', kind='visual', track='overlay', at=3.5, hold=1, duration=1),
+        dict(id='vo', kind='audio', track='vo', at=0, **{'from': 0, 'to': 10}, duration=10),
+    ]
+    for clip in clips:
+        clip.update(occurrence_id='film', shot_id='full')
+    snap = snapshot(
+        duration_frames=240,
+        clips=clips,
+        occurrences=[dict(occurrence_id='film', shot_id='full', shot_name='Full film',
+                          start=0, end=10, start_frame=0, end_frame=240)],
+        tracks=[dict(id='plate', kind='visual'), dict(id='overlay', kind='visual'),
+                dict(id='vo', kind='audio')],
+    )
+    cards = plan_filmstrip(snap, {'view': 'contact', 'sample': 'clips'})['cards']
+    tiles = [card for card in cards if 'clip_first' in card['sample_reasons']]
+    assert [card['cut']['index'] for card in tiles] == [1, 2, 3, 4, 5]
+    starts_by_clip = {clip['id']: clip['at'] for clip in bed}
+    for card in tiles:
+        cut = card['cut']
+        if cut['clip_id'] is not None:
+            assert cut['start'] == starts_by_clip[cut['clip_id']]
+    assert [card['cut']['start'] for card in tiles] == [0, 2, 5, 6, 8]
+
+
 def test_filtered_sampling_jumps_to_short_clip_in_long_movie():
     clip = dict(id='late', kind='video', at=10**10, duration=1)
     cards = plan_filmstrip(snapshot(clips=[clip], duration_frames=24 * (10**10 + 2)), {'clip': 'late', 'every_frames': 1})['cards']

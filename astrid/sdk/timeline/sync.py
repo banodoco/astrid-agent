@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import shlex
 import uuid
@@ -22,6 +23,7 @@ from astrid.core.receipts.contract import CommandReceipt
 from astrid.sdk.timeline._common import TimelineEditError
 from astrid.sdk.timeline.outbox import Outbox, request_bytes
 from astrid.sdk.workspace_client import WorkspaceClientError
+from runtime_protocol import platform
 
 
 def _strip_retained_transcript_captures(bundle):
@@ -52,9 +54,21 @@ def _retry_outbox_locks(outbox, target_path):
             stack.enter_context(boxes[path].locked())
         yield
 
+def _cli_ref(timeline_id, project_id):
+    """Render `ref --project project` for a CLI next-step command."""
+    return f"{timeline_id or '<timeline>'} --project {project_id or '<project>'}"
+
+
+def _cli_pending_ref(timeline_id, pending_id, project_id):
+    """Render `ref pending_id --project project` for a CLI next-step command."""
+    return (f"{timeline_id or '<timeline>'} {pending_id} "
+            f"--project {project_id or '<project>'}")
+
+
 class _CommitFailure(TimelineEditError):
     def __init__(self, failure, *, attempts=None, label=None, fixed_list=False,
-                 timeline_id=None, project_id=None, pending_id=None, clash=None, retry_clash=False):
+                 timeline_id=None, project_id=None, pending_id=None, clash=None, retry_clash=False,
+                 via="python"):
         self.failure = copy.deepcopy(failure)
         self.code = failure.get("code")
         self.details = copy.deepcopy(failure.get("details") or {})
@@ -62,12 +76,15 @@ class _CommitFailure(TimelineEditError):
         self.clash = copy.deepcopy(clash)
         from ._commit_wording import present_failure
 
-        self.presentation = present_failure(self.failure)
+        cli = via == "cli"
+        self.presentation = present_failure(self.failure, via=via)
         if attempts is not None:
             self.presentation.update(
                 headline=f'The timeline kept changing; "{label or "Timeline edit"}" was not committed',
                 detail=f'Your function ran {attempts} times, re-reading the timeline each time, and each attempt met a newer change.',
-                fix=(f'Run astrid timelines discard {timeline_id} --project {project_id}, '
+                fix=(f'Run `astrid timelines discard {_cli_ref(timeline_id, project_id)}`, '
+                     'then re-run the same `astrid timelines` command.' if cli else
+                     f'Run astrid timelines discard {timeline_id} --project {project_id}, '
                      'then call tl.commit(fn, ...) again.'),
             )
         elif fixed_list:
@@ -75,17 +92,30 @@ class _CommitFailure(TimelineEditError):
                 headline="The timeline changed since this list was made; nothing was committed",
                 detail=(self.failure.get("message") or
                         "The list was not re-run. Review the latest timeline before applying new choices."),
-                fix=(f'Run astrid timelines discard {timeline_id} --project {project_id}, '
+                fix=(f'Run `astrid timelines discard {_cli_ref(timeline_id, project_id)}`, '
+                     'preview again with `astrid timelines commit --dry-run`, then commit the reviewed commands.'
+                     if cli else
+                     f'Run astrid timelines discard {timeline_id} --project {project_id}, '
                      'preview again with dry_run=True, then commit the reviewed commands.'),
             )
         if pending_id is not None and self.failure.get("details", {}).get("status") != "conflict":
-            self.presentation["fix"] = (f'Inspect the saved edit with tl.pending_show("{pending_id}"), '
-                                        'fix the edit, then retry or drop it.')
+            if cli:
+                ref = _cli_pending_ref(timeline_id, pending_id, project_id)
+                self.presentation["fix"] = (
+                    f'Inspect the saved edit with `astrid timelines pending show {ref}`, '
+                    f'fix the edit, then retry or drop it with `astrid timelines retry {ref}` '
+                    f'or `astrid timelines pending drop {ref}`.')
+            else:
+                self.presentation["fix"] = (f'Inspect the saved edit with tl.pending_show("{pending_id}"), '
+                                            'fix the edit, then retry or drop it.')
             self.presentation.update(pending_id=pending_id, clash=copy.deepcopy(clash))
         elif pending_id is not None:
-            retry_call = (f'tl.retry("{pending_id}", your_function)'
-                          if isinstance(clash, dict) and clash.get("origin") == "function"
-                          else f'tl.retry("{pending_id}")')
+            if cli:
+                retry_call = f'`astrid timelines retry {_cli_pending_ref(timeline_id, pending_id, project_id)}`'
+            else:
+                retry_call = (f'tl.retry("{pending_id}", your_function)'
+                              if isinstance(clash, dict) and clash.get("origin") == "function"
+                              else f'tl.retry("{pending_id}")')
             self.presentation["fix"] = (
                 f'Someone else changed this timeline after your edit was made, so "{label or "Timeline edit"}" '
                 f'was not committed. Your edit is saved as {pending_id}; nothing is lost. '
@@ -95,7 +125,8 @@ class _CommitFailure(TimelineEditError):
                 self.presentation["headline"] = (
                     f'The timeline changed again before "{label or "Timeline edit"}" landed; '
                     f'nothing was committed. {pending_id} is still saved')
-                self.presentation["fix"] = f'tl.retry("{pending_id}")'
+                self.presentation["fix"] = (f'`astrid timelines retry {_cli_pending_ref(timeline_id, pending_id, project_id)}`'
+                                            if cli else f'tl.retry("{pending_id}")')
         self.headline = self.presentation["headline"]
         self.detail = self.presentation["detail"]
         self.fix = self.presentation["fix"]
@@ -121,23 +152,163 @@ class _OutboxChanged(TimelineEditError):
     """A different writer changed the outbox before this intent was queued."""
 
 
+class FlightOwnedByAnotherActor(TimelineEditError):
+    """Another actor's in-flight request, refused for resend or discard without explicit adoption.
+
+    Typed fields: ``owner`` (the actor stamped on the record), ``actor`` (the
+    actor that was refused), ``key`` (the flight's idempotency key, None for a
+    queued command set), ``adopt`` (the explicit route that takes it over),
+    ``session`` and ``pid`` (the owning process's session id and pid).
+    """
+
+    code = "flight_owned_by_another_actor"
+
+    def __init__(self, *, owner, actor, key, adopt, session=None, pid=None):
+        self.owner, self.actor, self.key, self.adopt = owner, actor, key, adopt
+        self.session, self.pid = session, pid
+        super().__init__(
+            f"the in-flight request {key!r} belongs to actor {owner!r}, not {actor!r}; it was neither "
+            f"resent nor discarded. To take it over deliberately, adopt it: {adopt}")
+
+
+_ADOPT_FLUSH = "TimelineSession.flush(adopt=True)"
+_ADOPT_DISCARD = "TimelineSession.discard_in_flight(adopt=True)"
+_ADOPT_ASSEMBLY = "TimelineSession.admit_assembly(..., adopt=True)"
+
+
+def _current_actor():
+    """The SDK actor (ASTRID_ACTOR, else the OS user) stamped on new flights."""
+    from astrid.sdk.timeline.journal import current_actor
+
+    actor = current_actor()
+    return f"{actor['kind']}:{actor['id']}"
+
+
+_SESSION_ID = None
+
+
+def _session_id():
+    """A fresh id per process: the part of the stamp that tells two agents sharing one actor apart."""
+    global _SESSION_ID
+    if _SESSION_ID is None:
+        _SESSION_ID = uuid.uuid4().hex
+    return _SESSION_ID
+
+
+def _process_identity(pid):
+    """The platform's process identity; None only when the process is proven absent.
+
+    Never a signal: on Windows ``os.kill(pid, 0)`` is CTRL_C_EVENT.
+    """
+    return platform.process_identity(pid)
+
+
+def _pid_namespace():
+    """The id of this process's pid namespace (Linux ``/proc/self/ns/pid``); None elsewhere."""
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return None
+
+
+def _owner_stamp(actor):
+    """The stamp on a new flight or queued command set: actor, process session id and liveness key."""
+    return {"actor": actor, "session": _session_id(),
+            "process": {"pid": os.getpid(), "birth_id": _process_identity(os.getpid())["birth_id"],
+                        "pid_namespace": _pid_namespace()}}
+
+
+def _process_alive(process):
+    """Whether a liveness key's process is still running.
+
+    The key's birth identity is compared with the one observed now: a reused
+    pid has another birth. A key from another pid namespace cannot be observed
+    from here (containers sharing one outbox), so that process may be alive.
+    """
+    if not isinstance(process, dict) or type(process.get("pid")) is not int:
+        return False
+    namespace, here = process.get("pid_namespace"), _pid_namespace()
+    if namespace and here and namespace != here:
+        return True
+    identity = _process_identity(process["pid"])
+    if identity is None:
+        return False
+    birth = process.get("birth_id")
+    return birth is None or platform.process_birth_matches(birth, identity["birth_id"]) is not False
+
+
+def _live_foreign_session(stamp):
+    """True when a stamp names another process of the same actor that is still alive."""
+    session = stamp.get("session")
+    if not isinstance(session, str) or not session:
+        return False  # written before the session stamp existed
+    if session == _session_id() and (stamp.get("process") or {}).get("pid") == os.getpid():
+        return False
+    return _process_alive(stamp.get("process"))
+
+
+def _claim_owner(owner, *, key, adopt, route):
+    """Refuse another owner's stamped flight or queued commands; with ``adopt`` restamp them.
+
+    Another actor is refused whatever became of its process; the same actor in
+    another live process is refused too, since both share one actor string. A
+    record without an actor stamp, or whose process is gone (crash or reboot),
+    keeps its historical recovery. Returns True when the record was restamped
+    and the caller must persist the state.
+    """
+    if "actor" not in owner:
+        return False
+    actor = _current_actor()
+    if owner["actor"] == actor and not _live_foreign_session(owner):
+        return False
+    if not adopt:
+        process = owner.get("process") if isinstance(owner.get("process"), dict) else {}
+        raise FlightOwnedByAnotherActor(owner=owner["actor"], actor=actor, key=key, adopt=route,
+                                        session=owner.get("session"), pid=process.get("pid"))
+    owner.update(_owner_stamp(actor))
+    return True
+
+
+def _claim_flight(state, *, adopt=False, route=_ADOPT_FLUSH):
+    """Refuse another owner's stamped flight; with ``adopt`` restamp it to this process."""
+    flight = state.get("flight")
+    if not isinstance(flight, dict):
+        return False
+    return _claim_owner(flight, key=flight.get("key"), adopt=adopt, route=route)
+
+
+def _claim_pending(state, *, adopt=False, route=_ADOPT_FLUSH):
+    """Refuse another live owner's queued commands when no flight covers them yet.
+
+    Returns True when the queue was restamped (adopted) and the caller must
+    persist the state.
+    """
+    owner = state.get("pending_owner")
+    if not state.get("pending") or not isinstance(owner, dict):
+        return False
+    return _claim_owner(owner, key=None, adopt=adopt, route=route)
+
+
 class CommitOutcomeUnknown(TimelineEditError, WorkspaceClientError):
     """A sent request whose outcome cannot yet be verified."""
 
-    def __init__(self, cause, *, key=None):
+    def __init__(self, cause, *, key=None, via="python"):
         from ._commit_wording import present_failure
 
         failure = {"code": getattr(cause, "code", type(cause).__name__),
                    "message": str(cause), "details": copy.deepcopy(getattr(cause, "details", {}))}
         self.failure = failure
-        self.presentation = present_failure(failure, unknown=True)
+        self.presentation = present_failure(failure, unknown=True, via=via)
         self.headline = self.presentation["headline"]
         self.detail = self.presentation["detail"]
         self.fix = self.presentation["fix"]
         self.outcome = "unknown"
         self.cause = self.presentation["cause"]
         if key:
-            self.fix = f'Call tl.commit(key="{key}") again with no other arguments to confirm the saved request.'
+            self.fix = (f'Re-run the same `astrid timelines` command with --idempotency-key "{key}" '
+                        'to confirm the saved request; the edit is not re-run blindly.'
+                        if via == "cli" else
+                        f'Call tl.commit(key="{key}") again with no other arguments to confirm the saved request.')
             self.presentation["fix"] = self.fix
         message = f"{self.headline}. {self.fix}"
         WorkspaceClientError.__init__(self, 0, "timeline_outcome_unknown", message,
@@ -165,7 +336,7 @@ class CommitTooLarge(TimelineEditError, WorkspaceClientError):
                          f"{limit:,} bytes); nothing was committed")
         self.detail = ("The request was rejected before it was read, so the edit was not applied. "
                        "It was not saved for retry and later commits on this timeline are not blocked.")
-        self.fix = ("Make the edit smaller. Inline data such as a world's html is carried in the commit; "
+        self.fix = ("Split the edit into smaller commits. Inline data such as a world's html is carried in the commit; "
                     "for a world, rebuild with --minify or trim the bundle.")
         self.cause = {"code": getattr(cause, "code", "payload_too_large"),
                       "message": str(getattr(cause, "message", cause or "")),
@@ -236,6 +407,78 @@ def _release_preview(state, flight, *, refused=False):
     state.pop("conflict", None)
     for field in ("pending_close", "pending_close_path", "pending_how", "pending_part", "pending_identity"):
         state.pop(field, None)
+
+
+def _flight_committed(session, flight, body):
+    """Whether Runtime history reports this exact flight as committed.
+
+    Returns True when one verified history receipt matches the flight's key
+    and request hash. Returns None when the outcome stays unknown and the
+    flight must be retained: history cannot be verified, a receipt carrying
+    the flight's key fails any verification check (hash, status, publisher,
+    revision or result shape), or no receipt carries the key yet the flight
+    could still land. Absence from history alone is never proof of
+    non-commit, because the Runtime may still be processing the flight and
+    land it afterwards as accepted, merged or rebased. Returns False only
+    when the flight provably cannot land any more: a guarded body
+    (``merge`` is False, so it commits only on its exact base) whose base
+    the verified head has already moved past, where every entry after the
+    base carries a receipt with a nonempty idempotency key other than the
+    flight's. An entry without such a key could be the flight's own commit.
+    """
+    from .clash import _history
+
+    try:
+        base = {"revision_id": body["base_revision_id"],
+                "publication_id": body["base_publication_id"]}
+        head, entries = _history(session, base)
+        invocation = {"operation": "commitTimeline", "path": flight["path"],
+                      "publisher": session.identity["actor_id"], "request": body}
+        digest = hashlib.sha256(canonical_json(invocation).encode()).hexdigest()
+        key = flight["key"]
+    except Exception:  # noqa: BLE001 - unverifiable history keeps the flight
+        return None
+    matches = []
+    for entry in entries:
+        receipt = entry.get("receipt") if isinstance(entry, dict) else None
+        carries_key = isinstance(receipt, dict) and receipt.get("idempotency_key") == key
+        verified = False
+        if carries_key:
+            try:
+                result = receipt.get("result")
+                verified = (isinstance(result, dict)
+                            and receipt.get("request_hash") == digest
+                            and receipt.get("command_kind") == "timeline.commit"
+                            and receipt.get("project_id") == session.project_id
+                            and receipt.get("receipt_id") == entry.get("publication_id")
+                            and entry.get("publication_id") and entry.get("revision_id")
+                            and entry["revision_id"] == result.get("accepted_revision_id")
+                            and entry.get("publisher") == session.identity["actor_id"]
+                            and result.get("publisher") == session.identity["actor_id"]
+                            and result.get("status") in {"accepted", "merged", "rebased"})
+            except (KeyError, TypeError, ValueError, AttributeError):
+                verified = False
+            if not verified:
+                # The flight's own key came back unverified: contradictory
+                # evidence, so retain the flight instead of discarding it.
+                return None
+            matches.append(entry)
+    if len(matches) == 1:
+        return True
+    if matches:
+        return None
+    # Every entry after the base must be provably another writer's (a receipt
+    # with a different nonempty key); an entry without one could be the
+    # flight itself having moved the head, so it keeps the flight.
+    foreign = all(
+        isinstance(entry, dict) and isinstance(entry.get("receipt"), dict)
+        and isinstance(entry["receipt"].get("idempotency_key"), str)
+        and entry["receipt"]["idempotency_key"]
+        and entry["receipt"]["idempotency_key"] != key
+        for entry in entries)
+    if body.get("merge") is False and head != base and entries and foreign:
+        return False
+    return None
 
 
 def _flight_kind(flight):
@@ -314,15 +557,16 @@ def _reserved_id_message(details):
             "choose new ids or edit the existing clips.")
 
 
-def _terminal_refusal(failure, *, timeline_id, project_id):
-    error = CommitRefused(failure, timeline_id=timeline_id, project_id=project_id)
+def _terminal_refusal(failure, *, timeline_id, project_id, via="python"):
+    error = CommitRefused(failure, timeline_id=timeline_id, project_id=project_id, via=via)
     error.detail = failure["message"]
     error.presentation["detail"] = error.detail
     error.args = (failure["message"],)
     return error
 
 
-def _save_pending_or_refuse(session, failure, body, flight, dry_run, idempotency_key, release_conflict):
+def _save_pending_or_refuse(session, failure, body, flight, dry_run, idempotency_key, release_conflict,
+                            via="python"):
     details = failure["details"]
     if _terminal_function_conflict(details, body, flight):
         if details.get("reason") == "identity_collision":
@@ -335,7 +579,7 @@ def _save_pending_or_refuse(session, failure, body, flight, dry_run, idempotency
                 for field in ("rationale", "group_id", "media_input", "media_imports"):
                     state.pop(field, None)
                 session.outbox.write(state)
-        raise _terminal_refusal(failure, timeline_id=session.timeline_id, project_id=session.project_id)
+        raise _terminal_refusal(failure, timeline_id=session.timeline_id, project_id=session.project_id, via=via)
     return release_conflict or details.get("status") != "conflict"
 
 
@@ -661,14 +905,19 @@ class TimelineSession:
         return self._queue(lambda state: capture_move(self._capture_bundle(state, for_execution=True), select, on))
 
     def admit_assembly(self, child_outputs, *, replace_clips, assembler_digest, idempotency_key,
-                       rationale="Assemble ordered child visuals"):
-        """Freeze the original closure before registered assembler work."""
+                       rationale="Assemble ordered child visuals", adopt=False):
+        """Freeze the original closure before registered assembler work.
+
+        Another actor's stamped admission is resent only with ``adopt=True``.
+        """
         from astrid.core.contracts.runtime_orchestration import build_assembler_admission
         from astrid.sdk.timeline.assembly import admission_body, capture_assembly, retry_assembly
 
         child_outputs, replace_clips = copy.deepcopy(list(child_outputs)), list(replace_clips)
         with self.outbox.locked():
             state = self._state()
+            if _claim_flight(state, adopt=adopt, route=_ADOPT_ASSEMBLY):
+                self.outbox.write(state)
             flight = state["flight"]
             if _flight_kind(flight) == "assembly-admission":
                 retry_assembly(self, state, flight, child_outputs, replace_clips,
@@ -688,7 +937,8 @@ class TimelineSession:
                 idempotency_key=admission.idempotency_key))["data"]
             flight = {"kind": "assembly-admission",
                       "body": request_bytes(admission_body(prepared)).decode(),
-                      "key": prepared["idempotency_key"], "fence": uuid.uuid4().hex}
+                      "key": prepared["idempotency_key"], "fence": uuid.uuid4().hex,
+                      **_owner_stamp(_current_actor())}
             with self.outbox.locked():
                 if self._state() != state:
                     raise TimelineEditError("outbox changed during assembly capture; nothing was admitted")
@@ -728,6 +978,7 @@ class TimelineSession:
             state['base'] = {'revision_id': batch['base_revision_id'],
                              'publication_id': batch['base_publication_id']}
             state['pending'], state['rationale'] = batch['commands'], batch['rationale']
+            state['pending_owner'] = _owner_stamp(_current_actor())
             self.outbox.write(state)
         return copy.deepcopy(batch['commands'])
 
@@ -841,6 +1092,8 @@ class TimelineSession:
         while True:
             with self.outbox.locked():
                 state = self._state()
+                _claim_flight(state)
+                _claim_pending(state)
                 if base is not None and state["base"] != _pin(base):
                     raise TimelineEditError("outbox no longer has the original sheet basis")
                 if any(call['op'] == 'producer.guard' for call in state['pending']):
@@ -860,6 +1113,7 @@ class TimelineSession:
                         continue
                     raise TimelineEditError("outbox changed during capture; original intent was not queued")
                 state["pending"].extend(copy.deepcopy(commands))
+                state["pending_owner"] = _owner_stamp(_current_actor())
                 self.outbox.write(state)
                 return copy.deepcopy(commands)
 
@@ -924,6 +1178,7 @@ class TimelineSession:
             flight = in_flight
             if flight is None:
                 return None
+            _claim_flight({'flight': copy.deepcopy(flight)})
             body = json.loads(flight['body'])
             logical_key = flight.get('logical_key', flight['key'] if flight.get('explicit_key') else None)
             if (flight['path'] != self.path or logical_key != key
@@ -931,7 +1186,7 @@ class TimelineSession:
                     or body.get('dry_run', False) != dry_run or body['source'] != {'via': via}
                     or not matches(body)):
                 raise TimelineEditError('idempotency key belongs to another edit; use a fresh key for new intent')
-            return self.flush(idempotency_key=key, dry_run=dry_run, via=via)
+            return self.flush(idempotency_key=key, dry_run=dry_run, via=via, expected_flight=flight)
         body = json.loads(flight['body'])
         logical_key = flight.get('logical_key', flight['key'])
         if (flight['path'] != self.path or logical_key != key
@@ -996,7 +1251,10 @@ class TimelineSession:
                 raise TimelineEditError("retry the original assembly admission before undo")
             if state["pending"] and state["pending"] != [command]:
                 raise TimelineEditError("flush pending intent before undo")
+            if state["pending"]:  # already queued: another live process's queue is not taken over here
+                _claim_pending(state)
             state["pending"] = [command]
+            state["pending_owner"] = _owner_stamp(_current_actor())
             # Freeze v2 metadata with new intent. An existing flight, including
             # one persisted by an older caller, must keep its original body.
             if state["flight"] is None and "commit_options" not in state:
@@ -1030,14 +1288,91 @@ class TimelineSession:
             state = self._state()
             if state["pending"] and state["pending"] != [command]:
                 raise TimelineEditError("flush pending intent before restore")
+            if state["pending"]:
+                _claim_pending(state)
             state["pending"] = [command]
+            state["pending_owner"] = _owner_stamp(_current_actor())
             self.outbox.write(state)
         return self.flush(idempotency_key=idempotency_key, dry_run=dry_run, via=via)
 
-    def flush(self, *, idempotency_key=None, dry_run=False, via="python", release_conflict=True):
-        """Send/retry exactly one prefix; leave newer local commands untouched."""
+    def flush(self, *, idempotency_key=None, dry_run=False, via="python", release_conflict=True,
+              expected_flight=None, adopt=False):
+        """Send/retry exactly one prefix; leave newer local commands untouched.
+
+        Another actor's stamped flight is refused with FlightOwnedByAnotherActor
+        unless ``adopt=True`` explicitly takes it over before the exact resend.
+        """
         return self._flush(idempotency_key=idempotency_key, dry_run=dry_run, via=via,
-                           release_conflict=release_conflict)
+                           release_conflict=release_conflict, expected_flight=expected_flight,
+                           adopt=adopt)
+
+    def discard_in_flight(self, *, via="python", adopt=False):
+        """Confirm an unknown-outcome flight, then discard it only if provably unlandable.
+
+        Confirmation reads verified Runtime history for the flight's
+        idempotency key and request hash; it sends nothing. A flight the
+        Runtime reports as committed is retained byte-for-byte for exact
+        retry or settlement and is never discarded. Absence from history
+        is not proof of non-commit (the Runtime may still be processing
+        the flight and land it later), and a receipt carrying the flight's
+        key that fails verification is contradictory evidence, so both
+        retain the flight. Only a flight that provably cannot land any
+        more (a guarded ``merge`` is False body whose base the verified
+        head has moved past) is dropped with its unsent suffix. When
+        history cannot be verified the flight is retained.
+        Returns "committed", "not_committed", "in_flight", "invalid",
+        "clear", or "cleared_preview". Another actor's stamped flight is
+        refused with FlightOwnedByAnotherActor unless ``adopt=True``.
+        """
+        with self.outbox.locked():
+            state = self._state()
+            if _claim_flight(state, adopt=adopt, route=_ADOPT_DISCARD):
+                self.outbox.write(state)
+            flight = copy.deepcopy(state.get("flight"))
+        if flight is None:
+            return "clear"
+        if _flight_kind(flight) == "assembly-admission":
+            return "in_flight"
+        try:
+            body = json.loads(flight["body"])
+        except (KeyError, TypeError, ValueError):
+            return "invalid"
+        if not isinstance(body, dict):
+            return "invalid"
+        if body.get("dry_run") is True:
+            with self.outbox.locked():
+                state = self._state()
+                if state.get("flight") != flight:
+                    return "in_flight"
+                _claim_pending(state, adopt=adopt, route=_ADOPT_DISCARD)
+                self._flight_body(state, flight, None, True)
+                _release_preview(state, flight)
+                state["pending"] = []
+                for field in ("commit_options", "evaluation", "rationale", "group_id",
+                              "media_input", "media_imports", "rejected"):
+                    state.pop(field, None)
+                self.outbox.write(state)
+            return "cleared_preview"
+        committed = _flight_committed(self, flight, body)
+        if committed is True:
+            return "committed"
+        if committed is None:
+            return "in_flight"
+        try:
+            with self.outbox.locked():
+                state = self._state()
+                if state.get("flight") != flight:
+                    return "in_flight"
+                self._flight_body(state, flight, None, False)
+                _release_oversize(state, flight)
+                _claim_pending(state, adopt=adopt, route=_ADOPT_DISCARD)  # the unsent suffix may be another live process's queue
+                state["pending"] = []
+                self.outbox.write(state)
+        except FlightOwnedByAnotherActor:
+            raise
+        except TimelineEditError:
+            return "invalid"
+        return "not_committed"
 
     def save_interrupted(self, commands, *, base, label, steps, merge, reads, key, evaluation,
                          failure=None, release_flight=None, release_dry_run=False,
@@ -1073,6 +1408,7 @@ class TimelineSession:
                      and state.get("conflict", {}).get("details", {}).get("status") == "conflict"
                      and (state.get("evaluation") or {}).get("kind") == "function")
             if owned:
+                _claim_flight(state)
                 self._flight_body(state, release_flight, None, release_dry_run)
                 record["parts"].extend(snapshot(state, release_flight, failure)["parts"][1:])
             external = pending_id and pending_path and Path(pending_path).resolve() != self.outbox.path.resolve()
@@ -1111,7 +1447,7 @@ class TimelineSession:
             record = _pending_clash(self, record)
         error = CommitConflict(failure, label=label, timeline_id=self.timeline_id,
                                project_id=self.project_id, pending_id=record["id"],
-                               clash=record.get("clash") or clash(record))
+                               clash=record.get("clash") or clash(record), via=via)
         return error
 
     def submit(self, commands, *, label, steps, merge="fields", reads=None,
@@ -1156,6 +1492,7 @@ class TimelineSession:
                     state["next_logical_key"] = previous_logical_key
             state["base"] = _pin(base or state["base"])
             state["pending"] = copy.deepcopy(commands)
+            state["pending_owner"] = _owner_stamp(_current_actor())
             state["flight"] = None
             state.pop("conflict", None)
             state["commit_options"] = options
@@ -1186,11 +1523,14 @@ class TimelineSession:
                            release_conflict=release_conflict)
 
     def _flush(self, *, idempotency_key=None, dry_run=False, via="python", prepare=None,
-               release_conflict=False, expected_flight=None):
+               release_conflict=False, expected_flight=None, adopt=False):
         with self.outbox.locked():
             state = self._state()
             if expected_flight is not None and state["flight"] != expected_flight:
                 return None
+            # Before prepare: a prepare may replace (discard) the current flight.
+            if _claim_flight(state, adopt=adopt):
+                self.outbox.write(state)
             if prepare is not None:
                 prepare(state)
             flight = state["flight"]
@@ -1200,6 +1540,8 @@ class TimelineSession:
             if flight is None:
                 if not state["pending"]:
                     raise TimelineEditError("no pending timeline commands")
+                if _claim_pending(state, adopt=adopt):
+                    self.outbox.write(state)
                 body = {"api_version": 1, "project_id": self.project_id, "timeline_id": self.timeline_id,
                         "base_revision_id": state["base"]["revision_id"],
                         "base_publication_id": state["base"]["publication_id"],
@@ -1219,7 +1561,7 @@ class TimelineSession:
                        else f"timeline-edit-{uuid.uuid4().hex}")
                 flight = {"path": self.path, "body": request_bytes(body).decode(), "key": key,
                           "count": len(state["pending"]), "fence": uuid.uuid4().hex,
-                          "explicit_key": logical_key is not None}
+                          "explicit_key": logical_key is not None, **_owner_stamp(_current_actor())}
                 if state.get("pending_close") is not None:
                     flight["pending_id"] = state["pending_close"]
                     if state.get("pending_close_path") is not None:
@@ -1259,6 +1601,15 @@ class TimelineSession:
             if "fence" not in flight:  # Preserve requests persisted before fencing was added.
                 flight["fence"] = uuid.uuid4().hex
                 self.outbox.write(state)
+            size = len(request_bytes(body))
+            if size > TIMELINE_COMMIT_BODY_LIMIT:
+                # Refuse before sending: an oversized body may break the
+                # connection with no answer, stranding an unknown-outcome
+                # flight that blocks every later commit. Release it here,
+                # exactly as a definite Runtime refusal would.
+                _release_oversize(state, flight)
+                self.outbox.write(state)
+                raise CommitTooLarge(size=size, limit=TIMELINE_COMMIT_BODY_LIMIT)
             flight = copy.deepcopy(flight)
         try:
             result = _response(self.client.timelines.commit(
@@ -1279,7 +1630,7 @@ class TimelineSession:
                 raise CommitTooLarge(size=len(request_bytes(body)), limit=limit, cause=exc) from exc
             if isinstance(details, dict) and details.get("status") in {"conflict", "refused", "invalid"}:
                 failure = {"code": getattr(exc, "code", "conflict"), "message": str(getattr(exc, "message", exc)), "details": details}
-                save_pending = _save_pending_or_refuse(self, failure, body, flight, dry_run, idempotency_key, release_conflict)
+                save_pending = _save_pending_or_refuse(self, failure, body, flight, dry_run, idempotency_key, release_conflict, via=via)
                 if dry_run and save_pending:
                     # A refused preview changed nothing in the Runtime. It is
                     # reported, never saved as a pending record to clear later.
@@ -1292,7 +1643,7 @@ class TimelineSession:
                     error_type = CommitConflict if details.get("status") == "conflict" else CommitRefused
                     raise error_type(failure, fixed_list=release_conflict and details.get("status") == "conflict",
                                      timeline_id=self.timeline_id, project_id=self.project_id,
-                                     label=body.get("label")) from exc
+                                     label=body.get("label"), via=via) from exc
                 record = None
                 external_conflict = None
                 settled = None
@@ -1375,7 +1726,8 @@ class TimelineSession:
                                      label=record["label"] if record else None,
                                      pending_id=record["id"] if record else None,
                                      retry_clash=bool(details.get("status") == "conflict" and flight.get("pending_id") and record),
-                                     clash=(record.get("clash") or clash(record)) if record and not settled else None) from exc
+                                     clash=(record.get("clash") or clash(record)) if record and not settled else None,
+                                     via=via) from exc
             if dry_run and isinstance(exc, (WorkspaceClientError, OSError, TimeoutError)):
                 # A preview that got no answer, or an error answer, cannot have
                 # landed: there is nothing to confirm later, and keeping it would
@@ -1388,11 +1740,11 @@ class TimelineSession:
                         _release_preview(state, flight)
                         self.outbox.write(state)
                 raise PreviewUnanswered(exc) from exc
-            raise CommitOutcomeUnknown(exc, key=_display_key(flight)) from exc  # Keep the durable flight byte-for-byte retryable.
+            raise CommitOutcomeUnknown(exc, key=_display_key(flight), via=via) from exc  # Keep the durable flight byte-for-byte retryable.
         try:
             data, receipt = _ack(result, body, flight, self.identity)
         except TimelineEditError as exc:
-            raise CommitOutcomeUnknown(exc, key=_display_key(flight)) from exc
+            raise CommitOutcomeUnknown(exc, key=_display_key(flight), via=via) from exc
         external_close = None
         with self.outbox.locked():
             state = self._state()

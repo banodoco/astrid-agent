@@ -164,6 +164,7 @@ def prepare_retained_generation(
                 # Only a pinned volume carries the engine environment snapshot.
                 volume=({"mount_path": preferences.mount_path, "size_gb": claimed.get("network_volume_size_gb")}
                         if storage.get("mode") == "volume" else None),
+                now=lease_owner.clock(),
             )
             if pod_ready:
                 # The pod's one Runtime: ready as left by the last reset, or reset now.

@@ -66,6 +66,41 @@ def test_retired_paired_filmstrip_flags_are_not_public_cli_routes(parser, flag):
         parser.parse_args(["visualize", "main", "--project", "demo", flag, "value"])
 
 
+def test_visualize_help_groups_flags_around_outcomes_with_examples_first(parser):
+    visualize = parser._subparsers._group_actions[0].choices["visualize"]
+    groups = [g for g in visualize._action_groups if g.title not in ("positional arguments", "options")]
+    # not one flat block of forty-plus flags: outcomes carry their own groups
+    assert len(groups) >= 3
+    assert all(len(g._group_actions) <= 15 for g in visualize._action_groups)
+    help_text = " ".join(visualize.format_help().split())
+    examples = help_text.split("positional arguments:")[0]
+    # the common invocations are shown first: clean frame, review page, render-free plan, compare
+    assert "--at" in examples and "--out" in examples and "frames/" in examples
+    assert "--range" in examples or "--shot" in examples
+    assert "--plan" in examples
+    assert "--preset compare" in examples and "--from" in examples
+    # --hide alone does not promise a clean frame: its help points at the exported raw frame
+    hide = visualize._option_string_actions["--hide"]
+    assert "frames/" in hide.help
+
+
+def test_visualize_help_example_block_keeps_one_example_per_line(parser):
+    visualize = parser._subparsers._group_actions[0].choices["visualize"]
+    raw = visualize.format_help()
+    lines = [line.strip() for line in raw.split("positional arguments:")[0].splitlines()]
+    starters = [line for line in lines if "timelines visualize T " in line]
+    # clean frame, review page, one shot, render-free look, before/after: one example per line
+    assert len(starters) == 5, raw
+    assert all(line.count("timelines visualize T ") == 1 for line in starters), raw
+    # each example line is an indented line of its own, not a wrapped continuation of a paragraph
+    assert all(line.startswith("  ") for line in raw.split("positional arguments:")[0].splitlines()
+               if "timelines visualize T " in line), raw
+    assert all("timelines visualize T " in line[:45] for line in raw.split("positional arguments:")[0].splitlines()
+               if "timelines visualize T " in line), raw
+    # option help is still wrapped to the terminal width
+    assert max(len(line) for line in raw.splitlines()) <= 100, raw
+
+
 def test_visualize_default_view_follows_the_window(parser):
     from astrid.packs.timeline.cli import _resolve_view
 

@@ -1,4 +1,4 @@
-import {ManagedImg as Img, ManagedOffthreadVideo as OffthreadVideo} from '../../../../../rendering/shared/managed-media';
+import {ManagedImg as Img, ManagedOffthreadVideo as OffthreadVideo} from '../../../../shared/managed-media';
 import type {CSSProperties, ReactElement} from 'react';
 import {useCurrentFrame, useVideoConfig} from 'remotion';
 import {
@@ -11,10 +11,10 @@ import {
 import {
   type ElementComponentProps,
   narrowParams,
-} from '../../../../../rendering/shared/element_contracts';
+} from '../../../../shared/element_contracts';
 
-// Local-pack TextCard: real DOM/text rendering for `clipType: "text"` clips
-// (the builtin component is a `() => null` stub awaiting a theme override).
+// TextCard: real DOM/text rendering for `text-card` clips. This is the one
+// text-card definition; element.yaml beside it declares every param read here.
 //
 // Reads:
 //   clip.text         -> {content, subtitle?, fontFamily?, fontSize?, color?, align?, bold?, italic?}

@@ -413,6 +413,7 @@ def test_media_parser_has_thumbnail_backfill_and_references_mount() -> None:
         "relate",
         "crop",
         "trim",
+        "frame",
         "mask",
         "thumbnails",
     )
@@ -430,6 +431,7 @@ def test_media_parser_has_thumbnail_backfill_and_references_mount() -> None:
         "relate",
         "crop",
         "trim",
+        "frame",
         "mask",
         "thumbnails",
         "references",

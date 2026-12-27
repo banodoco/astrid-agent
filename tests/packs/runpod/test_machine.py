@@ -643,6 +643,123 @@ def test_exact_cleanup_shares_one_deadline_across_both_job_cancels(machine_case)
     assert c.read()["state"] == "cleanup_complete" and c.deletes == ["pod-1"]
 
 
+def test_busy_machine_release_contains_producer_that_never_signals_done(machine_case, monkeypatch):
+    """Release 18/#641: a blocked local producer must not keep the pod billing.
+
+    The producer observes the cancel signal but stays blocked in work that
+    never checks it again and never marks the invocation done. Release must
+    still stop the checkpointed remote job, fence the exact lease, delete
+    the exact pod and leave the completed receipt.
+    """
+    from threading import Event, Thread
+
+    from astrid.packs.runpod.adapter import TargetProviderBindings
+
+    c = machine_case
+    _claim_machine(c)
+    lease = c.machine.claim(c.job())
+    run = c.machine.start(lease, c.job())
+    assert c.read()["lease"]["job"] == {"id": run.job_id, "state": "running"}
+    bindings = TargetProviderBindings(pack_roots=(), holds=None, credentials=None, environ={})
+    bindings.drain_timeout_seconds = 0.2
+    cancel, unblock = Event(), Event()
+
+    def producer():
+        cancel.wait(10)
+        unblock.wait(10)  # Blocked past the cancel; never signals done.
+
+    thread = Thread(target=producer, daemon=True)
+    thread.start()
+    bindings.begin(lease.lease, cancel)
+
+    async def drain(record):
+        bindings._quiesce(record)
+        inner = record["lease"]
+        return {"schema": "astrid.runpod.lease-drain.v1", "state": "drained",
+                "admission_closed": True,
+                **{key: record[key] for key in ("operation_id", "pod_id", "provider_account_ref")},
+                **{key: inner[key] for key in ("owner_epoch", "generation", "invocation_id")}}
+
+    monkeypatch.setattr(c.host, "quiesce", drain)
+    try:
+        result = c.host.release(reason="explicit", _expected_operation=lease.lease.operation_id,
+                                expected_machine_id=lease.claim.pod_id)
+        assert result["state"] == "cleanup_complete"
+        assert c.deletes == ["pod-1"]
+        assert c.pod.cancelled == [run.job_id]
+        assert cancel.is_set() and bindings.active is None
+        receipt = c.read()["release_quiescence"]
+        assert receipt["schema"] == "astrid.runpod.lease-drain.v1"
+        assert receipt["state"] == "drained" and receipt["admission_closed"] is True
+        assert c.read()["lease"]["job"] == {"id": run.job_id, "state": "cancelled"}
+        # A late done from the contained producer cannot resurrect custody.
+        bindings.done(lease.lease)
+        assert bindings.active is None
+    finally:
+        unblock.set()
+        thread.join(5)
+    assert not thread.is_alive()
+
+
+def _bindings_case(machine_case):
+    from threading import Event
+
+    from astrid.packs.runpod.adapter import TargetProviderBindings
+
+    c = machine_case
+    _claim_machine(c)
+    lease = c.machine.claim(c.job())
+    run = c.machine.start(lease, c.job())
+    bindings = TargetProviderBindings(pack_roots=(), holds=None, credentials=None, environ={})
+    bindings.drain_timeout_seconds = 0.2
+    bindings.begin(lease.lease, Event())
+    return c, lease, run, bindings
+
+
+def _quiesce_record(c, run, *, job_state, fenced=True):
+    record = c.read()
+    lease = {**record["lease"], "job": {"id": run.job_id, "state": job_state}}
+    if fenced:
+        return {**record, "state": "cleanup_pending", "lease": {**lease, "state": "releasing"}}
+    return {**record, "lease": lease}
+
+
+def test_quiesce_refuses_contained_release_while_remote_job_runs(machine_case):
+    """No positive stop evidence: timeout alone never drains."""
+    c, lease, run, bindings = _bindings_case(machine_case)
+    try:
+        with pytest.raises(ValueError):
+            bindings._quiesce(_quiesce_record(c, run, job_state="running"))
+        assert bindings.active is not None and not bindings.active["done"].is_set()
+    finally:
+        c.host.release(reason="explicit", _expected_operation=lease.lease.operation_id,
+                       expected_machine_id=lease.claim.pod_id)
+
+
+def test_quiesce_refuses_contained_release_without_releasing_fence(machine_case):
+    """A stopped remote job is not enough without the durable releasing fence."""
+    c, lease, run, bindings = _bindings_case(machine_case)
+    try:
+        with pytest.raises(ValueError):
+            bindings._quiesce(_quiesce_record(c, run, job_state="cancelled", fenced=False))
+        assert bindings.active is not None and not bindings.active["done"].is_set()
+    finally:
+        c.host.release(reason="explicit", _expected_operation=lease.lease.operation_id,
+                       expected_machine_id=lease.claim.pod_id)
+
+
+def test_quiesce_voluntary_done_needs_no_containment_evidence(machine_case):
+    """The cooperative path is unchanged: a done producer drains at once."""
+    c, lease, run, bindings = _bindings_case(machine_case)
+    try:
+        bindings.done(lease.lease)
+        assert bindings._quiesce(_quiesce_record(c, run, job_state="running", fenced=False)) is None
+        assert bindings.active is None
+    finally:
+        c.host.release(reason="explicit", _expected_operation=lease.lease.operation_id,
+                       expected_machine_id=lease.claim.pod_id)
+
+
 def test_paid_expiry_during_failure_reset_stdout_read_prevents_settlement(machine_case, monkeypatch):
     c = machine_case
     _claim_machine(c)

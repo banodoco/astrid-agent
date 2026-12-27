@@ -3,7 +3,7 @@
   "sources": {
     "lifecycle": {
       "repository": "https://github.com/banodoco/runpod-lifecycle.git",
-      "revision": "9f88ef7640bc664f697112d966ecefa123d44340",
+      "revision": "f96b87bf6f685acba8b2874c79c24f6f80afb066",
       "version": "0.3.1.dev0"
     },
     "comfyui": {
@@ -12,7 +12,7 @@
     },
     "vibecomfy": {
       "repository": "https://github.com/banodoco/VibeComfy.git",
-      "revision": "ebce92abb03a5f669ccbaf33cb96c39528bd800d"
+      "revision": "d9cdf4dd753df61619ce420feb77793715e5018b"
     },
     "h3-motion-context": {
       "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git",

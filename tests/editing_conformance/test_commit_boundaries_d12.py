@@ -144,7 +144,7 @@ def test_production_unrelated_track_edit_preserves_legacy_boundaries(kind, dry_r
     assert records["steps"][0]["patch"]
 
 
-@pytest.mark.parametrize("damage", ["new", "interval", "bound", "owner"])
+@pytest.mark.parametrize("damage", ["new", "interval", "owner"])
 def test_new_changed_or_rebound_occurrence_intervals_are_strict(damage):
     baseline = bundle_from_document(legacy_document("occurrence"))
     value = copy.deepcopy(baseline)
@@ -153,13 +153,23 @@ def test_new_changed_or_rebound_occurrence_intervals_are_strict(damage):
         internal["clips"].append(dict(internal["clips"][0], id="new"))
     elif damage == "interval":
         internal["clips"][0]["at"] = 2
-    elif damage == "bound":
-        value["placements"][0]["duration_ms"] = 50
     else:
         value["source_mapping"]["shots"]["chapter-shot"]["internal_timeline_id"] = "other"
     before = encoded(value)
     with pytest.raises(AuthoringBundleError, match="half-open bounds"):
         validate_final_candidate(value, baseline=baseline)
+    assert encoded(value) == before
+
+
+def test_pure_bound_shrink_over_a_retained_clip_is_accepted():
+    # SWN-3 (astrid-agent 0860179b): a bound change alone over a clip retained exactly
+    # (start included) is a window cut, not a child edit, so the half-open refusal is
+    # skipped. Supersedes the former damage == "bound" case; astrid-dev#4449 R248.3(3).
+    baseline = bundle_from_document(legacy_document("occurrence"))
+    value = copy.deepcopy(baseline)
+    value["placements"][0]["duration_ms"] = 50
+    before = encoded(value)
+    validate_final_candidate(value, baseline=baseline)
     assert encoded(value) == before
 
 

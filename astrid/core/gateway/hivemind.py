@@ -168,7 +168,29 @@ def _search(parsed: argparse.Namespace, spec: PackCommandSpec) -> int:
                 else results_payload
             )
             if isinstance(results, list):
-                print(f"{len(results)} result(s)")
+                # The executor already computes the ranked-pool extent and
+                # next page (total/has_more/next_offset); do not drop them
+                # here, or the human view shows a bare page count with no
+                # way to tell how many rows were left out or how to page.
+                if isinstance(results_payload, dict) and "total" in results_payload:
+                    total = int(results_payload.get("total") or 0)
+                    offset = int(getattr(parsed, "offset", 0) or 0)
+                    shown = len(results)
+                    has_more = bool(results_payload.get("has_more"))
+                    if not has_more and offset == 0:
+                        print(f"{shown} result(s)")
+                    elif shown:
+                        print(f"Showing {offset + 1}-{offset + shown} of {total} result(s)")
+                    elif total:
+                        print(f"No results on this page (offset {offset}) - {total} in pool")
+                    else:
+                        print(f"{shown} result(s)")
+                    next_offset = results_payload.get("next_offset")
+                    if has_more and next_offset is not None:
+                        limit = int(getattr(parsed, "limit", 20))
+                        print(f"Next page: --limit {limit} --offset {next_offset}")
+                else:
+                    print(f"{len(results)} result(s)")
                 for item in results:
                     if not isinstance(item, dict):
                         continue
@@ -246,18 +268,42 @@ def _item(parsed: argparse.Namespace, spec: PackCommandSpec) -> int:
         return print_result(_error_result(exc), as_json=getattr(parsed, "json", False))
 
 
+# Pack names that are also the singular of a product command family. A
+# singular invocation (``astrid timeline visualize``) falls through to the
+# pack dispatcher, so the no-command message must point at the plural family.
+_FAMILY_HINTS = {
+    "timeline": "timelines",
+    "project": "projects",
+    "task": "tasks",
+    "run": "runs",
+    "document": "documents",
+}
+
+
+def _family_hint(pack: str, args: list[str]) -> str:
+    family = _FAMILY_HINTS.get(pack)
+    if family is None:
+        return ""
+    hint = f"astrid {family}"
+    if args and not args[0].startswith("-"):
+        hint += f" {args[0]}"
+    return f" Did you mean `{hint}`?"
+
+
 def dispatch(pack: str, args: list[str]) -> int:
     specs = tuple(spec for spec in PACK_COMMANDS if spec.pack == pack)
     if not specs and (not args or any(token in {"-h", "--help"} for token in args)):
         print(
             f"astrid {pack}: installed pack has no declared CLI commands yet. "
             "Use `astrid agent` for capability routing; its declared capabilities remain available."
+            f"{_family_hint(pack, args)}"
         )
         return 0
     if not specs:
         print(
             f"astrid {pack}: installed pack has no declared CLI commands yet. "
-            "Use `astrid agent` for capability routing; its declared capabilities remain available.",
+            "Use `astrid agent` for capability routing; its declared capabilities remain available."
+            f"{_family_hint(pack, args)}",
             file=sys.stderr,
         )
         return 2

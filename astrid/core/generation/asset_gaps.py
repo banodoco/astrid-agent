@@ -328,8 +328,10 @@ def _download_gaps(client, entry_id: str, mode: str):
     info = client.object_info()
     absent = sorted({role.node_class for role in spec.model_roles.values() if role.node_class not in info})
     if absent:
+        guidance = ' '.join(issue['message'] for issue in
+                            attached_asset_readiness(entry_id, nodes=absent)['issues'])
         raise AttachedDownloadRefused('missing_node', 'This ComfyUI lacks the node(s) ' + ', '.join(absent)
-                                      + '; install them first. Nothing was downloaded.')
+                                      + '. ' + guidance + ' Nothing was downloaded.')
     _resolved, failures = _resolve_roles(spec, info)
     try:
         listed = client.request_json('/internal/folder_paths', timeout=5, response_limit=64 * 1024)

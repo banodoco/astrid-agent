@@ -893,8 +893,21 @@ def resolve_admitted_element(realm: str, project: str, reference: dict[str,str],
     return {**record,'binding':_index(realm,project,document_id,row['version'],row['content'],[])['binding']}
 
 
-def configured_realm() -> str:
-    """Read public launcher discovery, never credentials or preference prose."""
+def configured_realm(client=None) -> str:
+    """Resolve the realm from the connected Runtime, else launcher discovery.
+
+    A caller already talking to one Runtime gets that Runtime's realm from
+    its authenticated handshake identity; the discovery file is only a
+    fallback for callers without a client. Explicit ``--realm`` values are
+    validated against the client identity downstream in ``_read_document``.
+    """
+    if client is not None:
+        try:
+            realm = client.documents._identity().get('realm_id')
+        except (AttributeError, TypeError, KeyError, ValueError):
+            realm = None
+        if isinstance(realm, str) and realm:
+            return _identity(realm)
     discovery=os.environ.get('ASTRID_WORKSPACE_DISCOVERY')
     if not discovery:raise ValueError('Pass --realm or configure ASTRID_WORKSPACE_DISCOVERY')
     value=json.loads(Path(discovery).read_text())

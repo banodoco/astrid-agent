@@ -382,6 +382,34 @@ def test_a_media_clip_is_not_an_element_and_keeps_its_fade_params():
     assert timeline_address.declared_params("media") == sorted(timeline_address.MEDIA_PARAMS)
 
 
+def test_every_builtin_media_clip_spelling_is_not_an_element_and_keeps_its_fade_params():
+    """The media recipes accept ``media`` plus the ``audio``/``video``/``image``/``hold`` aliases
+    (#5372, F39): every built-in media clip spelling is schema-less here too and takes the fades."""
+    for clip_type in sorted(timeline_address.MEDIA_CLIP_TYPES):
+        assert element_schema(clip_type) == {}
+        assert timeline_address.declared_params(clip_type) == sorted(timeline_address.MEDIA_PARAMS)
+
+
+def test_an_audio_spelled_builtin_media_clip_writes_its_fades_like_media():
+    """A built-in media clip spelled ``audio`` is not an element either, so ``fadeOut`` writes
+    without ``element_pack_not_installed`` (#5372, distinct from #1407)."""
+    data = {
+        "project_id": "p", "timeline_id": "t",
+        "base_parent": {"revision_id": "rev-0"},
+        "parent": {"config": {"theme_overrides": {"visual": {"canvas": {"fps": 30, "width": 1920, "height": 1080}}}}, "clips": []},
+        "placements": [{"shot_id": "A", "occurrence_id": "occ-A", "placement": {"start_ms": 0}, "duration_ms": 4000}],
+        "shots": {"A": {"payload": {"name": "SHOT"}, "internal_timeline": {
+            "tracks": [{"id": "music", "kind": "audio"}],
+            "clips": [{"id": "a-music", "clipType": "audio", "track": "music", "asset": "Q",
+                       "at": 0.0, "from": 0.0, "to": 4.0, "params": {}}],
+            "registry": {"assets": {"Q": {"media_id": "m-q"}}},
+        }}},
+    }
+    clip = Checkout(data).clip("a-music")
+    clip.set(fadeOut=0.02)
+    assert clip.params["fadeOut"] == 0.02
+
+
 def test_text_alias_set_clear_create_and_unchanged_preserve_legacy_data(monkeypatch):
     from astrid.sdk.timeline.validation import FinalCandidateError, validate_final_candidate
     from astrid.sdk.timeline._clip_commands import capture_clip_add
@@ -433,6 +461,54 @@ def test_default_add_text_uses_bundled_content_without_motion(monkeypatch):
     assert clip.text == "Caption"
     clip.set(content="Edited")
     assert tl.clip("Edited").id == clip.id
+
+
+def test_text_card_takes_the_params_its_component_reads_without_allow_new(monkeypatch):
+    from tests.packs.timeline.test_parent_clips import media_only
+
+    _uses(monkeypatch, None)
+    tl = Checkout(media_only())
+    clip = tl.add_text("Caption", at=4, hold=2, id="caption")
+    clip.set(anchor="bottom-left", offsetX=20, offsetY=30, background="#000000", padding=12, subtitle="Kicker")
+    assert clip.params["anchor"] == "bottom-left"
+    assert clip.params["offsetX"] == 20
+    assert clip.params["subtitle"] == "Kicker"
+
+
+def test_add_text_with_subtitle_then_anchor_offset_and_background_need_no_allow_new(monkeypatch):
+    from tests.packs.timeline.test_parent_clips import media_only
+
+    _uses(monkeypatch, None)
+    tl = Checkout(media_only())
+    clip = tl.add_text("Caption", at=4, hold=2, id="kicker-caption", subtitle="Kicker")
+    clip.set(anchor="top-left", offsetX=40, background="rgba(0,0,0,0.5)")
+    assert clip.params == {"content": "Caption", "subtitle": "Kicker", "anchor": "top-left",
+                           "offsetX": 40, "background": "rgba(0,0,0,0.5)"}
+
+
+def test_exactly_one_text_card_element_resolves():
+    from astrid.core.element.registry import load_default_registry
+
+    registry = load_default_registry(project_root=Path(__file__).resolve().parents[2])
+    text_cards = [element for element in registry.list(kind="effects", include_shadowed=True)
+                  if element.id == "text-card"]
+    assert [(element.source, element.metadata["pack_id"]) for element in text_cards] == [
+        ("pack:rendering", "rendering")]
+    (text_card,) = text_cards
+    assert text_card.component.is_file()
+    assert {"anchor", "offsetX", "offsetY", "background", "padding", "subtitle"} <= set(
+        text_card.schema["properties"])
+
+
+def test_add_text_subtitle_is_stored_only_when_given(monkeypatch):
+    from tests.packs.timeline.test_parent_clips import media_only
+
+    _uses(monkeypatch, None)
+    tl = Checkout(media_only())
+    clip = tl.add_text("A", at=4, hold=2, subtitle="B")
+    assert clip.params == {"content": "A", "subtitle": "B"}
+    plain = tl.add_text("C", at=6, hold=2)
+    assert plain.params == {"content": "C"}
 
 
 def test_moved_element_recovery_command_forwards_git_install_arguments(monkeypatch, tmp_path):

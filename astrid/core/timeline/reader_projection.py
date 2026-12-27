@@ -59,6 +59,142 @@ def _entry_identity(entry: Any) -> str | None:
     return media_identity(entry.get("object_id") or entry.get("media_id"))
 
 
+RETIRED_LOCATOR_FIELDS = (
+    "url", "uri", "sourceUrl", "remoteUrl", "file", "path",
+    "source_path", "locator", "realm",
+)
+
+
+def _collect_slot_asset_keys(value: Any, add: Any) -> None:
+    """Collect ``__astridAssets`` slot values from pinned element slots."""
+    if isinstance(value, Mapping):
+        staged = value.get("__astridAssets")
+        if isinstance(staged, Mapping):
+            for staged_value in staged.values():
+                add(staged_value)
+        for nested in value.values():
+            _collect_slot_asset_keys(nested, add)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_slot_asset_keys(item, add)
+
+
+def clip_asset_keys(clip: Mapping[str, Any]) -> tuple[str, ...]:
+    """Registry keys one clip selects, across every authored spelling.
+
+    ``clip.asset`` is the reader spelling, but clips also reach registry
+    assets through ``source`` (string or object), an ``assets`` list,
+    ``params.mediaBindings`` element slots, ``params.cardAssets`` overrides
+    and ``__astridAssets`` element slots (including pinned transition and
+    animation slots), which host staging fills with element asset paths.
+    """
+    values: list[str] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, str) and value and value not in values:
+            values.append(value)
+
+    def add_mapping(mapping: Mapping[str, Any]) -> None:
+        for key in ("asset", "asset_id", "assetKey", "key", "id"):
+            add(mapping.get(key))
+
+    if not isinstance(clip, Mapping):
+        return ()
+    add(clip.get("asset"))
+    add(clip.get("asset_id"))
+    source = clip.get("source")
+    if isinstance(source, str):
+        add(source)
+    elif isinstance(source, Mapping):
+        add_mapping(source)
+    assets = clip.get("assets")
+    if isinstance(assets, (list, tuple)):
+        for item in assets:
+            if isinstance(item, Mapping):
+                add_mapping(item)
+            else:
+                add(item)
+    params = clip.get("params") if isinstance(clip.get("params"), Mapping) else {}
+    for field in ("mediaBindings", "__astridAssets", "cardAssets"):
+        bindings = params.get(field)
+        if isinstance(bindings, Mapping):
+            for value in bindings.values():
+                add(value)
+    bindings = clip.get("mediaBindings")
+    if isinstance(bindings, Mapping):
+        for value in bindings.values():
+            add(value)
+    for slot_key in ("entrance", "exit", "continuous", "animations", "transition"):
+        _collect_slot_asset_keys(clip.get(slot_key), add)
+    return tuple(values)
+
+
+def used_asset_keys(config: Mapping[str, Any]) -> set[str]:
+    """Every registry key any clip in ``config`` selects, nested clips included."""
+    used: set[str] = set()
+
+    def visit(clip: Any) -> None:
+        if not isinstance(clip, Mapping):
+            return
+        used.update(clip_asset_keys(clip))
+        for key in ("children", "clips", "elements"):
+            nested = clip.get(key)
+            if isinstance(nested, (list, tuple)):
+                for child in nested:
+                    visit(child)
+
+    clips = config.get("clips") if isinstance(config, Mapping) else None
+    if isinstance(clips, (list, tuple)):
+        for clip in clips:
+            visit(clip)
+    return used
+
+
+def _registry_asset_structurally_invalid(entry: Any) -> bool:
+    """Whether managed admission must refuse this entry before any lookup.
+
+    This is the shape-only half of managed-media validation (retired locator
+    fields, a missing media identity, or a malformed explicit digest). It
+    deliberately excludes Runtime admission, which only the SDK-side check
+    can see; capture pruning is shared with Runtime's projector, so both
+    sides must decide from the documents alone.
+    """
+    if not isinstance(entry, Mapping):
+        return False
+    if any(field in entry for field in RETIRED_LOCATOR_FIELDS):
+        return True
+    media_id = entry.get("object_id") or entry.get("media_id")
+    if not isinstance(media_id, str) or not media_id.strip():
+        return True
+    digest_value = entry.get("content_sha256") or entry.get("sha256") or entry.get("hash")
+    if digest_value in (None, ""):
+        return False
+    digest = str(digest_value).removeprefix("sha256:")
+    return not (len(digest) == 64 and all(character in _HEX for character in digest))
+
+
+def prune_unused_invalid_assets(
+    config: Mapping[str, Any], registry: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Copy ``registry`` without assets no clip uses that admission refuses.
+
+    One stale entry must not fail a whole capture when nothing plays it, but
+    an invalid entry a clip does use still refuses at validation, naming the
+    clip. The SDK capture and Runtime's capture projector apply this one
+    prune, so a certified capture registry still equals Runtime's
+    authoritative projection.
+    """
+    result = copy.deepcopy(dict(registry))
+    assets = result.get("assets")
+    if not isinstance(assets, dict):
+        return result
+    used = used_asset_keys(config)
+    for key in list(assets):
+        if str(key) not in used and _registry_asset_structurally_invalid(assets[key]):
+            del assets[key]
+    return result
+
+
 def translate_media_selectors(
     config: Mapping[str, Any], registry: Mapping[str, Any], *, strict: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -277,9 +413,13 @@ def check_reader_projection(config: Mapping[str, Any], registry: Mapping[str, An
 __all__ = [
     "MediaSelectorError",
     "READER_PROJECTION_APP_KEY",
+    "RETIRED_LOCATOR_FIELDS",
     "ReaderProjectionError",
     "check_reader_projection",
+    "clip_asset_keys",
     "media_identity",
+    "prune_unused_invalid_assets",
     "reader_view",
     "translate_media_selectors",
+    "used_asset_keys",
 ]

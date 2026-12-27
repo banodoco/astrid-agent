@@ -294,6 +294,20 @@ def _render_mask(result: Any) -> str:
     return "\n".join(lines)
 
 
+def _cmd_frame(parsed: argparse.Namespace) -> int:
+    from astrid.core.media_frame import frame_media
+
+    result = frame_media(
+        parsed.client,
+        project=parsed.project,
+        ref=parsed.ref,
+        at=parsed.at,
+        dry_run=parsed.dry_run,
+        idempotency_key=parsed.idempotency_key,
+    )
+    return print_result(result, as_json=parsed.json)
+
+
 def _cmd_mask(parsed: argparse.Namespace) -> int:
     from astrid.core.media_mask import mask_media
 
@@ -580,6 +594,35 @@ def _configure_crop(subparser: argparse.ArgumentParser) -> None:
     subparser.set_defaults(handler=_cmd_crop)
 
 
+def _configure_frame(subparser: argparse.ArgumentParser) -> None:
+    subparser.description = (
+        "Export one plain still frame of a managed media item at a time into a "
+        "NEW media item, on the media's own clock (no timeline placement needed). "
+        "The source is untouched; the result is imported and linked to the source "
+        "by a derived_from relation carrying the time."
+    )
+    _add_project_arg(subparser)
+    subparser.add_argument("ref", help="Exact project-scoped source media id.")
+    subparser.add_argument(
+        "--at",
+        dest="at",
+        required=True,
+        type=float,
+        metavar="SECONDS",
+        help="Seconds into the source media at which to take the frame.",
+    )
+    subparser.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        default=False,
+        help="Validate the time and report the output size; import nothing.",
+    )
+    _add_idempotency_key(subparser)
+    _add_json_flag(subparser)
+    subparser.set_defaults(handler=_cmd_frame)
+
+
 def _configure_mask(subparser: argparse.ArgumentParser) -> None:
     _add_project_arg(subparser)
     subparser.add_argument("--name", help="Name to store in the mask recipe.")
@@ -692,6 +735,12 @@ COMMANDS: tuple[CommandSpec, ...] = (
         help="Trim one video to a frame-exact time range into a new media item "
         "(--range START,END; source untouched).",
         configure=_configure_trim,
+    ),
+    CommandSpec(
+        "frame",
+        help="Export one plain still frame of a media item at a time into a new "
+        "media item (--at SECONDS; source untouched).",
+        configure=_configure_frame,
     ),
     CommandSpec(
         "mask",

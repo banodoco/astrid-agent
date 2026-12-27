@@ -340,13 +340,47 @@ def test_uncovered_entry_selects_recipe():
     assert entries.runpod_engine(entry) == 'comfyui'
 
 
-def test_engine_choice_uses_recipe_order_and_requires_a_recipe(monkeypatch):
-    entry = {'id': 'uncovered'}
-    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'other'))
-    assert entries.runpod_engine(entry) == 'comfyui'
+def test_real_entry_declares_its_engine_beside_a_second_recipe(monkeypatch):
+    """A resolved entry carries its declared engine, so two RunPod rows still resolve by identity.
+
+    W2 adds the Wan2GP ``linux-x86_64-cu130`` row; the real ``h3`` and ``ltx2_3_i2v``
+    entries must keep resolving to their own engine rather than being refused.
+    """
+    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'wan2gp'))
+    for entry_id in ('h3', 'video/ltx2_3_i2v'):
+        entry = entries.find_entry(entry_id)
+        assert entry is not None and entry['engine'] == 'comfyui'
+        assert entries.runpod_engine(entry) == 'comfyui'
+
+
+def test_live_runpod_selection_defaults_the_workflow_engine_beside_a_second_recipe(monkeypatch, image, live_machine):
+    """The facade's auto-selection hands ``runpod_engine`` a raw discovery row with no ``engine``.
+
+    Once W2 adds the Wan2GP ``linux-x86_64-cu130`` row, an undecided workflow candidate must
+    default to the local workflow engine rather than refuse (#4074/7890083114 finding 1).
+    """
+    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'wan2gp'))
+    seen: list = []
+    real = entries.runpod_engine
+    monkeypatch.setattr(entries, 'runpod_engine', lambda entry: seen.append(entry) or real(entry))
+    client = NoPodClient()
+    _call('video', 'i2v', image, placement=LIVE_PLACEMENT, client=client, project='demo', wait=False)
+    assert seen and seen[0]['engine'] == 'comfyui'
+
+
+def test_engine_choice_is_by_declared_identity_not_recipe_order(monkeypatch):
+    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'wan2gp'))
+    assert entries.runpod_engine({'id': 'x', 'engine': 'wan2gp'}) == 'wan2gp'
+    assert entries.runpod_engine({'id': 'x', 'engine': 'comfyui'}) == 'comfyui'
+    for refused in ({'id': 'x'}, {'id': 'x', 'engine': 'other'}):
+        with pytest.raises(AstridError) as raised:
+            entries.runpod_engine(refused)
+        assert raised.value.code == 'runpod_engine_unavailable'
+    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui',))
+    assert entries.runpod_engine({'id': 'x'}) == 'comfyui'
     monkeypatch.setattr(entries, 'runpod_engines', lambda: ())
     with pytest.raises(AstridError) as raised:
-        entries.runpod_engine(entry)
+        entries.runpod_engine({'id': 'x'})
     assert raised.value.code == 'runpod_engine_unavailable'
 
 
@@ -380,3 +414,147 @@ def test_h3_resolves_to_its_engine_through_the_same_helper(live_machine, monkeyp
     assert json.loads(client.calls[0][1]['inputs']['placement_policy'])['engine'] == 'comfyui'
 
 
+
+
+@pytest.fixture
+def burst_pack(tmp_path, monkeypatch):
+    """The selected kind is not a pack name. Only policy validation may execute locally."""
+    root = tmp_path / 'burst_tools'
+    folder = root / 'extensions/generation.machine'
+    folder.mkdir(parents=True)
+    (root / 'pack.yaml').write_text(
+        "schema_version: 3\nid: burst_tools\nname: Offline tools\nversion: 1.0.0\n"
+        "pack_api: '2.0'\ndocumentation: {kind: none, reason: Test fixture.}\n"
+        "resources:\n  - {kind: extension, path: extensions/generation.machine/burst.yaml}\n"
+        "  - {kind: implementation, path: extensions/generation.machine/machine.py}\n")
+    (folder / 'burst.yaml').write_text(
+        'api: 2\nsummary: Run one call\nexample: test\neffects: edit\n'
+        'entry: machine.py:MACHINE\nlifecycle: per_call\npaid: false\n')
+    (folder / 'machine.py').write_text("""
+class Provider:
+    def validate_policy(self, policy):
+        assert policy['kind'] == 'burst'
+        if policy.get('gpu_types') == ['unavailable']:
+            raise ValueError('unsupported GPU')
+        policy['kind'] = 'runpod'
+    def binding(self, *, pack_roots, holds, credentials, environ): raise AssertionError
+    def for_host(self, adapter): raise AssertionError
+    def submit(self, job, *, cancelled, before_paid_call=None): raise AssertionError
+    def recover(self, attempt): raise AssertionError
+    def describe(self, call_id): raise AssertionError
+    def poll(self, call_id): raise AssertionError
+    def cancel(self, call_id): raise AssertionError
+    def fetch(self, call_id, destination): raise AssertionError
+MACHINE = Provider()
+""")
+    monkeypatch.setenv('ASTRID_PACKS_PATH', str(tmp_path))
+    from astrid.core.generation import placement
+
+    def forbid(*args, **kwargs):
+        pytest.fail('a per-call placement reached RunPod')
+
+    monkeypatch.setattr(placement, '_runpod_leases', forbid)
+    monkeypatch.setattr(generation, '_runpod_placement_policy', forbid)
+    monkeypatch.setattr(entries, 'runpod_engine', forbid)
+    return root
+
+
+def test_per_call_preview_and_submit_use_one_pinned_placement(burst_pack, monkeypatch):
+    from astrid.core.generation import settings
+    from astrid.core.pack.identity import pack_digest
+
+    reads = []
+    def changing_default(*args, **kwargs):
+        reads.append(True)
+        return {'kind': 'burst' if len(reads) == 1 else 'runpod'}
+
+    monkeypatch.setattr(settings, 'placement_default', changing_default)
+    client = NoPodClient()
+    preview = GenerationFacade().image(entry='z-image', prompt='a boat', placement='auto',
+                                        dry_run=True, client=client)
+    assert not client.calls and len(reads) == 1
+    target = preview['target']
+    assert target['placement'] == 'burst' and target['machine_ref'].startswith('burst_tools.burst@')
+    assert target['pack_digest'] == pack_digest(burst_pack)
+    assert target['paid'] is False and target['lifecycle'] == 'per_call'
+    reads.clear()
+    GenerationFacade().image(entry='z-image', prompt='a boat', placement='auto', wait=False,
+                             project='demo', client=client, consent=('user_env',))
+    assert len(reads) == 1 and len(client.calls) == 1
+    policy = json.loads(client.calls[0][1]['inputs']['placement_policy'])
+    # A per-call policy carries exactly one lifetime bound; the preview names the same one.
+    assert policy == {'kind': 'burst', 'engine': target['engine'], 'consent': ['user_env'],
+                      **{key: target[key] for key in
+                         ('machine_ref', 'pack_digest', 'lifecycle', 'paid', 'max_lifetime_s')}}
+
+
+@pytest.mark.parametrize('options', [{'machine': 'pod-a'}, {'policy': {'idle_timeout_s': 0}}])
+def test_per_call_rejects_lease_options_before_submit(burst_pack, options):
+    client = NoPodClient()
+    with pytest.raises(AstridError, match='per-call'):
+        generation._admit_generation_placement({'kind': 'burst', **options}, client=client, dry_run=False)
+    assert not client.calls
+
+
+def test_per_call_rejects_invalid_policy_and_changed_source(burst_pack):
+    placement = {'kind': 'burst', 'policy': {'gpu_types': ['unavailable']}}
+    admitted = generation._admit_generation_placement(placement, dry_run=False)
+    with pytest.raises(generation.GenerationInputError, match='unsupported GPU'):
+        generation._machine_policy(admitted, engine='comfyui', consent=())
+    (burst_pack / 'extensions/generation.machine/machine.py').write_text('raise AssertionError()\n')
+    with pytest.raises(generation.GenerationInputError, match='source changed'):
+        generation._machine_policy(admitted, engine='comfyui', consent=())
+
+
+def test_per_call_preview_policy_validates_invalid_gpu_types(burst_pack):
+    # preview=True (the quote path) runs the same local validate_policy as
+    # submission, with zero binding or transport (the fixture's binding
+    # raises AssertionError if ever constructed).
+    admitted = generation._admit_generation_placement(
+        {'kind': 'burst', 'policy': {'gpu_types': ['unavailable']}}, dry_run=True)
+    with pytest.raises(generation.GenerationInputError, match='unsupported GPU'):
+        generation._machine_policy(admitted, engine='comfyui', consent=(), preview=True)
+    valid = generation._admit_generation_placement(
+        {'kind': 'burst', 'policy': {'gpu_types': ['gpu-a']}}, dry_run=True)
+    policy = generation._machine_policy(valid, engine='comfyui', consent=(), preview=True)
+    assert policy['kind'] == 'burst' and policy['gpu_types'] == ['gpu-a']
+
+
+def test_per_call_public_dry_run_rejects_invalid_policy(burst_pack):
+    client = NoPodClient()
+    with pytest.raises(generation.GenerationInputError, match='unsupported GPU'):
+        GenerationFacade().image(
+            entry='z-image', prompt='a boat', dry_run=True, client=client,
+            placement={'kind': 'burst', 'policy': {'gpu_types': ['unavailable']}})
+    assert not client.calls
+
+
+def test_per_call_paid_quote_rejects_invalid_policy(burst_pack):
+    manifest = burst_pack / 'extensions/generation.machine/burst.yaml'
+    manifest.write_text(manifest.read_text().replace('paid: false', 'paid: true'))
+    client = NoPodClient()
+    with pytest.raises(generation.GenerationInputError, match='unsupported GPU'):
+        GenerationFacade().image(
+            entry='z-image', prompt='a boat', dry_run=True, client=client,
+            placement={'kind': 'burst', 'policy': {'gpu_types': ['unavailable']}})
+    assert not client.calls
+
+
+def test_unapproved_paid_placement_stops_before_workflow_retention(burst_pack, monkeypatch, tmp_path):
+    from astrid.core.generation import availability
+    from contextlib import nullcontext
+
+    manifest = burst_pack / 'extensions/generation.machine/burst.yaml'
+    manifest.write_text(manifest.read_text().replace('paid: false', 'paid: true'))
+    dry = generation._admit_generation_placement('burst', dry_run=True)
+    assert dry.identity['paid'] is True
+    monkeypatch.setattr(availability, 'require_bundled_workflow_available', lambda *args, **kwargs: None)
+    monkeypatch.setattr(generation, '_snapshot_generation_workflow', nullcontext)
+    monkeypatch.setattr(generation, '_retain_generation_source', lambda *args: pytest.fail('source transferred'))
+    workflow = tmp_path / 'workflow.json'
+    workflow.write_text('{}')
+    client = NoPodClient()
+    with pytest.raises(generation.GenerationInputError, match='approved paid execution'):
+        GenerationFacade().workflow(workflow=workflow, placement='burst', client=client,
+                                    consent=('user_env',), project='demo')
+    assert not client.calls

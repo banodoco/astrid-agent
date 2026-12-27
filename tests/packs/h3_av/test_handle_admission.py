@@ -316,6 +316,10 @@ def test_selected_video_reuses_admission_for_remote_live_build(selected_video, m
     target = placement.Placement(kind="runpod", machine="example-machine")
     monkeypatch.setattr(placement, "resolve_placement", lambda *args, **kwargs: target)
     monkeypatch.setattr(placement, "validate_placement", lambda value: value)
+    # Plan 32 admits the placement at the SDK boundary (admit_placement), which
+    # requires the named machine to be a live lease in the RunPod journal.
+    monkeypatch.setattr(placement, "_runpod_leases",
+                        lambda kind: [{"machine": "example-machine", "live": True}])
     monkeypatch.setattr(generation, "_require_claimed_machine", lambda *args: None)
     monkeypatch.setattr(entries, "runpod_engine", lambda *args: "comfyui")
 
@@ -326,12 +330,16 @@ def test_selected_video_reuses_admission_for_remote_live_build(selected_video, m
             return original_impl(self, **kwargs)
         except ObservedDryBuild:
             assert kwargs["dry_run"]
-            return {}
+            # Plan 32's live call consumes the admitted preview's entry and
+            # engine, so the stand-in preview names what the dry build saw.
+            return {"entry": {"id": built_entries[-1]}, "target": {"engine": "comfyui"}}
 
     staged = []
     snapshots = []
+    built_entries = []
 
     def build(entry, values, job_dir, *, publish_source=None, **kwargs):
+        built_entries.append(entry["id"])
         mapping = values["asset_map"]
         assert mapping["ordinary-mask"] == str(tmp_path / "original.png")
         staged.append(mapping[source])

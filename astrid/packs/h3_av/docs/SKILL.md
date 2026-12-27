@@ -99,5 +99,5 @@ input contract; see
 `astrid generate video --entry h3 --help`. Inspect the selected occurrence,
 resolved assets, boundaries and warnings. `--write FILE` saves a filled request;
 reopen it through normal request admission with the same asset map before
-submitting through the same entry without `--dry-run` when ready. A dry run proves admission, not visual or voice quality. H3 inference
+submitting through the same entry without `--dry-run` when ready. A dry run proves admission, not visual or voice quality. A submission without `--dry-run` waits; if you admit with `--no-wait`, follow each task with `astrid tasks follow <task> --project <P>` in the background instead of polling `astrid tasks show`, so a failed job is never missed. H3 inference
 requires a qualified RunPod worker; see [compute profiles](../../../../docs/reference/compute-profiles.md).

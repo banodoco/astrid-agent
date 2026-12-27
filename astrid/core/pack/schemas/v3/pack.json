@@ -608,7 +608,8 @@
               "renderer",
               "planner",
               "finalizer",
-              "element"
+              "element",
+              "clip_renderer"
             ]
           },
           "path": {

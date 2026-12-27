@@ -225,8 +225,10 @@ def test_there_is_one_apply_refusal_class():
 
 
 def test_plain_apply_refused_has_no_dynamically_attached_payloads():
+    # The payloads are declared on the class and initialised to ``None`` by
+    # ``__init__``; a plain refusal carries no payload values until one is attached.
     refusal = resume.ApplyRefused("not_applicable")
-    assert not hasattr(refusal, "blockers") and not hasattr(refusal, "plan") and not hasattr(refusal, "paths")
+    assert refusal.blockers is None and refusal.plan is None and refusal.paths is None
     refusal.blockers = ["gap:example"]
     refusal.plan = {"digest": "0" * 64}
     refusal.paths = {"home_root": "/home", "witness_root": "/witness"}

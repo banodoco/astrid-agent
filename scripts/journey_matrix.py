@@ -33,9 +33,19 @@ RELEASE1_DIRECT_FRESH_MATRIX: Final = (
     {"job_id": "direct-linux-fresh", "mode": "direct", "runner": "ubuntu-24.04", "shell": "sh", "os": "linux", "leg": "fresh-install"},
 )
 RELEASE1_DIRECT_FRESH_JOB_IDS: Final = tuple(row["job_id"] for row in RELEASE1_DIRECT_FRESH_MATRIX)
-# The one fresh row whose update is the hosted App build's own Update now, clicked in a browser;
+# Ubuntu 22.04 (systemd 249) is the oldest Linux the in-app update worker supports (UR-15). Its own
+# fresh row, selected by name only, repeats direct-linux-fresh on the ubuntu-22.04 image; it is not
+# part of the immutable Release-1 matrices or their aggregates.
+UBUNTU2204_FRESH_JOB_ID: Final = "direct-linux-fresh-2204"
+UBUNTU2204_FRESH_ROW: Final = {
+    "job_id": UBUNTU2204_FRESH_JOB_ID, "mode": "direct", "runner": "ubuntu-22.04",
+    "shell": "sh", "os": "linux", "leg": "fresh-install",
+}
+# The fresh rows that update the fresh install through the hosted page's Update request.
+FRESH_UPDATE_JOB_IDS: Final = frozenset({*RELEASE1_DIRECT_FRESH_JOB_IDS, UBUNTU2204_FRESH_JOB_ID})
+# The fresh rows whose update is the hosted App build's own Update now, clicked in a browser;
 # the other fresh rows send the page's request to the Runtime door themselves.
-HOSTED_BUTTON_JOB_IDS: Final = frozenset({"direct-linux-fresh"})
+HOSTED_BUTTON_JOB_IDS: Final = frozenset({"direct-linux-fresh", UBUNTU2204_FRESH_JOB_ID})
 # The release9-then-install rows are the strict Release-9 leg on Linux and macOS: the pinned,
 # published Release 9 installed plainly, then the candidate from the same seeded workspace.
 # They are not the r0-handoff rows and are not keep-going diagnostics.
@@ -314,7 +324,8 @@ def release1_job(job_id: str) -> dict:
     of RELEASE1_MATRIX or its aggregate.
     """
     for row in (*_ADMITTED_JOBS, *RELEASE1_MATRIX, *FIX17_MATRIX, FIX17_RELOAD_INFLIGHT_ROW,
-                *RELEASE1_1_PINOKIO_MATRIX, *RELEASE11_UPDATE_MATRIX, UPDATE_JOURNEY_ROW):
+                *RELEASE1_1_PINOKIO_MATRIX, *RELEASE11_UPDATE_MATRIX, UPDATE_JOURNEY_ROW,
+                UBUNTU2204_FRESH_ROW):
         if row["job_id"] == job_id:
             return dict(row)
     raise ValueError(f"Unknown Release-1 journey job: {job_id}")
