@@ -186,6 +186,39 @@ def active(*, environ: Mapping[str, str] | None = None,
     return select(profile, data_root=data_root)
 
 
+def quote_pin(*, expected_profile: str | None = None,
+              expected_record: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The selected build, complete price comparison and identity for a read-only review.
+
+    The mapping also carries the environment export the offline status check
+    needs, so a caller can hand both to the operator it asks to review.
+    """
+    from astrid.core.generation.placement import compare_pricing
+    from astrid.packs.cloud_tools import reference_pricing
+
+    profile = os.environ.get(PROFILE_ENV, "").strip()
+    if not profile:
+        raise DeploymentPinRefused("an operator must select an approved deployment profile")
+    record = select(profile)
+    if ((expected_profile is not None and profile != expected_profile)
+            or (expected_record is not None and record != expected_record)):
+        raise DeploymentPinRefused("the selected deployment changed during the quote")
+    reference = reference_pricing.reference_summary(record["gpu"], max_run_seconds=record["max_run_seconds"])
+    card = {name: record[name] for name in PRICE_FIELDS}
+    source = f"the pinned deployment record ({PROFILE_ENV}={profile})"
+    surface = compare_pricing(profile=profile, gpu=record["gpu"], source=source,
+                              pinned_price_card=card, reference=reference,
+                              max_run_seconds=record["max_run_seconds"]).as_dict()
+    # Cover the full record, including the seals and routing fields that the
+    # status summary does not display. A changed reference also needs a re-quote.
+    body = json.dumps([profile, record, reference], sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return {"pinned": True, "profile": profile, "image_id": record["image_id"],
+            "gpu": record["gpu"], "build_identity": record["build_identity"], "source": source,
+            "price_card": card, "reference": reference, "surface": surface,
+            "env": {PROFILE_ENV: profile},
+            "quote_pin": hashlib.sha256(body.encode("utf-8")).hexdigest()}
+
+
 def unpinned() -> dict[str, Any]:
     """A copy of the unpinned record, for a caller that wants the refusing pin on its own."""
     return dict(_UNPINNED)
@@ -285,6 +318,7 @@ __all__ = [
     "build_identity",
     "identity_key",
     "profile_path",
+    "quote_pin",
     "read_document",
     "registry_directory",
     "select",

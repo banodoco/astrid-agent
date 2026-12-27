@@ -2892,6 +2892,16 @@ class GenerationFacade:
                         bound_inputs=dict(sent_inputs))
                     if type(sent_seed) is int and 'seed' not in inputs:
                         readiness["fixes"] = [_seed_pin_fix(sent_seed, retry), *readiness["fixes"]]
+                    if not readiness["fixes"]:
+                        machine = admitted.registry.entry(admitted.contribution, source_digest=admitted.digest)
+                        try:
+                            review = machine.quote_review()
+                        except (OSError, ValueError) as exc:
+                            raise GenerationInputError(
+                                "The selected deployment or reference price changed or is unavailable. "
+                                "Have the operator verify the pin and re-quote before approval.") from exc
+                        if review is not None:
+                            readiness["fixes"] = [review]
                     return readiness
 
                 controls["idempotency_key"] = _paid_machine_key(

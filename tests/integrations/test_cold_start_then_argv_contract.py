@@ -39,6 +39,13 @@ def offline(tmp_path, monkeypatch):
     # A previous case may have selected a profile or loaded different packs.
     # Retain all on-disk provenance checks while isolating the two caches.
     from vibecomfy.porting.object_info import consume
+    # Separate CLI invocations do not share an imported machine singleton.
+    # Isolate this one verified file module across test profiles, retaining
+    # the real registry admission, digest and source checks in each case.
+    for name, module in list(sys.modules.items()):
+        if (name.startswith("_astrid_machine_")
+                and getattr(module, "__file__", None) == str(cloud.MACHINE)):
+            monkeypatch.delitem(sys.modules, name)
     cloud._machine.cache_clear()
     consume.reset_cache()
     yield
@@ -127,12 +134,39 @@ def _invoke(argv, expected_rc, capsys):
     return payload
 
 
-def test_imported_two_pack_preview_follows_issued_rechecks_to_operator_pin(tmp_path, monkeypatch, capsys):
+def _operator_profile(tmp_path, monkeypatch):
+    """The operator selected this fake build before the test. No pin is inferred from a refusal."""
+    identity = deployment_registry.build_identity(
+        base_engine_revision="6bfaacc67c2103481e5f0c84d75257cd0581d86a",
+        recipe="linux-x86_64-cu130", overlay_code_digest="sha256:" + "a" * 64, gpu="L40S")
+    build = {
+        "build_identity": identity, "image_id": "im-fixture",
+        "baked_manifest_sha256": "sha256:" + "b" * 64, "object_info_sha256": "sha256:" + "c" * 64,
+        "price_card": {"usd_micros_per_second": 1, "setup_usd_micros": 0,
+                       "storage_usd_micros": 0, "transfer_usd_micros": 0},
+        "approved_at": "2026-12-26T00:00:00Z", "source": "astrid cloud_tools pin --profile h3",
+    }
+    directory = deployment_registry.registry_directory(tmp_path / "data")
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "h3.json").write_text(json.dumps({
+        "schema": deployment_registry.SCHEMA, "profile": "h3", "app": "astrid-cloud-tools",
+        "environment": "main", "function": "run_job", "cache_volume": "astrid-r18-h3av-weights",
+        "max_run_seconds": 600, "deployments": {deployment_registry.identity_key(identity): build},
+    }), encoding="utf-8")
+    monkeypatch.setenv(deployment_registry.PROFILE_ENV, "h3")
+
+
+@pytest.mark.parametrize("configured", [False, True], ids=["unpriced", "operator-profile"])
+def test_imported_two_pack_preview_follows_issued_rechecks_to_operator_pin(
+        tmp_path, monkeypatch, capsys, configured):
     """The two exact sources are fixture inputs. No operator decisions are invented mid-replay."""
     from tests.core.generation.test_generate_inspect_import import COMMIT
     from tests.core.generation.test_requirements_preview import SAM_COMMIT, SAM_REPO
 
-    _fake_status(monkeypatch)
+    if configured:
+        _operator_profile(tmp_path, monkeypatch)
+    else:
+        _fake_status(monkeypatch)
     first = ["astrid", "generate", "import", str(_two_packs(tmp_path)), "--json",
              "--add", f"https://github.com/example/ComfyUI-H3-Motion-MultiRef@{COMMIT}:H3MotionContext",
              "--add", f"{SAM_REPO}@{SAM_COMMIT}:SAMAudioPipelineLoader"]
@@ -143,9 +177,20 @@ def test_imported_two_pack_preview_follows_issued_rechecks_to_operator_pin(tmp_p
     consent, = preview["fixes"]
     assert consent["id"] == "approve-node-code" and consent["who"] == "human"
     then = consent["instruction"]["then_argv"]
+    # Only the two pre-reviewed code recipes in this fixture may be replayed.
+    # An unexpected class, source, recipe or placement requires a new decision.
+    reviewed = {"3280cd347e1eb41dfa9be38a33487603200c673a72a56b00689d8fcee6505ff4",
+                "1b8fd5ccc0aaed810af45cf0559e0d220047a1ee5a8929398d70b12962ead70f"}
+    approvals = preview["issues"][0]["details"]["approvals"]
+    assert {item["approval_sha256"] for item in approvals} == reviewed
     assert then.count("--consent") == 2
+    assert {then[i + 1] for i, flag in enumerate(then) if flag == "--consent"} == {
+        "code=" + digest[:12] for digest in reviewed}
     # In a disposable, offline dry run only. Never submit or persist an approval.
-    quote = _invoke(then, 2, capsys)
+    quote = _invoke(then, 0 if configured else 2, capsys)
+    if configured:
+        _assert_priced_stop(quote, capsys, tmp_path, monkeypatch)
+        return
     assert quote["issues"][0]["code"] == "input_rejected"
     fix, = quote["fixes"]
     assert fix["details"]["who"] == "human"
@@ -182,7 +227,8 @@ def test_unpinned_import_reconciles_the_original_json_before_operator_selection(
     assert imported["missing_classes"] == ["H3MotionContext"]
     fix, = imported["fixes"]
     assert fix["scope"] == "read_only"
-    then = fix["then_argv"]
+    # A setup-contract fix carries its command in instruction.then_argv.
+    then = fix["instruction"]["then_argv"]
     assert then[:3] == ["astrid", "generate", "requirements"]
     assert Path(then[3]).read_bytes() == source.read_bytes()
     plan = _invoke(then, 2, capsys)
@@ -191,3 +237,92 @@ def test_unpinned_import_reconciles_the_original_json_before_operator_selection(
     assert any(gap["code"] == "node_class_unresolved" for gap in plan["plan"]["gaps"])
     assert any(fix["who"] == "human" and fix["details"].get("selection_required")
                for fix in plan["fixes"])
+
+
+def _assert_priced_stop(quote, capsys, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from astrid.core.generation.placement import PaidCallAboveApproval, PaidCallApproval, PaidCallUnpriced
+
+    assert quote["status"] == "ready"
+    target = quote["target"]
+    assert target["paid"] is True and target["state"] == "pending_host_readiness"
+    assert len(target["provider_binding"]) == len(target["request_sha256"]) == 64
+    fix, = quote["fixes"]
+    assert (fix["id"], fix["scope"], fix["who"]) == ("review-modal-price", "read_only", "human")
+    then = fix["instruction"]["then_argv"]
+    quoted = fix["details"]["pin"]
+    assert then == ["astrid", "cloud_tools", "status", "--profile", "h3",
+                    "--quote-pin", quoted["quote_pin"], "--json"]
+    # The status check selects its profile from the environment, so the fix emits
+    # the export the command needs beside the command itself.
+    assert fix["details"]["export"] == {deployment_registry.PROFILE_ENV: "h3"}
+    assert f"{deployment_registry.PROFILE_ENV}=h3" in fix["instruction"]["step"]
+    report = _invoke(then, 0, capsys)
+    pin = report["pin"]
+    assert report["local_only"] and pin == quoted
+    # Applying only the emitted export is enough for the emitted command to run.
+    monkeypatch.delenv(deployment_registry.PROFILE_ENV, raising=False)
+    for name, value in fix["details"]["export"].items():
+        monkeypatch.setenv(name, value)
+    assert _invoke(then, 0, capsys)["pin"] == quoted
+    assert pin["pinned"] and pin["profile"] == "h3" and pin["image_id"] == "im-fixture"
+    surface = pin["surface"]
+    assert surface["pinned_usd_micros"] == 600
+    assert surface["reference_usd_micros"] > surface["pinned_usd_micros"]
+    limit = surface["effective_usd_micros"]
+    assert limit == surface["reference_usd_micros"] and surface["diverges"] is True
+
+    # An inert, expired in-memory value tests only price enforcement. Do not
+    # issue, store, read or submit a host approval or contact a service.
+    approval = PaidCallApproval(
+        account_id="fixture", project_id="fixture", provider_binding=target["provider_binding"],
+        request_sha256=target["request_sha256"], expires_at=1, max_usd_micros=limit,
+        compute_usd_micros=0, setup_usd_micros=0, storage_usd_micros=0, transfer_usd_micros=0)
+    args = dict(profile=pin["profile"], gpu=pin["gpu"], source=pin["source"],
+                pinned_price_card=pin["price_card"], reference=pin["reference"],
+                max_run_seconds=target["max_lifetime_s"])
+    assert approval.price_surface(**args) == surface
+    with pytest.raises(PaidCallAboveApproval):
+        replace(approval, max_usd_micros=limit - 1).price_surface(**args)
+    with pytest.raises(PaidCallUnpriced):
+        approval.price_surface(**{**args, "reference": None})
+
+    # An environment change must not substitute a different valid profile.
+    directory = deployment_registry.registry_directory(tmp_path / "data")
+    document = json.loads((directory / "h3.json").read_text(encoding="utf-8"))
+    (directory / "alternate.json").write_text(json.dumps({**document, "profile": "alternate"}))
+    monkeypatch.setenv(deployment_registry.PROFILE_ENV, "alternate")
+    assert _invoke(then, cloud.EXIT_FAILED, capsys)["error"]["code"] == "quote_pin_changed"
+    monkeypatch.setenv(deployment_registry.PROFILE_ENV, "h3")
+    from astrid.packs.cloud_tools import reference_pricing
+    with monkeypatch.context() as prices:
+        old = reference_pricing.PRICE_CARDS["L40S"]
+        prices.setitem(reference_pricing.PRICE_CARDS, "L40S",
+                       {**old, "setup_usd_micros": old["setup_usd_micros"] + 1})
+        assert _invoke(then, cloud.EXIT_FAILED, capsys)["error"]["code"] == "quote_pin_changed"
+    assert _invoke(then, 0, capsys)["pin"] == quoted
+    # The same profile and visible image ID must not hide a changed seal.
+    build, = document["deployments"].values()
+    build["object_info_sha256"] = "sha256:" + "d" * 64
+    (directory / "h3.json").write_text(json.dumps(document))
+    assert _invoke(then, cloud.EXIT_FAILED, capsys)["error"]["code"] == "quote_pin_changed"
+
+
+def test_cached_validator_cannot_reuse_a_replaced_pin(tmp_path, monkeypatch):
+    _operator_profile(tmp_path, monkeypatch)
+    machine = cloud._machine()
+    policy = {"kind": "modal", "engine": "comfyui"}
+    machine.validate_policy(policy)
+    directory = deployment_registry.registry_directory(tmp_path / "data")
+    document = json.loads((directory / "h3.json").read_text(encoding="utf-8"))
+    (directory / "alternate.json").write_text(json.dumps({**document, "profile": "alternate"}))
+    monkeypatch.setenv(deployment_registry.PROFILE_ENV, "alternate")
+    with pytest.raises(machine.ModalRefusal, match="deployment changed"):
+        machine.validate_policy(policy)
+    monkeypatch.setenv(deployment_registry.PROFILE_ENV, "h3")
+    machine.validate_policy(policy)
+    build, = document["deployments"].values()
+    build["object_info_sha256"] = "sha256:" + "d" * 64
+    (directory / "h3.json").write_text(json.dumps(document))
+    with pytest.raises(machine.ModalRefusal, match="deployment changed"):
+        machine.validate_policy(policy)
