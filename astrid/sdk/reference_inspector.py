@@ -108,3 +108,29 @@ class ReferenceInspectorPort:
         handshake = session._last_handshake
         return (isinstance(handshake, dict) and handshake.get("realm_id") == realm_id
                 and handshake.get("actor_id") == actor)
+
+    def verified_session(self, *, endpoint: str) -> tuple[dict[str, str], str] | None:
+        """Return the validated live SDK identities, never a credential.
+
+        A pre-authority workspace client cannot advertise a scoped editor.
+        The local Runtime owner still verifies its own instance, boot and selection.
+        """
+        from astrid.sdk.client import AstridClient
+        from astrid.sdk.remote import RemoteAstridClient
+        from astrid.sdk.workspace_client import WorkspaceClient
+
+        if not isinstance(self.client, AstridClient) or not isinstance(self.client._remote, RemoteAstridClient):
+            return None
+        workspace = self.client._remote._transport
+        if not isinstance(workspace, WorkspaceClient) or not callable(getattr(workspace, "expected_authority", None)):
+            return None
+        authority = workspace.expected_authority()
+        if not authority:
+            return None
+        try:
+            handshake = self.client.session_identity()
+        except ValueError:
+            return None
+        if not self.matches_session(endpoint=endpoint, actor=authority["actor_id"], realm_id=authority["realm_id"]):
+            return None
+        return dict(authority), handshake["session_id"]
