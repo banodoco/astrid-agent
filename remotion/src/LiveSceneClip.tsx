@@ -4,8 +4,10 @@ import {SceneSurface} from '@astrid-rendering/ui/threejs-live-editor/SceneSurfac
 import type {SceneStatus} from '@astrid-rendering/ui/threejs-live-editor/runtime';
 
 /** Uses the existing Remotion frame gate and capture; no second export clock. */
-export function LiveSceneClip({source, sourceTime, width, height}: {
+export function LiveSceneClip({source, sourceTime, width, height, alpha = false}: {
   source: unknown; sourceTime: number; width: number; height: number;
+  /** Layer-stack top segment: leave the surface transparent for the alpha base. */
+  alpha?: boolean;
 }) {
   const gate = useMemo(() => delayRender(`Live scene ${sourceTime}s`, {timeoutInMilliseconds: 35000}), [source, sourceTime, width, height]);
   useEffect(() => () => continueRender(gate), [gate]);
@@ -13,5 +15,5 @@ export function LiveSceneClip({source, sourceTime, width, height}: {
     if (status.phase === 'ready' && status.sourceTime === sourceTime) continueRender(gate);
     if (status.phase === 'error') cancelRender(new Error(status.error));
   }, [gate, sourceTime]);
-  return <SceneSurface source={source} sourceTime={sourceTime} width={width} height={height} showStatus={false} onStatus={onStatus} />;
+  return <SceneSurface source={source} sourceTime={sourceTime} width={width} height={height} showStatus={false} onStatus={onStatus} background={alpha ? 'transparent' : undefined} />;
 }
