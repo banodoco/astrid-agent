@@ -939,7 +939,11 @@ def test_new_interpreter_recovers_real_completed_c1_stop(tmp_path, monkeypatch, 
                     verify(version, workspace, realm_id)
                 app_update.PinokioLifecycle = lambda *a: SimpleNamespace(validate=lambda *a: None, stop=backend.stop, start=start)
                 arguments += ['--update-app', '--managed-by', 'pinokio']
-            assert cli.main(arguments) == 0
+            # The old version is restored. No new release was installed and the
+            # verifier above does not publish a live owner. As in the controller
+            # recovery case, the receipt must report a safe non-update.
+            status = cli.main(arguments)
+            assert status == 3, (kind, status)
             assert read_json(root / 'update-transaction.json')['step'] == 'rolled_back'
             assert current(root).release == 17
             assert ready == ['realm-1']

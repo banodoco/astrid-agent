@@ -51,7 +51,11 @@ def realm_fixture(tmp_path, monkeypatch, *, system='linux', blocker='running'):
     profile = oldroot / 'profile.json'
     write_json(profile, {'profile': 'astrid', 'runtime_checkout': str(tmp_path), 'source_checkout': str(tmp_path)})
     write_json(paths.source_profiles_dir / 'astrid.json', json.loads(profile.read_text(encoding='utf-8')))
-    old = Version(oldroot, Path(sys.executable), profile, {})
+    # The R0 copy-only upgrade boundary refuses a programmatic install/update on a
+    # release-0 install (astrid/installer/r0_stop.py::is_r0_installation, raised by
+    # astrid/installer/core.py::Installer.run; docs/install/r1-registration.md), so
+    # this fixture models an installed R1.
+    old = Version(oldroot, Path(sys.executable), profile, {}, release=1)
     write_json(oldroot / 'version.json', old.document())
     switch(root, old)
     (root / 'run').write_bytes(b'unchanged existing launcher')
@@ -95,6 +99,11 @@ def test_busy_stop_path_matrix_has_no_manager_signal_or_cleanup(tmp_path, monkey
                             backend.root / 'versions' / 'candidate' / 'profile.json', {})
         monkeypatch.setattr(backend, 'stage', Mock(return_value=candidate))
         monkeypatch.setattr(backend, 'validate_candidate', Mock())
+        # The fixture's realm carries only interruption tables, so the online
+        # schema read is stubbed as in tests/test_installer_startup_stop.py; the
+        # busy refusal this test asserts happens at the later fenced stop.
+        monkeypatch.setattr('astrid.installer.core.inspect_schema',
+                            lambda *_args, **_kwargs: {'identity': {'version': 29}, 'target': 33})
     if operation == 'recovery':
         write_json(backend.root / 'update-transaction.json', {'format': 'astrid-install-update/v1',
             'operation_id': 'a' * 32, 'data_root': str(data), 'old': old.document(), 'candidate': None,
@@ -104,7 +113,9 @@ def test_busy_stop_path_matrix_has_no_manager_signal_or_cleanup(tmp_path, monkey
             backend.stop(old, data)
         else:
             mode = 'install' if operation == 'repair' else 'uninstall' if operation in ('uninstall', 'delete-data') else 'update'
-            installer.run(mode, {}, delete_data=operation == 'delete-data')
+            # The served manifest names the installed release; an older manifest is
+            # refused by astrid/installer/core.py::update_required.
+            installer.run(mode, {'release': 1}, delete_data=operation == 'delete-data')
     from astrid.installer.core import is_lifecycle_refusal
     assert is_lifecycle_refusal(raised.value)
     assert raised.value.details is not None, (str(raised.value), repr(raised.value.__cause__))
@@ -266,7 +277,8 @@ def test_cli_busy_preflight_precedes_marker_and_selection_writes(tmp_path, monke
     monkeypatch.setattr(cli, 'installer_lock_path', lambda *_: tmp_path / 'installer.lock')
     monkeypatch.setattr('runtime_protocol.platform.log_dir', lambda: tmp_path / 'logs')
     before = snapshot([backend.root / 'install.json', backend.service.selection, backend.root / 'current', realm / 'realm.sqlite3'])
-    assert cli.main(['--root', str(backend.root), '--update']) == 1
+    # outcome.settle maps a safe pre-stop refusal to not-updated (exit 3).
+    assert cli.main(['--root', str(backend.root), '--update']) == 3
     assert 'Astrid is busy (1 tasks running). Try again when they finish.' in capsys.readouterr().out
     assert snapshot([Path(p) for p in before]) == before
     preflight.assert_called_once_with(data)
@@ -308,15 +320,21 @@ def test_cli_preflights_once_and_actual_stop_fences_staged_work(tmp_path, monkey
         import runtime_protocol.lifecycle as lifecycle
         original_assert_safe = lifecycle.assert_interruption_safe
 
-        def claim_after_last_read_only_check(selected_realm):
-            report = original_assert_safe(selected_realm)
+        def claim_after_last_read_only_check(selected_realm, *, support_root=None):
+            report = original_assert_safe(selected_realm, support_root=support_root)
             claim()
             return report
 
         monkeypatch.setattr(lifecycle, 'assert_interruption_safe', claim_after_last_read_only_check)
     candidate_root = backend.root / 'versions' / 'candidate'
     candidate_root.mkdir()
-    candidate = Version(candidate_root, old.python, candidate_root / 'profile.json', {})
+    candidate = Version(candidate_root, old.python, candidate_root / 'profile.json', {}, release=2)
+
+    # realm_fixture creates the interruption tables only. Use the same
+    # migration case as the startup/stop test so the real stop, backup and
+    # rollback stay in scope. core.schema_unchanged skips backup otherwise.
+    monkeypatch.setattr('astrid.installer.core.inspect_schema',
+                        lambda *_args, **_kwargs: {'identity': {'version': 29}, 'target': 33})
 
     def stage(*_args):
         assert calls == ['preflight']
@@ -337,9 +355,11 @@ def test_cli_preflights_once_and_actual_stop_fences_staged_work(tmp_path, monkey
     monkeypatch.setattr(backend, 'register', lambda *_: None)
     monkeypatch.setattr(backend, 'verify', lambda *_args, **_kwargs: None)
     manifest = tmp_path / 'manifest.json'
-    write_json(manifest, _valid_cli_manifest(1))
+    write_json(manifest, _valid_cli_manifest(2))
 
-    assert cli.main(['--root', str(backend.root), '--update', '--manifest', str(manifest)]) == 1
+    # The backup sentinel is an error. Refusing busy work is a safe stop.
+    expected_exit = 1 if claim_at == 'none' else 3
+    assert cli.main(['--root', str(backend.root), '--update', '--manifest', str(manifest)]) == expected_exit
     preflight.assert_called_once_with(data)
     assert calls[:3] == ['preflight', 'stage', 'validate']
     assert (backend.root / 'current').read_bytes() == pointer_before
@@ -379,7 +399,8 @@ def test_cli_repair_and_uninstall_preflight_once_before_stop_admission(tmp_path,
         args.append('--uninstall')
     else:
         manifest = tmp_path / 'manifest.json'
-        write_json(manifest, _valid_cli_manifest(0))
+        # Match the installed release so core.update_required selects repair.
+        write_json(manifest, _valid_cli_manifest(old.release))
         args.extend(['--manifest', str(manifest)])
 
     assert cli.main(args) == 1

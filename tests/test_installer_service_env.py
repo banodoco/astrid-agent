@@ -1,13 +1,14 @@
 """The login owner reads its settings without depending on a shell profile."""
 
 import json
+import os
 import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -22,6 +23,13 @@ from astrid.installer.service import (
     installer_lock_path,
     render,
 )
+
+
+def _run_service_wrapper(source):
+    # The login command normally runs in a child. Keep its process settings
+    # local even when the inline wrapper exits with an exception.
+    with patch.dict(os.environ):
+        exec(source, {})
 
 
 def _selected_version(tmp_path, *, managed_by=None, release=37):
@@ -224,8 +232,6 @@ def test_service_wrapper_loads_settings_before_runtime(tmp_path, monkeypatch, re
     module = ModuleType("astrid_runtime.cli")
 
     def main(argv):
-        import os
-
         observed.append((argv, os.environ["ASTRID_WARM_IDLE_SECONDS"], os.environ["ASTRID_ALLOW_UNQUALIFIED_GPU"],
                          os.environ["ASTRID_INSTALL_RELEASE"], os.environ["ASTRID_INSTALL_MANAGED_BY"]))
         return 0
@@ -233,8 +239,11 @@ def test_service_wrapper_loads_settings_before_runtime(tmp_path, monkeypatch, re
     module.main = main
     monkeypatch.setitem(sys.modules, "astrid_runtime.cli", module)
     argv = command(version, tmp_path / "data", env_file=settings)
+    keys = ("ASTRID_INSTALL_RELEASE", "ASTRID_INSTALL_MANAGED_BY")
+    before = tuple(os.environ.get(key) for key in keys)
     with pytest.raises(SystemExit) as result:
-        exec(argv[5], {})
+        _run_service_wrapper(argv[5])
+    assert tuple(os.environ.get(key) for key in keys) == before
     assert result.value.code == 0
     assert observed == [(["run", "--profile", "astrid", "--data-root", str(tmp_path / "data"),
                          "--source-manifest", str(version.profile)], "17", "1", str(release), managed_by or "")]
@@ -246,7 +255,7 @@ def test_service_wrapper_rejects_unknown_or_nonstring_settings(tmp_path, setting
     path.write_text(json.dumps(settings))
     version = _selected_version(tmp_path)
     with pytest.raises(ValueError, match="Invalid Astrid service-env.json"):
-        exec(command(version, tmp_path / "data", env_file=path)[5], {})
+        _run_service_wrapper(command(version, tmp_path / "data", env_file=path)[5])
 
 
 def test_registration_preserves_settings_and_records_selection(tmp_path, monkeypatch):
@@ -528,12 +537,12 @@ def test_generated_command_pending_journal_admission_table(
     try:
         if allowed:
             with pytest.raises(SystemExit) as result:
-                exec(generated[-1], {})
+                _run_service_wrapper(generated[-1])
             assert result.value.code == 0
             assert len(calls) == 1
         else:
             with pytest.raises(ValueError) as result:
-                exec(generated[-1], {})
+                _run_service_wrapper(generated[-1])
             if (step, selected) in {
                     ("switched", "candidate"), ("rollback_selected", "old")}:
                 assert str(result.value) == "Choose Update to finish"
@@ -587,7 +596,7 @@ def test_generated_command_rejects_malformed_or_mismatched_journal_before_runtim
     runtime.main = lambda argv: calls.append(argv) or 0
     monkeypatch.setitem(sys.modules, "astrid_runtime.cli", runtime)
     with pytest.raises(ValueError, match="An Astrid update was interrupted"):
-        exec(command(version, data)[-1], {})
+        _run_service_wrapper(command(version, data)[-1])
     assert calls == []
     assert not data.exists()
 
@@ -682,7 +691,7 @@ def test_windows_migrates_only_known_owned_task_action_before_pending_launch(tmp
     monkeypatch.setitem(sys.modules, "astrid_runtime.cli", runtime)
     # The registered canonical replacement refuses before Runtime/log writes.
     with pytest.raises(ValueError, match="An Astrid update was interrupted"):
-        exec(canonical[-1], {})
+        _run_service_wrapper(canonical[-1])
     assert ET.tostring(task.find("task:Settings", ns)) == saved_settings
     assert not manager.log.exists()
     assert not data.exists()
@@ -893,7 +902,7 @@ def test_posix_migrates_only_known_action_and_preserves_service_properties(tmp_p
         assert line == "ExecStart=" + " ".join(systemd_quote(arg).replace("$", "$$") for arg in canonical)
         stored = canonical
     with pytest.raises(ValueError, match="An Astrid update was interrupted"):
-        exec(stored[-1], {})
+        _run_service_wrapper(stored[-1])
     assert calls == []
     assert not data.exists()
     for step in ("switched", "rollback_selected"):
@@ -906,7 +915,7 @@ def test_posix_migrates_only_known_action_and_preserves_service_properties(tmp_p
             platform.lock_file(lock.fileno(), blocking=False)
             try:
                 with pytest.raises(SystemExit) as exited:
-                    exec(stored[-1], {})
+                    _run_service_wrapper(stored[-1])
             finally:
                 platform.unlock_file(lock.fileno())
         assert exited.value.code == 0
@@ -916,7 +925,6 @@ def test_posix_migrates_only_known_action_and_preserves_service_properties(tmp_p
 @pytest.mark.parametrize("system", ["linux", "darwin"])
 @pytest.mark.parametrize("mutation", ["owner", "symlink", "changed", "write_failure"])
 def test_posix_action_publication_refuses_before_stop_or_unit_mutation(tmp_path, monkeypatch, system, mutation):
-    import os
     from pathlib import Path
 
     manager, version, data, _transaction, _canonical = _posix_action_fixture(tmp_path, monkeypatch, system, "legacy")
