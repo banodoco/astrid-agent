@@ -1,9 +1,30 @@
 import pytest
 
+from pathlib import Path
+
 from astrid.packs.rendering.actions.timeline_visualize.filmstrip_options import filmstrip_options
 from astrid.packs.rendering.actions.timeline_visualize.layers import resolve_layers
 from astrid.packs.rendering.actions.timeline_visualize.motion import element_motion
 from astrid.packs.rendering.actions.timeline_visualize.motion.rules import resolve_rules
+
+_FIXTURE_PACKS = Path(__file__).resolve().parents[2] / "fixtures" / "packs"
+
+
+@pytest.fixture
+def motion_fixture_packs(monkeypatch):
+    """Register the retained motion fixture pack so ``modules()`` resolves its V3 resources.
+
+    The default element registry admits only the bundled packs; the
+    ``astrid_motion`` fixture pack that owns ``am-presenter`` is discovered
+    through ``ASTRID_PACKS_PATH``, the same collection ``tests/conftest.py``
+    selects for its editing fixtures.
+    """
+    from astrid.core.element.registry import clear_default_registry_cache
+
+    monkeypatch.setenv("ASTRID_PACKS_PATH", str(_FIXTURE_PACKS))
+    clear_default_registry_cache()
+    yield
+    clear_default_registry_cache()
 
 
 def test_contact_and_motion_options_are_bounded():
@@ -16,7 +37,7 @@ def test_contact_and_motion_options_are_bounded():
     assert motion["resolution"] == [480, 270]
 
 
-def test_motion_layer_registry_and_v3_element_lookup():
+def test_motion_layer_registry_and_v3_element_lookup(motion_fixture_packs):
     assert resolve_layers(["sync"], view="motion")[0].name == "sync"
     modules = element_motion.modules()
     assert "am-presenter" in modules
