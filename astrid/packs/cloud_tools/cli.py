@@ -234,7 +234,12 @@ def _machine() -> Any:
 
 
 def deployment_pricing() -> dict[str, Any]:
-    """The shipped pin's authoritative price summary: unpriced stays ``None``, never zero."""
+    """The machine's own reference price for the shipped pin: unpriced stays ``None``, never zero.
+
+    The reference is pack source (``astrid.packs.cloud_tools.reference_pricing``), so an
+    edited runtime-data-root ``price_card`` cannot lower it; the pin's own card is the other
+    operand the spend boundary compares it against.
+    """
     return _machine().deployment_pricing()
 
 
@@ -256,8 +261,8 @@ def pin_report(profile: str | None = None, *,
 
     An unpinned profile is reported honestly (``pinned: false`` with the reason), never as a
     zero. A pinned profile renders its operator-recorded ``price_card`` side by side with the
-    reference and flags any divergence; a reference with no entry for the profile/GPU is
-    reported as a gap, never silently trusted.
+    machine's pack-shipped reference and flags any divergence; a reference with no entry for the
+    profile/GPU is reported as a gap, never silently trusted.
     """
     reference = deployment_pricing() if reference is None else reference
     selected = _selected_profile(profile)

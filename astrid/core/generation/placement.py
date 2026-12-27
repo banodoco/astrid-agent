@@ -322,6 +322,20 @@ PRICE_CARD_FIELDS = ("usd_micros_per_second", "setup_usd_micros", "storage_usd_m
                      "transfer_usd_micros")
 
 
+class PaidCallUnpriced(ValueError):
+    """A pinned price card and a ``deployment_pricing()`` reference cannot bound one call.
+
+    Raised by :func:`compare_pricing` and by :meth:`PaidCallApproval.price_surface`: either the
+    reference the machine reported carries no price for this profile/GPU, or the pinned card is
+    not a complete, non-negative card. A caller with a refusal vocabulary of its own names it
+    there; nothing here silently drops an operand and prices the call from the other alone.
+    """
+
+
+class PaidCallAboveApproval(ValueError):
+    """One call's conservative ceiling is above the approval's approved maximum."""
+
+
 def price_card_ceiling(price_card: Mapping[str, Any], max_run_seconds: float) -> int:
     """One call's conservative cost ceiling in USD micros, from one pinned price card.
 
@@ -387,11 +401,14 @@ def compare_pricing(*, profile: str, gpu: str, source: str,
     ceiling = reference.get("conservative_ceiling_usd_micros") if isinstance(reference, Mapping) else None
     if (not isinstance(reference, Mapping) or reference.get("priced") is not True
             or isinstance(ceiling, bool) or not isinstance(ceiling, int) or ceiling < 0):
-        raise ValueError(
+        raise PaidCallUnpriced(
             f"deployment_pricing() has no reference price for profile {profile!r} on {gpu!r}; "
             "refusing rather than trusting the pinned card alone")
-    return PricedCall(profile=profile, gpu=gpu, source=source,
-                      pinned_usd_micros=price_card_ceiling(pinned_price_card, max_run_seconds),
+    try:
+        pinned = price_card_ceiling(pinned_price_card, max_run_seconds)
+    except ValueError as exc:
+        raise PaidCallUnpriced(f"the pinned price card cannot bound this call: {exc}") from exc
+    return PricedCall(profile=profile, gpu=gpu, source=source, pinned_usd_micros=pinned,
                       reference_usd_micros=ceiling, max_run_seconds=max_run_seconds)
 
 
@@ -487,12 +504,14 @@ class PaidCallApproval:
         The effective bound is ``max(pinned, reference)``, so a pinned card an agent
         understated cannot slip beneath an approved maximum; a reference that carries no price
         for this profile/GPU refuses (fail closed) instead of trusting the pinned card alone.
+        Raises :class:`PaidCallAboveApproval` above the approved maximum and
+        :class:`PaidCallUnpriced` when the two operands cannot bound the call at all.
         """
         priced = compare_pricing(profile=profile, gpu=gpu, source=source,
                                  pinned_price_card=pinned_price_card, reference=reference,
                                  max_run_seconds=max_run_seconds)
         if priced.effective_usd_micros > self.max_usd_micros:
-            raise ValueError(
+            raise PaidCallAboveApproval(
                 f"the call can cost up to {priced.effective_usd_micros} USD micros (max of pinned "
                 f"{priced.pinned_usd_micros} and reference {priced.reference_usd_micros}), above the "
                 f"approved {self.max_usd_micros}")

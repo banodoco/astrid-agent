@@ -8,10 +8,11 @@ boundary for the one call this pack places, and records the returned call ID
 afterwards. Every refusal up to that boundary is offline; only what follows it
 can be an uncertain paid call.
 This driver refuses, before any upload or spawn, whenever the job is not
-covered by a current approval, the pinned price card is incomplete, the
-resulting ceiling exceeds the approval, or the pinned worker deployment,
-its approved image or the approved model cache is absent on Modal. The job
-also declares ``max_lifetime_s`` (Plan 133 M6): a job without one is refused
+covered by a current approval, the pinned price card or the pack's own
+reference price for the pinned GPU is incomplete, the resulting ceiling
+(``max(pinned, reference)``) exceeds the approval, or the pinned worker
+deployment, its approved image or the approved model cache is absent on
+Modal. The job also declares ``max_lifetime_s`` (Plan 133 M6): a job without one is refused
 before any approval read or provider call, and so is a job whose declared
 lifetime is shorter than the deployed function's own timeout, because that
 timeout is what stops the call without the client. The deployed function
@@ -46,6 +47,7 @@ import base64
 import hashlib
 import json
 import math
+import os
 import re
 import time
 from contextlib import nullcontext, suppress
@@ -54,7 +56,7 @@ from typing import Any, Mapping, NamedTuple
 
 from astrid.core.execution.machine_run import MachineRunCancelled, MachineRunError
 from astrid.core.generation.baked_object_info import deployment_seal_handoff
-from astrid.packs.cloud_tools import deployment_registry
+from astrid.packs.cloud_tools import deployment_registry, reference_pricing
 from astrid.packs.cloud_tools.transfer import TransferError, safe_join
 from astrid.packs.cloud_tools.transport import (
     SKILL,
@@ -78,6 +80,11 @@ DEPLOYMENT_PROFILE_ENV = deployment_registry.PROFILE_ENV
 #: and sealed facts are unset until the release Qualifier records a deployed worker and
 #: its approved prices. Until then every submission is refused with the price or
 #: deployment reason, and nothing is uploaded or spawned.
+#:
+#: The record's own four price fields are the operator's declared card, one operand of
+#: the call's bound. The other is :func:`deployment_pricing`, which is pack source
+#: (Plan 146 F9): an agent that can write the runtime data root can edit this card, and
+#: that edit can only ever raise the bound it is compared against.
 DEPLOYMENT = deployment_registry.active()
 
 RESULT_SCHEMA = "astrid.cloud_tools.result/v1"
@@ -233,23 +240,23 @@ def conservative_ceiling(deployment: Mapping[str, Any]) -> int:
 
 
 def deployment_pricing(deployment: Mapping[str, Any] = DEPLOYMENT) -> dict[str, Any]:
-    """The pin's authoritative price summary, read-only, for operators and agents alike.
+    """The pack's own reference price for the GPU the pin names, read-only (Plan 146 F9).
 
-    ``conservative_ceiling_usd_micros`` is exposed only from the one authoritative
-    calculation (:func:`conservative_ceiling`) and never synthesized: an unpriced
-    pin stays explicitly unknown (``None``), not zero. The ceiling is what one
-    call can cost for the full ``max_run_seconds``, including setup, storage and
+    Read from pack source (:mod:`astrid.packs.cloud_tools.reference_pricing`), never from the
+    runtime data root: an agent that can write the pin can edit its ``price_card``, and that card
+    is the *other* operand the spend boundary compares this reference against, so an edited card
+    can only ever raise the bound. A pin that declares no complete card, or names a GPU this pack
+    prices no reference for, stays explicitly unknown (``None``), never zero, and the boundary
+    refuses rather than pricing the call from the pinned card alone. The reference covers the
+    pack's own run limit, floored at the pin's declared limit, including setup, storage and
     transfer.
     """
-    max_run_seconds = deployment["max_run_seconds"]
     try:
-        ceiling = conservative_ceiling(deployment)
+        conservative_ceiling(deployment)
     except UnknownPriceError:
-        return {"priced": False, "conservative_ceiling_usd_micros": None,
-                "conservative_ceiling_usd": None, "max_run_seconds": max_run_seconds}
-    return {"priced": True, "conservative_ceiling_usd_micros": ceiling,
-            "conservative_ceiling_usd": round(ceiling / 1_000_000, 6),
-            "max_run_seconds": max_run_seconds}
+        return reference_pricing.unpriced_summary(deployment.get("max_run_seconds"))
+    return reference_pricing.reference_summary(
+        deployment.get("gpu"), max_run_seconds=deployment.get("max_run_seconds"))
 
 
 def validate_policy(policy: Mapping[str, Any]) -> None:
@@ -515,17 +522,34 @@ class _Driver:
             raise ConsentMissingError(
                 "the modal machine submits only against a host-approved paid call; "
                 f"approve the request first, see {SKILL}")
-        from astrid.core.generation.placement import PaidCallApproval
+        from astrid.core.generation.placement import (
+            PRICE_CARD_FIELDS,
+            PaidCallAboveApproval,
+            PaidCallApproval,
+            PaidCallUnpriced,
+        )
 
         try:
             approval = PaidCallApproval.read(reference)
         except ValueError as exc:
             raise ApprovalStaleError(str(exc)) from exc
-        ceiling = conservative_ceiling(DEPLOYMENT)
-        if ceiling > approval.max_usd_micros:
-            raise CostOverageError(
-                f"the modal call can cost up to {ceiling} USD micros including setup, storage "
-                f"and transfer, above the approved {approval.max_usd_micros}")
+        # The one price path: the approval prices this call from the pin's operator-recorded
+        # card beside the pack's own reference (Plan 146 F9), so the bound is
+        # ``max(pinned, reference)``. A card edited under the runtime data root cannot slip
+        # beneath the approved maximum, and a deployment the pack prices no reference for is
+        # refused rather than trusted on the pinned card alone.
+        profile = str(os.environ.get(DEPLOYMENT_PROFILE_ENV, "")).strip()
+        try:
+            approval.price_surface(
+                profile=profile or "unpinned", gpu=str(DEPLOYMENT["gpu"]),
+                source=f"the pinned deployment record ({DEPLOYMENT_PROFILE_ENV}={profile or 'unset'})",
+                pinned_price_card={name: DEPLOYMENT[name] for name in PRICE_CARD_FIELDS},
+                reference=deployment_pricing(DEPLOYMENT),
+                max_run_seconds=float(DEPLOYMENT["max_run_seconds"]))
+        except PaidCallAboveApproval as exc:
+            raise CostOverageError(str(exc)) from exc
+        except PaidCallUnpriced as exc:
+            raise UnknownPriceError(str(exc)) from exc
         transport = self.adapter.transport()
         deployment = transport.resolve()
         # The provider stops the call at its own timeout and keeps no machine
