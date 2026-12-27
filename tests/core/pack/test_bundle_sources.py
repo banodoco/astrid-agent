@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 
 from astrid.core.pack.identity import pack_digest, read_pin
-from astrid.core.pack.install import PackInstallError, resolve_bundle, write_flat_release_tree
+from astrid.core.pack.install import (
+    PackInstallError,
+    resolve_bundle,
+    write_bundle_scaffold,
+    write_flat_release_tree,
+)
 from astrid.core.pack.release_manifest import bundle_release_pins, install_release_manifest
 from astrid.core.pack.transaction import install_bundle, install_group, read_group
 
@@ -153,6 +158,39 @@ def test_a_recommended_companion_installs_from_its_bundle_subpath(bundle, packs_
     assert read_pin(packs_root / "nkd" / "PIN")["source"] == f"{bundle.bare.as_uri()}#subpacks/nkd"
     assert (packs_root / "nkd" / "payload.txt").read_text() == "nkd payload\n"
     assert pack_digest(packs_root / "nkd") == layout.digests["nkd"]
+
+
+def test_a_scaffolded_bundle_resolves_and_installs_like_an_authored_one(tmp_path, packs_root):
+    source = tmp_path / "Steerable-Motion"
+
+    write_bundle_scaffold(source, host=HOST, children=("ramp", "nkd"))
+
+    layout = resolve_bundle(source)
+    assert layout.host == HOST
+    assert dict(layout.children) == {"nkd": "subpacks/nkd", "ramp": "subpacks/ramp"}
+    assert layout.roots(["nkd"]) == {HOST: ".", "nkd": "subpacks/nkd"}
+
+    install_bundle(source=source, packs_root=packs_root, pack_ids=("nkd",), python_packages={})
+    assert set(read_group(packs_root).paths) == {HOST, "nkd"}
+    # The scaffold's source collection is layout, never host payload.
+    assert not (packs_root / HOST / "subpacks").exists()
+    assert pack_digest(packs_root / "nkd") == layout.digests["nkd"]
+
+
+def test_a_bundle_scaffold_refuses_a_bad_id_and_an_existing_file(tmp_path):
+    with pytest.raises(PackInstallError) as bad_host:
+        write_bundle_scaffold(tmp_path / "bundle", host="NotAnId")
+    assert bad_host.value.code == "invalid_bundle"
+    with pytest.raises(PackInstallError) as bad_child:
+        write_bundle_scaffold(tmp_path / "bundle", host=HOST, children=(HOST,))
+    assert bad_child.value.code == "invalid_bundle"
+
+    source = tmp_path / "bundle"
+    write_bundle_scaffold(source, host=HOST, children=("nkd",))
+    with pytest.raises(PackInstallError) as existing:
+        write_bundle_scaffold(source, host=HOST, children=("nkd",))
+    assert existing.value.code == "unsafe_path"
+    write_bundle_scaffold(source, host=HOST, children=("nkd",), force=True)
 
 
 def test_a_child_that_nests_another_collection_is_refused(bundle):

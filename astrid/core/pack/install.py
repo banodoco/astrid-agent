@@ -632,6 +632,56 @@ def write_flat_release_tree(layout: BundleLayout, destination: str | Path, *,
     return digests
 
 
+def write_bundle_scaffold(destination: str | Path, *, host: str, children: Iterable[str] = (),
+                          force: bool = False) -> Path:
+    """Write a starter one-level bundle that ``resolve_bundle`` accepts.
+
+    A bundle is authored as one repository whose root is the host pack and whose
+    ``subpacks/<id>/`` directory holds one immediate child per ``pack.yaml``.
+    This writes the smallest valid tree for that layout: the host manifest at
+    the root, declaring ``default_addons`` for the children, and one
+    ``subpacks/<id>/pack.yaml`` per child, declaring the host as a dependency.
+    The result is validated by ``resolve_bundle`` before this returns, so a
+    scaffold is installable as written. Existing files are kept unless *force*
+    is set. Returns the resolved destination directory.
+    """
+    if not isinstance(host, str) or not _ID.fullmatch(host):
+        raise PackInstallError("invalid_bundle", "A bundle host must be a canonical pack id.")
+    ordered = sorted(set(children))
+    for child in ordered:
+        if not isinstance(child, str) or not _ID.fullmatch(child) or child == host:
+            raise PackInstallError("invalid_bundle", "Every bundle child must be a distinct canonical pack id.")
+    target = Path(destination).expanduser().resolve()
+    files = {"pack.yaml": _scaffold_manifest(host, addons=ordered)}
+    files.update({f"{_BUNDLE_DIRECTORY}/{child}/pack.yaml": _scaffold_manifest(child, dependency=host)
+                  for child in ordered})
+    for relative, content in files.items():
+        path = target / relative
+        if path.exists() and not force:
+            raise PackInstallError("unsafe_path", f"Refusing to overwrite existing bundle file {relative!r}.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    resolve_bundle(target)
+    return target
+
+
+def _scaffold_manifest(pack_id: str, *, addons: Iterable[str] = (), dependency: str | None = None) -> str:
+    """The smallest valid v3 manifest for one scaffolded bundle pack."""
+    lines = [
+        "schema_version: 3",
+        f"id: {pack_id}",
+        f"name: {pack_id}",
+        "version: 0.1.0",
+        'pack_api: "%d.%d"' % pack_api.VERSION,
+        "documentation: {kind: none, reason: Replace this scaffold with the pack guide.}",
+    ]
+    if dependency is not None:
+        lines += ["dependencies:", f"  packs: [{dependency}]"]
+    if addons:
+        lines += ["default_addons: [" + ", ".join(addons) + "]"]
+    return "\n".join(lines) + "\n"
+
+
 @contextmanager
 def _install_lock(root: Path):
     # Stable collection custody also serializes whole-group publication.
@@ -929,4 +979,4 @@ def install_pack(*, source: str | Path, pack_id: str, revision: str | None = Non
 
 
 __all__ = ["install_pack", "InstallResult", "PackInstallError", "PublicationPolicy", "LockedPythonEnvironment",
-           "BundleLayout", "resolve_bundle", "write_flat_release_tree"]
+           "BundleLayout", "resolve_bundle", "write_flat_release_tree", "write_bundle_scaffold"]
