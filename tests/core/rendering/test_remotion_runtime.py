@@ -718,6 +718,105 @@ def test_failed_deferred_validation_keeps_existing_error_and_never_retries(
     for _ in range(2):
         tools, error = runtime.resolve_remotion_runtime_tools(world.project)
         assert tools is None
-        assert error == "missing or invalid launch validation; explicit owned validation required"
+        assert error == ("missing or invalid launch validation; explicit owned validation required: "
+                         "restart the Astrid Runtime after installing or changing the Remotion packages, then retry")
     assert len(calls) == 1 and gate.done
     assert not runtime.remotion_validation_deferred()
+
+
+class _ProjectionReached(Exception):
+    """Sentinel: the launch transaction got past the projection line."""
+
+
+def test_transport_projection_sources_pack_custody_from_the_parent(monkeypatch, tmp_path):
+    """A staged context that carries the selected pack map still validates.
+
+    RS1.3a reproduction: the launch context owns ``ASTRID_SELECTED_PACK_MAP``
+    while the inherited environment does not. The child-process custody gate is
+    untouched, but the launch validation's transport projection sources custody
+    from the parent rather than from the staged overlay.
+    """
+    from astrid.core.subprocess_env import SubprocessEnvPolicyError, _PACK_CUSTODY_ENV
+
+    for name in _PACK_CUSTODY_ENV:
+        monkeypatch.delenv(name, raising=False)
+    staged = {
+        "ASTRID_REMOTION_PROJECT_DIR": str(tmp_path),
+        "ASTRID_SELECTED_PACK_MAP": '{"rendering": "/packs/rendering"}',
+        "ASTRID_VERIFIED_PACK_RELOCATIONS": "[]",
+    }
+
+    # The custody gate is unchanged: handing the overlay straight to a child
+    # still refuses, because the host never owned that pair.
+    with pytest.raises(SubprocessEnvPolicyError, match="parent-owned selected pack custody"):
+        build_child_subprocess_env(base=staged, parent=staged)
+
+    assert runtime._transport_projection(staged).keys() & set(_PACK_CUSTODY_ENV) == set()
+
+    # When the host does own the pair, the projection carries the parent value,
+    # never the staged overlay's.
+    monkeypatch.setenv("ASTRID_SELECTED_PACK_MAP", '{"rendering": "/host/rendering"}')
+    monkeypatch.setenv("ASTRID_VERIFIED_PACK_RELOCATIONS", "[]")
+    owned = runtime._transport_projection(staged)
+    assert owned["ASTRID_SELECTED_PACK_MAP"] == '{"rendering": "/host/rendering"}'
+
+
+def test_launch_transaction_admits_a_staged_context_that_carries_the_pack_map(
+    monkeypatch, tmp_path,
+):
+    """The projection line no longer refuses a staged selected-pack map."""
+    from astrid.core.subprocess_env import _PACK_CUSTODY_ENV
+
+    for name in _PACK_CUSTODY_ENV:
+        monkeypatch.delenv(name, raising=False)
+    project = tmp_path / "remotion"
+    project.mkdir()
+    staged = {
+        "ASTRID_REMOTION_PROJECT_DIR": str(project),
+        "ASTRID_SELECTED_PACK_MAP": '{"rendering": "/packs/rendering"}',
+        "ASTRID_VERIFIED_PACK_RELOCATIONS": "[]",
+    }
+    captured = {}
+
+    def settle_probe(_project, contexts, _python, **_kwargs):
+        captured.update(contexts)
+        raise _ProjectionReached
+
+    monkeypatch.setattr(runtime, "_settle_registries", settle_probe)
+    with pytest.raises(_ProjectionReached):
+        runtime._prepare_remotion_validation_locked(
+            artifact_directory=tmp_path,
+            host_environment={runtime.REMOTION_PROJECT_DIR_ENV: str(project)},
+            python_executable=sys.executable,
+            launch_id="a" * 32,
+            contexts={"host": staged},
+        )
+    candidates = captured["host"]
+    assert staged in candidates
+    assert all(name not in candidates[-1] for name in _PACK_CUSTODY_ENV)
+
+
+def test_launch_context_own_pack_custody_is_projected_not_refused(monkeypatch):
+    """A launch context that restates selected pack custody qualifies, not fails.
+
+    build_child_subprocess_env re-derives the parent-owned custody pair from the
+    live process and refuses a base or parent that restates it with a different
+    value. The launch transaction must strip the pair before projecting, so the
+    host-bootstrap context (which carries its own map while the live process has
+    none) is qualified through that re-derivation instead of raising
+    SubprocessEnvPolicyError and blocking every Remotion launch.
+    """
+    from astrid.core import subprocess_env
+
+    foreign = {"ASTRID_SELECTED_PACK_MAP": '{"nativeproof":{"root":"/nativeproof"}}',
+               "ASTRID_VERIFIED_PACK_RELOCATIONS": "{}"}
+    environment = {"HOME": "/launch/home", "PATH": "/usr/bin", **foreign}
+    for key in subprocess_env._PACK_CUSTODY_ENV:
+        monkeypatch.delenv(key, raising=False)
+    # The unmodified call the fix replaced refused this exact context.
+    with pytest.raises(subprocess_env.SubprocessEnvPolicyError, match="parent-owned"):
+        subprocess_env.build_child_subprocess_env(base=environment, parent=environment)
+    projected = runtime._transport_projection(environment)
+    # The projection drops the context's own pair; the raw mapping keeps it.
+    assert all(key not in projected for key in foreign)
+    assert {key: environment[key] for key in foreign} == foreign

@@ -1,0 +1,19 @@
+schema_version: 3
+id: stub_engine
+name: Stub Engine
+version: 1.0.0
+pack_api: "2.0"
+status: active
+domain: generation
+stability: experimental
+support: community
+visibility: visible
+permissions:
+  - id: project_files
+    reason: Writes one stub output file into the job directory.
+keywords:
+  - stub
+description: Test-only second generation.engine with no ComfyUI imports (Plan 12 E1).
+documentation:
+  kind: skill
+  path: docs/SKILL.md

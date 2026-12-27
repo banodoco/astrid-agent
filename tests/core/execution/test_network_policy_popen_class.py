@@ -50,6 +50,31 @@ def test_guard_still_denies_and_allows(guarded, monkeypatch):
     assert events[-1][1]["allowed"] is True
 
 
+def test_platform_probe_runs_before_the_guard_is_armed(monkeypatch):
+    """CPython 3.11 on Windows runs ``ver`` for platform.uname(); the guard would refuse it.
+
+    packaging's marker environment (pack discovery in every generation child)
+    reads platform.machine(), so the cached probe must be taken before arming.
+    """
+    import platform
+
+    original = subprocess.Popen
+    seen = []
+    monkeypatch.setattr(platform, "uname", lambda: seen.append(subprocess.Popen is original))
+    monkeypatch.setattr(network_policy, "_record", lambda kind, **fields: None)
+    monkeypatch.setattr(network_policy, "_validated_descendant_owner", lambda: False)
+    originals = {}
+    network_policy._patch_native_descendants(originals)
+    try:
+        assert seen == [True]
+        assert subprocess.Popen is not original
+        with pytest.raises(network_policy.NetworkPolicyError):
+            subprocess.Popen("ver", shell=True)
+    finally:
+        for (owner, name), value in originals.items():
+            setattr(owner, name, value)
+
+
 def test_subclass_of_the_guard_is_also_checked(guarded, monkeypatch):
     monkeypatch.setattr(network_policy, "_validated_descendant_owner", lambda: False)
 

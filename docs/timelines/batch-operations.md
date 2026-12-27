@@ -1,5 +1,8 @@
 # Batch media adds
 
+For a single clip use `--add-media`. Python authors add audio with `t.add`
+inside `Timeline.commit` (see the [editing guide](../timeline-editing-guide.md)).
+
 `astrid timelines edit FILM --project PROJECT --operations additions.json` applies
 all operations in one timeline commit. The JSON file has exactly one top-level
 key, `operations`, containing a nonempty array. Each entry has `op: "add"`, a

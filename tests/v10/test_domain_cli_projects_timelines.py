@@ -2761,16 +2761,28 @@ def test_timelines_import_damaged_archive_midway_is_a_clean_failure_envelope(
     assert json.loads(captured.out)["error"]["code"] == "validation_error"
 
 
-@pytest.mark.parametrize("verb_args", [["import", "x.astrid"], ["export", "film", "--out", "x.astrid"]])
+# Export previews the selection (export_plan) before it writes (export_timeline),
+# so a Runtime conflict can surface from either step; both must stay clean.
+@pytest.mark.parametrize("verb_args, conflict_at", [
+    (["import", "x.astrid"], "import"),
+    (["export", "film", "--out", "x.astrid"], "preview"),
+    (["export", "film", "--out", "x.astrid"], "write"),
+])
 def test_timelines_transfer_runtime_conflict_is_a_clean_failure_envelope(
-    capsys, monkeypatch, tmp_path, verb_args
+    capsys, monkeypatch, tmp_path, verb_args, conflict_at
 ) -> None:
     from astrid.sdk.workspace_client import WorkspaceClientError
 
     def _conflict(*_args, **_kwargs):
         raise WorkspaceClientError(409, "conflict", "timeline slug already exists", {"slug": "film"})
 
+    def _previewed(*_args, **_kwargs):
+        return {"manifest": {"transcripts": []}, "timeline": {}, "transcripts": {}, "media": [],
+                "selection": {"mode": "referenced", "referenced": [], "extra": [], "excluded": []}}
+
     monkeypatch.setattr("astrid.sdk.timeline_transfer.import_timeline", _conflict)
+    monkeypatch.setattr("astrid.sdk.timeline_transfer.export_plan",
+                        _conflict if conflict_at == "preview" else _previewed)
     monkeypatch.setattr("astrid.sdk.timeline_transfer.export_timeline", _conflict)
     args = [str(tmp_path / a) if a.endswith(".astrid") else a for a in verb_args]
     rc = _run("timelines", [*args, "--project", "demo", "--json"])
@@ -2793,6 +2805,16 @@ def test_projects_list_default_matches_explicit_json(capsys) -> None:
     assert envelope["ok"] is True
     assert envelope["data"] == [{"slug": "demo", "name": "Demo"}]
 
+
+def test_timelines_list_without_project_names_the_current_project(capsys) -> None:
+    client = _FakeClient()
+
+    assert _run("timelines", ["list"], client=client) == 0
+
+    assert ("timelines.list", {"project": None}) in client.calls
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "TIMELINE  NAME  PROJECT"
+    assert lines[1] == "main  Main  demo"
 
 def test_timelines_visualize_forwards_scan_options(capsys) -> None:
     client = _FakeClient()

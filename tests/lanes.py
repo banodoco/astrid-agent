@@ -57,6 +57,7 @@ DARWIN = "darwin-native"
 INTEGRATION = "lanes-integration"  # .github/workflows/lanes.yml
 OPT_IN = "lanes-opt-in"  # .github/workflows/lanes.yml
 INSTALLED = "lanes-installed"  # .github/workflows/lanes.yml
+ENGINE_DEPS = "ci-engine-deps"  # .github/workflows/ci.yml
 
 
 def has_media_tools() -> bool:
@@ -135,6 +136,7 @@ LANES: dict[str, Lane] = {
     "darwin_native": Lane("platform", "needs native macOS APIs", lambda: sys.platform == "darwin", (DARWIN,), default_off=True),
     "ffmpeg": Lane("dependency", "needs ffmpeg and ffprobe on PATH", has_media_tools, (UBUNTU,), provision="ffmpeg"),
     "node": Lane("dependency", "needs Node on PATH", lambda: bool(shutil.which("node")), (UBUNTU,), provision="setup-node"),
+    "ripgrep": Lane("dependency", "needs ripgrep on PATH", lambda: bool(shutil.which("rg")), (UBUNTU,), provision="ripgrep"),
     "font": Lane("dependency", "needs a system TTF font (DejaVu Sans on Linux, Arial on macOS)", has_font, (UBUNTU,), provision="fonts-dejavu-core"),
     "chrome": Lane(
         "dependency", "needs the provisioned Remotion headless Chromium (npx remotion browser ensure)", has_chrome,
@@ -166,7 +168,14 @@ LANES: dict[str, Lane] = {
     "omp": Lane("manual", "needs an OMP source checkout (ASTRID_OMP_TEST_PACKAGE_ROOT) and Bun; no CI job", _never, default_off=True),
     "pack_build_tools": Lane("manual", "needs Node and a pinned esbuild binary (ASTRID_BUILD_TEST_NODE, ASTRID_BUILD_TEST_ESBUILD) for the pack asset builder; no CI job", _never, default_off=True),
     "gpu": Lane("manual", "needs ComfyUI with model weights on a GPU machine; no CI job", _never, default_off=True),
-    "engine_deps": Lane("manual", "needs the engine lock's transformers and torch (CPU wheels allowed) plus model import dependencies, and ASTRID_QWENTTS_CHECKOUT at the recipe's pin; no CI job yet", lambda: importlib.util.find_spec("transformers") is not None, default_off=True),
+    "engine_deps": Lane(
+        "dependency",
+        "needs CPU torch, the engine.json model-import packages and ComfyUI at the engine pin (ASTRID_H3_TESTKIT_ENGINE), "
+        "as scripts/worker-env/h3-engine-deps.sh installs them; the Qwen3 TTS constructor checks also need the engine "
+        "lock's package versions and ASTRID_QWENTTS_CHECKOUT, which the release preflight (scripts/preflight.py) provides",
+        lambda: importlib.util.find_spec("transformers") is not None,
+        (ENGINE_DEPS,), default_off=True, provision="scripts/worker-env/h3-engine-deps.sh",
+    ),
 }
 DEFAULT_OFF = tuple(name for name, lane in LANES.items() if lane.default_off)
 DECLARED = re.compile(r"\[declared:([a-z_]+)\]")

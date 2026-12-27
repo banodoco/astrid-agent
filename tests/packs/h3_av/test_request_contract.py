@@ -44,7 +44,7 @@ def _v2_request(operation: str = "continue", **extra: object) -> dict[str, objec
         ]
     request = {"version": 2, "duration": 8,
                "prompt": "Continue the source-backed audiovisual scene.",
-               "continuation": operation == "continue", "media": [timeline], "settings": {}}
+               "media": [timeline], "settings": {}}
     request.update(extra)
     return request
 
@@ -53,9 +53,20 @@ def _v2_request(operation: str = "continue", **extra: object) -> dict[str, objec
 def test_source_backed_operations_are_normalized(operation: str) -> None:
     jsonschema.validate(_v2_request(operation=operation), V2_SCHEMA)
     request = normalize_request(_v2_request(operation=operation))
-    assert request.value.get("continuation", False) == (operation == "continue")
+    assert "continuation" not in request.value
     assert request.value["media"][0]["asset"] == "source.mp4"
     assert request.value["media"][0]["range"] == [0.0, 4.0]
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_public_continuation_flag_is_refused(flag: bool) -> None:
+    assert "continuation" not in V2_SCHEMA["properties"]
+    raw = _v2_request(continuation=flag)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(raw, V2_SCHEMA)
+    with pytest.raises(H3RequestError) as caught:
+        normalize_request(raw)
+    assert str(caught.value) == "request contains unsupported field(s): continuation"
 
 
 def test_source_free_generate_is_admitted_with_a_bounded_output() -> None:

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from PIL import Image, PngImagePlugin
 
-from astrid.core.execution import generic_host
+from astrid.core.execution import thumbnail_settlement
 from astrid.core.execution.generic_host import GenericPackHost
 from astrid.core.execution.thumbnails import ThumbnailError
 
@@ -121,7 +121,7 @@ def test_generation_thumbnail_failure_keeps_original_output(
     def fail(*_args: object, **_kwargs: object) -> object:
         raise ThumbnailError("decoder failed")
 
-    monkeypatch.setattr(generic_host, "extract_thumbnail", fail)
+    monkeypatch.setattr(thumbnail_settlement, "extract_thumbnail", fail)
     host = object.__new__(GenericPackHost)
 
     thumbnails, diagnostics = host._generation_thumbnail_outputs(
@@ -207,7 +207,7 @@ def test_generation_thumbnail_omits_digest_already_used_by_creative_output(
         destination.write_bytes(source.read_bytes())
         return (1, 1)
 
-    monkeypatch.setattr(generic_host, "extract_thumbnail", reuse_creative)
+    monkeypatch.setattr(thumbnail_settlement, "extract_thumbnail", reuse_creative)
     host = object.__new__(GenericPackHost)
 
     thumbnails, diagnostics = host._generation_thumbnail_outputs(
@@ -242,3 +242,49 @@ def test_generation_thumbnail_skips_when_output_budget_has_no_headroom(tmp_path:
     assert thumbnails == []
     assert diagnostics == []
     assert output.is_file()
+
+
+def test_generation_thumbnails_carry_distinct_association_ordinals(tmp_path: Path) -> None:
+    """Two visual results must not collapse onto one thumbnail association.
+
+    Runtime identifies every managed output by
+    ``(output_port, group_key, variant_key, ordinal)`` and defaults
+    ``variant_key`` to the ordinal.  A workflow with two visual results
+    therefore yields two thumbnails that must each carry their own ordinal;
+    otherwise both map to ``("thumbnail", "default", "0", 0)`` and Runtime
+    rejects the settlement.
+    """
+    attempt = tmp_path / "attempt"
+    output_root = attempt / "outputs"
+    output_root.mkdir(parents=True)
+    first = output_root / "pose.png"
+    second = output_root / "overlay.png"
+    Image.new("RGB", (64, 64), (10, 40, 90)).save(first)
+    Image.new("RGB", (64, 64), (200, 30, 30)).save(second)
+    results = [
+        _creative_output(first, media_type="image/png", ordinal=0),
+        _creative_output(second, media_type="image/png", ordinal=1),
+    ]
+
+    host = object.__new__(GenericPackHost)
+    thumbnails, diagnostics = host._generation_thumbnail_outputs(
+        results,
+        attempt_root=attempt,
+        task_data={"expected_effect": {"effect_type": "generation.publish_v1"}},
+    )
+
+    assert diagnostics == []
+    assert len(thumbnails) == 2
+    # Thumbnails continue the manifest's ordinal sequence, so they never
+    # reuse a creative ordinal.
+    assert [row["ordinal"] for row in thumbnails] == [2, 3]
+    keys = [
+        (
+            row["output_port"],
+            row.get("group_key", "default"),
+            row.get("variant_key", str(row["ordinal"])),
+            row["ordinal"],
+        )
+        for row in thumbnails
+    ]
+    assert len(set(keys)) == len(keys) == 2

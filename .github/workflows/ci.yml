@@ -6,15 +6,19 @@ name: CI
 on:
   push:
     branches: [main, release-1, "int/**", "release/*/main"]
-  # Plan and fix branches land in release/<N>/main by pull request; their own pushes start nothing. A pull request
-  # runs only the cheap subset: fast checks, unit shard 1 of 8 (and the unit aggregate), and boundary. The heavy jobs
-  # (windows, darwin, release wheels, shards 2-8) carry `if: github.event_name != 'pull_request'` and run on the push.
+# Plan and fix branches land in release/<N>/main by pull request; their own pushes start nothing. A pull request
+# runs only the cheap subset: fast checks, unit shard 1 of 8 (and the unit aggregate), boundary and the engine deps
+# lane. The heavy jobs (windows, darwin, release wheels, shards 2-8) carry `if: github.event_name != 'pull_request'`
+# and run on the push.
   pull_request:
     branches: ["release/*/main"]
   workflow_dispatch:
 
+# A push to release/<N>/main is never cancelled. Its group also carries the commit SHA so that pushes of different
+# commits run side by side instead of queueing behind each other (one push waited 1h53 in a shared per-ref group, and
+# a shared group keeps only one pending run). Every other ref keeps the per-ref group and its cancel-in-progress rule.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main')) && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/int/r1' && !(startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main')) }}
 
 env:
@@ -73,6 +77,8 @@ jobs:
       ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
       ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
       ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_RUNPOD_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_RUNPOD_CHECKOUT: ${{ github.workspace }}/runpod-checkout
 
     steps:
       - name: Check out repository
@@ -106,6 +112,15 @@ jobs:
           repository: ${{ steps.lifecycle-pin.outputs.repository }}
           ref: ${{ steps.lifecycle-pin.outputs.revision }}
           path: runpod-lifecycle-checkout
+
+      # tests/core/generation/test_engine_release.py builds its RunPod SDK wheel from this exact revision (its
+      # BASES['runpod']); the pip-installed runpod package is not a Git checkout, so the resolver needs this one.
+      - name: Check out the pinned RunPod SDK (test fixtures)
+        uses: actions/checkout@v4
+        with:
+          repository: runpod/runpod-python
+          ref: 0786b3d51855a66176fea1e7443b92e7ef2d01b5
+          path: runpod-checkout
 
       - name: Restore pip cache (C-08)
         id: c08-agent-ci-4
@@ -240,6 +255,8 @@ jobs:
       ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
       ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
       ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_RUNPOD_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_RUNPOD_CHECKOUT: ${{ github.workspace }}/runpod-checkout
     strategy:
       fail-fast: false
       matrix:
@@ -303,6 +320,45 @@ jobs:
           test "$checked_out" = "$LIFECYCLE_REVISION"
           echo "- RunPod lifecycle: $checked_out" >> "$GITHUB_STEP_SUMMARY"
 
+      # tests/core/generation/test_engine_release.py builds its RunPod SDK wheel from this exact revision (its
+      # BASES['runpod']); the pip-installed runpod package is not a Git checkout, so the resolver needs this one.
+      - name: Check out the pinned RunPod SDK (test fixtures)
+        uses: actions/checkout@v4
+        with:
+          repository: runpod/runpod-python
+          ref: 0786b3d51855a66176fea1e7443b92e7ef2d01b5
+          path: runpod-checkout
+
+      # tests/core/generation/test_engine_release.py records the patch each product wheel carries as `git diff --binary`
+      # from the commit its BASES names. The checkouts above are depth 1, and the Agent base is not an ancestor of the
+      # branch, so no checkout here can be relied on to hold its base; fetch each one alone rather than the whole history.
+      - name: Fetch the base commits the release tests diff against
+        shell: bash
+        run: |
+          set -euo pipefail
+          while read -r name sha; do
+            case "$name" in
+              astrid) checkout="$GITHUB_WORKSPACE" ;;
+              astrid-runtime) checkout="$ASTRID_RUNTIME_CHECKOUT" ;;
+              runpod-lifecycle) checkout="$ASTRID_RUNPOD_LIFECYCLE_CHECKOUT" ;;
+              runpod) checkout="$ASTRID_RUNPOD_CHECKOUT" ;;
+              *) echo "unknown release-test base: $name" >&2; exit 1 ;;
+            esac
+            git -C "$checkout" fetch --no-tags --depth=1 origin "$sha"
+            test "$(git -C "$checkout" rev-parse "${sha}^{commit}")" = "$sha"
+            echo "- Release-test base $name: $sha" >> "$GITHUB_STEP_SUMMARY"
+          done < <(python3 - <<'PY'
+          import ast
+          from pathlib import Path
+
+          module = ast.parse(Path("tests/core/generation/test_engine_release.py").read_text())
+          bases = next(node.value for node in module.body if isinstance(node, ast.Assign)
+                       and any(getattr(target, "id", None) == "BASES" for target in node.targets))
+          for name, sha in ast.literal_eval(bases).items():
+              print(name, sha)
+          PY
+          )
+
       - name: Restore pip cache (C-08)
         id: c08-agent-ci-3
         uses: actions/cache/restore@v4
@@ -332,7 +388,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          sudo apt-get install -y ffmpeg fonts-dejavu-core ripgrep
+          rg --version
         shell: bash
 
       - name: Install package with dev extras
@@ -374,10 +431,12 @@ jobs:
       - name: Unit tests (default lane shard)
         # Read the committed baseline for selection; write only this shard's
         # measured tests so the eight artifacts can be merged without stale entries.
+        # least_duration balances shards by estimated time; the default duration_based_chunks keeps collection order,
+        # so one slow directory (tests/core/generation) piled into shard 1 whenever the baseline went stale.
         env:
           PYTHONUNBUFFERED: 1
           ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: 1
-        run: python -m pytest -v -rA --durations=40 --splits 8 --group ${{ matrix.group }} --durations-path tests/.test_durations --store-durations --clean-durations
+        run: python -m pytest -v -rA --durations=40 --splits 8 --group ${{ matrix.group }} --splitting-algorithm least_duration --durations-path tests/.test_durations --store-durations --clean-durations
 
       - name: Upload measured test durations
         if: always()
@@ -396,6 +455,63 @@ jobs:
           path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
           key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
 
+  # On a release/<N>/main push, fold the eight shards' measured timings over the committed baseline into one artifact,
+  # test-durations-merged. Refreshing tests/.test_durations is then: download that artifact from a full push run and
+  # commit it as the file. CI never commits it itself.
+  unit-durations:
+    name: unit test durations (merged)
+    if: ${{ always() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [unit-shard]
+    steps:
+      - name: Check out the committed durations baseline
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/.test_durations
+          sparse-checkout-cone-mode: false
+
+      - name: Download the shard durations
+        uses: actions/download-artifact@v4
+        with:
+          pattern: test-durations-[0-9]*
+          path: shard-durations
+
+      - name: Merge the shard durations over the baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+          baseline = Path("tests/.test_durations")
+          merged = json.loads(baseline.read_text())
+          before = len(merged)
+          shards = sorted(Path("shard-durations").glob("test-durations-*/.test_durations"))
+          if not shards:
+              raise SystemExit("no test-durations-* shard artifacts were downloaded")
+          measured = {}
+          for shard in shards:
+              measured.update(json.loads(shard.read_text()))
+          merged.update(measured)
+          Path("test-durations-merged").mkdir()
+          Path("test-durations-merged/.test_durations").write_text(json.dumps(merged, sort_keys=True, separators=(",", ":")) + "\n")
+          print("## Unit test durations")
+          print(f"- shard artifacts merged: {len(shards)} of 8")
+          print(f"- tests measured in this run: {len(measured)} ({sum(measured.values()) / 60:.0f} min)")
+          print(f"- entries: baseline {before}, merged {len(merged)}")
+          PY
+
+      - name: Upload the merged durations
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 30
+          name: test-durations-merged
+          path: test-durations-merged/.test_durations
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
   unit:
     name: unit
     if: always()
@@ -413,6 +529,42 @@ jobs:
             exit 1
           fi
           echo "unit passed"
+
+  # The engine_deps lane (tests/lanes.py): the tests the default unit lane deselects because they import the
+  # engine's packages. Same setup and run commands as the hosted focused proof (.github/focused-proof.py): CPU torch,
+  # the packages in astrid/packs/h3_av/testkit/engine.json and ComfyUI at its pin, then pytest -m engine_deps.
+  # The script starts pytest with a clean environment, and the lane is default_off: a dependency missing there
+  # is a failure, never a skip.
+  engine-deps:
+    name: engine deps
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ASTRID_CI_JOB: ci-engine-deps
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.32"
+
+      - name: Install the CPU engine dependencies
+        run: bash scripts/worker-env/h3-engine-deps.sh setup
+
+      # tests/core/generation/test_source_patch_{config,equivalence}_cpu.py also need the engine lock's package
+      # versions and ASTRID_QWENTTS_CHECKOUT; the release preflight runs them (scripts/preflight.py).
+      - name: Engine dependency tests (engine_deps lane)
+        run: >-
+          bash scripts/worker-env/h3-engine-deps.sh run -q -rA
+          --ignore=tests/core/generation/test_source_patch_config_cpu.py
+          --ignore=tests/core/generation/test_source_patch_equivalence_cpu.py
 
   darwin-native:
     name: darwin native

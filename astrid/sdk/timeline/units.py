@@ -1,6 +1,7 @@
 """Units (canvas px vs an element's stored grid) and formula/moment values as the sheet and --set write them."""
 from __future__ import annotations
 
+import json
 import math
 import re
 from fractions import Fraction
@@ -8,6 +9,21 @@ from typing import Any, Mapping
 
 from astrid.core.timeline import moments as mo
 from astrid.sdk.timeline._common import LOGICAL_PX, POSITION_KEYS, TimelineEditError, _num, _r
+
+
+LIVE_SCENE = 'haus.astrid.liveScene'
+
+
+def live_scene_duration(app: Any) -> int | float | None:
+    """The ``manifest.duration`` of a clip's ``app.liveScene`` package, or None when unknown."""
+    scene = app.get('liveScene') if isinstance(app, Mapping) else None
+    body = scene.get('packageBody') if isinstance(scene, Mapping) else None
+    try:
+        value = json.loads(body)['manifest']['duration'] if isinstance(body, str) else None
+    except (ValueError, KeyError, TypeError):
+        return None
+    ok = type(value) in (int, float) and math.isfinite(value) and value > 0
+    return value if ok else None
 
 
 def trim_source_interval(source_in: int | float, source_out: int | float,

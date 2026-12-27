@@ -6,8 +6,9 @@ Backend dispatch goes through ``BackendAdapter``.
 Features are validated per-mode.
 
 The executor's backend loop is music-only. The typed SDK facade routes
-``mode='tts'`` to the exact-text speech action before this executor is
-admitted; direct action invocation still rejects non-music modes.
+``mode='tts'`` to the exact-text speech action and ``mode='sfx'`` to the
+ComfyUI Foley entry before this executor is admitted; direct action invocation
+refuses every non-music mode with an ``AstridError`` naming where that mode runs.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from astrid.core._shared.result_manifest import complete_output_metadata
 from astrid.pack_api import add_choice_arg
 from astrid.pack_api import AstridError
 from astrid.pack_api import write_json_atomic
+from astrid.pack_api import run_pack_main
 from astrid.core.generation import GENERATION_RESULT_KEY
 from astrid.core.generation.backends import (
     GenerationResult,
@@ -41,6 +43,7 @@ from astrid.packs.generation.shared._common import (
     _create_backend_adapter,
     _drop_unsupported,
     _load_prompts,
+    _managed_step_from_environment,
     _manifest_path_for_run_dir,
     _resolve_seed,
     build_generation_manifest,
@@ -114,21 +117,43 @@ def _parse_bool_str(value: Any) -> bool | None:
 
 
 _VALID_MODES = {"music"}
-_UNWIRED_MODES = {"tts", "sfx"}
+# Modes this music-only executor refuses because another route serves them: a
+# sentence naming where the mode runs, and the command that runs it there.
+_SERVED_ELSEWHERE: dict[str, tuple[str, str]] = {
+    "tts": ("speech runs through astrid generate audio --mode tts (the typed SDK routes tts to "
+            "generation.generate_speech)",
+            'astrid generate audio --mode tts "<text>"'),
+    "sfx": ("sound effects run through the ComfyUI Foley entry with astrid generate audio --mode sfx",
+            'astrid generate audio --mode sfx "<prompt>" --video-ref <clip>'),
+}
+
+
+def _refuse_mode(cause: str, recovery_command: str) -> AstridError:
+    """Refuse a mode this executor does not serve, naming the modes it does."""
+    return AstridError(
+        cause,
+        valid_options=sorted(_VALID_MODES),
+        recovery_command=recovery_command,
+        code="input_rejected",
+        field="mode",
+    )
 
 
 def _validate_mode(mode: str) -> str:
-    """Validate direct action mode; typed SDK TTS routing happens upstream."""
+    """Validate direct action mode; typed SDK TTS and Foley routing happen upstream."""
     if mode in _VALID_MODES:
         return mode
-    if mode in _UNWIRED_MODES:
-        raise SystemExit(
-            f"Mode {mode!r} is not wired this sprint. "
-            f"Available modes: {', '.join(sorted(_VALID_MODES))}."
+    served_elsewhere = _SERVED_ELSEWHERE.get(mode)
+    if served_elsewhere is not None:
+        where, command = served_elsewhere
+        raise _refuse_mode(
+            f"Mode {mode!r} is not served by generation.generate_audio, which generates music only; "
+            f"{where}.",
+            command,
         )
-    raise SystemExit(
-        f"Unknown mode {mode!r}. Must be one of: "
-        f"{', '.join(sorted(_VALID_MODES))}."
+    raise _refuse_mode(
+        f"Unknown mode {mode!r}. Must be one of: {', '.join(sorted(_VALID_MODES))}.",
+        f"retry with --mode {', '.join(sorted(_VALID_MODES))}",
     )
 
 
@@ -183,7 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--mode",
         required=True,
-        help="Direct action mode: music. The typed SDK routes tts to generate_speech.",
+        help="Direct action mode: music. The typed SDK routes tts to generate_speech and sfx to the ComfyUI Foley entry.",
     )
     prompt_group = p.add_mutually_exclusive_group()
     prompt_group.add_argument(
@@ -292,7 +317,7 @@ def generate_core(
             recovery_command="invoke generation.generate_audio with a runtime project, or pass --out for explicit isolated tooling",
         )
 
-    # --- validate mode (hard-reject tts/sfx before anything) -----------------
+    # --- validate mode (refuse tts/sfx before anything) ----------------------
     mode_name: str = _validate_mode(args.mode)
 
     # --- load backend registry ----------------------------------------------
@@ -358,6 +383,8 @@ def generate_core(
         args.execution,
         env_file=args.env_file,
     )
+    # A host-admitted managed operation binds its provider call ID durably here.
+    managed = _managed_step_from_environment()
 
     # --- sequential N=1 generation loop -------------------------------------
     all_outputs: list[dict[str, Any]] = []
@@ -459,6 +486,7 @@ def generate_core(
                 mode=mode_name,
                 params=params,
                 out_dir=audio_dir,
+                **({"managed": managed} if managed is not None else {}),
             )
             generated_paths.extend(result.image_paths)
 
@@ -655,10 +683,15 @@ def run_sdk(argv: list[str] | None = None) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     warn_if_unledgered()
-    result = generate_core(argv)
-    manifest_path = _manifest_path_for_run_dir(result.run_dir)
-    print(f"manifest={manifest_path}")
-    return 0
+
+    def generate() -> int:
+        result = generate_core(argv)
+        print(f"manifest={_manifest_path_for_run_dir(result.run_dir)}")
+        return 0
+
+    # The canonical pack renderer turns an AstridError refusal (an unserved mode
+    # included) into a structured stderr message with exit code 2, not a traceback.
+    return run_pack_main("generation.generate_audio", generate, argv=argv)
 
 
 if __name__ == "__main__":

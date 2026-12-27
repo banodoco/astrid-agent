@@ -150,6 +150,51 @@ test('a drifted command in the selected invocation fails before producing an unc
   assert.throws(() => pcmAacMp4Stitch('/attempt/output.mp4'), /private .mov/);
 });
 
+test('stitcher and pre-stitcher accept Remotion paths built through a TMPDIR alias of the invocation root', () => {
+  // Astrid points TMPDIR at a /proc/<pid>/fd/<n> alias of the invocation root
+  // for long attempt paths (run.py _execute_remotion_locked). Remotion then
+  // builds its audio/pre-encode inputs through the alias while the capture
+  // output keeps the real path; a symlink alias reproduces that shape here.
+  // The args below are the exact tokens stitch-frames-to-video.js builds for
+  // the PCM range render (parallel pre-encode variant, captured from
+  // Remotion 4.0.509 internalStitchFramesToVideo).
+  const os = require('node:os');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pcm-aac-alias-'));
+  try {
+    const root = path.join(base, 'root');
+    const alias = path.join(base, 'alias');
+    fs.mkdirSync(root);
+    fs.symlinkSync(root, alias, 'dir');
+    const aliasOutput = path.join(root, 'capture.mov');
+    const aliasRewrite = pcmAacMp4Stitch(aliasOutput);
+    const aliasPreVideo = path.join(alias, 'react-motion-renderABC', 'pre-encode.mkv');
+    const aliasAudio = path.join(alias, 'remotion-v4.0.509-assetsxyz', 'remotion-audio-preprocessing', 'audio.wav');
+    const realMetadata = ['-movflags', 'faststart', '-map_metadata', '-1', '-metadata', 'comment=Made with Remotion 4.0.509', '-y'];
+    const stitchArgs = ['-i', aliasPreVideo, '-i', aliasAudio, '-c:a', 'copy', '-c:v', 'copy', ...realMetadata, aliasOutput];
+    assert.deepEqual(
+      aliasRewrite({type: 'stitcher', args: stitchArgs}),
+      ['-i', aliasPreVideo, '-i', aliasAudio, ...audioEncoding, '-c:v', 'copy', ...realMetadata, '-f', 'mp4', aliasOutput],
+    );
+    const preArgs = ['-r', '24', '-f', 'image2pipe', '-s', '320x180', '-vcodec', 'mjpeg', '-i', '-', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-video_track_timescale', '90000', '-crf', '18', '-y', aliasPreVideo];
+    assert.deepEqual(
+      aliasRewrite({type: 'pre-stitcher', args: preArgs}),
+      [...preArgs.slice(0, -1), '-f', 'mp4', aliasPreVideo],
+    );
+    // An alias that resolves outside the invocation root must still fail
+    // closed: canonical containment, not the lexical prefix, decides scope.
+    const outside = path.join(base, 'outside');
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, path.join(root, 'escape'), 'dir');
+    const escapeAudio = path.join(root, 'escape', 'remotion-audio-preprocessing', 'audio.wav');
+    assert.throws(
+      () => aliasRewrite({type: 'stitcher', args: ['-i', aliasPreVideo, '-i', escapeAudio, '-c:a', 'copy', '-c:v', 'copy', ...realMetadata, aliasOutput]}),
+      /Unexpected Remotion PCM\/AAC stitch command/,
+    );
+  } finally {
+    fs.rmSync(base, {recursive: true, force: true});
+  }
+});
+
 test('Astrid config registers the hook only for an explicitly scoped capture output', () => {
   const prior = process.env.ASTRID_REMOTION_PCM_AAC_OUTPUT;
   try {

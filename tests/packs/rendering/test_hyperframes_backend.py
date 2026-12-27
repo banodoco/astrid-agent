@@ -554,3 +554,49 @@ def test_hyperframes_remotion_combined_render(tmp_path: Path, monkeypatch: pytes
         ("rendering.remotion", 12, 32),
         ("hyperframes.renderer", 32, 44),
     ], windows
+
+
+def test_hyperframes_render_passes_onnxruntime_cuda_skip_to_npx_child_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The npx child env must skip the onnxruntime-node CUDA download.
+
+    hyperframes@0.7.107 pulls onnxruntime-node@1.21.1, whose postinstall
+    downloads a CUDA 12 GPU archive (HTTP 404 on hosted lanes) and fails
+    the whole install.  ONNXRUNTIME_NODE_INSTALL_CUDA=skip makes the
+    install CPU-only so the pinned CLI installs and renders.
+    """
+    from types import SimpleNamespace
+
+    module = _load_pack_render_module()
+    timeline_path = _text_timeline(tmp_path)
+    request_path = tmp_path / "request.json"
+    result_path = tmp_path / "result.json"
+    request = {
+        "schema_version": 1,
+        "output_name": "out.mp4",
+        "timeline_path": str(timeline_path),
+    }
+    request_path.write_text(json.dumps(request), encoding="utf-8")
+
+    captured: dict = {}
+
+    def fake_run(args, **kwargs):
+        captured["args"] = list(args)
+        captured["env"] = dict(kwargs.get("env") or {})
+        out = Path(args[args.index("-o") + 1])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"fake-mp4")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "find_node22", lambda: "/usr/bin/node")
+    monkeypatch.setattr(module.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+
+    assert module._run("render", request, request_path, result_path) == 0
+    assert captured["args"][0] == "npx"
+    assert any(str(arg).startswith("hyperframes@") for arg in captured["args"])
+    assert captured["env"].get("ONNXRUNTIME_NODE_INSTALL_CUDA") == "skip"
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    assert result["schema_version"] == 1
+    assert result["video"]["path"] == "outputs/out.mp4"

@@ -10,6 +10,7 @@ prepared connection opens in under a second (median of three).
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import statistics
 import subprocess
@@ -208,6 +209,14 @@ def test_fresh_reset_uses_launcher_owner_authority_and_preserves_scoped_connecti
     monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(data))
     monkeypatch.setenv("ASTRID_RUNTIME_SOURCE_MANIFEST", str(manifest))
     monkeypatch.setenv("ASTRID_RUNTIME_DOOR_PORT", "0")
+    # A source owner is matched by the files it loaded from the profile's checkouts
+    # (astrid-dev#3287). As on a pod, where both are editable installs, make the
+    # owner import the Runtime from runtime_checkout() rather than site-packages,
+    # and keep that checkout free of bytecode.
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([
+        str(runtime_checkout()), str(runtime_checkout() / "packages" / "python"),
+        *[entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]]))
     launcher = _launcher_command()
 
     def command(*args):

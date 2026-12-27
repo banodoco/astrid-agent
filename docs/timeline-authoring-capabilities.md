@@ -1,5 +1,12 @@
 # Timeline authoring capabilities
 
+This page documents `TimelineSession`, the low-level session API that
+`Timeline` wraps. It is not deprecated, but it is not the authoring surface.
+Python authors write edits with `Timeline.open(project, timeline)` and
+`tl.commit(fn)` (`t.add`, `t.add_text`, `t.clip(id)...`); see the
+[editing guide](timeline-editing-guide.md). The detached authoring-bundle
+publish path (see the held section below) is not the default route.
+
 `timelines show` and `client.timelines.open_composition` are read-only,
 revision-pinned projections. Native edits use registered `EditCommand`s through
 `TimelineSession`; the session captures original read/expect guards once and

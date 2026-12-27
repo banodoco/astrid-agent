@@ -661,3 +661,42 @@ def test_output_labels_ignore_logs() -> None:
         "completed task=- run=- output=report.txt"
     )
     assert _completed_line({"outputs": [{"resource": log}]}) == "completed task=- run=- output=-"
+
+
+class _OpenRuns(_Runs):
+    def __init__(self, owner, *, open_error: str) -> None:
+        super().__init__(owner)
+        self._open_error = open_error
+
+    def open(self, run_id=None, *, project=None, no_open=False, **_kwargs):
+        self.owner.calls.append(("runs.open", {"project": project, "run_id": run_id, "no_open": no_open}))
+        return DomainResult.success({
+            "project_id": project, "run_id": run_id or "R-1", "task_id": "T-1",
+            "local_path": "/path/x.mp4", "opened": False, "open_error": self._open_error,
+        })
+
+
+def test_runs_open_no_open_reports_once_without_repeating_the_path(capsys) -> None:
+    client = _Client()
+    client.runs = _OpenRuns(client, open_error="--no-open was given; open local_path by hand")
+
+    assert _run("runs", ["open", "R-1", "--project", "P-1", "--no-open"], client) == 0
+
+    captured = capsys.readouterr()
+    assert "local path: /path/x.mp4" in captured.out
+    assert "not opened (--no-open)" in captured.err
+    assert "file:" not in captured.err
+    assert "open local_path by hand" not in captured.err
+
+
+def test_runs_open_real_failure_still_reports_reason_and_file(capsys) -> None:
+    client = _Client()
+    client.runs = _OpenRuns(
+        client, open_error="could not open with the OS opener: no GUI session; open local_path by hand",
+    )
+
+    assert _run("runs", ["open", "R-1", "--project", "P-1"], client) == 0
+
+    err = capsys.readouterr().err
+    assert "not opened: could not open with the OS opener" in err
+    assert "file: /path/x.mp4" in err

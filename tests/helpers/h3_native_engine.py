@@ -42,8 +42,11 @@ def prepare_outer_service(recipe, root: Path, started: Path):
         "import os\nfrom pathlib import Path\n"
         f"with Path({str(started)!r}).open('a') as _f: _f.write(str(os.getpid())+'\\n')\n"
         + server_code())
+    # The CPU profile's runtime switches are part of the installed recipe.
+    # Keep them when substituting the HTTP peer for the inference executable.
+    launch_flags = tuple(arg for arg in recipe.start.argv if arg.startswith("--"))
     argv = (sys.executable, str(server), str(recipe.start.port), str(schema_path),
-            str(config), str(expected), str(fixture / "http-evidence.json"))
+            str(config), str(expected), str(fixture / "http-evidence.json"), *launch_flags)
     recipe = replace(recipe, start=replace(recipe.start, argv=argv))
     locked, results = [], []
     for model in models:

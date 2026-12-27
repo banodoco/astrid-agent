@@ -90,8 +90,31 @@ class CapacityExhaustedError(TargetObservationError):
 
     code = "capacity_exhausted"
 
-    def __init__(self, message: str, *, gate: str = "capacity", **kwargs) -> None:
+    def __init__(self, message: str, *, gate: str = "capacity",
+                 provider_status_code: int | None = None,
+                 provider_message: str | None = None, **kwargs) -> None:
+        # A provider capacity rejection carries the provider's own status and
+        # reason. RunPod uses one sentence for a stock-out and for a request
+        # no host can satisfy, so Astrid must not relabel it as a definite
+        # exhaustion of its own observation.
+        self.provider_status_code = (
+            provider_status_code if type(provider_status_code) is int else None)
+        self.provider_message = provider_message if provider_message else None
         super().__init__(message, gate=gate, **kwargs)
+
+
+def _provider_capacity_reason(cause: BaseException | None) -> tuple[int | None, str | None]:
+    """Extract the typed status and bounded reason from a capacity cause."""
+    if cause is None:
+        return None, None
+    status = getattr(cause, "status_code", None)
+    status = status if type(status) is int else None
+    message = " ".join(str(cause).split()) or None
+    if message is not None and status is not None:
+        prefix = f"RunPod create HTTP {status}: "
+        if message.startswith(prefix):
+            message = message[len(prefix):] or None
+    return status, message[:1000] if message is not None else None
 
 
 @dataclass(frozen=True)
@@ -1652,7 +1675,14 @@ async def acquire_target(
                 )
                 attempt = retry_ready
                 if single_attempt:
-                    raise CapacityExhaustedError("capacity_unavailable: one definite capacity rejection", gate="capacity", retryable=True, custody="none") from exc
+                    provider_status, provider_message = _provider_capacity_reason(exc.__cause__)
+                    detail = f" (HTTP {provider_status})" if provider_status is not None else ""
+                    reason = f": {provider_message}" if provider_message else ""
+                    raise CapacityExhaustedError(
+                        f"capacity_unavailable: provider capacity rejection{detail}{reason}",
+                        gate="capacity", retryable=True, custody="none",
+                        provider_status_code=provider_status,
+                        provider_message=provider_message) from exc
                 if max_create_attempts is None or attempt["create_attempts"] < max_create_attempts:
                     delay = min(60.0, retry_interval_seconds * 1.5 ** (attempt["create_attempts"] - 1))
                     if deadline is not None:

@@ -1567,7 +1567,13 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         prior = current(root) or self.existing(data)
         git = require_git(recorded=prior.env.get("ASTRID_GIT_EXECUTABLE") if prior else None)
         folder = root / "versions" / new_version_id(manifest)
-        folder.mkdir(parents=True)
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        # The installed interpreter admits its release manifest only when the
+        # program root, versions, version and venv folders are all owner-only
+        # (astrid.core.pack.release_manifest.installed_release_manifest). On
+        # Windows an inherited DACL never qualifies, so protect each one here.
+        windows_private(folder.parent)
+        folder.mkdir()
         try:
             return self._stage(manifest, folder, data, prior=prior, git=git, copy_from=copy_from)
         except BaseException as failure:
@@ -1611,6 +1617,7 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         self._verify_local_timeline_schema(agent)
         environment = folder / "py"
         self.run([self.uv, "venv", "--python", manifest["tools"]["python"]["version"], environment])
+        windows_private(environment)  # sys.prefix: see stage(); before packages fill it.
         python = venv_python(environment)
         # uv hard-links cached files into the venv by default on Windows. A
         # hard link shares one security descriptor, so installed files would

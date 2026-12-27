@@ -1,7 +1,6 @@
 """Bounded managed Codex profile for the canonical image generator."""
 from __future__ import annotations
 
-import os
 import shutil
 import sys
 from pathlib import Path
@@ -20,9 +19,13 @@ def main() -> int:
     args = build_parser().parse_args()
     if args.execution != "codex" or not 1 <= args.count <= 4:
         raise ValueError("managed Codex requires execution=codex and count between 1 and 4")
-    auth = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "auth.json"
+    from astrid.core.generation.backends.codex import codex_auth_file
+
+    auth = codex_auth_file()
     if not auth.is_file():
-        raise ValueError("Codex ChatGPT authentication is unavailable; run codex login")
+        raise ValueError(
+            f"Codex ChatGPT authentication is unavailable; run codex login (no auth file at {auth})"
+        )
     attempt_home = Path(args.out).resolve().parent / "codex-home"
     attempt_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     private_auth = attempt_home / "auth.json"

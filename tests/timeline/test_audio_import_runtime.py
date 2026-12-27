@@ -199,3 +199,82 @@ def test_corrupt_wav_is_refused_before_catalog_or_timeline_write(realm, tmp_path
         session.add_media(source, on=0, duration=1)
     assert writer.list_timeline_commits(candidate['project_id'], candidate['timeline_id']) == history
     assert not writer.requests
+
+
+def test_wav_hold_a_rounding_hair_over_media_is_accepted(realm, tmp_path):  # noqa: F811
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    source = wav(tmp_path / 'voice.wav')  # exactly 2.0 s of audio
+    # banodoco/astrid-dev#1727: a hold rounded up by a hair (1.7917 s asked on
+    # a 1.791667 s file) was refused as exceeding the media, although the
+    # excess is below the millisecond precision clips are stored at.
+    added = session.add_media(source, on=0, duration=2.000033, clip_id='voice',
+                              idempotency_key='hair-over')
+    parent = added['data']['canonical_document']['parent_revision']['payload']
+    clip = next(row for row in parent['clips'] if row['id'] == 'voice')
+    assert clip['from'] == 0
+    assert clip['to'] == 2.0
+    assert clip['hold'] == 2.0
+    assert clip['hold'] == clip['to'] - clip['from']
+    history = writer.list_timeline_commits(candidate['project_id'], candidate['timeline_id'])
+    with pytest.raises(CommandError, match='exceeds media'):
+        session.add_media(source, on=4, duration=2.0011, idempotency_key='hair-over-boundary')
+    assert writer.list_timeline_commits(candidate['project_id'], candidate['timeline_id']) == history
+    with pytest.raises(CommandError, match='exceeds media'):
+        session.add_media(source, on=6, duration=3, idempotency_key='too-long')
+    assert writer.list_timeline_commits(candidate['project_id'], candidate['timeline_id']) == history
+
+
+def test_wav_hold_a_rounding_hair_over_media_is_accepted_in_commit(realm, tmp_path):  # noqa: F811
+    # The batch path (timelines edit --operations) adds through Timeline.add
+    # in a commit (astrid/packs/timeline/cli_operations.py: working.add).
+    from astrid.sdk.timeline.commit_session import Timeline
+
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    source = wav(tmp_path / 'voice.wav')  # exactly 2.0 s of audio
+    tl = Timeline.open(session.project_id, session.timeline_id, client=session.client,
+                       outbox_path=tmp_path / 'outbox.json')
+
+    def place(t):
+        t.add(source, at=0, hold=2.000033, id='voice')
+
+    result = tl.commit(place, idempotency_key='hair-over-commit')
+    parent = result['data']['canonical_document']['parent_revision']['payload']
+    clip = next(row for row in parent['clips'] if row['id'] == 'voice')
+    assert clip['from'] == 0
+    assert clip['to'] == 2.0
+    assert clip['hold'] == 2.0
+    history = writer.list_timeline_commits(candidate['project_id'], candidate['timeline_id'])
+    boundary_tl = Timeline.open(session.project_id, session.timeline_id, client=session.client,
+                                outbox_path=tmp_path / 'outbox.json')
+    with pytest.raises((CommandError, TimelineEditError), match='exceeds media'):
+        boundary_tl.commit(lambda t: t.add(source, at=4, hold=2.0011, id='over'),
+                           idempotency_key='hair-over-commit-boundary')
+    assert writer.list_timeline_commits(candidate['project_id'], candidate['timeline_id']) == history
+
+
+def test_wav_hold_a_rounding_hair_over_media_is_accepted_in_shot(realm, tmp_path):  # noqa: F811
+    # Shot media bypasses the parent placement builder, so only the
+    # commit-session fit can accept this hold.
+    from astrid.sdk.timeline.commit_session import Timeline
+
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    source = wav(tmp_path / 'voice.wav')  # exactly 2.0 s of audio
+    tl = Timeline.open(session.project_id, session.timeline_id, client=session.client,
+                       outbox_path=tmp_path / 'outbox.json')
+
+    def place(t):
+        shot = t.add_shot('Hair', at=0, duration=3, id='hair-shot')
+        shot.add(source, at=0, hold=2.000033, id='voice')
+
+    result = tl.commit(place, idempotency_key='hair-over-shot')
+    assert result['data']['status'] == 'accepted'
+    bundle = Timeline.open(session.project_id, session.timeline_id, client=session.client,
+                           outbox_path=tmp_path / 'outbox.json').bundle
+    clip = bundle['shots']['hair-shot']['internal_timeline']['clips'][0]
+    assert clip['id'] == 'voice'
+    assert clip['from'] == 0
+    assert clip['to'] == 2.0
+    assert clip['hold'] == 2.0

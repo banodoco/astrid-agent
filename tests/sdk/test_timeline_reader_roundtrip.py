@@ -344,6 +344,134 @@ def test_commit_gate_refuses_a_result_no_reader_can_open():
     _check_readers(service, unreadable_document, unreadable_document, base, base)
 
 
+# --- the frozen reader-dependent rejection corpus (Plan 102 TE-1) ---------
+#
+# These fixtures freeze the write-admission behaviour at
+# ``astrid/sdk/timeline/commit.py`` ``reader_problem`` (L1065),
+# ``_check_readers`` (L1090) and the commit call site (L1556) as one
+# cross-engine conformance oracle the Release 20 engine is differentially
+# checked against. A failure here is a behavioural change to the frozen
+# corpus, not a flake: do not weaken it.
+
+_FROZEN_GATE_HINT = "Select clip media through a registry asset (clip.asset), then commit again"
+
+
+def _unreadable_document(asset="missing-asset"):
+    """A reader-unreadable result: a clip whose selector names no registry asset."""
+    payload = readable_payload()
+    payload["clips"][0]["asset"] = asset
+    return _document_of(payload)
+
+
+def test_frozen_reader_gate_rejection_envelope():
+    """R1: a readable base edited into an unreadable result is refused exactly."""
+    from runtime_protocol.timeline_commit import CommitRejected
+
+    from astrid.sdk.timeline.commit import _check_readers
+
+    service = create_runtime_commit_service()
+    readable_document = _document_of(readable_payload())
+    unreadable_document = _unreadable_document()
+    assert reader_problem(service, readable_document) is None
+    problem = reader_problem(service, unreadable_document)
+    assert problem is not None and "missing-asset" in problem
+
+    base = {"revision_id": "r0", "publication_id": "pub0"}
+    with pytest.raises(CommitRejected) as rejected:
+        _check_readers(service, unreadable_document, readable_document, base, base)
+    failure = rejected.value.failure
+    assert failure["code"] == "validation_error" and failure["http_status"] == 422
+    assert failure["message"] == f"Refused: after this edit {problem}. Nothing was committed."
+    details = failure["details"]
+    assert details["status"] == "invalid"
+    assert details["reason"] == "unreadable_result" and details["code"] == "unreadable_result"
+    assert details["hint"] == _FROZEN_GATE_HINT
+    assert details["suggested_command"] == "timelines visualize"
+    assert details["base"] == base and details["current"] == base and details["conflicts"] == []
+
+
+@pytest.mark.parametrize("result_readable,base_readable", [
+    (True, True), (True, False), (False, False), (False, True)],
+    ids=["readable-readback", "repair-from-unreadable", "still-unreadable", "readable-to-unreadable"])
+def test_frozen_reader_gate_never_makes_a_timeline_worse(result_readable, base_readable):
+    """R2/R3: only a readable -> unreadable transition is refused; the gate never worsens."""
+    from runtime_protocol.timeline_commit import CommitRejected
+
+    from astrid.sdk.timeline.commit import _check_readers
+
+    service = create_runtime_commit_service()
+    readable_document = _document_of(readable_payload())
+    unreadable_document = _unreadable_document()
+    document = readable_document if result_readable else unreadable_document
+    baseline = readable_document if base_readable else unreadable_document
+    base = {"revision_id": "r0", "publication_id": "pub0"}
+    if result_readable or not base_readable:
+        _check_readers(service, document, baseline, base, base)  # no refusal
+    else:
+        with pytest.raises(CommitRejected) as rejected:
+            _check_readers(service, document, baseline, base, base)
+        assert rejected.value.failure["details"]["reason"] == "unreadable_result"
+
+
+def test_frozen_reader_problem_maps_reader_and_generic_failures(monkeypatch):
+    """R5/R6: reader_problem returns the readers' own message, or a generic wrapper."""
+    from astrid.core.timeline import reader_projection
+
+    service = create_runtime_commit_service()
+    document = _document_of(readable_payload())
+
+    def reader_failure(config, registry):
+        raise reader_projection.ReaderProjectionError("clip names missing-asset",
+                                                      part="registry", reason="missing-asset")
+
+    monkeypatch.setattr(reader_projection, "check_reader_projection", reader_failure)
+    assert reader_problem(service, document) == "clip names missing-asset"
+
+    def generic_failure(config, registry):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(reader_projection, "check_reader_projection", generic_failure)
+    assert reader_problem(service, document) == "render and visualize cannot project the result: boom"
+
+
+def test_frozen_reader_gate_is_wired_into_a_real_commit(monkeypatch):
+    """R4: a real provider commit whose result no reader can open is refused, head unchanged."""
+    from astrid.core.timeline.reader_projection import ReaderProjectionError
+    from astrid.sdk.timeline._command_state import ABSENT
+    from astrid.sdk.timeline.commit import RuntimeCommitService
+    from runtime_protocol.timeline_commit import CommitRejected
+    from tests.sdk.test_timeline_commit_provider import DetachedRealm
+
+    # The readers can open a plain readable closure; simulate a result they cannot
+    # by raising at the readers' own projection for the marked document only.
+    readable_projection = create_runtime_commit_service().project_capture(
+        _document_of(readable_payload()), normalize_appearance=False)
+
+    def guarded_project_capture(self, document, **kwargs):
+        payload = document.get("parent_revision", {}).get("payload", {})
+        if payload.get("unknown", {}).get("reader-marker"):
+            raise ReaderProjectionError("reader-marker is not viewable", part="timeline",
+                                        reason="reader-marker is not viewable")
+        return {"config": copy.deepcopy(readable_projection["config"]),
+                "registry": copy.deepcopy(readable_projection["registry"])}
+
+    monkeypatch.setattr(RuntimeCommitService, "project_capture", guarded_project_capture)
+
+    realm = DetachedRealm()
+    base_head = copy.deepcopy(realm.head)
+    call = {"schema_version": 1, "op": "doc.patch", "version": "1", "select": None,
+            "args": {"changes": [{"op": "set", "ref": "parent", "path": ["unknown", "reader-marker"],
+                                  "before": ABSENT, "value": True}]}}
+    with pytest.raises(CommitRejected) as rejected:
+        realm.call([call])
+    failure = rejected.value.failure
+    assert failure["details"]["reason"] == "unreadable_result"
+    assert failure["details"]["status"] == "invalid"
+    assert "reader-marker is not viewable" in failure["message"]
+    # The refusal is terminal: nothing was accepted and the head never moved.
+    assert realm.accepted == [] and realm.head == base_head
+
+
 def test_commit_gate_refusal_has_readable_wording():
     from astrid.sdk.timeline._commit_wording import present_failure
 

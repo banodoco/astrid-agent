@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import json as _json
 import logging
+import math
 import re as _re
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 from urllib.parse import unquote, urlsplit
 
@@ -79,6 +81,62 @@ _SCHEMAS_ROOT = Path(__file__).resolve().parent / "schemas"
 _RENDERING_SCHEMAS_ROOT = _SCHEMAS_ROOT.parent.parent / "rendering" / "schemas"
 _PACKAGE_ROOT = Path(__file__).resolve().parents[2]  # the selected astrid package (checkout or wheel)
 _RENDERING_MANIFEST_KINDS = ("renderer", "planner", "finalizer")
+CLIP_RENDERER_KIND = "clip_renderer"
+
+
+@dataclass(frozen=True)
+class ClipRendererSpec:
+    """Static per-clip renderer declaration; never imports pack code."""
+
+    id: str
+    entry: str
+    timeout_seconds: float | None = None
+
+
+def read_clip_renderer(pack_root: Path, pack_id: str, name: str, declaration: Any) -> ClipRendererSpec:
+    """Validate a v3 clip renderer descriptor and its declared Python resource."""
+
+    from astrid.core.pack.imports import _require_digest_covered_path
+
+    root = Path(pack_root).resolve()
+    identity = f"{pack_id}.{name}"
+    if declaration.get("type") != CLIP_RENDERER_KIND:
+        raise ValueError(f"{identity}: not a clip_renderer contribution")
+
+    def contained(relative: Any, suffixes: set[str]) -> Path:
+        if not isinstance(relative, str) or not relative:
+            raise ValueError(f"{identity}: missing relative path")
+        posix = PurePosixPath(relative)
+        if (posix.is_absolute() or "\\" in relative or ".." in posix.parts
+                or posix.as_posix() != relative or posix.suffix not in suffixes):
+            raise ValueError(f"{identity}: invalid pack-relative path {relative!r}")
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError(f"{identity}: {relative!r} is not a file inside its pack")
+        _require_digest_covered_path(path, root)
+        return path
+
+    descriptor = contained(declaration.get("path"), {".yaml", ".yml", ".json"})
+    try:
+        data = yaml.safe_load(descriptor.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"{identity}: cannot read clip renderer descriptor: {exc}") from exc
+    if not isinstance(data, dict) or set(data) - {"id", "entry", "timeout_seconds"} or data.get("id") != identity:
+        raise ValueError(f"{identity}: clip renderer descriptor must name its qualified id, entry and optional timeout_seconds")
+    entry = contained(data.get("entry"), {".py"})
+    resources = declaration.get("resources", ())
+    if not any(resource.get("kind") == "implementation"
+               and isinstance(resource.get("path"), str)
+               and entry.is_relative_to((root / resource["path"]).resolve())
+               for resource in resources):
+        raise ValueError(f"{identity}: entry must be declared as an implementation resource")
+    timeout = data.get("timeout_seconds")
+    if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                                or not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError(f"{identity}: timeout_seconds must be positive and finite")
+    return ClipRendererSpec(identity, entry.relative_to(root).as_posix(),
+                            float(timeout) if timeout is not None else None)
+
 
 _PACK_TAXONOMY_ENUMS: dict[str, tuple[str, ...]] = {
     "origin": ("unknown", "builtin", "external"),
@@ -326,9 +384,11 @@ class PackValidator:
                 self.errors.append(str(exc))
                 return self.errors
 
+            self._validate_v3_clip_renderers(canonical.definition)
             self._validate_v3_authoring_metadata(canonical.definition)
             self._validate_v3_documentation()
             self._validate_v3_contract_schemas()
+            self._validate_v3_element_text(canonical.definition)
             self._validate_layout_contract(version=version)
             self._flush_layout_issues()
             return self.errors
@@ -987,6 +1047,27 @@ class PackValidator:
     # Canonical v3 author checks
     # -----------------------------------------------------------------------
 
+    def _validate_v3_clip_renderers(self, definition: Any) -> None:
+        declared = set()
+        for name, item in definition.rendering.items():
+            if item.get("type") != CLIP_RENDERER_KIND:
+                continue
+            try:
+                spec = read_clip_renderer(self.pack_root, definition.id, name, item)
+                declared.add(spec.id)
+            except ValueError as exc:
+                self.errors.append(str(exc))
+        for item in definition.rendering.values():
+            if item.get("type") != "element":
+                continue
+            path = self.pack_root / item["path"]
+            data = self._load_yaml(path)
+            runtime = data.get("runtime") if isinstance(data, dict) else None
+            adapter = runtime.get("adapter") if isinstance(runtime, dict) else None
+            if (isinstance(adapter, str) and adapter.startswith(definition.id + ".")
+                    and adapter not in declared):
+                self.errors.append(f"{self._rel(path)}: unknown clip renderer {adapter!r}")
+
     def _validate_v3_authoring_metadata(self, definition: Any) -> None:
         """Report optional v3 authoring conventions as warnings only."""
         agent = definition.agent
@@ -1130,6 +1211,41 @@ class PackValidator:
     def _parse_skill_frontmatter(text: str) -> tuple[dict[str, Any], str | None]:
         """Parse the small YAML frontmatter contract used by skill bundles."""
         return _parse_skill_frontmatter(text)
+
+    def _validate_v3_element_text(self, definition: Any) -> None:
+        """Check declared element capability text with the admission limits."""
+        from astrid.core.contracts.capability_schema import validate_capability_text
+
+        for key, declaration in definition.rendering.items():
+            if declaration["type"] != "element":
+                continue
+            path = self.pack_root / declaration["path"]
+            data = self._load_yaml(path, manifest_kind="element")
+            if data is None:
+                continue
+            rel = self._rel(path)
+            description = data.get("description")
+            short_description = data.get("short_description")
+            keywords = data.get("keywords")
+            try:
+                if description is not None and not isinstance(description, str):
+                    raise ValidationError("description must be a string")
+                if short_description is not None and not isinstance(short_description, str):
+                    raise ValidationError("short_description must be a string")
+                if keywords is not None and (
+                    not isinstance(keywords, list)
+                    or not all(isinstance(item, str) for item in keywords)
+                ):
+                    raise ValidationError("keywords must be a list of strings")
+                validate_capability_text(
+                    description if description is not None else "",
+                    short_description if short_description is not None else "",
+                    tuple(keywords) if keywords is not None else (),
+                    manifest_id=definition.declaration_id("rendering", key),
+                    error_cls=ValidationError,
+                )
+            except ValidationError as exc:
+                self.errors.append(f"{rel}: {exc}")
 
     def _validate_v3_contract_schemas(self) -> None:
         """Check inline and local JSON Schema contracts without resolving imports."""

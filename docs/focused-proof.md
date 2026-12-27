@@ -19,4 +19,6 @@ tests/packs/h3_av/test_generation.py tests/packs/h3_av/test_native_v2_contract.p
   -f deselect='tests/packs/h3_av/test_generation.py::test_generation_assets_use_recipe_lock_revisions'
 ```
 
-The run uploads JUnit XML per selector, including failures when a report is produced. This workflow uses the repository's normal unit-test setup and default lane exclusions.
+The run uploads JUnit XML per selector, including failures when a report is produced. Ordinary file selectors keep the default marker exclusions. An explicit ordinary node (`::`) clears those exclusions for that selector only. Explicit deselections still apply.
+
+To run a pack's tests in the pinned CPU engine lane, add `focused-proof.json` in `tests/packs/<pack>/` with `{"engine_deps": ["test_example.py"]}`. List existing test files relative to that pack's test directory. Commands and paths outside the pack are invalid. Selecting a declared file or any node in it sets up the lane once and runs that selector with the lane's `engine_deps` marker. Other selectors in the same request keep their own routing.

@@ -109,7 +109,7 @@ def test_non_linux_update_job_availability_remains_supported(monkeypatch):
 
 
 @pytest.mark.parametrize("version_result", [
-    CompletedProcess([], 0, "systemd 253 (253.7)\n", ""),
+    CompletedProcess([], 0, "systemd 248 (248.3)\n", ""),  # UR-15: the floor is 249, not 254
     CompletedProcess([], 0, "systemd ???\n", ""),
     CompletedProcess([], 1, "", "systemctl: failed to connect"),
     FileNotFoundError("systemctl missing"),
@@ -147,6 +147,18 @@ def test_linux_systemd_254_with_unusable_user_manager_is_unsupported(monkeypatch
 def test_linux_systemd_254_with_usable_user_manager_is_supported(monkeypatch):
     run = Mock(side_effect=[
         CompletedProcess([], 0, "systemd 254 (254.1)\n", ""),
+        CompletedProcess([], 0, "PATH=/usr/bin\n", ""),
+    ])
+    monkeypatch.setattr(update_job.subprocess, "run", run)
+
+    assert update_job.update_job_availability(system="linux") == {"available": True}
+
+
+@pytest.mark.parametrize("version", ["systemd 249 (249.11-0ubuntu3.16)", "systemd 252 (252.39-1~deb12u1)"])
+def test_linux_systemd_249_and_252_with_usable_user_manager_are_supported(monkeypatch, version):
+    # UR-15: Ubuntu 22.04 (249) and Debian 12 (252) no longer fall below the floor.
+    run = Mock(side_effect=[
+        CompletedProcess([], 0, version + "\n", ""),
         CompletedProcess([], 0, "PATH=/usr/bin\n", ""),
     ])
     monkeypatch.setattr(update_job.subprocess, "run", run)
@@ -287,7 +299,7 @@ def test_availability_action_lists_supported_actions_on_every_os(monkeypatch, sy
 
 
 @pytest.mark.parametrize("probe_results", [
-    [CompletedProcess([], 0, "systemd 253 (253.7)\n", "")],
+    [CompletedProcess([], 0, "systemd 248 (248.3)\n", "")],  # UR-15: below the 249 floor (was 253 < 254)
     [CompletedProcess([], 0, "systemd 255 (255.4)\n", ""),
      CompletedProcess([], 1, "", "Failed to connect to bus")],
     FileNotFoundError("systemctl missing"),
@@ -313,7 +325,7 @@ def test_unsupported_post_keeps_reason_and_has_no_admission_or_launch_effects(
     assert raised.value.code == 1
     assert json.loads(stdout.getvalue()) == {
         "state": "recovery-needed", "reason": "unsupported-service-manager",
-        "message": "This update requires user systemd 254 or newer on Linux.",
+        "message": "This update requires user systemd 249 or newer on Linux.",
     }
     assert "update_job" not in read_json(root / "install.json")
     assert not (root / "update-transaction.json").exists()
@@ -342,7 +354,7 @@ def test_unsupported_native_launch_is_refused_before_lock_or_launch(monkeypatch,
     with pytest.raises(update_job._UnsupportedServiceManager) as raised:
         update_job.launch_job(tmp_path, "a" * 32)
 
-    assert str(raised.value) == "This update requires user systemd 254 or newer on Linux."
+    assert str(raised.value) == "This update requires user systemd 249 or newer on Linux."
     availability.assert_called_once_with()
     lock.assert_not_called()
 
@@ -962,6 +974,14 @@ def test_worker_command_uses_selected_old_python_and_profile_checkouts_isolated(
     if sys.platform == "win32":
         assert command[:5] == [str(old.python), "-B", "-X", "utf8", "-I"]
         source = Path(command[-1]).read_text(encoding="utf-8")
+        assert repr(str(runtime_checkout)) in source
+        assert repr(str(agent_checkout)) in source
+        assert "from astrid.installer.update_job import run_job" in source
+    elif sys.platform.startswith("linux"):
+        # UR-15: Linux runs the same owner-only job file as Windows; no source in argv.
+        assert command == [str(old.python), "-B", "-X", "utf8", "-I", command[-1]]
+        source = Path(command[-1]).read_text(encoding="utf-8")
+        assert platform.is_owner_only(Path(command[-1]))
         assert repr(str(runtime_checkout)) in source
         assert repr(str(agent_checkout)) in source
         assert "from astrid.installer.update_job import run_job" in source

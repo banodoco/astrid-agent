@@ -110,12 +110,34 @@ def pack_discovery_scope():
         _discovery_cache.reset(token)
 
 
-def _tree_fingerprint(root: Path) -> str:
-    """Read contents, names and file kinds, including untracked resources.
+# A POSIX ``st_ctime_ns`` is bumped by every inode write and cannot be rewound
+# by ``os.utime``, so a stat key alone is content-safe there; other filesystems
+# (e.g. NTFS, where ``st_ctime_ns`` is creation time) must hash contents instead.
+_POSIX_STAT_KEY = os.name == "posix"
 
-    A stat-only key misses same-size edits with restored timestamps. Tracking
-    the entire tree also covers added manifests, alternate manifests, deleted
-    resources and new symlinks that canonical admission must reject.
+
+def _tree_fingerprint(root: Path) -> str:
+    """Fingerprint names, kinds and inode change metadata; content only off POSIX.
+
+    Every entry under *root* contributes its relative path, its file kind and —
+    for directories and regular files — ``st_mtime_ns`` / ``st_ctime_ns``;
+    regular files add ``st_size`` and symlinks add their target. On POSIX
+    nothing is opened, so an unchanged tree costs one ``lstat`` per entry
+    instead of a full content read, while the walk still covers added
+    manifests, alternate manifests, deleted resources and new symlinks that
+    canonical admission must reject.
+
+    An edited pack file is still observed: any write updates both
+    ``st_mtime_ns`` and ``st_ctime_ns``, and POSIX ``ctime`` cannot be rewound
+    — ``os.utime`` restores ``mtime`` but never ``ctime`` — so even a same-size
+    edit with a restored timestamp changes the key. Names are re-enumerated on
+    every walk, so a subtree that appears or disappears changes it too.
+
+    The fast stat path assumes identical inode metadata (kind, size, mtime,
+    ctime) implies identical bytes: nothing may change a file without touching
+    its inode, and forging ``ctime`` requires root. That holds on POSIX; off
+    POSIX (NTFS ``st_ctime_ns`` is creation time) the stat key is not
+    content-safe, so regular files are hashed instead.
     """
     digest = hashlib.sha256()
 
@@ -126,19 +148,26 @@ def _tree_fingerprint(root: Path) -> str:
     def visit(path: Path) -> None:
         add(os.fsencode(path.relative_to(root)))
         try:
-            mode = path.lstat().st_mode
+            info = path.lstat()
         except FileNotFoundError:
             add(b"missing")
             return
+        mode = info.st_mode
         add(str(mode).encode())
         if stat.S_ISLNK(mode):
             add(os.fsencode(os.readlink(path)))
         elif stat.S_ISDIR(mode):
+            add(f"{info.st_mtime_ns}:{info.st_ctime_ns}".encode())
             for child in sorted(path.iterdir()):
                 visit(child)
         elif stat.S_ISREG(mode):
-            with path.open("rb") as stream:
-                add(hashlib.file_digest(stream, "sha256").digest())
+            if _POSIX_STAT_KEY:
+                add(f"{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}".encode())
+            else:
+                # Off POSIX the stat key is not content-safe (NTFS ``st_ctime_ns``
+                # is creation time), so hash the bytes to keep edits observable.
+                with path.open("rb") as stream:
+                    add(hashlib.file_digest(stream, "sha256").digest())
         else:
             raise OSError(f"cannot fingerprint non-regular pack resource: {path}")
 
@@ -175,6 +204,52 @@ def _discovery_fingerprint(
             bool(include_hidden), str(personal_packs_root) if personal_packs_root is not None else None, trees)
 
 
+def reuse_discovery(
+    key: Any,
+    projection: Callable[[], Any],
+    *,
+    project_root: str | Path | None = None,
+    extra_pack_roots: tuple[str, ...] = (),
+    include_hidden: bool = False,
+    personal_packs_root: str | Path | None = None,
+) -> Any:
+    """Run *projection* once per scope while its discovery inputs are unchanged.
+
+    *projection* must be a pure function of exactly the discovery inputs named
+    here: ``key`` separates independent projections over the same roots (one
+    per registry, say), and the inputs are folded into the content-sensitive
+    :func:`_discovery_fingerprint` key. A changed fingerprint re-runs the
+    projection, so an edited, added or removed pack is always re-admitted.
+
+    Outside :func:`pack_discovery_scope` (or when the fingerprint is
+    unavailable, e.g. an unreadable root or a scanner override) this is a
+    plain call, and admission still reports its own errors.
+    """
+    if project_root is None:
+        project_root = REPO_ROOT
+    cache = _active_discovery_cache()
+    if cache is None:
+        return projection()
+    from astrid.core.pack.source_setup import active_source_inventory
+
+    def fingerprint():
+        return _discovery_fingerprint(
+            project_root, extra_pack_roots, active_source_inventory(), discover_packs,
+            include_hidden=include_hidden, personal_packs_root=personal_packs_root,
+        )
+
+    before = fingerprint()
+    cache_key = (key, before)
+    if before is not None:
+        cached = cache.read(cache_key)
+        if cached is not _CACHE_MISS:
+            return cached
+    result = projection()
+    if before is not None and before == fingerprint():
+        cache.publish(cache_key, result)
+    return result
+
+
 def reuse_pack_projection(projection: Callable[[], Any]) -> Any:
     """Reuse a projection of default pack discovery inside the current scope.
 
@@ -182,24 +257,7 @@ def reuse_pack_projection(projection: Callable[[], Any]) -> Any:
     discovery objects and projections with other inputs must not use this seam.
     Managed custody is verified on every lookup, just as for pack metadata.
     """
-    cache = _active_discovery_cache()
-    if cache is None:
-        return projection()
-    from astrid.core.pack.source_setup import active_source_inventory
-
-    def fingerprint():
-        return _discovery_fingerprint(REPO_ROOT, (), active_source_inventory(), discover_packs)
-
-    before = fingerprint()
-    key = (projection, before)
-    if before is not None:
-        cached = cache.read(key)
-        if cached is not _CACHE_MISS:
-            return cached
-    result = projection()
-    if before is not None and before == fingerprint():
-        cache.publish(key, result)
-    return result
+    return reuse_discovery(projection, projection)
 
 
 @dataclass(frozen=True)
@@ -844,6 +902,7 @@ __all__ = [
     "CanonicalDiscoveredPack",
     "discover_pack_metadata",
     "pack_discovery_scope",
+    "reuse_discovery",
     "reuse_pack_projection",
     "discover_canonical_pack_metadata",
     "discover_canonical_packs_ordered",

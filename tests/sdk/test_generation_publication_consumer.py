@@ -383,6 +383,113 @@ def test_host_generation_policy_zero_and_ambiguous_binding_fail_closed(tmp_path)
         host._typed_outputs(_host_record(), [string_selector], tmp_path, generation_intent=_intent("allow"))
 
 
+def _two_sink_run(root, *, sinks: int = 2):
+    """A managed VibeComfy run spool whose declared sinks produced one file each."""
+    import hashlib
+
+    from astrid.core._shared.result_manifest import build_manifest, write_manifest
+
+    spool = root / "outputs"
+    (spool / "managed-generation").mkdir(parents=True)
+    outputs = []
+    for ordinal, name in enumerate(("sam_target.flac", "sam_residual.flac", "sam_extra.flac")[:sinks]):
+        path = spool / "managed-generation" / name
+        path.write_bytes(name.encode())
+        outputs.append({
+            "path": path.relative_to(spool).as_posix(),
+            "name": "vibecomfy_run",
+            "output_port": "vibecomfy_run",
+            "ordinal": ordinal,
+            "role": "result",
+            "is_primary": ordinal == 0,
+            "content_hash": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+            "bytes": path.stat().st_size,
+            "media_type": "audio/flac",
+            "producer": {"output_port": "SaveAudio", "producer_output_id": f"vibecomfy:SaveAudio:{ordinal}",
+                         "producer_run_id": "run-1", "media_type": "audio/flac"},
+            "provenance": {"managed_generation_result": "managed-generation-result.json"},
+        })
+    evidence = spool / "effective-settings.json"
+    evidence.write_bytes(b"{}")
+    outputs.append({"path": evidence.relative_to(spool).as_posix(), "name": "vibecomfy_run",
+                    "output_port": "vibecomfy_run", "ordinal": sinks, "role": "auxiliary",
+                    "is_primary": False, "content_hash": "sha256:" + hashlib.sha256(b"{}").hexdigest(),
+                    "bytes": 2, "media_type": "application/json"})
+    envelope = spool / "managed-generation-result.json"
+    envelope.write_bytes(b'{"schema_version": 1}')
+    outputs.append({"path": envelope.relative_to(spool).as_posix(), "name": "result_manifest",
+                    "output_port": "result_manifest", "ordinal": sinks + 1, "role": "manifest",
+                    "is_primary": False, "media_type": "application/json",
+                    "content_hash": "sha256:" + hashlib.sha256(envelope.read_bytes()).hexdigest(),
+                    "bytes": envelope.stat().st_size})
+    write_manifest(spool / "manifest.json", build_manifest(
+        kind="vibecomfy.run.managed", inputs={"workflow": "workflow.py"}, outputs=outputs,
+        created="2026-12-13T00:00:00Z", schema_version=2, warnings=[],
+        managed_generation_result={"schema_version": 1}))
+    return spool
+
+
+def _run_capability() -> Capability:
+    # The vibecomfy.run pack declaration: one untyped result port plus the manifest.
+    return Capability(
+        id="vibecomfy.run", capability_type="executor", native_kind="executor",
+        handle=SimpleNamespace(),
+        outputs=(Output(name="vibecomfy_run", type="file", artifact_type=None),
+                 Output(name="result_manifest", type="file", artifact_type=None)),
+    )
+
+
+def _run_record() -> SimpleNamespace:
+    capability = _run_capability()
+    return SimpleNamespace(definition=SimpleNamespace(outputs=capability.outputs))
+
+
+def test_two_sink_managed_run_publishes_every_declared_output(tmp_path) -> None:
+    """SAM-Audio style separation: target and residual are both declared sinks."""
+    from astrid.sdk.generation import _declared_output_intent
+
+    workflow = SimpleNamespace(outputs=(SimpleNamespace(node_id="4"), SimpleNamespace(node_id="5")))
+    intent = _declared_output_intent(workflow, modality="audio", metadata={"model": "sam-audio-separate"})
+    effect = _generation_publish_effect(_run_capability(), project="project-1", generation_intent=intent)
+    assert [(selector["ordinal"], selector["variant_key"], selector["output_port"])
+            for selector in effect["payload"]["groups"][0]["selectors"]] == [
+        (0, "original", "vibecomfy_run"), (1, "variant-1", "vibecomfy_run"),
+    ]
+
+    spool = _two_sink_run(tmp_path)
+    harvested = harvest_staged_outputs(spool, require=True)
+    host = GenericPackHost.__new__(GenericPackHost)
+    outputs = host._typed_outputs(_run_record(), harvested, tmp_path, generation_intent=intent)
+    results = [output for output in outputs if output["role"] == "result"]
+    assert [(output["ordinal"], output["group_key"], output["variant_key"], output["is_primary"],
+             output["filename"], output["producer"]["producer_output_id"]) for output in results] == [
+        (0, "main", "original", True, "managed-generation/sam_target.flac", "vibecomfy:SaveAudio:0"),
+        (1, "main", "variant-1", False, "managed-generation/sam_residual.flac", "vibecomfy:SaveAudio:1"),
+    ]
+    assert [output["selector"] for output in results] == [
+        {"group_key": "main", "variant_key": "original"},
+        {"group_key": "main", "variant_key": "variant-1"},
+    ]
+    assert [(output["role"], output["ordinal"]) for output in outputs if output["role"] != "result"] == [
+        ("auxiliary", 2), ("manifest", 3),
+    ]
+
+
+@pytest.mark.parametrize("sinks, declared, refused_ordinal", [(2, 1, 1), (3, 2, 2)])
+def test_undeclared_extra_output_is_still_refused(tmp_path, sinks, declared, refused_ordinal) -> None:
+    """Only declared sinks are admitted; one more harvested output has no selector."""
+    from astrid.sdk.generation import _declared_output_intent
+
+    spool = _two_sink_run(tmp_path, sinks=sinks)
+    harvested = harvest_staged_outputs(spool, require=True)
+    workflow = SimpleNamespace(outputs=tuple(SimpleNamespace(node_id=str(node)) for node in range(declared)))
+    intent = _declared_output_intent(workflow, modality="audio", metadata={})
+    assert len(intent["groups"][0]["selectors"]) == declared
+    host = GenericPackHost.__new__(GenericPackHost)
+    with pytest.raises(HostError, match=f"ordinal {refused_ordinal} has an unauthorized mismatch binding"):
+        host._typed_outputs(_run_record(), harvested, tmp_path, generation_intent=intent)
+
+
 def test_named_raw_publication_keeps_same_port_unselected_producer_output(tmp_path) -> None:
     from astrid.core.execution.generic_host import _named_raw_publication_port, _task_generation_intent
 

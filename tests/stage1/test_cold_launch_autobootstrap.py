@@ -19,7 +19,7 @@ from astrid_runtime_client.contract_metadata import SCHEMA_DIGEST
 
 def test_launcher_wait_outlasts_runtime_admission(monkeypatch):
     monkeypatch.delenv("ASTRID_RUNTIME_ADMISSION_TIMEOUT_SECONDS", raising=False)
-    assert autobootstrap._launcher_timeout() == 135.0
+    assert autobootstrap._launcher_timeout() == 615.0
     monkeypatch.setenv("ASTRID_RUNTIME_ADMISSION_TIMEOUT_SECONDS", "300")
     assert autobootstrap._launcher_timeout() == 315.0
 
@@ -837,8 +837,13 @@ def test_loopback_old_owner_refuses_agent_callers_until_explicit_dirty_restart(m
     agent_root = Path(__file__).resolve().parents[2]
     runtime_root = runtime_checkout()
     runtime_python = sys.executable
+    # The owner subprocess must import from the copied checkouts below: the
+    # loaded-file manifest keys modules by identity-checkout path, so imports
+    # from the original trees would publish an empty manifest and fail closed.
+    source_runtime = tmp_path / "source-runtime"
+    source_agent = tmp_path / "source-agent"
     python_path = os.pathsep.join((
-        str(runtime_root), str(runtime_root / "packages" / "python"), str(agent_root),
+        str(source_runtime), str(source_runtime / "packages" / "python"), str(source_agent),
     ))
     monkeypatch.setenv("PYTHONPATH", python_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -864,8 +869,6 @@ def test_loopback_old_owner_refuses_agent_callers_until_explicit_dirty_restart(m
         subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(root), "commit", "-qm", "baseline"], check=True)
 
-    source_runtime = tmp_path / "source-runtime"
-    source_agent = tmp_path / "source-agent"
     git_checkout(
         source_runtime, runtime_root,
         ("runtime_protocol", "astrid_runtime", "packages/python/astrid_runtime_client"),
@@ -933,18 +936,28 @@ def test_loopback_old_owner_refuses_agent_callers_until_explicit_dirty_restart(m
         identity_before = discovery_before["identity"]
         assert identity_before["dirty"] is False
 
-        (source_agent / "astrid" / "UPD-B1-test-edit.txt").write_text("edited source", encoding="utf-8")
-        authority_before = read_authority()
         monkeypatch.setattr(
             autobootstrap, "_launcher_command",
             lambda: [runtime_python, "-m", "astrid_runtime"],
         )
+        # An edit the owner never loaded (a new untracked file) keeps the
+        # running Runtime compatible: agent callers reconnect to it.
+        (source_agent / "astrid" / "UPD-B1-test-edit.txt").write_text("edited source", encoding="utf-8")
+        reconnected_untracked = autobootstrap.ensure_runtime(start_pack_host=False, data_root=paths.app_support)
+        assert reconnected_untracked["status"] == "reconnected"
+        assert reconnected_untracked["runtime_instance_id"] == first.runtime_instance_id
+
+        # An edit to a file the owner loaded refuses agent callers and names
+        # the changed file in the typed details and the message.
+        loaded_file = source_runtime / "runtime_protocol" / "__init__.py"
+        with loaded_file.open("a", encoding="utf-8") as stream:
+            stream.write("\n# edited after owner start\n")
+        authority_before = read_authority()
         with pytest.raises(autobootstrap.AutoBootstrapError) as caught:
             autobootstrap.ensure_runtime(start_pack_host=False, data_root=paths.app_support)
-        from astrid_runtime.identity import IDENTITY_REFUSAL_MESSAGE
-        refusal = IDENTITY_REFUSAL_MESSAGE
-        assert str(caught.value) == refusal
         assert caught.value.code == "runtime_identity_mismatch"
+        assert caught.value.details.get("changed_files") == ["runtime:runtime_protocol/__init__.py"]
+        assert "runtime_protocol/__init__.py" in str(caught.value)
         assert authority_before == read_authority()
         assert first_boundary._process is not None and first_boundary._process.poll() is None
 
@@ -955,7 +968,7 @@ def test_loopback_old_owner_refuses_agent_callers_until_explicit_dirty_restart(m
             realm_root=paths.realms_dir / "explicit-realm",
         )
         assert not cli_result.ok
-        assert cli_result.data["error"] == refusal
+        assert "runtime_protocol/__init__.py" in cli_result.data["error"]
         assert authority_before == read_authority()
         assert first_boundary._process.poll() is None
 

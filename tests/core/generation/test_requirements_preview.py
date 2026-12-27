@@ -29,7 +29,10 @@ COUNTS = [{"name": "max_tokens", "kind": "nonnegative_integer", "value": 12},
 
 
 SAM_DRY_RUN_FIXTURE = Path(__file__).parent / "fixtures" / "sam.requirements-dry-run.expected.json"
-SAM_DRY_RUN_DIGEST = "956a7bd910a4f3038b0f8a97cb59280e9c17982475bc176a258af2e528b1b402"
+# WS-3c regeneration: the plan target now binds required_disk_bytes (null for SAM).
+# Old digest 956a7bd910a4f3038b0f8a97cb59280e9c17982475bc176a258af2e528b1b402;
+# new digest 63d955ca86dcc14ee69c3bf6ec40aee844be5ed3fa0a9b9ec64fe6268ec6c6a5.
+SAM_DRY_RUN_DIGEST = "65451cccf98a627d0758300d25e334c0a0f362a8bfd3da3391ec279ca747b875"
 
 
 def snapshot(root):
@@ -63,7 +66,11 @@ def _digest(value):
                           _canonical({k: v for k, v in value.items() if k != "digest"})).hexdigest()
 
 
-def test_preview_parser_repeated_inputs_and_no_apply(capsys):
+def test_preview_parser_repeated_inputs_and_apply_help(capsys):
+    # Replaces test_preview_parser_repeated_inputs_and_no_apply's retired
+    # "--apply" not in help assertion (Lead ruling #2449 7683642196).
+    from astrid.core.generation.requirements_apply import BETA_REPORT_URL
+
     args = cli._parser(include_requirements=True).parse_args(["requirements", "workflow.json", "--placement", "managed",
         "--add", SAM_REPO + "@main", "--add", SAM_REPO + "@" + SAM_COMMIT,
         "--add-model", "checkpoints/m.safetensors=https://example.test/m#" + "a" * 64,
@@ -72,12 +79,23 @@ def test_preview_parser_repeated_inputs_and_no_apply(capsys):
     assert args.add == [SAM_REPO + "@main", SAM_REPO + "@" + SAM_COMMIT]
     assert args.add_model == ["checkpoints/m.safetensors=https://example.test/m#" + "a" * 64]
     assert args.consent == ["code=0123456789ab"] and args.dry_run and args.json
+    assert args.apply is None
+    applied = cli._parser(include_requirements=True).parse_args(["requirements", "workflow.json",
+        "--apply", "a" * 64, "--consent", "code=0123456789ab"])
+    assert applied.apply == "a" * 64 and applied.consent == ["code=0123456789ab"] and not applied.dry_run
     assert "requirements" in cli.subcommand_names()
     with pytest.raises(SystemExit) as exc:
         cli.main(["requirements", "--help"])
     assert exc.value.code == 0
     help_text = capsys.readouterr().out
-    assert "--add-model" in help_text and "--dry-run" in help_text and "--apply" not in help_text
+    assert "--add-model" in help_text and "--dry-run" in help_text
+    words = " ".join(help_text.split())
+    assert "--apply DIGEST" in words and "Install exactly the approved plan with this digest." in words
+    assert "--consent {user_env,code}" in words and "--consent code=CODE" in words
+    assert "outside the catalog or baked pins" in words
+    assert "Beta on macOS and Windows" in words
+    assert "On macOS and Windows apply is a beta: the approval protection is not yet proven there." in words
+    assert "Report problems at " + BETA_REPORT_URL in help_text  # the link is never wrapped
 
 
 def _invoke(root, capsys, args):
@@ -88,7 +106,7 @@ def _invoke(root, capsys, args):
     capture = capsys.readouterr()
     assert snapshot(root) == before
     payload = json.loads(capture.out)
-    assert rc == (2 if payload["status"] == "blocked" else 0)
+    assert rc == (2 if payload["status"] in ("blocked", "refused") else 0)
     return payload, capture
 
 
@@ -407,6 +425,34 @@ def test_actual_local_model_and_missing_capacity(public_case, capsys):
     assert not dest.exists()
 
 
+def test_known_model_size_supplies_required_disk(public_case, monkeypatch):
+    case = public_case
+    source = case.root / "known-size.json"
+    source.write_text("{}")
+    # Capacity is a separate selected-target fact; keep it known so the only
+    # unknown left to resolve is the transfer owner's measured disk need.
+    monkeypatch.setattr(requirements, "_capacity", lambda *roots: 1 << 40)
+    args = cli._parser(include_requirements=True).parse_args(
+        ["requirements", str(source), "--placement", "managed", "--json"])
+    args.add_model = [{"name": "known.safetensors", "subdir": "checkpoints",
+                       "url": "https://example.test/known.safetensors",
+                       "sha256": "a" * 64, "size_bytes": 36}]
+    envelope = requirements.build_preview(args)
+    assert envelope["status"] == "ready" and envelope["issues"] == []
+    plan = envelope["plan"]
+    item, = plan["requirements"]
+    assert item["action"]["kind"] == "download_model" and item["size_bytes"] == 36
+    required = 2 * 36 + (1 << 30)
+    assert plan["target"]["required_disk_bytes"] == required
+    assert plan["bytes"] == {"download": item["size_bytes"], "known_download": item["size_bytes"],
+                             "unknown": [], "additional_disk": required, "capacity": 1 << 40}
+    assert plan["gaps"] == [] and plan["actions"] == [item["action"]]
+    assert plan["digest"] == case.producer.plan_digest(plan) == _digest(plan)
+    # The apply recompute uses the same producer and target and must reproduce it.
+    again = case.producer.public_plan(source, target=plan["target"], add_models=args.add_model)
+    assert again == plan
+
+
 def _sam_dry_run_fixture():
     # Complete first SAM CLI JSON from paired RS1.4 run 46721471225,
     # VibeComfy job 142907736525, WS9_COMMAND_RECEIPT.
@@ -716,7 +762,10 @@ def test_actual_sam_protected_target_warning(public_case, capsys, monkeypatch, s
             "--add", SAM_REPO + "@" + SAM_COMMIT, "--json",
         ]
         step = fix["instruction"]["step"]
-        assert "This preview is read-only. Grant-dependent apply is unavailable in Release 17." in step
+        # Replaces the retired Release 17 deferral text (Lead ruling #2449 7683642196).
+        assert ("This preview is read-only. Only --apply with the exact digest of an approved plan "
+                "changes the target, and apply refuses while this issue remains.") in step
+        assert "Release 17" not in step
         return issue["message"], step
 
     message, step = warning("human_environment_change", "protected_change")
@@ -840,6 +889,77 @@ def test_public_plan_transport_does_not_change_single_next_action(public_case):
     assert GenerationReadinessError(joined).to_envelope()["plan"] == value
     with pytest.raises(ValueError, match="ladder cannot opt into the strict setup contract"):
         readiness_envelope(target=legacy["target"], ladder=ladder, plan=value, attempt_count=0)
+
+
+def _apply_invoke(root, capsys, args):
+    """Run the public --apply path; it must never write under the test root."""
+    from astrid import console
+
+    before = snapshot(root)
+    rc = console.main(["generate", "requirements", *args])
+    capture = capsys.readouterr()
+    assert snapshot(root) == before
+    return rc, json.loads(capture.out), capture.err
+
+
+@pytest.mark.parametrize("system", ["linux", "darwin", "win32"])
+def test_actual_apply_refuses_without_custody_digest_or_code_consent(public_case, capsys, monkeypatch, system):
+    """Replacement pins for the retired Release 17 apply deferral (Lead ruling #2449 7683642196).
+
+    (b) without RS1.5 custody apply refuses custody_unavailable, exits
+    non-zero and writes nothing; (c) a digest mismatch refuses; (d) code
+    outside the catalog or baked pins refuses without --consent code. The
+    macOS/Windows beta notice is shown on every outcome, never on Linux.
+    """
+    from vibecomfy.node_approvals import approval_record, consent_token
+
+    from astrid.core.generation import requirements_apply, requirements_apply_io
+
+    real_platform = requirements_apply.apply_platform
+    monkeypatch.setattr(requirements_apply_io, "apply_platform", lambda system_=None: real_platform(system))
+    case = public_case
+
+    def refused(args, reason, plan):
+        rc, payload, err = _apply_invoke(case.root, capsys, args)
+        assert rc == 2 and payload["status"] == "refused" and payload["reason"] == reason
+        assert payload["plan"] == plan and payload["published"] is False
+        assert payload["platform"]["beta"] is (system != "linux")
+        if system == "linux":
+            assert payload["notice"] is None and err == ""
+        else:
+            assert requirements_apply.BETA_REPORT_URL in payload["notice"] and payload["notice"] in err
+        assert not (case.root / "entries").exists()
+        return payload
+
+    # (b) and (c) on a plan with nothing to approve.
+    source = case.root / "public-fields.json"
+    source.write_bytes((case.files / "public-fields.workflow.api.json").read_bytes())
+    base = [str(source), "--placement", "managed"]
+    ready = _command(case, capsys, *base, "--json")
+    assert ready["status"] == "ready"
+    plan = ready["plan"]
+    custody = refused([*base, "--apply", plan["digest"]], "custody_unavailable", plan)
+    assert custody["approved_digest"] == plan["digest"]
+    refused([*base, "--apply", "0" * 64], "plan_changed", None)
+
+    # (d) SAM is outside the catalog and baked pins: no flag, user_env or a
+    # stale code is refused; the exact code reaches only the custody refusal.
+    sam = case.root / "sam.api.json"
+    sam.write_bytes((case.files / "sam.workflow.api.json").read_bytes())
+    base = [str(sam), "--placement", "managed", "--add", SAM_REPO + "@main"]
+    first = _command(case, capsys, *base, "--json")
+    node, = [item for item in first["plan"]["requirements"] if item["kind"] == "node"]
+    assert node["approval"]["state"] == "needs_approval"
+    code = "code=" + consent_token(approval_record(node["node"], placement_class="local"))
+    unapproved = first["plan"]
+    refused([*base, "--apply", unapproved["digest"]], "not_authorized", unapproved)
+    refused([*base, "--apply", unapproved["digest"], "--consent", "user_env"], "not_authorized", unapproved)
+    refused([*base, "--apply", unapproved["digest"], "--consent", "code=000000000000"],
+            "needs_code_consent", unapproved)
+    confirmed = _command(case, capsys, *base, "--consent", code, "--json")["plan"]
+    assert confirmed["digest"] != unapproved["digest"]
+    refused([*base, "--apply", unapproved["digest"], "--consent", code], "plan_changed", None)
+    refused([*base, "--apply", confirmed["digest"], "--consent", code], "custody_unavailable", confirmed)
 
 
 def test_retry_retains_ambiguous_source_declarations():

@@ -585,6 +585,24 @@ def _descendant_snapshot(pid: int) -> dict[int, tuple[str, int]]:
     return descendants
 
 
+class _WindowsCimError(OSError):
+    """Only a fixed reason code may cross the command-line observation boundary."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__("Windows process command observation failed")
+        self.reason = reason
+
+
+def _windows_metadata_error(stage: str, error: OSError) -> PackHostBootstrapError:
+    # Commands, paths, stdout, stderr and exception text may contain secrets.
+    reason = "access_denied" if isinstance(error, PermissionError) else "os_error"
+    if isinstance(error, _WindowsCimError):
+        reason = error.reason
+    return PackHostBootstrapError(
+        f"host native process metadata unavailable; field=registered_host; stage={stage}; reason={reason}"
+    )
+
+
 def _registered_host_status(state: Mapping[str, Any]) -> str:
     """Classify a host registration without any launcher-side custody.
 
@@ -631,12 +649,22 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
             return "foreign"
         try:
             executable = platform.process_executable(pid)
+        except OSError as exc:
+            raise _windows_metadata_error("executable", exc) from exc
+        missing_record = None
+        try:
             argv = _windows_process_argv(pid)
+        except OSError as exc:
+            if not isinstance(exc, _WindowsCimError) or exc.reason != "cim_no_process":
+                raise _windows_metadata_error("command", exc) from exc
+            # The process can exit between OpenProcess and the CIM query.
+            # An empty query alone proves nothing. Only the normal second
+            # kernel identity check may establish absence or PID reuse.
+            missing_record = exc
+        try:
             after = platform.process_identity(pid)
         except OSError as exc:
-            raise PackHostBootstrapError(
-                "host native process metadata unavailable; field=registered_host"
-            ) from exc
+            raise _windows_metadata_error("identity_after", exc) from exc
         if after is None:
             return "gone"
         if (not isinstance(after.get("birth_id"), str)
@@ -644,6 +672,8 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
             raise PackHostBootstrapError("host native process identity is ambiguous; field=registered_host")
         if str(after.get("birth_id") or "") != birth:
             return "reused"
+        if missing_record is not None:
+            raise _windows_metadata_error("command", missing_record) from missing_record
         expected_image = str(state.get("process_image") or "")
         if expected_image:
             if not _same_windows_path(executable, expected_image):
@@ -743,22 +773,30 @@ def _windows_process_argv(pid: int) -> list[str]:
         "$utf8=New-Object System.Text.UTF8Encoding $false; "
         "[Console]::OutputEncoding=$utf8; $OutputEncoding=$utf8; "
         f"$p=Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = {int(pid)}'; "
-        "if ($null -eq $p -or $null -eq $p.CommandLine) { exit 3 }; "
+        "if ($null -eq $p) { exit 3 }; "
+        "if ($null -eq $p.CommandLine) { exit 4 }; "
         "$json=ConvertTo-Json -Compress -InputObject @{ProcessId=[int]$p.ProcessId; CommandLine=[string]$p.CommandLine}; "
         "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))"
     )
     powershell = Path(os.environ.get("SystemRoot") or r"C:\Windows") / (
         "System32/WindowsPowerShell/v1.0/powershell.exe"
     )
+    # A CLI started under pwsh can inherit PowerShell 7's module path.
+    # Let Windows PowerShell 5.1 resolve its own CIM and JSON cmdlets.
+    env = {key: value for key, value in os.environ.items() if key.casefold() != "psmodulepath"}
     try:
         result = subprocess.run(
             [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", query],
-            stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=5.0,
+            stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=5.0, env=env,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise _WindowsCimError("cim_timeout") from exc
+    except PermissionError as exc:
+        raise _WindowsCimError("access_denied") from exc
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        raise OSError("Windows process command observation failed") from exc
+        raise _WindowsCimError("cim_launch") from exc
     if result.returncode != 0:
-        raise OSError("Windows process command observation failed")
+        raise _WindowsCimError({3: "cim_no_process", 4: "cim_no_command"}.get(result.returncode, "cim_failed"))
     try:
         # PowerShell 5.1 may write redirected stdout with the machine's OEM
         # code page even when Console.OutputEncoding is set. The JSON payload
@@ -775,7 +813,7 @@ def _windows_process_argv(pid: int) -> list[str]:
             raise ValueError("malformed process command")
         command_line = command_line_value
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise OSError("Windows process command observation was malformed") from exc
+        raise _WindowsCimError("cim_malformed") from exc
     return _split_windows_command_line(command_line)
 
 

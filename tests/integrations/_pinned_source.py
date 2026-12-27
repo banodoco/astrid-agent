@@ -6,6 +6,7 @@ real. The HTTP peer and model-weight I/O remain CPU test inputs.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -198,9 +199,10 @@ def independent_pinned_cpu_install(tmp_path, comfy_source, *, canonical_sources,
 
 
 @contextlib.contextmanager
-def owned_cpu_peer(provider, pinned_install, monkeypatch, *, extra_files=()):
+def owned_cpu_peer(provider, pinned_install, monkeypatch, *, extra_files=(),
+                   record_producer_digests=False):
     """Serve the slot schemas through the real pinned engine supervisor on CPU."""
-    client_engine, _payload, recipe, root, _started, _bootstrap = pinned_install
+    client_engine, _payload, recipe, root, started, _bootstrap = pinned_install
     from astrid.core.generation import entries
     from astrid.core.generation.engine_local_endpoint import record_engine_root
     from astrid.core.generation.engine_recipe import load_recipe_model_lock
@@ -219,9 +221,11 @@ def owned_cpu_peer(provider, pinned_install, monkeypatch, *, extra_files=()):
 
     records = root / "peer-records"
     records.mkdir(exist_ok=True)
+    if record_producer_digests:
+        (records / 'producer-digests').unlink(missing_ok=True)
     write_peer_inventory(provider, records)
     program = f'''\
-import sys,json,os,threading
+import sys,json,os,threading,hashlib
 sys.path[:0]={[str(Path(__file__).resolve().parents[2]), *sys.path]!r}
 from pathlib import Path
 from tests.integrations.runpod_slot_pod import PodComfy,pin_object_info
@@ -234,6 +238,22 @@ class Recorded(list):
 peer=PodComfy({provider.comfy.classes!r},lambda:json.loads((Path({str(records)!r})/'inventory.json').read_text()),extra=pin_object_info())
 peer.h3_output={bool(getattr(provider.comfy, 'h3_output', False))!r}
 peer.prompts=Recorded('prompts');peer.views=Recorded('views');peer.rejections=Recorded('rejections')
+if {record_producer_digests!r}:
+ original_submit=peer.submit
+ producer_lock=threading.Lock()
+ def recorded_submit(body):
+  with producer_lock:
+   before=set(peer.outputs)
+   result=original_submit(body)
+   if isinstance(result,tuple) and result and result[0]==200:
+    fresh=[name for name in peer.outputs if name not in before]
+    with (Path({str(records)!r})/'producer-digests').open('a') as out:
+     for name in fresh:
+      data,mime=peer.outputs[name]
+      out.write(json.dumps({{'name':name,'sha256':hashlib.sha256(data).hexdigest()}})+'\\n')
+     out.flush();os.fsync(out.fileno())
+   return result
+ peer.submit=recorded_submit
 object_info=peer.object_info
 def observed_object_info():
  value=object_info()
@@ -241,11 +261,14 @@ def observed_object_info():
  pending.write_text(json.dumps(value));pending.replace(Path({str(records)!r})/'object-info.json')
  return value
 peer.object_info=observed_object_info
-port={recipe.start.port!r}; Path(sys.argv[3]).write_text(str(os.getpid())+'\\n')
+port={recipe.start.port!r}
+with Path({str(started)!r}).open('a') as out: out.write(str(os.getpid())+'\\n')
 with attached_comfy(peer,port): threading.Event().wait()
 '''
-    (root / "tiny_http.py").write_text(program)
+    # H3's outer install launches cpu-fixture/http-server.py, not tiny_http.py.
+    # Replace the actual fixture launcher after stopping its current owner.
     client_engine.stop_owned(deadline=__import__("time").monotonic() + 15)
+    Path(recipe.start.argv[1]).write_text(program)
     try:
         yield records
     finally:
@@ -288,7 +311,7 @@ def managed_cpu_engine(provider, folder, monkeypatch):
             pass
 
 
-def _sparse_model_inventory(provider, installed, monkeypatch):
+def _sparse_model_inventory(provider, installed, monkeypatch, *, transcript_checkpoint=None):
     """Retain the matrix's sparse weights and model-I/O doubles.
 
     Source repositories, environment/lock checks and supervisor custody stay
@@ -308,8 +331,27 @@ def _sparse_model_inventory(provider, installed, monkeypatch):
     for entry in entries.ready_entries():
         declared += [(model.destination, model.bytes, model.sha256)
                      for model in declared_model_specs(entry.get('model_assets', []), require_complete=False)]
+    # Only the transcript case may supply a runner-local, real checkpoint.
+    # This file must never be truncated or entered in the model-I/O doubles.
+    transcript = 'stt/whisper/large-v3-turbo.pt'
+    if transcript_checkpoint is not None:
+        source = Path(transcript_checkpoint)
+        expected = {(size, sha) for destination, size, sha in declared
+                    if destination.removeprefix('models/') == transcript}
+        assert len(expected) == 1, 'inconsistent or missing transcript model declaration'
+        size, sha = expected.pop()
+        assert source.is_file() and not source.is_symlink()
+        assert source.stat().st_size == size
+        path = models_root / transcript
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, path)
+        assert path.stat().st_size == size
+        with path.open('rb') as stream:
+            assert hashlib.file_digest(stream, 'sha256').hexdigest() == sha
     sizes = {}
     for destination, size, sha in declared:
+        if transcript_checkpoint is not None and destination.removeprefix('models/') == transcript:
+            continue
         path = models_root / destination.removeprefix('models/')
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open('wb') as stream:

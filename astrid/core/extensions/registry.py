@@ -11,10 +11,13 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
+import os
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from astrid.pack_validation import (
@@ -97,24 +100,57 @@ def _scope_of(pack_dir: Path, roots: Sequence[Root]) -> str:
     return best[0] if best else "installed"
 
 
-def _import_ref(ref: Ref) -> Any:
+_MACHINE_IMPORT_LOCK = RLock()
+
+# One parse per process per manifest set: `load()` keys this by the manifest
+# fingerprint below, so registries built in the same process share the parse
+# and re-parse only when the manifests change on disk.
+_PARSED_SNAPSHOTS: dict[Any, "_Snapshot"] = {}
+_PARSED_SNAPSHOTS_LOCK = RLock()
+_MAX_PARSED_SNAPSHOTS = 8
+# POSIX ``st_ctime_ns`` is bumped by every inode write and cannot be rewound by
+# ``os.utime``; off POSIX (NTFS ``st_ctime_ns`` is creation time) it is not
+# content-safe, so manifest bytes are hashed into the stamp instead.
+_POSIX_STAT_KEY = os.name == "posix"
+
+
+def _import_ref(ref: Ref, *, machine_source: tuple[str, bytes] | None = None) -> Any:
     """Import a reference lazily. A file is loaded under a unique module name; ``attr`` is then looked up."""
     label = ref.target
     try:
         if ref.kind == "file":
-            name = "_astrid_ext_" + hashlib.sha256(ref.target.encode("utf-8")).hexdigest()[:16]
-            module = sys.modules.get(name)
-            if module is None:
-                spec = importlib.util.spec_from_file_location(name, ref.target)
-                if spec is None or spec.loader is None:
-                    raise _LoadFailure(f"{label} is not a Python file", "point it at a .py file")
-                module = importlib.util.module_from_spec(spec)
-                sys.modules[name] = module
-                try:
-                    spec.loader.exec_module(module)
-                except BaseException:
-                    sys.modules.pop(name, None)
-                    raise
+            path_hash = hashlib.sha256(ref.target.encode("utf-8")).hexdigest()
+            name = "_astrid_ext_" + path_hash[:16]
+            if machine_source is not None:
+                # One module per verified driver, shared across attributes and registries.
+                digest, source = machine_source
+                name = f"_astrid_machine_{path_hash}_{digest}"
+            with _MACHINE_IMPORT_LOCK if machine_source is not None else nullcontext():
+                module = sys.modules.get(name)
+                if module is None:
+                    spec = importlib.util.spec_from_file_location(name, ref.target)
+                    if spec is None or spec.loader is None:
+                        raise _LoadFailure(
+                            f"{label} is not a Python file", "point it at a .py file"
+                        )
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[name] = module
+                    try:
+                        if machine_source is None:
+                            spec.loader.exec_module(module)
+                        else:
+                            # Timestamp bytecode can outlive a same-size in-place update.
+                            code = compile(source, ref.target, "exec", dont_inherit=True)
+                            exec(code, module.__dict__)
+                            spec.loader_state = name
+                    except BaseException:
+                        sys.modules.pop(name, None)
+                        raise
+                elif (
+                    machine_source is not None
+                    and getattr(module.__spec__, "loader_state", None) != name
+                ):
+                    raise _LoadFailure(f"unverified machine module for {label}", "restart the host")
         else:
             module = importlib.import_module(ref.target)
     except _LoadFailure:
@@ -243,7 +279,15 @@ class ExtensionRegistry:
         for m, _pack in items:
             try:
                 st = m.path.stat()
-                stamp: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+                # Kind, size, mtime and ctime: POSIX ``ctime`` cannot be restored
+                # by ``os.utime``, so a same-size edit with a rewritten timestamp
+                # still changes the key. Off POSIX the stat key is not
+                # content-safe, so the manifest bytes are hashed instead.
+                stamp: tuple[int, int, int] | str | None = (
+                    (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                    if _POSIX_STAT_KEY
+                    else hashlib.sha256(m.path.read_bytes()).hexdigest()
+                )
             except OSError:
                 stamp = None
             files.append((str(m.path), stamp))
@@ -271,7 +315,20 @@ class ExtensionRegistry:
         items = self._collect(packs, sdk_pack)
         key = self._fingerprint(roots, packs, items)
         if refresh or self._snap is None or key != self._snap_key:
-            self._snap = _parse(items)
+            # One parse per process per manifest set: a fresh registry that
+            # discovers the same manifests adopts the published snapshot
+            # instead of re-reading them. ``refresh=True`` always re-parses.
+            # The cache is process-global and may be touched by concurrent
+            # discovery, so the read, the bounded trim and the publish share one
+            # lock. ``RLock`` because ``_parse`` may re-enter discovery.
+            with _PARSED_SNAPSHOTS_LOCK:
+                snapshot = None if refresh else _PARSED_SNAPSHOTS.get(key)
+                if snapshot is None:
+                    snapshot = _parse(items)
+                    if len(_PARSED_SNAPSHOTS) >= _MAX_PARSED_SNAPSHOTS:
+                        _PARSED_SNAPSHOTS.clear()
+                    _PARSED_SNAPSHOTS[key] = snapshot
+            self._snap = snapshot
             self._snap_key = key
             self._loaded.clear()
             self._runtime_failed.clear()
@@ -424,18 +481,72 @@ class ExtensionRegistry:
             )
         return current
 
-    def entry(self, c: Contribution) -> Any:
-        """Import the contribution's code (lazily) and run the point's protocol check. Data-only: None."""
+    def entry(self, c: Contribution, *, source_digest: str | None = None) -> Any:
+        """Import and check an entry lazily. Pin file machines to the caller's admitted pack digest."""
         c = self._require_current(c)
         if c.entry is None:
             return None
-        if c.ref in self._loaded:
-            return self._loaded[c.ref]
+        cache_key = c.ref
+        machine_source = None
+        if c.point == "generation.machine":
+            try:
+                root = c.path.parents[2]
+                if c.entry.kind == "file":
+                    from astrid.core.pack.identity import pack_digest
+                    from astrid.core.pack.imports import _require_digest_covered_path
+
+                    path = Path(c.entry.target)
+                    _require_digest_covered_path(path, root)
+                    # Hold the driver bytes across verification. Neither the YAML snapshot
+                    # nor timestamp-based bytecode identifies an in-place replacement.
+                    source = path.read_bytes()
+                    digest = pack_digest(root)
+                    if source_digest is not None and digest != source_digest:
+                        raise ValueError("machine source changed after admission")
+                    if path.read_bytes() != source:
+                        raise ValueError("machine source changed during verification")
+                    cache_key = f"{c.ref}:{digest}"
+                    machine_source = digest, source
+
+                # resolve() exposes the snapshot's fields by reference. On first activation
+                # parse and hash the same bytes independently, then use the adapter's frozen copy.
+                if cache_key in self._loaded:
+                    admitted = self._loaded[cache_key].contribution
+                else:
+                    admitted = parse_contribution(
+                        c.path,
+                        pack=c.pack,
+                        pack_root=root,
+                        scope=c.scope,
+                        pack_version=c.version,
+                        point=self._points[c.point],
+                        text=c.path.read_bytes().decode("utf-8"),
+                    )
+            except (OSError, ValueError) as exc:
+                raise ExtensionUnavailable(
+                    f"cannot verify {c.id}: {one_line(exc)}",
+                    reason="custody",
+                    fix="refresh the registry and resolve the machine again",
+                ) from None
+            # Mapping equality alone treats a boolean and its integer value as equal.
+            if admitted != c or any(
+                type(c.fields.get(key)) is not type(value) for key, value in admitted.fields.items()
+            ):
+                raise ExtensionUnavailable(
+                    f"{c.id} changed since it was resolved",
+                    reason="custody",
+                    fix="refresh the registry and resolve the machine again",
+                )
+            c = admitted
+        if cache_key in self._loaded:
+            return self._loaded[cache_key]
         try:
-            obj = _import_ref(c.entry)
+            obj = _import_ref(c.entry, machine_source=machine_source)
             point = self._points.get(c.point)
             if point is not None and point.protocol is not None:
-                self._check_protocol(point, obj)
+                adapted = self._check_protocol(point, obj, contribution=c)
+                if adapted is not None:
+                    obj = adapted
         except _LoadFailure as exc:
             self._runtime_failed[c.ref] = Quarantined(
                 id=c.id, point=c.point, path=c.path, error=one_line(f"{c.id}: {exc}"), fix=exc.fix
@@ -443,15 +554,27 @@ class ExtensionRegistry:
             raise ExtensionUnavailable(
                 f"{c.id} is quarantined: {exc}", reason="quarantined", fix=exc.fix
             ) from None
-        self._loaded[c.ref] = obj
+        self._loaded[cache_key] = obj
         return obj
 
-    def _check_protocol(self, point: ExtensionPoint, obj: Any) -> None:
+    def _check_protocol(
+        self, point: ExtensionPoint, obj: Any, *, contribution: Contribution | None = None
+    ) -> Any:
         assert point.protocol is not None
         proto = self._protocols.get(point.id)
         if proto is None:
             proto = _import_ref(point.protocol)
             self._protocols[point.id] = proto
+        if point.id == "generation.machine":
+            # Only the point is shared. Adapt each admitted entry separately,
+            # even if two manifests target the same Python object.
+            try:
+                return proto._adapt(obj, contribution)
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise _LoadFailure(
+                    f"does not match the protocol of {point.id}: {exc}",
+                    "check the machine API, declarations and method signatures",
+                ) from None
         problems: list[str] = []
         fixes: list[str] = []
         optional = set(getattr(proto, "__optional__", ()))
@@ -479,6 +602,7 @@ class ExtensionRegistry:
                 f"does not match the protocol of {point.id}: {'; '.join(problems)}",
                 "; ".join(fixes) or f"make the entry match {point.id}",
             )
+        return None
 
 
 __all__ = [

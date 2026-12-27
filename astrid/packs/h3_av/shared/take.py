@@ -23,9 +23,11 @@ class TakeError(ValueError):
 
 
 def is_continuation(request_value: Mapping[str, Any]) -> bool:
-    """A v1 ``operation: continue`` or a v2 request with ``continuation: true``."""
+    """A v1 continue operation or a v2 preserved prefix with a generated suffix."""
     if request_value.get("version") == 2:
-        return request_value.get("continuation") is True
+        from .request_v2 import has_preserved_video_prefix
+
+        return has_preserved_video_prefix(request_value.get("media", []), request_value.get("duration"))
     return request_value.get("operation") == "continue"
 
 

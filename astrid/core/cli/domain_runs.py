@@ -171,9 +171,13 @@ def _cmd_open(parsed: argparse.Namespace) -> int:
     code = print_result(result, as_json=parsed.json)
     data = result.data if result.ok and isinstance(result.data, dict) else None
     if data is not None and not data.get("opened"):
-        # A run that was not opened must say why and where the file is.
-        print(f"not opened: {data.get('open_error')}", file=sys.stderr)
-        print(f"file: {data.get('local_path')}", file=sys.stderr)
+        if parsed.no_open:
+            # The local path is already printed above; --no-open is a choice, not a failure.
+            print("not opened (--no-open)", file=sys.stderr)
+        else:
+            # A real open failure must say why and where the file is.
+            print(f"not opened: {data.get('open_error')}", file=sys.stderr)
+            print(f"file: {data.get('local_path')}", file=sys.stderr)
     return code
 
 

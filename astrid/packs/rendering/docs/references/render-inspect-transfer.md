@@ -1,10 +1,12 @@
 # Render, inspect, transfer and worlds
 
+> Not the default route: detached JSON checkout and bundle publishing are held. Author timelines with `Timeline` (see the [timeline skill](../../../timeline/docs/SKILL.md)).
+
 Timeline writes belong to the [timeline skill](../../../timeline/docs/SKILL.md).
 This page covers reading
 frames, rendering, timeline transfer, worlds and shot narration. Make every
 timeline edit with `tl.commit` or the direct CLI as the timeline skill teaches;
-`TimelineSession` is a legacy low-level layer, not an edit path to use here.
+`TimelineSession` is the low-level layer that `Timeline` wraps, not an edit path to use here.
 
 ## Timeline transfer
 

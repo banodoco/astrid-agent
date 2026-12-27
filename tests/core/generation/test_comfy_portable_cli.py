@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
+import shlex
 import sys
 from types import SimpleNamespace
 
@@ -86,6 +89,58 @@ def test_offer_and_decline_write_nothing(command, case, capsys, tmp_path):
     assert targets.read_target() is None
 
 
+@pytest.mark.parametrize("name", ["Comfy UI", "O'Brien", "O'Brien Comfy UI"],
+                         ids=["spaces", "apostrophe", "both"])
+@pytest.mark.parametrize("shell", ["powershell", "posix"])
+def test_printed_confirmation_round_trip(command, case, capsys, tmp_path, monkeypatch, name, shell):
+    destination = case.destination.parent / name
+    before = snapshot(tmp_path)
+    assert command("--destination", str(destination), "--json") == 0
+    output = capsys.readouterr()
+    offer = json.loads(output.out)
+    assert output.err == ""
+    assert offer["status"] == "offered"
+    assert offer["destination"] == str(destination)
+    assert offer["offer_sha256"] == portable.build_offer(destination, **case.kwargs)["offer_sha256"]
+
+    # Exercise Windows rendering on the CPU runner without changing pathlib's
+    # or the process's platform. Only the renderer checks portable.os.name.
+    with monkeypatch.context() as patch:
+        patch.setattr(portable, "os", SimpleNamespace(
+            **{**vars(portable.os), "name": "nt" if shell == "powershell" else "posix"}
+        ))
+        assert command("--destination", str(destination)) == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert str(destination) in output.out
+    confirmation = output.out.split("To confirm: ", 1)[1].strip()
+    if shell == "powershell":
+        # Decode PowerShell's single-quoted literal grammar independently:
+        # only a doubled apostrophe represents an apostrophe in the value.
+        match = re.fullmatch(
+            r"astrid generate install-comfyui --destination '((?:[^']|'')*)' --apply ([0-9a-f]{64})",
+            confirmation,
+        )
+        assert match is not None
+        argv = ["astrid", "generate", "install-comfyui", "--destination",
+                match[1].replace("''", "'"), "--apply", match[2]]
+    else:
+        argv = shlex.split(confirmation)
+    assert argv == ["astrid", "generate", "install-comfyui", "--destination",
+                    str(destination), "--apply", offer["offer_sha256"]]
+    assert snapshot(tmp_path) == before
+    assert case.fake.work_calls == (0, 0)
+    assert targets.read_target() is None
+
+    # Feed the decoded command to the real CLI and fake transfer steps:
+    # the exact preview digest must admit exactly the requested destination.
+    assert command(*argv[3:], "--json") == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "installed"
+    assert payload["root"] == str(destination / case.pin["release"]["inner_directory"])
+    assert case.fake.work_calls == (1, 1)
+
+
 @pytest.mark.parametrize(("reason", "message"), [
     ("unsupported_platform", "Windows install"),
     ("no_gpu", "No usable NVIDIA GPU"),
@@ -147,7 +202,7 @@ def test_confirm_attaches_and_second_apply_is_safe(command, case, capsys, tmp_pa
         "endpoint": "http://127.0.0.1:8188",
         "kept_previous": None,
         "previous_target": previous.as_dict(),
-        "undo": "astrid generate settings unset placement",
+        "undo": payload["undo"],
         "next_action": {"who": "person",
                         "text": f"Start ComfyUI by opening {script}. Then ask me to check again."},
         "then": "astrid generate targets --json",
@@ -165,12 +220,81 @@ def test_confirm_attaches_and_second_apply_is_safe(command, case, capsys, tmp_pa
     version = settings.read().version
     assert command(*args) == 0
     again = capsys.readouterr()
-    assert json.loads(again.out) == {**payload, "status": "already_installed",
-                                     "previous_target": record.as_dict()}
+    assert json.loads(again.out) == {**payload, "status": "already_installed"}
     assert "Downloading ComfyUI:" not in again.err
     assert "Unpacking ComfyUI" not in again.err
     assert snapshot(tmp_path) == before
     assert settings.read().version == version
+    assert case.fake.work_calls == (1, 1)
+    undo = shlex.split(payload["undo"])
+    assert undo[:2] == ["astrid", "generate"]
+    assert cli.main(undo[2:]) == 0
+    assert targets.read_target() == previous
+    assert settings.placement_default() == {}
+    assert case.root.is_dir()
+
+
+def test_unrelated_settings_changed_during_install_do_not_block_attachment(
+    command, case, capsys, monkeypatch,
+):
+    from astrid.core.generation import settings
+
+    def extract(archive_path, staging_dir, pin):
+        case.fake.extract(archive_path, staging_dir, pin)
+        targets.update_config(lambda doc: doc.update(library={"path": "during-install"}))
+        settings.update(lambda doc: doc.update(models={"trust_unchanged": False}))
+
+    monkeypatch.setattr(portable, "default_steps", lambda: portable.Steps(
+        case.fake.download, extract, case.fake.missing,
+    ))
+    assert command("--apply", case.consent, "--json") == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "installed"
+    assert targets.read_target().layout == "portable"
+    assert settings.placement_default() == {"kind": "attached", "endpoint": payload["endpoint"]}
+    assert targets.read_config()["library"] == {"path": "during-install"}
+    assert settings.read().content["models"] == {"trust_unchanged": False}
+    assert cli.main(shlex.split(payload["undo"])[2:]) == 0
+    assert targets.read_target() is None
+    assert settings.placement_default() == {}
+    assert targets.read_config()["library"] == {"path": "during-install"}
+    assert settings.read().content["models"] == {"trust_unchanged": False}
+    assert case.fake.work_calls == (1, 1)
+
+
+def test_runtime_unavailable_at_confirmation_does_not_authorize_later_attachment(
+    command, case, capsys, monkeypatch,
+):
+    from astrid.core.generation import settings
+
+    store = settings.current_store
+
+    def download(pin, archive_path, part_path, progress):
+        # Runtime becomes reachable while the confirmed install is in progress.
+        monkeypatch.setattr(settings, "current_store", store)
+        case.fake.download(pin, archive_path, part_path, progress)
+
+    monkeypatch.setattr(settings, "current_store", lambda client=None: None)
+    monkeypatch.setattr(portable, "default_steps", lambda: portable.Steps(
+        download, case.fake.extract, case.fake.missing,
+    ))
+    assert command("--apply", case.consent, "--json") == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    error = json.loads(output.err.splitlines()[-1])["error"]
+    assert error["code"] == "attachment_unavailable"
+    assert "Confirm attachment again" in error["message"]
+    assert case.root.is_dir()
+    assert json.loads(case.journal.read_text())["phase"] == "complete"
+    assert not (case.metadata / "attachment.json").exists()
+    assert targets.read_target() is None
+    assert settings.placement_default() == {}
+    assert case.fake.work_calls == (1, 1)
+
+    # A new explicitly confirmed invocation may attach the retained install.
+    assert command("--apply", case.consent, "--json") == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "already_installed"
+    assert targets.read_target().layout == "portable"
     assert case.fake.work_calls == (1, 1)
 
 
@@ -188,6 +312,15 @@ def test_wrong_digest_reports_new_offer_and_writes_nothing(command, case, capsys
 
 
 def test_step_error_and_resume_progress(command, case, capsys, monkeypatch):
+    # Keep this witness's original 100-byte download + 300-byte extraction
+    # setup, but supply real matching bytes and a hash for RS1.1 verification.
+    # Do not change the shared fixture or the retained progress assertion.
+    case.fake.archive_bytes = case.fake.archive_bytes.ljust(100, b"\0")
+    release = case.pin["release"]
+    release["archive_bytes"] = len(case.fake.archive_bytes)
+    release["archive_sha256"] = hashlib.sha256(case.fake.archive_bytes).hexdigest()
+    case.consent = portable.build_offer(case.destination, **case.kwargs)["offer_sha256"]
+
     def interrupted(pin, archive_path, part_path, progress):
         part_path.write_bytes(case.fake.archive_bytes[:6])
         raise portable.PortableError("download_interrupted", "Try again.")
