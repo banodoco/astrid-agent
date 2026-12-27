@@ -11,7 +11,7 @@
   "request": {
     "body": null,
     "method": "GET",
-    "path": "/v1/events?cursor=not-a-cursor"
+    "path": "/v1/events?cursor=not-a-cursor&expected_authority=%7B%22actor_id%22%3A%22owner%22%2C%22realm_id%22%3A%22<realm_id>%22%2C%22runtime_instance_id%22%3A%22<runtime_instance_id>%22%2C%22runtime_session_id%22%3A%22<runtime_session_id>%22%7D"
   },
   "status": 400
 }

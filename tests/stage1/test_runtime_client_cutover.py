@@ -1142,7 +1142,10 @@ def test_generic_host_cpu_route_claims_settles_and_fences_stale_attempt_across_r
         assert len(settled) == 1 and settled[0].state == "succeeded"
         assert client.tasks.show(admitted.data["task_id"]).data["state"] == "succeeded"
         assert generated.get_run(admitted.data["run_id"])["task_ids"] == [admitted.data["task_id"]]
-        event_page, event_cursor = generated.list_run_events(admitted.data["run_id"])
+        # Reuse the authority verified by the SDK for this owner and boot.
+        authority = client._remote._transport.expected_authority()
+        assert authority is not None
+        event_page, event_cursor = generated.list_run_events(admitted.data["run_id"], expected_authority=authority)
         assert event_cursor is None
         assert {event.event_type for event in event_page} >= {"task.admitted", "task.completed"}
         output_digest = "sha256:" + hashlib.sha256(b"cold worker").hexdigest()

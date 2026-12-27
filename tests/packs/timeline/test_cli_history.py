@@ -279,8 +279,18 @@ def test_history_uses_real_remote_facade_and_keeps_repeated_publications(monkeyp
             self.endpoint = endpoint
             self.token = token
 
-        def list_timelines(self, project_id, *, cursor=None, limit=50):
+        def health(self):
+            return {"runtime_instance_id": "instance", "runtime_session_id": "boot"}
+
+        def handshake(self, client_name, client_version, requested_scopes):
+            return {"actor_id": "reader", "realm_id": "realm", "session_id": "session", "scopes": requested_scopes}
+
+        def list_timelines(self, project_id, *, expected_authority, cursor=None, limit=50):
             assert (project_id, cursor, limit) == ("project", None, 50)
+            assert expected_authority == {
+                "actor_id": "reader", "realm_id": "realm",
+                "runtime_instance_id": "instance", "runtime_session_id": "boot",
+            }
             return pages["timelines"]
 
         def list_timeline_commits(self, project_id, timeline_id, *, cursor=None, limit=50):
@@ -289,6 +299,8 @@ def test_history_uses_real_remote_facade_and_keeps_repeated_publications(monkeyp
 
     monkeypatch.setattr(workspace_client, "GeneratedWorkspaceClient", GeneratedFixture)
     workspace = workspace_client.WorkspaceClient("http://127.0.0.1:8765", "token")
+    workspace.health()
+    workspace.handshake("history", "test", ["projects:read"])
 
     parsed = _parsed(
         RemoteAstridClient(workspace).timelines,

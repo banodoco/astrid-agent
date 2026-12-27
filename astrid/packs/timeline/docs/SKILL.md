@@ -6,13 +6,13 @@ description: >-
 ---
 # Timeline
 
-A timeline is the film's source of truth: what plays when, on which track, with which words and plan. Work it in a loop:
+A timeline records what plays when, on which track, with which words and plan.
 
 - **Show** reads it as structure and text: cuts, clips, words, assets, plans, history. Load `timeline-show`.
 - **Visualize** looks at it as pictures and sound, without rendering. Load `timeline-visualize`; for close study of a shot (frame by frame, words against picture, regions, masks, takes) load `timeline-visualize-advanced`.
 - **Edit** changes it through commits, one undo each. Load `timeline-editing`.
 
-Show to find, visualize to see, edit to change, then visualize to check. The quick start covers the common path.
+Visualize again after each edit.
 
 Commands use the launcher; paths by OS are in [astrid-setup: Launcher paths](../../setup/docs/SKILL.md#launcher-paths). Blocks show Linux.
 
@@ -23,6 +23,8 @@ with the same Python that runs Astrid.
 
 Tracks are named like `V1`, `V2`, `A1`, and `titles`. Clip times are timeline
 seconds; video and audio also have source-file seconds. One commit is one undo.
+
+To place a result during generation, see [Say where the result goes](../../generation/docs/SKILL.md#say-where-the-result-goes).
 
 ## Open and edit
 
