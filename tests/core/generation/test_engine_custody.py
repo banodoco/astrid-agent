@@ -209,12 +209,13 @@ def test_owner_marker_failure_before_replace_leaves_no_partial_marker(tmp_path, 
 
 
 _SERVER = r'''
-import json,os,sys,time,threading
-from http.server import BaseHTTPRequestHandler,HTTPServer
+import os,sys
 from pathlib import Path
 port=int(sys.argv[1]); mode=Path(sys.argv[2]); started=Path(sys.argv[3])
 with started.open('a') as f: f.write(str(os.getpid())+'\n')
 if mode.read_text()=='exit': raise SystemExit(3)
+import json,time,threading
+from http.server import BaseHTTPRequestHandler,HTTPServer
 unloaded=threading.Event()
 class Handler(BaseHTTPRequestHandler):
  def do_POST(self):
@@ -236,6 +237,9 @@ class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args): pass
  def do_GET(self):
   setting=mode.read_text()
+  if setting in ('redirect','nan','oversize','slow') or (setting=='missing' and self.path=='/object_info'):
+   witness=started.parent/'health-request'
+   if not witness.exists(): witness.write_text(setting)
   if setting in ('emptyqueue','emptystats') and self.path=={'emptyqueue':'/queue','emptystats':'/system_stats'}[setting]:
    self.send_response(200);self.send_header('Content-Length','0');self.end_headers();return
   if setting=='slow': time.sleep(30)
@@ -1554,13 +1558,26 @@ def test_invalid_utf8_output_obeys_returned_byte_limit(session, limit):
 def test_failed_launch_is_drained_and_same_supervisor_can_rerun(session, mode_name):
     client, payload, recipe, root, mode, started = session
     mode.write_text(mode_name)
-    with pytest.raises((DeadlineExceeded, custody.EndpointHealthError)):
-        _call(client, payload, seconds=1.5)
+    # Bind both launches to one supervisor before testing child failure.
+    assert _call(client, payload, "probe")["state"] == "absent"
+    assert not started.exists()
+    with custody._directory(client.control, create=False) as fd:
+        owner = client._marker(fd)["owner_id"]
+    payload = {**payload, "owner_id": owner}
+    # Use the fixture's bounded recipe health check. A shorter outer deadline
+    # can expire during source verification, before the child ever starts.
+    expected = custody.EndpointHealthError if mode_name == "exit" else DeadlineExceeded
+    with pytest.raises(expected):
+        _call(client, payload)
     assert started.exists()
-    assert all(not _alive(int(pid)) for pid in started.read_text().splitlines())
+    (failed,) = started.read_text().splitlines()
+    assert not Path(f"/proc/{int(failed)}").exists()
+    if mode_name != "exit":
+        assert (root / "health-request").read_text() == mode_name
     mode.write_text("healthy")
     result = _call(client, payload)
     assert result["healthy"] is True
+    assert result["owner_id"] == owner
     assert len(started.read_text().splitlines()) == 2
 
 
