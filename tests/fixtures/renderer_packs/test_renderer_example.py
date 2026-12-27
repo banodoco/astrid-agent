@@ -52,7 +52,7 @@ def test_example_is_discovered_and_draws_real_alpha_frames(tmp_path):
 
 @pytest.mark.integration
 @pytest.mark.remotion
-@pytest.mark.timeout(300)
+@pytest.mark.timeout(int(os.environ.get("CR6_PYTEST_TIMEOUT_S", "300")))
 def test_example_saved_exported_and_rendered_from_editor():
     """Closing proof: no fake discovery, source map, task or browser response."""
     from tests.helpers.runtime import runtime_checkout
@@ -65,5 +65,6 @@ def test_example_saved_exported_and_rendered_from_editor():
                CR6_RUNTIME_ROOT=str(runtime_checkout()))
     completed = subprocess.run([
         str(app / "node_modules/.bin/vitest"), "run", "--config", "config/testing/vitest.config.ts", APP_TEST,
-    ], cwd=app, env=env, text=True, capture_output=True, timeout=280)
+    ], cwd=app, env=env, text=True, capture_output=True,
+        timeout=int(os.environ.get("CR6_WRAPPER_TIMEOUT_S", "280")))
     assert completed.returncode == 0, completed.stdout + completed.stderr

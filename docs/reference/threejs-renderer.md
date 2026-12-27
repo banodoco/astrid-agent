@@ -133,7 +133,7 @@ For a direct `rendering.threejs` render the sidecar reports:
 `rendering.threejs` deliberately does **not** support, in v1, for its own
 background and text clips (a `haus.astrid.liveScene` world clip runs its own
 Three.js code with meshes, shaders, lights and cameras; see
-[Worlds: authoring explorable live scenes](../../astrid/packs/rendering/docs/references/worlds-authoring.md)):
+[Worlds: authoring explorable live scenes](../../astrid/packs/threejs_worlds/docs/references/worlds-authoring.md)):
 
 - Media textures (video/image clips as `THREE.Texture`).
 - GLTF models, custom meshes, shaders, lights, cameras, or network fonts —

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -189,6 +190,84 @@ def attached_asset_readiness(entry: str | None, *, nodes=(), models=(), lockfile
             'status': 'blocked', 'issues': issues, 'fixes': fixes}
 
 
+def attached_gap_refusal(*, url: str, workflow: Any, nodes, models, lockfile_path) -> dict[str, Any]:
+    """The one message a missing ComfyUI node class or model file produces.
+
+    Today's live preflight raises it before the prompt is queued; a prompt
+    ComfyUI itself refuses is read into the same classes and files and raises
+    the same message here, so submitting first is never worse.
+    """
+    from vibecomfy.node_packs import missing_packs_for_workflow, resolve_node_packs
+
+    packs = list({pack.name: pack for pack in [
+        *missing_packs_for_workflow(workflow, lockfile_path=lockfile_path)[0],
+        *resolve_node_packs(set(nodes), lockfile_path=lockfile_path),
+    ]}.values())
+    titled = [name + "".join(f" (pack {pack.name})" for pack in packs if name in pack.classes)
+              for name in nodes]
+    gaps = [*([f"missing nodes: {', '.join(titled)}"] if titled else []),
+            *([f"missing models: {', '.join(models)}"] if models else [])]
+    readiness = attached_asset_readiness(
+        getattr(workflow, 'metadata', {}).get('registry_id'),
+        nodes=nodes, models=models, lockfile_path=lockfile_path,
+    )
+    return {
+        'code': readiness['issues'][0]['code'],
+        'readiness': readiness,
+        'message': f"ComfyUI at {url}: {'; '.join(gaps)}. "
+                   + ' '.join(issue['message'] for issue in readiness['issues'])
+                   + ". See 'Missing nodes and models' in the VibeComfy skill (packs/vibecomfy/docs/SKILL.md).",
+    }
+
+
+def comfy_validation_gaps(payload: Any) -> tuple[list[str], list[str]]:
+    """Read ComfyUI's own refusal of a prompt into the workflow's missing classes and files.
+
+    ComfyUI answers a refused ``/prompt`` from ``validate_prompt``: a class it
+    does not have is a top-level ``missing_node_type`` error naming it, and a
+    loader value outside the files it can list is a ``value_not_in_list`` node
+    error whose ``extra_info`` names the input and the value received. A partly
+    valid graph reports the same node errors beside an accepted envelope. Both
+    become the names the live preflight uses — a class type, and
+    ``file (Class.input, node id)`` — so a refused submit refuses in the same
+    words. Anything else reads as no gap, and the caller keeps ComfyUI's message.
+    """
+    from vibecomfy.schema.validate import _choice_scope
+
+    if not isinstance(payload, Mapping):
+        return [], []
+    nodes: set[str] = set()
+    models: list[str] = []
+    error = payload.get('error')
+    if isinstance(error, Mapping) and str(error.get('type') or '') == 'missing_node_type':
+        extra = error.get('extra_info')
+        class_type = extra.get('class_type') if isinstance(extra, Mapping) else None
+        if isinstance(class_type, str) and class_type:
+            nodes.add(class_type)
+    node_errors = payload.get('node_errors')
+    for node_id, detail in (node_errors.items() if isinstance(node_errors, Mapping) else ()):
+        if not isinstance(detail, Mapping):
+            continue
+        class_type = str(detail.get('class_type') or '')
+        failures = detail.get('errors')
+        for failure in (failures if isinstance(failures, (list, tuple)) else ()):
+            if not isinstance(failure, Mapping) or not class_type:
+                continue
+            kind = str(failure.get('type') or '')
+            if kind == 'missing_node_type':
+                nodes.add(class_type)
+                continue
+            if kind != 'value_not_in_list':
+                continue
+            extra = failure.get('extra_info')
+            field = extra.get('input_name') if isinstance(extra, Mapping) else None
+            value = extra.get('received_value') if isinstance(extra, Mapping) else None
+            if (isinstance(field, str) and isinstance(value, str)
+                    and _choice_scope(class_type, field, value) == 'environment_asset'):
+                models.append(f'{value} ({class_type}.{field}, node {node_id})')
+    return sorted(nodes), models
+
+
 def asset_readiness(entry: str | None, *, nodes=(), models=(), target=None, placements=None) -> dict[str, Any]:
     if placements is not None:
         return attached_model_readiness(entry, placements, target=target)
@@ -328,8 +407,10 @@ def _download_gaps(client, entry_id: str, mode: str):
     info = client.object_info()
     absent = sorted({role.node_class for role in spec.model_roles.values() if role.node_class not in info})
     if absent:
+        guidance = ' '.join(issue['message'] for issue in
+                            attached_asset_readiness(entry_id, nodes=absent)['issues'])
         raise AttachedDownloadRefused('missing_node', 'This ComfyUI lacks the node(s) ' + ', '.join(absent)
-                                      + '; install them first. Nothing was downloaded.')
+                                      + '. ' + guidance + ' Nothing was downloaded.')
     _resolved, failures = _resolve_roles(spec, info)
     try:
         listed = client.request_json('/internal/folder_paths', timeout=5, response_limit=64 * 1024)

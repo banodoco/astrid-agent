@@ -1,11 +1,15 @@
 import {useCallback, useEffect, useMemo} from 'react';
 import {cancelRender, continueRender, delayRender} from 'remotion';
-import {SceneSurface} from '@astrid-rendering/ui/threejs-live-editor/SceneSurface';
-import type {SceneStatus} from '@astrid-rendering/ui/threejs-live-editor/runtime';
+// The Three.js Worlds pack owns the live scene surface. This module resolves it
+// through selected-world-surface, which degrades to a surface that renders nothing
+// when the pack is absent, so the delivery bundle still builds.
+import {SceneSurface, type SceneStatus} from './selected-world-surface';
 
 /** Uses the existing Remotion frame gate and capture; no second export clock. */
-export function LiveSceneClip({source, sourceTime, width, height}: {
+export function LiveSceneClip({source, sourceTime, width, height, alpha = false}: {
   source: unknown; sourceTime: number; width: number; height: number;
+  /** Layer-stack top segment: leave the surface transparent for the alpha base. */
+  alpha?: boolean;
 }) {
   const gate = useMemo(() => delayRender(`Live scene ${sourceTime}s`, {timeoutInMilliseconds: 35000}), [source, sourceTime, width, height]);
   useEffect(() => () => continueRender(gate), [gate]);
@@ -13,5 +17,5 @@ export function LiveSceneClip({source, sourceTime, width, height}: {
     if (status.phase === 'ready' && status.sourceTime === sourceTime) continueRender(gate);
     if (status.phase === 'error') cancelRender(new Error(status.error));
   }, [gate, sourceTime]);
-  return <SceneSurface source={source} sourceTime={sourceTime} width={width} height={height} showStatus={false} onStatus={onStatus} />;
+  return <SceneSurface source={source} sourceTime={sourceTime} width={width} height={height} showStatus={false} onStatus={onStatus} background={alpha ? 'transparent' : undefined} />;
 }

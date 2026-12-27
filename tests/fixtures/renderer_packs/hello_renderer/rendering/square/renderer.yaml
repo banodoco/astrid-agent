@@ -1,8 +1,3 @@
-schema_version: 1
 id: hello_renderer.square
-name: Hello renderer
-version: 0.1.0
-protocol_version: 1
-command: [python3, rendering/square/render.py]
-operations: [support, render]
+entry: rendering/square/render.py
 timeout_seconds: 30

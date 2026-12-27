@@ -703,6 +703,68 @@ def test_installed_entry_routes_packs_to_the_pack_cli(monkeypatch):
     assert seen == [command[1:]]
 
 
+def test_installed_entry_routes_project_pack_to_the_element_cli(monkeypatch):
+    """run-astrid execs `python -m astrid.omp_agent`, so `astrid project-pack admit …` must route here too."""
+    from astrid.core.element import cli as element_cli
+    seen = []
+    monkeypatch.setattr(element_cli, "main", lambda argv: seen.append(argv) or 17)
+    command = ["project-pack", "admit", "--realm", "realm-1", "--project", "project-1"]
+    assert omp_agent.main(command) == 17
+    assert seen == [command]
+
+
+def test_installed_entry_routes_elements_to_the_element_cli(monkeypatch):
+    """The element CLI's own `astrid elements …` family must reach it from the installed entry too."""
+    from astrid.core.element import cli as element_cli
+    seen = []
+    monkeypatch.setattr(element_cli, "main", lambda argv: seen.append(argv) or 17)
+    command = ["elements", "project-pack", "admit", "--realm", "realm-1", "--project", "project-1"]
+    assert omp_agent.main(command) == 17
+    assert seen == [command[1:]]
+
+
+def test_element_route_argv_rules():
+    from astrid.core.element.cli import route_argv
+    assert route_argv(["elements", "are", "broken"]) is None
+    assert route_argv(["elements"]) is None
+    assert route_argv(["elements", "list", "--pack", "x"]) == ["list", "--pack", "x"]
+    assert route_argv(["project-pack", "admit", "", "a b", "--", "x"]) == ["project-pack", "admit", "", "a b", "--", "x"]
+    assert route_argv(["something"]) is None
+
+
+def test_console_elements_routes_only_real_subcommands(monkeypatch):
+    from astrid import console
+    from astrid.core.element import cli as element_cli
+    seen = []
+    monkeypatch.setattr(element_cli, "main", lambda argv: seen.append(argv) or 23)
+    monkeypatch.setattr(omp_agent, "main", lambda argv: ("agent", argv))
+    assert console.main(["elements", "list", "--json"]) == 23
+    assert seen == [["list", "--json"]]
+    assert console.main(["elements", "are", "broken"]) == ("agent", ["elements", "are", "broken"])
+    assert console.main(["elements"]) == ("agent", ["elements"])
+    assert console.main(["project-pack", "admit", "", "a b", "--", "x"]) == 23
+    assert seen[-1] == ["project-pack", "admit", "", "a b", "--", "x"]
+
+
+def test_python_m_astrid_routes_project_pack_and_elements():
+    import subprocess, sys
+    for argv in (["project-pack", "--help"], ["elements", "list", "--help"]):
+        r = subprocess.run([sys.executable, "-m", "astrid", *argv], capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, (argv, r.stdout, r.stderr)
+        assert "unknown command" not in r.stderr
+
+
+def test_console_project_pack_dispatch(monkeypatch):
+    from astrid import console
+    from astrid.core.element import cli as element_cli
+    seen = []
+    monkeypatch.setattr(element_cli, "main", lambda argv: seen.append(argv) or 19)
+    monkeypatch.setattr(omp_agent, "main", lambda argv: pytest.fail("OMP route"))
+    command = ["project-pack", "admit", "--realm", "realm-1", "--project", "project-1"]
+    assert console.main(command) == 19
+    assert seen == [command]
+
+
 def test_installed_runner_execs_the_omp_agent_entry_that_routes_packs():
     from astrid.installer import launcher
     import inspect

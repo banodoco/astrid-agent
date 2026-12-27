@@ -74,6 +74,7 @@ class Clock:
 
 def _prepare(tmp_path, sources, *, volume=VOLUME, pod=None, clock=None):
     provider = _provider(sources)
+    provider.existing.add("pod-1")
     pod = pod or SnapshotPod({}, provider.marker)
     clock = clock or Clock()
     placement = RemotePlacement(provider, limits=Limits(poll_seconds=0), source_root=sources,

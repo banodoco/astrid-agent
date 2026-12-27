@@ -193,12 +193,25 @@ def fresh_receipt(hosted):
 
 
 def test_only_the_fresh_linux_row_must_be_the_clicked_button():
-    assert update.HOSTED_BUTTON_JOB_IDS == {"direct-linux-fresh"}
+    assert update.HOSTED_BUTTON_JOB_IDS == {"direct-linux-fresh", "direct-linux-fresh-2204"}
     # The direct request still passes on macOS, and no longer on Linux.
     assert not gate.fresh_update_errors("direct-macos-fresh", fresh_receipt(HOSTED))
     assert any("clicked in a browser" in e for e in gate.fresh_update_errors("direct-linux-fresh", fresh_receipt(HOSTED)))
     assert not gate.fresh_update_errors("direct-linux-fresh", fresh_receipt(BUTTON))
     assert not gate.fresh_update_errors("direct-macos-fresh", fresh_receipt(BUTTON))
+
+
+def test_ubuntu_2204_row_is_a_named_fresh_button_row_outside_release1():
+    from scripts import journey_matrix as matrix
+    row = matrix.validate_job("direct-linux-fresh-2204", "direct")
+    assert row == {"job_id": "direct-linux-fresh-2204", "mode": "direct", "runner": "ubuntu-22.04",
+                   "shell": "sh", "os": "linux", "leg": "fresh-install"}
+    assert row["job_id"] in matrix.FRESH_UPDATE_JOB_IDS
+    assert all(r["job_id"] != row["job_id"] for r in (*matrix.RELEASE1_MATRIX, *matrix.FIX17_MATRIX))
+    assert all(r["runner"] == "ubuntu-24.04" for r in matrix.RELEASE1_MATRIX if r["os"] == "linux")
+    # Its receipt is held to the clicked-button contract, like direct-linux-fresh.
+    assert any("clicked in a browser" in e for e in gate.fresh_update_errors(row["job_id"], fresh_receipt(HOSTED)))
+    assert not gate.fresh_update_errors(row["job_id"], fresh_receipt(BUTTON))
 
 
 @pytest.mark.parametrize("change, message", [

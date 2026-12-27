@@ -614,6 +614,9 @@ def _run(verb: str, request: dict, request_path: Path, result_path: Path) -> int
     # npx must resolve Node 22 for the hyperframes CLI only; the lane's PATH keeps its pinned Node.
     env["PATH"] = str(Path(node22).resolve().parent) + os.pathsep + env.get("PATH", "")
     env.setdefault("NODE_OPTIONS", "--max-old-space-size=2048")
+    # onnxruntime-node's postinstall fetches a CUDA archive that 404s on
+    # hosted lanes; the CPU build is all this renderer needs.
+    env["ONNXRUNTIME_NODE_INSTALL_CUDA"] = "skip"
     completed = subprocess.run(
         [
             "npx",

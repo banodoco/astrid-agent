@@ -101,17 +101,20 @@ def _deliver(payload, rows, *, client, out, managed, project):
     paths = []
     with TemporaryDirectory(prefix='.astrid-delivery-', dir=root) as scratch:
         def open_verified(reference, digest, *, size=None, slot):
-            # Reuse the product's scoped resolver, integrity checks and CAS
-            # clone/copy path, including for the immutable producer manifest.
+            # Reuse the product's scoped resolver, integrity checks and view
+            # path, including for the immutable producer manifest. Opening the
+            # bytes is the job's only pass over them: the identity the boundary
+            # reports is the digest it established at that read, never one
+            # recomputed here.
             opened = client.media.open(project, reference, materialize=True,
                 cache_root=Path(scratch) / slot, preview_bytes=0,
                 max_bytes=size if isinstance(size, int) and size > 0 else DEFAULT_MATERIALIZE_BYTES)
             if not opened.ok:
                 raise ValueError(opened.error.message)
             path = Path(opened.data['local_path'])
-            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            if _sha256(opened.data.get('content_identity')) != digest:
                 raise ValueError(f'sha256 mismatch for Runtime object {reference}')
-            if size is not None and path.stat().st_size != size:
+            if size is not None and opened.data.get('size_bytes') != size:
                 raise ValueError(f'byte count mismatch for Runtime object {reference}')
             return path
 
@@ -149,11 +152,12 @@ def _deliver(payload, rows, *, client, out, managed, project):
             else:
                 source = Path(row['path'])
                 data = source.read_bytes()
-                if digest and hashlib.sha256(data).hexdigest() != digest:
+                local_digest = hashlib.sha256(data).hexdigest()
+                if digest and local_digest != digest:
                     raise ValueError('sha256 mismatch for local generation output')
-                local_path, _ = _materialize(data, filename=source.name,
+                local_path, _ = _materialize(data, digest=local_digest, filename=source.name,
                     media_type=row.get('media_type', 'application/octet-stream'),
-                    cache_root=Path(scratch) / str(index), source=source)
+                    cache_root=Path(scratch) / str(index))
                 temporary = Path(local_path)
             name = Path(str(row.get('filename') or row.get('path') or temporary.name)).name
             if name in {'', '.', '..'}:

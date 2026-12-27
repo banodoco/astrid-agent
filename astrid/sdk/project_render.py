@@ -26,7 +26,7 @@ from .pagination import paged_rows
 from .task_spec import task_executable_spec
 from .workspace_client import WorkspaceClientError
 
-__all__ = ["open_project_render", "open_render"]
+__all__ = ["open_project_render", "open_render", "playable_video_problem"]
 
 _MACOS_VIDEO_BUNDLE = "com.apple.QuickTimePlayerX"
 _SUCCESS_STATES = frozenset({"completed", "succeeded", "success"})
@@ -43,6 +43,40 @@ _VIDEO_MEDIA_TYPES = frozenset(
 )
 _SAFE_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _LOCAL_REFERENCE_PREFIXES = ("/", "\\", "file:", "cas:", "sqlite:")
+
+
+def playable_video_problem(path: Path) -> str | None:
+    """Why *path* is not a playable video on this machine; None when it is."""
+
+    from astrid.core.media import MediaProbeError, ffprobe_metadata_strict
+
+    try:
+        probe = ffprobe_metadata_strict(path, local_only=True)
+    except MediaProbeError as exc:
+        return str(exc)
+    except Exception as exc:  # noqa: BLE001 - a probe fault is evidence of an unverified file, never a crash
+        return f"the media probe failed: {type(exc).__name__}"
+    if not probe.video_stream_present:
+        return "the file has no video stream"
+    if not probe.duration_seconds or probe.duration_seconds <= 0:
+        return "the file has no playable duration"
+    return None
+
+
+def _pinned_timeline_version(value: Any) -> int | None:
+    """The canonical timeline version a render task was pinned to at admission."""
+
+    if isinstance(value, Mapping):
+        authority = value.get("timeline_authority")
+        version = authority.get("config_version") if isinstance(authority, Mapping) else None
+        if isinstance(version, int) and not isinstance(version, bool):
+            return version
+        for key in ("spec", "inputs", "params"):
+            if key in value:
+                nested = _pinned_timeline_version(value[key])
+                if nested is not None:
+                    return nested
+    return None
 
 
 def _failure(code: str, message: str, **details: Any) -> DomainResult[Any]:
@@ -727,6 +761,7 @@ def open_render(
     resolved_project_id = _identifier(project, "project_id", "id")
     selected_timeline = timeline_id.strip() if isinstance(timeline_id, str) else None
     timeline_refs = {selected_timeline} if selected_timeline else set()
+    timeline_head_version: int | None = None
     if selected_timeline:
         if not callable(getattr(client, "list_timelines", None)):
             return _failure("unavailable", "runtime cannot resolve canonical timelines for render opening", project_id=resolved_project_id)
@@ -744,6 +779,10 @@ def open_render(
         if match is None:
             return _failure("not_found", "canonical timeline is not in the selected project", timeline_id=selected_timeline, project_id=resolved_project_id)
         timeline_refs.update({_identifier(match, "timeline_id", "id"), _identifier(match, "slug")})
+        timeline_head_version = next(
+            (match[name] for name in ("config_version", "head_version") if isinstance(match.get(name), int) and not isinstance(match.get(name), bool)),
+            None,
+        )
 
     try:
         if run_id is not None:
@@ -867,6 +906,15 @@ def open_render(
         if metadata_error:
             return _failure("protocol_error", metadata_error, run_id=selected_run_id)
         digest = str(metadata["digest"])
+        task_identity = _identifier(task, "task_id", "id")
+        task_attempt = _identifier(task, "attempt_id")
+        # A publication belongs to the exact task and attempt it settled; another
+        # task's or a superseded attempt's bytes are never opened as this render.
+        if metadata["task_id"] != task_identity or (
+            task_attempt and metadata.get("attempt_id") and metadata["attempt_id"] != task_attempt
+        ):
+            return _failure("integrity_error", "publication association belongs to another task or attempt", run_id=selected_run_id, task_id=task_identity)
+        pinned_version = _pinned_timeline_version(task_executable_spec(task))
         normalized_digest = digest.removeprefix("sha256:")
         reference = str(metadata["managed_object_reference"])
         expected_size = int(metadata["size"])
@@ -912,6 +960,7 @@ def open_render(
                 if actual_digest != normalized_digest or len(data) != expected_size:
                     return _failure("integrity_error", "downloaded render does not match its runtime digest and size", managed_object_reference=reference)
                 path = _materialize(data, digest=normalized_digest, size=expected_size, filename=str(metadata["filename"]), cache_root=cache_root)
+        playable_problem = playable_video_problem(path)
         if no_open:
             opened, open_error = False, "--no-open was given; open local_path by hand"
         else:
@@ -956,6 +1005,18 @@ def open_render(
                 ),
                 "open_requested": not no_open,
                 "playback_confirmed": False,
+                "playable": playable_problem is None,
+                **({"playable_error": playable_problem} if playable_problem is not None else {}),
+                **(
+                    {
+                        "timeline_version": pinned_version,
+                        # A render is of the version it was pinned to; newer edits stay
+                        # in the timeline and are never rewritten or marked as rendered.
+                        "newer_edits": timeline_head_version is not None and timeline_head_version > pinned_version,
+                    }
+                    if pinned_version is not None
+                    else {}
+                ),
                 "opened": opened,
                 "open_error": open_error,
                 **(

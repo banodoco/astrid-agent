@@ -484,3 +484,38 @@ def test_sweep_122_i6_static_element_text_controls(fields, expected_error):
             and expected_error in error
             for error in errors
         ), errors
+
+
+def test_dry_run_previews_pending_descriptors_and_readmits_to_the_same_closure(configured, monkeypatch):
+    seed()
+    module = b"export default function Reveal(){return null;}\n"
+    monkeypatch.setattr(packs, "_renderer_compiler", lambda: (Path("/usr/bin/node"), Path("/dev/null")))
+    monkeypatch.setattr("astrid.pack_build.compile_element_module", lambda *args, **kwargs: module)
+    location = packs.project_location("realm", "project")
+    manifest_path = Path(location["manifestPath"])
+    rows_before = copy.deepcopy(configured.rows)
+    manifest_before = manifest_path.read_bytes()
+
+    preview = packs.admit_project_pack("realm", "project", dry_run=True)
+
+    assert preview["ok"] is True and preview["dryRun"] is True
+    assert preview["packId"] == location["packId"]
+    assert preview["closureDigest"] and preview["sourceDigest"]
+    pending = preview["elements"]
+    assert [item["id"] for item in pending] == ["reveal"]
+    assert pending[0]["componentPath"] == (
+        f"external/{location['packId']}/{preview['closureDigest']}/rendering/elements/effects/reveal/component.tsx"
+    )
+    # The preview touches neither the Runtime document store, media imports, the manifest nor a snapshot root.
+    assert configured.rows == rows_before
+    assert configured.media.imports == []
+    assert manifest_path.read_bytes() == manifest_before
+    snapshots = packs.artifact_root() / "realm" / "project" / location["packId"] / "snapshots"
+    assert not snapshots.exists()
+
+    admitted = packs.admit_project_pack("realm", "project")
+    record = admitted["elements"][0]
+    assert Path(record["snapshot"]["root"]).name == preview["closureDigest"]
+    assert {key: record["descriptor"][key] for key in ("id", "kind", "revision")} == (
+        {key: pending[0][key] for key in ("id", "kind", "revision")}
+    )

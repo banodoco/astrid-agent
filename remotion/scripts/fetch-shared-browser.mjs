@@ -21,6 +21,10 @@ if (!relative) {
   process.exit(0);
 }
 const version = remotionRendererVersion(projectRoot);
+if (!version) {
+  console.error(`Skipping shared Chrome Headless Shell fetch: @remotion/renderer is not installed under ${projectRoot}; run npm install first.`);
+  process.exit(0);
+}
 const existing = sharedBrowserExecutable({projectRoot});
 const downloaded = path.join(projectRoot, 'node_modules', '.remotion', 'chrome-headless-shell');
 const target = path.join(sharedBrowserRoot(), version, 'chrome-headless-shell');
@@ -29,7 +33,7 @@ if (existing) {
   console.log(`shared browser already present: ${existing}`);
   process.exit(0);
 }
-const status = await ensureBrowser({logLevel: 'info'});
+const status = await ensureBrowser({logLevel: 'info', chromeMode: 'headless-shell'});
 if (!fs.existsSync(path.join(downloaded, relative.replace(/^chrome-headless-shell[/\\]/, '')))) {
   throw new Error(`Remotion reported ${status.path} but ${downloaded} has no browser to share`);
 }

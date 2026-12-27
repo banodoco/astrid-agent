@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ShotGallery, ShotsStrip, filterShots, pageCount, SHOTS_PER_PAGE } from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/ShotGallery';
-import { shotStills } from '../../../astrid/packs/rendering/ui/threejs-live-editor/shotStills';
+import { ShotGallery, ShotsStrip, filterShots, pageCount, SHOTS_PER_PAGE } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/explorer/ShotGallery';
+import { shotStills } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/shotStills';
 
 afterEach(cleanup);
 

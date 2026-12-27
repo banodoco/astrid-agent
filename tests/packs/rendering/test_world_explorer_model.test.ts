@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { TimelineSnapshot } from '@astrid/editor-sdk';
-import { buildRows } from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/rows';
-import { LIVE_SCENE_CLIP_TYPE_ID } from '../../../astrid/packs/rendering/ui/threejs-live-editor/identity';
+import { buildRows } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/explorer/rows';
+import { LIVE_SCENE_CLIP_TYPE_ID } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/identity';
 import {
   TravelClock,
   shotIndexAt,
@@ -39,7 +39,7 @@ import {
   type ShotMove,
   type LibraryEntry,
   type WorldEvent,
-} from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/model';
+} from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/explorer/model';
 
 function packageBody(duration: number, authoredFps = 24) {
   return JSON.stringify({ formatVersion: 1, entry: { filename: 'index.html' }, manifest: { formatVersion: 1, entry: 'index.html', duration, authoredFps } });

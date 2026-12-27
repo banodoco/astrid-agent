@@ -58,6 +58,22 @@ def frame_owner_idle_seconds(environment: Mapping[str, str] | None = None, *,
     return idle_seconds(300.0 if budget >= 512 * 1024 ** 2 else 45.0, requested=requested)
 
 
+def _unqualified_lease_message(project: Path) -> str:
+    pin = None
+    if project.is_absolute():
+        from astrid.core.foundation.renderer_toolchain import node_pin
+
+        pin = node_pin(project)
+    pinned = (f"Node {pin}, the version the project's package.json pins,"
+              if pin else "the Node version the project's package.json pins,")
+    return (
+        "host renderer lease requires qualified explicit project and Node: "
+        "set ASTRID_REMOTION_PROJECT_DIR to the absolute Remotion project directory and "
+        f"ASTRID_NODE_EXECUTABLE to {pinned} then restart the host; "
+        "run `astrid doctor` to see which Node the running host resolved"
+    )
+
+
 def _read(channel):
     data = bytearray()
     while b"\n" not in data:
@@ -131,7 +147,7 @@ class HostRemotionSession:
             project = Path(environment.get("ASTRID_REMOTION_PROJECT_DIR", ""))
             node = Path(environment.get("ASTRID_NODE_EXECUTABLE", ""))
             if not project.is_absolute() or project.resolve() != project or not node.is_absolute():
-                raise ValueError("host renderer lease requires qualified explicit project and Node")
+                raise ValueError(_unqualified_lease_message(project))
             node = node.resolve(strict=True)
             if not (project / "src/astrid-frame-worker.mjs").is_file() or not node.is_file():
                 raise ValueError("host renderer lease selected inputs are missing")

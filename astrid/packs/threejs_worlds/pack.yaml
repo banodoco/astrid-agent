@@ -1,0 +1,55 @@
+schema_version: 3
+id: threejs_worlds
+name: Astrid Three.js Worlds
+version: 1.0.0
+status: active
+domain: media
+stability: stable
+support: core
+visibility: visible
+permissions:
+- id: project_files
+  reason: Reads world packages, shots and their assets from project storage.
+- id: network
+  reason: Loads the declared world entry and its relative assets in the preview surface.
+description: Author, preview and edit explorable Three.js worlds (live scenes)
+  and their shots, including the Three.js Live Editor, the World Explorer panel
+  and the bundled Lantern Valley sample world.
+keywords:
+- threejs
+- world
+- live-scene
+- lantern-valley
+- webgl
+- editor
+- shots
+- camera
+agent:
+  purpose: Choose this pack to author, convert or edit an explorable Three.js
+    world (a haus.astrid.liveScene clip), its shots, its camera moves and its
+    bundled Lantern Valley example.
+  do_not_use_for: Rendering a non-world timeline; the rendering pack owns the renderer backends.
+documentation:
+  kind: skill
+  path: docs/SKILL.md
+ui:
+  threejs-live-editor:
+    type: editor
+    entry: ui/threejs-live-editor/extension.tsx
+    target: video-editor
+    compatibility:
+      sdk: '1'
+    resources:
+    - kind: support
+      path: ui/threejs-live-editor/SceneSurface.tsx
+    - kind: support
+      path: ui/threejs-live-editor/authoring.ts
+    - kind: support
+      path: ui/threejs-live-editor/diagnostics.ts
+    - kind: support
+      path: ui/threejs-live-editor/identity.ts
+    - kind: support
+      path: ui/threejs-live-editor/runtime.ts
+resources:
+- kind: documentation
+  path: docs/references/worlds-authoring.md

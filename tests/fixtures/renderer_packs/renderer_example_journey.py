@@ -37,8 +37,10 @@ def stage_source(work: Path) -> Path:
     shutil.copytree(PACK, source / "astrid/packs/hello_renderer")
     modules = ROOT / "remotion/node_modules"
     if modules.is_dir():
-        # Reuse the installed dependency tree, not a second version of the code.
-        (source / "remotion/node_modules").symlink_to(modules, target_is_directory=True)
+        # Materialise the dependency tree inside the disposable project: render
+        # admission refuses a package that resolves outside its project (RS1.3b),
+        # so the installed tree must be copied in, not symlinked out.
+        shutil.copytree(modules, source / "remotion/node_modules")
     return source
 
 
@@ -46,9 +48,18 @@ def environment(source: Path, work: Path) -> dict[str, str]:
     env = dict(os.environ)
     for key in ("ASTRID_PACKS_PATH", "ASTRID_SELECTED_PACK_MAP", "ASTRID_VERIFIED_PACK_RELOCATIONS"):
         env.pop(key, None)
+    # Render admission requires the provisioned timeline schema to be the
+    # selected checkout's own pinned contract, so it is computed from the
+    # staged source root rather than inherited from the proof runner.
+    schema = source.resolve() / "astrid/core/timeline/schema/timeline-config.schema.json"
     env.update(PYTHONPATH=str(source), PYTHONDONTWRITEBYTECODE="1",
                ASTRID_RUNTIME_DATA_ROOT=str(work / "data"),
-               ASTRID_REMOTION_PROJECT_DIR=str(source / "remotion"))
+               ASTRID_REMOTION_PROJECT_DIR=str(source / "remotion"),
+               ASTRID_TIMELINE_SCHEMA_PYTHONPATH=str(schema),
+               # The disposable source tree carries no ``.git``, so the host
+               # launcher would otherwise infer the installed profile and run
+               # the installed registry validation; this is a source checkout.
+               ASTRID_HOST_EXECUTION_PROFILE="source")
     return env
 
 
@@ -218,7 +229,7 @@ def browser_credential(daemon, work: Path) -> Path:
     with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 201
     target = work / "browser-credential.json"
-    with target.open("x", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+    with open(target, "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
         json.dump({"version": 1, "scope": "astrid", "actor_id": actor, "token": token}, stream)
     return target
 
@@ -255,11 +266,37 @@ def serve(work: Path) -> None:
     subprocess.run([sys.executable, str(ROOT / "scripts/gen_element_catalog.py")],
                    cwd=ROOT, check=True, stdout=sys.stderr)
     (work / "discovery.json").write_text(json.dumps(descriptor, indent=2))
+    # The host runs in-process here, so this process is the launch owner and
+    # must publish the production Remotion launch proof itself: there is no
+    # separate ``--defer-remotion-validation`` host launch to carry it, and a
+    # proof runner that only supplies environment variables cannot qualify.
+    #
+    # Use the product's own launch path (``_prepare_render_validation``), not a
+    # single ``standalone`` context: the render is dispatched to a *worker*
+    # child, so the artifact must carry the exact worker projection the host
+    # will hand it. A lone ``{"standalone": ...}`` context (what
+    # tests/helpers/remotion_validation uses for an in-process render) fails the
+    # worker with ``worker Remotion readiness context is unavailable: missing or
+    # invalid launch validation``.
+    from astrid.core.rendering import remotion_runtime
+    from astrid.sdk.host_bootstrap import _prepare_render_validation
+
+    validation_environment = dict(os.environ)
+    launch = _prepare_render_validation(ROOT, validation_environment, work / "runtime-support",
+        sys.executable, (ROOT / "astrid/packs/rendering", ROOT / "astrid/packs/hello_renderer"))
+    assert launch is not None, "the proof run could not qualify its Remotion runtime"
+    os.environ.update({name: validation_environment[name]
+                       for name in remotion_runtime._REF_ENV_KEYS
+                       if name in validation_environment})
     daemon = new_runtime_daemon(work / "realm", support_root=work / "support",
                                 authoring_profile="astrid").start()
     host = None
     try:
-        host = GenericPackHost(pack_roots=[ROOT / "astrid/packs/rendering"],
+        # The film's clip names ``hello_renderer`` as its renderer owner, so the
+        # host must discover that source pack alongside the bundled rendering
+        # pack; discovery inventory admits exactly the configured roots.
+        host = GenericPackHost(pack_roots=[ROOT / "astrid/packs/rendering",
+                                           ROOT / "astrid/packs/hello_renderer"],
             client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),
             executor_id="astrid-pack-host", attempt_root=work / "attempts")
         host.discover()
@@ -286,7 +323,8 @@ def serve(work: Path) -> None:
         try:
             exported = client.invoke_result("rendering.render", kind="executor", project=project,
                 inputs={"timeline_ref": "film", "output_name": "example.mp4"}, wait=True,
-                read_managed_outputs=True, timeout_seconds=180, poll_seconds=0.1)
+                read_managed_outputs=True,
+                timeout_seconds=int(os.environ.get("CR6_RENDER_WAIT_S", "180")), poll_seconds=0.1)
             assert exported.ok, exported.to_dict()
             if failure:
                 raise failure[0]

@@ -8,6 +8,7 @@ from types import FrameType
 from typing import Any, Mapping, NotRequired, TypedDict
 
 from astrid.core.generation.local_job import JobFileError, JobInputError
+from astrid.sdk.execution_receipt import SETTLED
 
 
 class _RunState(TypedDict):
@@ -16,21 +17,61 @@ class _RunState(TypedDict):
     failure: NotRequired[BaseException]
 
 
+def execution_receipt(result: Mapping[str, Any] | None, *, out: Path, request: Any = None,
+                      task_identity: str, attempt_identity: str | None = None,
+                      outcome: str = SETTLED) -> dict[str, Any]:
+    """Compose and validate the shared execution receipt for one local run.
+
+    The local transport keeps its own preparation, execution and custody
+    implementation; this is only its adapter onto the one contract in
+    :mod:`astrid.sdk.execution_receipt`. ``result`` is the run's returned
+    envelope, whose universal result manifest declares each published output
+    and its ``content_hash``; those declarations are re-checked against the
+    bytes on disk, so the receipt never carries a digest the local run cannot
+    prove. A run that published no result manifest passes ``result=None``.
+    """
+    from astrid.sdk.execution_receipt import (
+        LOCAL_TRANSPORT,
+        build_execution_receipt,
+        output_digests_from_manifest,
+    )
+
+    return build_execution_receipt(
+        request,
+        transport=LOCAL_TRANSPORT,
+        outcome=outcome,
+        outputs=() if result is None else output_digests_from_manifest(result, output_root=out),
+        task_id=task_identity,
+        attempt_id=None if attempt_identity in (None, "", "-") else attempt_identity,
+    )
+
+
 def run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_identity: str,
                      align: str, expected_execution_identity: str | None = None,
-                     **kwargs: Any) -> dict[str, Any]:
-    """Run a direct local managed job under this action's owned preparation custody."""
+                     execution_request: Any = None, **kwargs: Any) -> dict[str, Any]:
+    """Run a direct local managed job under this action's owned preparation custody.
+
+    The returned envelope adds the one shared ``execution_receipt`` contract.
+    """
     from astrid.core.generation.target_inventory import POD_ALIGN
     from astrid.pack_api import canonical_runtime_entrypoint
 
     align_token = POD_ALIGN.set(align)
     try:
         with canonical_runtime_entrypoint("vibecomfy.run"):
-            return _run_owned_action(workflow, out, task_identity=task_identity,
-                                     attempt_identity=attempt_identity, align=align,
-                                     expected_execution_identity=expected_execution_identity, **kwargs)
+            result = _run_owned_action(workflow, out, task_identity=task_identity,
+                                       attempt_identity=attempt_identity, align=align,
+                                       expected_execution_identity=expected_execution_identity,
+                                       execution_request=execution_request, **kwargs)
     finally:
         POD_ALIGN.reset(align_token)
+    return {
+        **result,
+        "execution_receipt": execution_receipt(
+            result, out=out, request=execution_request, task_identity=task_identity,
+            attempt_identity=attempt_identity,
+        ),
+    }
 
 
 def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_identity: str,
@@ -45,6 +86,7 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
     import tempfile
     import threading
     import time
+    from dataclasses import replace
 
     from astrid.core.generation.engine_contracts import DeadlineExceeded
     from astrid.core.generation.engine_preparation import (
@@ -54,11 +96,12 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
     )
     from astrid.core.generation.managed_preparation import preparation_scope
     from astrid.core.generation.target_inventory import POD_STOP
-    from astrid.packs.vibecomfy.actions.run import run as run_action
     from astrid.packs.vibecomfy.production_engine import (
         _canonical_bundle_value,
+        _workflow_content_digest,
         load_workflow_path,
         loaded_workflow_execution_identity,
+        run_dispatched_execution,
         workflow_members,
     )
 
@@ -96,6 +139,7 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
         names = {"python": "workflow.py", "companion": "workflow.vibe.json", "source": "source.json",
                  "workflow": "workflow.json"}
         members = {}
+        digests = {}
         for name, (path, required) in workflow_members(workflow).items():
             # Stage exactly the members execution identity binds; an optional one that
             # exists must still be a regular file.
@@ -103,41 +147,33 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
                 continue
             if path.is_symlink() or not path.is_file():
                 raise JobFileError("pod workflow member is not a regular file")
+            # One read and one hash per admitted member: staging writes exactly the
+            # bytes it hashed, and that digest is the admitted identity the rest of
+            # the job reads. A member that changed since admission is refused by the
+            # identity comparison below, so no later stage re-reads or re-hashes it.
             data = path.read_bytes()
+            digests[name] = hashlib.sha256(data).hexdigest()
             target = selected / names[name]
             target.write_bytes(data)
-            if path.is_symlink() or path.read_bytes() != data:
-                raise JobFileError("pod workflow member changed during staging")
             members[name] = target
-        digests = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in members.items()}
         workflow = members["python"] if "python" in members else members["workflow"]
         loaded = load_workflow_path(workflow, scratch / "load")
-        if any(path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digests[name]
-               for name, path in members.items()):
-            raise JobFileError("pod workflow member changed during loading")
         canonical = _canonical_bundle_value(loaded.resolved).workflow
         if workflow.suffix != ".py":
-            # Freeze a canonical capsule once; execution must not re-convert UI
-            # JSON against a later target schema.
-            from vibecomfy.security.provenance import Provenance
-            from vibecomfy.workflow_bundle import WorkflowBundleError, emit_bundle_with_candidate
-            capsule = scratch / "capsule"
-            capsule.mkdir()
-            for source_format in ("ready_template", "scratchpad"):
-                try:
-                    emit_bundle_with_candidate(canonical.clone(), capsule / "workflow.py",
-                                               Provenance.USER_CONFIRMED, None, source_format=source_format)
-                    break
-                except WorkflowBundleError:
-                    if source_format == "scratchpad":
-                        raise
-            (capsule / "source.json").write_bytes(workflow.read_bytes())
-            members = {"python": capsule / "workflow.py", "companion": capsule / "workflow.vibe.json",
-                       "source": capsule / "source.json"}
+            # The conversion already emitted this job's canonical python, its
+            # companion and its source, and the load above already read them; the
+            # job executes exactly those bytes instead of re-emitting and reloading
+            # the JSON graph against a later target schema.
+            workflow = Path(loaded.resolved.python_path)
+            members = {"python": workflow, "companion": workflow.with_suffix(".vibe.json"),
+                       "source": workflow.with_name("source.json")}
             digests = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in members.items()}
-            workflow = members["python"]
-            loaded = load_workflow_path(workflow, scratch / "capsule-load")
-            canonical = _canonical_bundle_value(loaded.resolved).workflow
+            # The pinned Runtime re-derives the identity of the very file it
+            # launches and refuses one that changed. That file is the python the
+            # conversion emitted, so the identity this job admits is that file's:
+            # rebind the loader result the conversion already produced to it
+            # rather than loading the same bytes a second time.
+            loaded = replace(loaded, workflow_content_digest=_workflow_content_digest(workflow))
         identity = loaded_workflow_execution_identity(loaded)
         if expected_execution_identity is not None and identity != expected_execution_identity:
             raise JobInputError("workflow execution identity differs from the admitted request")
@@ -240,7 +276,10 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
                         raise ValueError("owned execution assets changed during preparation")
                 except (OSError, ValueError) as exc:
                     raise JobInputError(f"admitted execution inputs are invalid: {exc}") from exc
-            return run_action._run_and_settle(workflow, out, task_identity=task_identity,
+            # The local host runs the job through the one execution path the
+            # rented machine's resident executor uses too; only the transport
+            # differs (SP-25).
+            return run_dispatched_execution(workflow, out, task_identity=task_identity,
                 attempt_identity=attempt_identity, execution_identity=identity,
                 align=align, comfy_url=report["endpoint"], **kwargs)
     except BaseException as original_error:
@@ -619,3 +658,43 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                         run_logs.declare(out, run_logs.LogDecl(
                             declaration.name, declaration.role, str(Path(run_logs.LOGS_DIR) / filename)))
             shutil.rmtree(job_dir, ignore_errors=True)
+
+
+#: Job inputs that name the shipped workflow of an entry-less (workflow-file) job.
+_WORKFLOW_INPUTS = ("source", "python")
+
+
+def run_dispatched_job(job: Mapping[str, Any]) -> dict[str, Any]:
+    """ComfyUI's half of a machine job the common runner dispatched to ``ComfyUIEngine.execute``.
+
+    The common runner (astrid.core.generation.local_job) has already verified the job file, its
+    admission and the selected engine; this only chooses ComfyUI's prepared, workflow-file or
+    named-entry path (Plan 12 E1).
+    """
+    from astrid.core.generation import entries
+
+    entry, inputs, out = job["entry"], dict(job["inputs"]), Path(job["out"])
+    common = {"align": job["align"], "code_approvals": job["code_approvals"],
+              "placement_class": job["placement_class"]}
+    local_admission = {"admit_build": job["admit_build"]} if job.get("admit_build") is not None else {}
+    task, attempt = job["task_identity"], job["attempt_identity"]
+    if job.get("execution") is not None:
+        return run_prepared_job(entry, inputs, dict(job["execution"]), dict(job["bindings"] or {}), out,
+                                task=task, attempt=attempt, mode=job.get("mode"), discovery=job["discovery"],
+                                **common, **local_admission)
+    # File inputs ride the job directory; they reach the run as its own file arguments.
+    if entry == "workflow":
+        shipped = next((inputs.pop(name) for name in _WORKFLOW_INPUTS if name in inputs), None)
+        if shipped is None:
+            raise JobFileError("a workflow-file job must ship its workflow")
+        files = {name: str(inputs.pop(name)) for name in ("managed_assets", "source_video") if name in inputs}
+        return run_owned_action(
+            Path(str(shipped)), out, task_identity=task, attempt_identity=attempt,
+            workflow_inputs=json.dumps(inputs, sort_keys=True), entry=None, **common, **files)
+    described = job.get("described")
+    if described is None:
+        raise JobFileError(f"entry {entry!r} is not available on this machine")
+    entries.bundle_path(described)  # the named entry ships its own bundle on this machine
+    files = {name: str(inputs.pop(name)) for name in ("managed_assets", "source_video") if name in inputs}
+    return run_named_entry(described, entry, inputs, files, out, task=task, attempt=attempt,
+                           mode=job.get("mode"), discovery=job["discovery"], **common, **local_admission)

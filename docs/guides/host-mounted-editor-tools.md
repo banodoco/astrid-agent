@@ -26,8 +26,8 @@ bundle a React page or create a new route.
 
 Use the V3 family that matches the contribution. `type: tool` is the whole
 host-mounted Tool. `type: editor` is an editor-only contribution, such as the
-existing [`threejs-live-editor` entry](../../astrid/packs/rendering/ui/threejs-live-editor/extension.tsx)
-in the `rendering` pack. The Tool catalog and
+existing [`threejs-live-editor` entry](../../astrid/packs/threejs_worlds/ui/threejs-live-editor/extension.tsx)
+in the `threejs_worlds` pack. The Tool catalog and
 editor-extension catalog intentionally select different declaration types.
 Changing visibility of other Tools does not remove editor effects,
 animations, transitions, overlays, panels, inspectors, or extension commands

@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import inspect
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -24,6 +25,62 @@ from astrid.core.model_catalog.taxonomy import (
 )
 from astrid.core.pack import PackDefinition, discover_packs
 from astrid.core.pack.discovery import discover_pack_metadata
+
+#: The submit, poll and media hosts one fal request may reach, and the same
+#: for WaveSpeed. A managed operation binds exactly its own provider's set.
+FAL_DESTINATIONS: tuple[str, ...] = (
+    "queue.fal.run:443",
+    "fal.run:443",
+    "fal.media:443",
+    "v3b.fal.media:443",
+    "storage.fal.run:443",
+)
+WAVESPEED_DESTINATIONS: tuple[str, ...] = ("api.wavespeed.ai:443",)
+
+
+@dataclass(frozen=True)
+class BackendOperationPolicy:
+    """The one managed service a backend binds a request to.
+
+    A managed backend runs one advertised operation on a provider-defined
+    model, so a request against it needs exactly the provider's own credential
+    and may reach exactly the destinations that provider submits to, polls and
+    fetches media from. The policy is declared by the backend (a built-in, or a
+    descriptor contributed by a pack manifest) and read by both the offline
+    preview and the host policy resolution, so a request is bound to the
+    selected backend and to no other one.
+    """
+
+    #: Canonical credential provider key (``fal``, ``wavespeed``, ``openai``).
+    provider: str
+
+    #: The environment name the provider's credential is read from.
+    credential: str
+
+    #: The submit, poll and media destinations this backend may reach.
+    destinations: tuple[str, ...]
+
+
+def _operation_policy_from_dict(raw: Any) -> BackendOperationPolicy:
+    """Validate one pack-declared operation policy."""
+    if not isinstance(raw, Mapping):
+        raise ValueError("operations must be a mapping")
+    extra = sorted(set(raw) - {"provider", "credential", "destinations"})
+    if extra:
+        raise ValueError(
+            "unknown operations key(s): " + ", ".join(map(str, extra))
+            + "; allowed: credential, destinations, provider"
+        )
+    destinations = raw.get("destinations", ())
+    if isinstance(destinations, str) or not all(
+        isinstance(item, str) and item for item in destinations
+    ):
+        raise ValueError("operations destinations must be a list of nonempty host[:port] strings")
+    return BackendOperationPolicy(
+        provider=str(raw.get("provider", "")),
+        credential=str(raw.get("credential", "")),
+        destinations=tuple(destinations),
+    )
 
 
 @dataclass(frozen=True)
@@ -42,10 +99,31 @@ class GenerationBackendDescriptor:
         engine=None,
         requires_endpoint=False,
     ))
+    #: The managed provider operation this backend runs, or ``None`` for a
+    #: backend that runs locally (``local``, ``codex``).
+    operations: BackendOperationPolicy | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.placement, PlacementDescriptor):
             raise ValueError("placement must be a PlacementDescriptor")
+        if self.operations is not None:
+            if not isinstance(self.operations, BackendOperationPolicy):
+                raise ValueError("operations must be a BackendOperationPolicy")
+            if not self.operations.provider or not self.operations.credential:
+                raise ValueError(
+                    f"generation backend {self.backend_id!r} operation policy needs a provider "
+                    "and a credential name"
+                )
+            if not self.operations.destinations:
+                raise ValueError(
+                    f"generation backend {self.backend_id!r} operation policy needs at least "
+                    "one submit, poll or media destination"
+                )
+
+    @property
+    def managed(self) -> bool:
+        """True when this backend runs one managed provider operation."""
+        return self.operations is not None
 
     def to_dict(self) -> dict[str, Any]:
         """Return pack-compatible data, including explicit placement defaults."""
@@ -56,6 +134,16 @@ class GenerationBackendDescriptor:
             "label": self.label,
             "init_kwargs": dict(self.init_kwargs),
             "placement": self.placement.to_dict(),
+            **({"operations": self.operations_to_dict()} if self.operations is not None else {}),
+        }
+
+    def operations_to_dict(self) -> dict[str, Any]:
+        """The declared operation policy as pack-compatible data."""
+        assert self.operations is not None
+        return {
+            "provider": self.operations.provider,
+            "credential": self.operations.credential,
+            "destinations": list(self.operations.destinations),
         }
 
     def create(
@@ -169,9 +257,31 @@ def descriptors_from_pack(pack: PackDefinition) -> tuple[GenerationBackendDescri
                 init_kwargs=dict(raw_backend.get("init_kwargs", {})),
                 **({"placement": PlacementDescriptor.from_dict(raw_backend["placement"])}
                    if "placement" in raw_backend else {}),
+                **({"operations": _operation_policy_from_dict(raw_backend["operations"])}
+                   if "operations" in raw_backend else {}),
             )
         )
     return tuple(descriptors)
+
+
+def backend_operation_policy(backend_id: str) -> BackendOperationPolicy | None:
+    """The managed-operation policy one registered backend declares, or ``None``.
+
+    Discovery runs once per process: the declarations are pack manifest data
+    and a request must not re-scan the packs to answer whether the backend it
+    selected is a managed one.
+    """
+    descriptor = default_generation_backend_descriptors().get(backend_id)
+    return None if descriptor is None else descriptor.operations
+
+
+@lru_cache(maxsize=1)
+def default_generation_backend_descriptors() -> dict[str, GenerationBackendDescriptor]:
+    """Every default descriptor, keyed by backend id (built-ins plus pack manifests)."""
+    return {
+        descriptor.backend_id: descriptor
+        for descriptor in load_default_generation_backend_registry().descriptors()
+    }
 
 
 def discover_generation_backend_descriptors(
@@ -211,6 +321,11 @@ def _builtin_generation_backend_descriptors() -> tuple[GenerationBackendDescript
             module="astrid.core.generation.backends.fal",
             class_name="FalBackend",
             label="Cloud (fal)",
+            operations=BackendOperationPolicy(
+                provider="fal",
+                credential="FAL_KEY",
+                destinations=FAL_DESTINATIONS,
+            ),
         ),
         GenerationBackendDescriptor(
             backend_id=CODEX_BACKEND_ID,
@@ -229,6 +344,11 @@ def _builtin_generation_backend_descriptors() -> tuple[GenerationBackendDescript
             module="astrid.core.generation.backends.wavespeed",
             class_name="WavespeedBackend",
             label="Cloud (wavespeed)",
+            operations=BackendOperationPolicy(
+                provider="wavespeed",
+                credential="WAVESPEED_API_KEY",
+                destinations=WAVESPEED_DESTINATIONS,
+            ),
         ),
     )
 
