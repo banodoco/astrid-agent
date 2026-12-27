@@ -679,6 +679,20 @@ class AstridClient:
             protocol_version=protocol_version,
         )
 
+    def reconnect(self) -> bool:
+        """Rebind this connection to the selected Runtime after it restarted.
+
+        A restart may bind a different port, so the launcher's own bounded
+        discovery is re-run (astrid-dev#5289) instead of reusing a cached
+        endpoint; the realm, actor and contract identity are revalidated before
+        the new transport is adopted. Starting a pack host is deliberately not
+        part of a repair: only the Runtime connection is followed. Returns
+        whether this connection now points at a live, identified Runtime.
+        """
+        replacement = type(self).open_from_launcher(start_pack_host=False)
+        self._remote = replacement._remote
+        return True
+
     def invoke_result(self, capability_id: str, *, kind: str, **kwargs: Any) -> Any:
         """Invoke through this explicit runtime-bound client as a result.
 

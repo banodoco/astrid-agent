@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -117,7 +118,13 @@ def test_subscription_refusal_is_not_retried_as_a_disconnect(monkeypatch, code):
 
 
 @pytest.mark.parametrize("code", ["transport_error", "transport_timeout"])
-def test_reconnect_attempts_are_bounded_and_do_not_redispatch(monkeypatch, code):
+def test_reconnect_repairs_are_bounded_by_the_callers_deadline(monkeypatch, code):
+    """A Runtime restart outlives a fixed retry count (LS-7.1).
+
+    The repair used to stop after three attempts over 0.35 s, which every
+    restart beats. Only the caller's own wait budget ends it now, and each
+    repair keeps the admitted task and the last cursor.
+    """
     calls, authentications, delays = [], [], []
 
     def wait(task_id, **kwargs):
@@ -134,11 +141,83 @@ def test_reconnect_attempts_are_bounded_and_do_not_redispatch(monkeypatch, code)
     tasks = SimpleNamespace(show=forbidden, create=forbidden, supports_wait=supported, wait=wait)
     monkeypatch.setattr(invocation.time, "sleep", delays.append)
     result, ok, _ = invocation._wait_for_kernel_task_loop(SimpleNamespace(tasks=tasks),
-        task_id="task", run_id="run", timeout_seconds=30, poll_seconds=1)
+        task_id="task", run_id="run", timeout_seconds=0.6, poll_seconds=1)
     assert not ok and result["kernel_task_id"] == "task"
-    assert calls == [("task", None)] * 4
-    assert authentications == [False, True, True, True]
-    assert delays == [.05, .1, .2]
+    assert len(delays) > 3, "a fixed three-attempt budget is still in force"
+    # Every resubscribe keeps the admitted task and cursor: one read per repair.
+    assert calls == [("task", None)] * len(calls)
+    assert len(calls) == len(delays) + 1
+    assert all(refresh for refresh in authentications[1:])
+    assert delays == sorted(delays) and delays[-1] > delays[0]
+
+
+class _RestartingRuntime:
+    """A Runtime that stops, comes back on a new port, and resumes its results."""
+
+    def __init__(self, observations, *, unavailable_attempts):
+        self.observations = iter(observations)
+        self.unavailable_attempts = unavailable_attempts
+        self.endpoint = "http://127.0.0.1:41001"
+        self.reconnects = 0
+        self.calls: list[tuple[str, Any]] = []
+        self.tasks = self._operations()
+
+    def _operations(self):
+        runtime = self
+
+        def show(*args, **kwargs):
+            pytest.fail("the caller polled status instead of resubscribing")
+
+        def wait(task_id, *, cursor=None, timeout_seconds=25.0):
+            runtime.calls.append((task_id, cursor))
+            return next(runtime.observations)
+
+        return SimpleNamespace(show=show, wait=wait, supports_wait=lambda *, refresh=False: True,
+                               list_managed_outputs=show)
+
+    def reconnect(self):
+        """Rediscover the restarted Runtime; it is unreachable for a while."""
+        self.reconnects += 1
+        if self.reconnects <= self.unavailable_attempts:
+            return False
+        # The restart bound a different port: nothing cached may be reused.
+        self.endpoint = "http://127.0.0.1:41002"
+        self.tasks = self._operations()
+        return True
+
+
+def test_caller_gets_its_result_through_a_runtime_restart(monkeypatch):
+    """LS-7.1 / astrid-dev#5289: a restart mid-wait is repaired, never failed.
+
+    The Runtime binds a different port when it returns, so the caller has to
+    rediscover it through bounded pack-host rediscovery (never a fixed or
+    cached endpoint) and resubscribe with the same admitted task and cursor.
+    The new instance is unreachable for longer than the old 0.35 s budget.
+    """
+    task = {"task_id": "task", "run_id": "run", "attempt_id": "attempt", "state": "running"}
+    output = {"association_id": "managed", "object_id": "sha256:" + "1" * 64}
+    client = _RestartingRuntime([
+        {"task": task, "cursor": "before", "managed_outputs": {"items": []}},
+        # The Runtime stops: its reply is a disconnect, not a result.
+        {"reason": "shutdown", "cursor": None, "managed_outputs": {"items": []}},
+        # Still unreachable on the old connection.
+        DomainResult.failure(ErrorObject("transport_error", "connection refused", {})),
+        # Back on a new port with this task's committed terminal snapshot.
+        {"task": {**task, "state": "succeeded", "result": {"outputs": [output]}},
+         "cursor": "after-restart", "managed_outputs": {"items": [output]}},
+    ], unavailable_attempts=3)
+    delays: list[float] = []
+    monkeypatch.setattr(invocation.time, "sleep", delays.append)
+    result, ok, attempt = invocation._wait_for_kernel_task_loop(
+        client, task_id="task", run_id="run", timeout_seconds=30, poll_seconds=10,
+        read_managed_outputs=True, expects_outputs=True)
+    assert ok and attempt == "attempt" and result["managed_outputs"] == [output]
+    # The repair spanned longer than the old three-repair (0.35 s) budget.
+    assert sum(delays) > 0.35, delays
+    assert client.endpoint == "http://127.0.0.1:41002"
+    assert client.reconnects > 3
+    # One admitted task, the same cursor, and no status poll across the restart.
+    assert client.calls == [("task", None), ("task", "before"), ("task", "before"), ("task", "before")]
 
 
 # --- Admission side: the host waits on the Runtime, never sleeps between claims. ---

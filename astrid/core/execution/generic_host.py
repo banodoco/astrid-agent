@@ -218,6 +218,7 @@ from astrid.core.execution.guards import (
     write_evidence_status,
 )
 from astrid.core.execution.host_log import log_lease_diagnostic, start_stdio_rotator
+from astrid.core.execution.task_waits import renewal_delay, renewal_margin
 from astrid.core.execution.host_naming import (
     _MANAGED_ASSET_LOCATOR_KEYS as _MANAGED_ASSET_LOCATOR_KEYS,
 )
@@ -11316,6 +11317,11 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             "pump_stop": stop, "cancel_signal": abort, "stage": "admission",
             "keep_attempt": keep_attempt,
             "completion_lock": completion_lock,
+            # The acknowledged expiry the Runtime returned, and the margin
+            # reserved from it. A fresh claim already covers the job, so this
+            # schedules the first renewal instead of renewing at once.
+            "acknowledged_lease_expiry": data.get("lease_expires_at"),
+            "lease_renewal_margin": renewal_margin(data.get("lease_expires_at")),
             "lease_diagnostic": {
                 "schema_version": 1,
                 "category": "observing",
@@ -11610,6 +11616,16 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                     changed = token != terminal.get("renewed_progress")
                     if not (changed or liveness):
                         skip_reason = "progress_unchanged"
+                    elif (renewal_delay(terminal.get("acknowledged_lease_expiry"),
+                                        terminal.get("lease_renewal_margin")
+                                        if terminal.get("lease_renewal_margin") is not None else 5.0) > 0
+                          and not awaiting_notice
+                          and not stall_diagnostics.stalled(stall_task_key)):
+                        # A fresh lease already covers this attempt: renew only
+                        # when it is due, so the steady state makes no lease
+                        # transaction. An advisory notice or a stalled phase
+                        # still reaches the Runtime on the existing cadence.
+                        skip_reason = "lease_covers_attempt"
                     else:
                         terminal["renewal_inflight"] = True
             if skip_reason is not None:
@@ -11691,6 +11707,10 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                         terminal["renewed_progress"] = token
                         if "progress" in kwargs:
                             terminal["sent_progress"] = token[1]
+                        # The acknowledged expiry is the only authority for the
+                        # next renewal; a task read never moves it.
+                        terminal["acknowledged_lease_expiry"] = expiry
+                        terminal["lease_renewal_margin"] = renewal_margin(expiry)
                         diagnostic = dict(terminal["lease_diagnostic"])
                         diagnostic["last_successful_heartbeat_at_utc"] = datetime.now(timezone.utc).isoformat()
                         diagnostic["last_successful_heartbeat_expiry"] = safe_lease_value(expiry, limit=96)
@@ -14068,12 +14088,18 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             # provider preparation runs under this attempt's lease; a preparation
             # error must reach run_task's fenced failure path rather than escaping
             # claim_once and waiting for the lease to expire.
-            self.client.heartbeat(
-                task_id,
-                lease_id,
-                attempt_id=attempt_id,
-                fence=int(fence),
-            )
+            #
+            # A Runtime that delivers waits itself granted a fresh lease with the
+            # claim, and that lease already covers this attempt: renewing at once
+            # would be a redundant transaction on the warm path. Renew only when
+            # the acknowledged lease is actually due (LS-7).
+            if not self._uses_task_waits() or renewal_delay(claim_data.get("lease_expires_at")) <= 0:
+                self.client.heartbeat(
+                    task_id,
+                    lease_id,
+                    attempt_id=attempt_id,
+                    fence=int(fence),
+                )
             task = self._client_operation("task")(task_id)
             if isinstance(task, Mapping):
                 task_data = dict(task.get("task", task))
@@ -14142,7 +14168,8 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 task_data["runtime_epoch"] = claim_data["runtime_epoch"]
             if claim_binding is not None:
                 task_data["execution_binding"] = claim_binding
-            for timestamp_key in ("queued_at", "admitted_at", "created_at", "deadline_at"):
+            for timestamp_key in ("queued_at", "admitted_at", "created_at", "deadline_at",
+                                  "lease_expires_at"):
                 if claim_data.get(timestamp_key) is not None:
                     task_data[timestamp_key] = claim_data[timestamp_key]
             if claim_data.get("input_object_ids") is not None:
