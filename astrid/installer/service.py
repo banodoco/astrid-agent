@@ -348,7 +348,10 @@ def command(version: Version, data: Path, *, windows: bool = False, log: Path | 
             env_file: Path | None = None, extra_args: list[str] | None = None,
             lock_fd: int | None = None, custody_fd: int | None = None,
             expected_lock: Path | None = None, home: Path | None = None,
-            _legacy_runtime_tail: bool = False) -> list[str]:
+            _legacy_runtime_tail: bool = False, _with_local_editor: bool = False) -> list[str]:
+    if _with_local_editor and (windows or _legacy_runtime_tail or custody_fd is not None
+                               or version.managed_by != "pinokio" or extra_args != ["--hosted-origin", "off"]):
+        raise ValueError("The local editor is unavailable on this service action.")
     version = Version(version.root, version.python, version.profile,
                       dict(sorted(version.env.items())), version.release, version.managed_by)
     python = version.python.with_name("pythonw.exe") if windows else version.python
@@ -396,8 +399,13 @@ def command(version: Version, data: Path, *, windows: bool = False, log: Path | 
         # argument. Use it when available; older releases keep their own gate.
         script += ("import inspect\n"
                    f"_args={arguments!r}\n"
-                   f"_context={{'profile': {str(version.profile)!r}, 'data_root': {str(data)!r}}}\n"
-                   "sys.exit(main(_args, managed_launch=_context) if 'managed_launch' in inspect.signature(main).parameters else main(_args))")
+                   f"_context={{'profile': {str(version.profile)!r}, 'data_root': {str(data)!r}}}\n")
+        if _with_local_editor:
+            # One in-process object supplied by the selected foreground host.
+            # Older Runtimes must refuse this request, never silently downgrade.
+            script += "sys.exit(main(_args, managed_launch=_context, selected_editor=_local_editor))"
+        else:
+            script += "sys.exit(main(_args, managed_launch=_context) if 'managed_launch' in inspect.signature(main).parameters else main(_args))"
     return [str(python), "-X", "utf8", "-I", "-c", script]
 
 
