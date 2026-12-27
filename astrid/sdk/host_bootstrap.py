@@ -504,7 +504,7 @@ class _DarwinCustodyPeer:
                     or type(process.returncode) is not int):
                 raise PackHostBootstrapError("Runtime custody requires an original child wait")
             if getattr(process, "_astrid_scope_gated", False):
-                owner = process._astrid_foreground_wait
+                owner = getattr(process, "_astrid_foreground_wait")
                 if not owner.settled or owner.pid != pid or owner.code != process.returncode:
                     raise PackHostBootstrapError("Runtime custody requires a settled original task wait")
             self.send(["wait", self.attempt, [*self.admissions[pid], process.returncode]])
@@ -592,14 +592,14 @@ def spawn_foreground_scope(launch, argv, **kwargs):
             process = launch([sys.executable, "-I", "-S", "-c", _SCOPE_GATE, str(reader), *argv], **kwargs)
             # The normal tracking and cleanup path owns this Popen even on a
             # refusal. Closing the pipe then exits the gate without exec.
-            process._astrid_scope_gated = True
+            setattr(process, "_astrid_scope_gated", True)
             try:
                 from astrid.core.execution.task_scope import retain_foreground_wait
                 retain_foreground_wait(process)
                 identity = _capture_native_host_launch_identity(process.pid)
                 peer.admit(process.pid, os.getpid(), identity["start_sec"], identity["start_usec"],
                            process=process, scope=True)
-                process._astrid_darwin_peer = peer
+                setattr(process, "_astrid_darwin_peer", peer)
                 os.write(writer, b"G")
             except Exception:
                 logging.getLogger(__name__).exception("Darwin task scope gate refused for pid %s", process.pid)
@@ -614,7 +614,7 @@ def untrack_owned_helper(process: subprocess.Popen, tracked: set[subprocess.Pope
     peer = getattr(process, "_astrid_darwin_peer", None) if sys.platform == "darwin" else None
     if peer is not None:
         peer.report_wait(process)
-        del process._astrid_darwin_peer
+        delattr(process, "_astrid_darwin_peer")
     with lock:
         tracked.discard(process)
 
@@ -633,7 +633,7 @@ def admit_darwin_custody_helper(process: subprocess.Popen) -> None:
         return
     identity = _capture_native_host_launch_identity(process.pid)
     peer.admit(process.pid, os.getpid(), identity["start_sec"], identity["start_usec"], process=process)
-    process._astrid_darwin_peer = peer
+    setattr(process, "_astrid_darwin_peer", peer)
 
 
 def track_owned_helper(process: subprocess.Popen, tracked: set[subprocess.Popen], lock) -> None:

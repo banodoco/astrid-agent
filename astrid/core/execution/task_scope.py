@@ -218,7 +218,8 @@ class _ForegroundWait:
 
 def retain_foreground_wait(process: subprocess.Popen) -> None:
     """Reserve this gated child's original reaper before releasing exec."""
-    process._astrid_foreground_wait = _ForegroundWait(process.pid, platform.validate_child_reaper(process))
+    owner = _ForegroundWait(process.pid, platform.validate_child_reaper(process))
+    setattr(process, "_astrid_foreground_wait", owner)
 
 
 def poll(process: subprocess.Popen) -> int | None:
