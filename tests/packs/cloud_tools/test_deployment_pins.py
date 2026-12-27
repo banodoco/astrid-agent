@@ -11,6 +11,7 @@ sealed projection digest and the runtime GPU before it does any GPU work or load
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import sys
 from pathlib import Path, PurePosixPath
@@ -31,13 +32,14 @@ from astrid.core.generation.baked_object_info import (
     write_baked_manifest,
 )
 from astrid.core.generation.placement import (
+    PRICE_CARD_FIELDS,
     PaidCallApproval,
     compare_pricing,
     paid_request_sha256,
     price_card_ceiling,
 )
 from astrid.core.pack.identity import pack_digest
-from astrid.packs.cloud_tools import cli, deployment_registry, modal_worker
+from astrid.packs.cloud_tools import cli, deployment_registry, modal_worker, reference_pricing
 from astrid.packs.cloud_tools.transport import DEPLOYMENT_FIELDS, check_deployment
 
 PACK_ROOT = Path(modal_worker.__file__).resolve().parent
@@ -49,6 +51,15 @@ BAKED_ENGINE_NAME = PurePosixPath(modal_worker.BAKED_MANIFEST_PATH).name
 def _seal(seed: str) -> str:
     """A distinct, well-formed sealed digest for ``seed``."""
     return "sha256:" + hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+
+def _machine_module(name: str):
+    """The shipped machine module, loaded fresh by path: its pin resolves under this test's env."""
+    path = PACK_ROOT / "extensions" / "generation.machine" / "machine.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _identity(*, gpu: str = "L40S", overlay: str | None = None,
@@ -661,3 +672,58 @@ def test_a_profile_with_no_reference_price_fails_closed():
         _approval(10_000_000).price_surface(
             profile="h3", gpu="L40S", source="s", pinned_price_card=CARD, reference=None,
             max_run_seconds=600)
+
+
+# -- DP-2 F9/RS1.2: the reference is pack source, never the runtime-data-root card ------------------
+
+
+def test_a_zeroed_registry_card_cannot_lower_the_pack_reference(tmp_path, monkeypatch, capsys):
+    """RS1.2: an agent writing a zero price card under the runtime data root lowers only its own operand.
+
+    The pin's card reads back zero — the forged-price attack F9 names — and the machine's reference,
+    the pack's own table for that GPU, is unchanged, so the enforced ceiling stays the reference.
+    """
+    monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
+    monkeypatch.setenv(PROFILE_ENV, "h3")
+    zeroed = {"--usd-micros-per-second": "0", "--setup-usd-micros": "0",
+              "--storage-usd-micros": "0", "--transfer-usd-micros": "0", "--json": None}
+    assert cli.main(_pin_argv("h3", **zeroed)) == cli.EXIT_OK
+    capsys.readouterr()
+
+    module = _machine_module("cloud_tools_machine_reference_under_test")
+    pinned = deployment_registry.active()
+    assert pinned["image_id"] == "im-pinned" and pinned["gpu"] == "L40S"
+    # The agent-written card is the pin's own operand, and it bounds nothing.
+    assert module.conservative_ceiling(pinned) == 0
+    # The reference is the pack's table for the same GPU: pack source, which the data root cannot write.
+    card = reference_pricing.PRICE_CARDS["L40S"]
+    ceiling = price_card_ceiling(card, reference_pricing.MAX_RUN_SECONDS)
+    reference = module.deployment_pricing(pinned)
+    assert reference == {"priced": True, "conservative_ceiling_usd_micros": ceiling,
+                         "conservative_ceiling_usd": round(ceiling / 1_000_000, 6),
+                         "max_run_seconds": reference_pricing.MAX_RUN_SECONDS}
+    assert ceiling > 0
+
+    surface = compare_pricing(
+        profile="h3", gpu=pinned["gpu"], source="forged",
+        pinned_price_card={name: pinned[name] for name in PRICE_CARD_FIELDS},
+        reference=reference, max_run_seconds=pinned["max_run_seconds"]).as_dict()
+    assert surface["pinned_usd_micros"] == 0 and surface["diverges"] is True
+    assert surface["reference_usd_micros"] == surface["effective_usd_micros"] == ceiling
+
+    # The CLI reports the same enforced ceiling for the pinned profile, and no card edit moves it.
+    cli._machine.cache_clear()
+    try:
+        report = cli.pin_report("h3", data_root=tmp_path)
+    finally:
+        cli._machine.cache_clear()
+    assert report["reference"] == reference
+    assert report["price_card"] == dict.fromkeys(PRICE_CARD_FIELDS, 0)
+    assert report["surface"]["pinned_usd_micros"] == 0
+    assert report["surface"]["reference_usd_micros"] == ceiling
+    assert report["surface"]["effective_usd_micros"] == ceiling
+    assert report["surface"]["diverges"] is True
+
+    assert cli.main(_pin_argv("h3", **{"--usd-micros-per-second": "999999", "--json": None})) == cli.EXIT_OK
+    capsys.readouterr()
+    assert module.deployment_pricing(deployment_registry.active()) == reference

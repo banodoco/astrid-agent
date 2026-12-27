@@ -61,26 +61,30 @@ redeploying never changes the pack's own `pack_digest`. `astrid cloud_tools depl
 a deploy builds and ships an image but records no pin. The `--profile` name is opaque and allowlisted
 (`^[a-z0-9][a-z0-9_-]{0,63}$`); a raw path or an `image_id` is refused, not read.
 
-`astrid cloud_tools status --json` reports the resolved `pin` beside a `pricing` object computed only
-from the machine's own `deployment_pricing()`, never synthesized:
+`astrid cloud_tools status --json` reports the resolved `pin` beside a `pricing` object — the machine's
+`deployment_pricing()` reference, read from the pack's own table in
+`astrid/packs/cloud_tools/reference_pricing.py`, never synthesized:
 
 ```json
 {"priced": false, "conservative_ceiling_usd_micros": null,
  "conservative_ceiling_usd": null, "max_run_seconds": 600}
 ```
 
-While no price card is recorded the ceiling stays `null` — never `0` — and the human block reads
-`pricing: unpriced (operator pin required)`. Once an operator records all four prices
-(`usd_micros_per_second`, `setup_usd_micros`, `storage_usd_micros` and `transfer_usd_micros`) the
-same command reports `priced: true` with the conservative ceiling, e.g. `conservative ceiling
-$0.660000 for <=600s`. Never invent a price, and never read an unpriced job as free.
+While no deployment is pinned, or the pin names a GPU this pack ships no price for, the reference
+stays `null` — never `0` — and the human block reads `pricing: unpriced (operator pin required)`.
+Once a profile is pinned the same command reports `priced: true` with the pack's conservative
+ceiling, e.g. `conservative ceiling $0.325200 for <=600s`. Never invent a price, and never read an
+unpriced job as free.
 
-Because the runtime data root is agent-writable, the pinned card is never trusted alone at the
-spend boundary. `PaidCallApproval` renders the pinned `price_card` side by side with the machine's
-`deployment_pricing()` reference, flags any divergence and names the pin's `source`; the effective
-cost bound is `max(pinned, reference)`, so an understated pin cannot slip beneath an approved
-maximum. A profile/GPU with no `deployment_pricing()` reference entry fails closed — the call is
-refused rather than priced from the pinned card alone.
+Because the runtime data root is agent-writable, the pinned card is never trusted alone at the spend
+boundary. The reference is pack source, covered by the pack digest like every other constant the pack
+ships, so recording, redeploying or editing a pin never moves it; the pin's operator-recorded card is
+the other operand. `PaidCallApproval` renders the pinned `price_card` side by side with the reference,
+flags any divergence and names the pin's `source`, and the machine prices the admitted call on this one
+path: the bound is `max(pinned, reference)`, so an understated pin cannot slip beneath an approved
+maximum. A pin naming a GPU the pack prices no reference for fails closed — the call is refused rather
+than priced from the pinned card alone. The pack records the provider's own list rate; a list-price
+change is a pack change, reviewed like any other.
 
 `cloud_tools` contributes the `modal` generation machine. Each approved
 generation job becomes one call of the pinned Modal worker
@@ -124,8 +128,8 @@ cause, then submit a new job with a fresh approval.
    `ASTRID_MODAL_DEPLOYMENT_PROFILE=<name>`, so every submission stays refused
    until then.
    Confirm the pin took effect with `astrid cloud_tools status --json`: `pricing.priced` turns
-   `true` only once all four prices are recorded, and stays `false` (never a `0` ceiling) until
-   then, and the `pin` block reports the resolved build beside the reference.
+   `true` once a profile is pinned and the pack prices its GPU, and stays `false` (never a `0`
+   ceiling) until then, and the `pin` block reports the resolved build beside the reference.
 
 ## Layered overlays
 
@@ -167,12 +171,12 @@ In this order, before anything is uploaded or spawned:
   refused with `ConsentMissingError`.
 - **Current approval.** The approval must still exist, be unexpired and belong
   to the same account (`ApprovalStaleError`).
-- **Known price.** The pin must carry a complete price card
-  (`UnknownPriceError`).
+- **Known price.** The pin must carry a complete price card, and the pack its
+  own reference for the pinned GPU (`UnknownPriceError`).
 - **Cost ceiling.** Compute for the full `max_run_seconds`, plus setup,
   storage and transfer, must stay within the approved maximum
   (`CostOverageError`). The bound is `max(pinned, reference)` — the pinned
-  card and the machine's `deployment_pricing()` reference — so a low pinned
+  card and the pack's own `deployment_pricing()` reference — so a low pinned
   card cannot understate the ceiling; a missing reference entry fails closed.
 - **Pinned deployment.** The function, its approved image and the cache volume
   must exist on Modal (`DeploymentMissingError`, `ImageMismatchError`,
