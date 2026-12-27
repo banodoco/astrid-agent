@@ -1496,23 +1496,6 @@ ui:
       path: ui/transcript/TranscriptPanel.tsx
     - kind: support
       path: ui/transcript-lane/TranscriptLane.tsx
-  threejs-live-editor:
-    type: editor
-    entry: ui/threejs-live-editor/extension.tsx
-    target: video-editor
-    compatibility:
-      sdk: '1'
-    resources:
-    - kind: support
-      path: ui/threejs-live-editor/SceneSurface.tsx
-    - kind: support
-      path: ui/threejs-live-editor/authoring.ts
-    - kind: support
-      path: ui/threejs-live-editor/diagnostics.ts
-    - kind: support
-      path: ui/threejs-live-editor/identity.ts
-    - kind: support
-      path: ui/threejs-live-editor/runtime.ts
 resources:
 - kind: support
   path: shared/element_contracts.ts
@@ -1544,8 +1527,6 @@ resources:
   path: docs/references/document-checkout.md
 - kind: documentation
   path: docs/references/placeholder-voiceover.md
-- kind: documentation
-  path: docs/references/worlds-authoring.md
 - kind: support
   path: shared/readiness-image.tsx
 extensions:

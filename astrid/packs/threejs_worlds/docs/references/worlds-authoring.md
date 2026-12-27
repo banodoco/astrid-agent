@@ -410,7 +410,7 @@ remotion/node_modules/.bin/tsc --noEmit --strict --skipLibCheck \
   astrid/packs/rendering/docs/templates/world-template.ts
 
 mkdir -p output/worlds
-node astrid/packs/rendering/worlds/lantern-valley/build.mjs \
+node astrid/packs/threejs_worlds/worlds/lantern-valley/build.mjs \
   --src astrid/packs/rendering/docs/templates/world-template.ts \
   --out output/worlds/world-template.scene.json
 ```

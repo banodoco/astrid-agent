@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { LIBRARY_KIND, libraryDocumentId, loadLibrary, updateLibrary } from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/library';
-import { upsertEntry, worldKey, type LibraryEntry } from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/model';
+import { LIBRARY_KIND, libraryDocumentId, loadLibrary, updateLibrary } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/explorer/library';
+import { upsertEntry, worldKey, type LibraryEntry } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/explorer/model';
 import { fakeDocuments, type FakeDocuments } from './world_explorer_documents';
 
 function entry(objectId: string, revision = 'r1', name = objectId): LibraryEntry {

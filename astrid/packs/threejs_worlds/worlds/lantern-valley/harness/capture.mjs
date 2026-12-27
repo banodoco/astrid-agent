@@ -13,7 +13,7 @@ const args = Object.fromEntries(
 );
 const RUNTIME =
   process.env.ASTRID_RUNTIME_TS ??
-  join(REPO, 'astrid/packs/rendering/ui/threejs-live-editor/runtime.ts');
+  join(REPO, 'astrid/packs/threejs_worlds/ui/threejs-live-editor/runtime.ts');
 const times = (args.times ?? '0,6,12,18,24,30,36,42,48,54,60,66,72,75').split(',').map(Number);
 const sizes = (args.sizes ?? '1920x1080,640x360').split(',').map((s) => s.split('x').map(Number));
 const outDir = join(root, args.out ?? 'stills');

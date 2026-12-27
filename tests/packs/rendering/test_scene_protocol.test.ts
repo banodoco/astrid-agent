@@ -5,7 +5,7 @@ import {
   SceneFrameHost,sanitizeSceneShots,sanitizeSceneEvents,sanitizeSceneExplore,sanitizeSceneView,
   MAX_STILL_CHARS,sanitizeSceneStill,
   sceneDocument,validateScenePackage,type SceneStatus,type ValidatedScenePackage,
-} from '../../../astrid/packs/rendering/ui/threejs-live-editor/runtime';
+} from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/runtime';
 
 const DIGEST=`sha256:${'0'.repeat(64)}`;
 function pkg(duration=60): ValidatedScenePackage {

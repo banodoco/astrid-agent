@@ -2,7 +2,7 @@
 import { createElement } from 'react';
 import { cleanup, createEvent, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { TimeBar } from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/TimeBar';
+import { TimeBar } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/explorer/TimeBar';
 
 afterEach(() => {
   cleanup();

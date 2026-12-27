@@ -4,7 +4,7 @@ import {
   LOOK_SETTLE,MAX_PITCH,MOVE_EASE_IN,MOVE_EASE_OUT,RESET_DURATION,clampPitch,clampToBounds,defaultExploreSpeed,forwardFromYawPitch,FreeCamera,
   quatFromYawPitch,quatRotate,vadd,vcross,vdot,vlength,vnormalize,vscale,vsub,yawPitchFromDirection,yawPitchLookAt,
   type Bounds,
-} from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/camera';
+} from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/explorer/camera';
 
 const DEG=Math.PI/180;
 const LOOK_NEG_Z={position:[0,0,0] as const,target:[0,0,-1] as const};

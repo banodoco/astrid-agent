@@ -2,7 +2,7 @@
 // get throws {status: 404} when the document is missing, create starts at version 1, and update throws
 // {status: 409} when expectedVersion is stale. Tests seed it and simulate concurrent writers with externalWrite.
 import type { CreativeProjectDocument, ProjectDocumentSurface } from '@astrid/editor-sdk';
-import { LIBRARY_KIND, libraryDocumentId } from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/library';
+import { LIBRARY_KIND, libraryDocumentId } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/explorer/library';
 
 export type FakeDocuments = ProjectDocumentSurface & {
   readonly docs: Map<string, CreativeProjectDocument>;

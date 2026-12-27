@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import {describe,expect,it,vi} from 'vitest';
-import {createShotStillStore,stillKey} from '../../../astrid/packs/rendering/ui/threejs-live-editor/shotStills';
+import {createShotStillStore,stillKey} from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/shotStills';
 
 describe('shot still store',()=>{
   it('keys by revision, start (to the millisecond) and size',()=>{

@@ -1,7 +1,7 @@
 # Lantern Valley
 
 The built-in sample world for the Three.js Live Editor's World Explorer, and the
-reference example for `astrid/packs/rendering/docs/references/worlds-authoring.md`.
+reference example for `astrid/packs/threejs_worlds/docs/references/worlds-authoring.md`.
 
 A valley at dusk with a river, a stone bridge, a hamlet and lanterns that rise
 from the water through the evening. Everything is built in code (three r185.1):
