@@ -278,8 +278,11 @@ def plan_attention(layout: PackedLayout, terms: Sequence[AttentionTerm]) -> Atte
     weighted_partition = any(term.weighted_partition for term in terms)
     if partitioned or weighted_partition:
         if partitioned and weighted_partition:
-            _refuse_pair(next(term.control for term in terms if term.partitioned),
-                         next(term.control for term in terms if term.weighted_partition),
+            partition_control = next(term.control for term in terms if term.partitioned)
+            weighted_control = next(term.control for term in terms if term.weighted_partition)
+            if partition_control == weighted_control:
+                _refuse(partition_control, 'one declaration cannot mix the two partition opt-ins')
+            _refuse_pair(partition_control, weighted_control,
                          'one declaration cannot mix the two partition opt-ins')
         owner = next(term.control for term in terms if term.partitioned or term.weighted_partition)
         for term in terms:

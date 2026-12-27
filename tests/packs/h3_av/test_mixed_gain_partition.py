@@ -218,6 +218,17 @@ def test_one_declaration_cannot_mix_the_two_opt_ins():
     assert str(caught.value).count(REMEDY) == 1
 
 
+def test_one_control_mixing_both_opt_ins_names_itself_once():
+    """One control's two shares carry one opt-in each: the refusal names it once."""
+    with pytest.raises(PreparationError) as caught:
+        plan_attention(LAYOUT, [AttentionTerm(CONTROL, 'share', (0,), 0.5, partitioned=True),
+                                AttentionTerm(CONTROL, 'share', (1,), 0.5, weighted_partition=True)])
+    message = str(caught.value)
+    assert f'{CONTROL} and {CONTROL}' not in message
+    assert message.count(CONTROL) == 1
+    assert message.count(REMEDY) == 1
+
+
 # --- 4. The plain opt-in and the unmarked path are unchanged ------------------
 
 def test_the_plain_partition_is_unchanged_for_fractional_gains():
