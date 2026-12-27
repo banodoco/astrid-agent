@@ -942,3 +942,12 @@ def test_disk_sample_counts_the_journeys_tree_not_the_volumes_free_space(tmp_pat
     monkeypatch.setattr(journey, "DISK_BUDGET", 1000)
     with pytest.raises(JourneyFailure, match="disk_budget"):
         runner.sample()
+
+
+def test_quick_lists_refuse_a_non_local_runtime_before_transport(monkeypatch) -> None:
+    def no_transport(*args, **kwargs):
+        pytest.fail("the adopted endpoint must be validated before the first request")
+
+    monkeypatch.setattr(journey.WorkspaceClient, "health", no_transport)
+    with pytest.raises(journey.WorkspaceClientError, match="loopback"):
+        journey._quick_workspace_refs("https://example.invalid", "tok", realm_id="realm", instance_id="instance")
