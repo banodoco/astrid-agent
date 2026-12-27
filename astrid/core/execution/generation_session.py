@@ -393,6 +393,12 @@ class RuntimeTaskWaitMixin:
                         else getattr(info, "capabilities", ()))
         return "task_waits.v1" in capabilities
 
+    def cancel_waits(self) -> None:
+        """End this worker's subscriptions without touching an admitted attempt."""
+        cancel = getattr(self.generated, "cancel_waits", None)
+        if callable(cancel):
+            cancel()
+
     def wait_for_work(self, *, executor_id: str, capability_ids: list[str],
                       timeout_seconds: float, target: Mapping[str, Any] | None = None):
         """Block on this Runtime until one of ``capability_ids`` may be claimable.
@@ -766,6 +772,9 @@ class GenerationSessionMixin:
         wake = self._handoff_accounting_owner._claim_loop_wake
         wake.set()
         try:
+            # A shutdown during preflight may have seen no subscription yet.
+            if self._shutdown.is_set():
+                return False
             result = self.client.wait_for_work(executor_id=self.executor_id, capability_ids=capability_ids,
                 target=_host()._configured_claim_target(), timeout_seconds=max(0.0, min(25.0, timeout_seconds)))
             if self._shutdown.is_set() or _host()._claim_field(result, "reason") == "shutdown":
@@ -953,6 +962,8 @@ class GenerationSessionMixin:
                         deadlines.append(self._machines_observed_at
                                          + float(os.environ.get("ASTRID_MACHINE_LIVENESS_SECONDS") or 60.0))
                     next_wake = min(deadlines)
+                    if self._shutdown.is_set():
+                        break
                     self._claim_loop_wake.wait(
                         None if next_wake == float("inf") else max(0.0, next_wake - time.monotonic()))
                 else:

@@ -7190,6 +7190,18 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 with slot._handoff_condition:
                     slot._handoff_claim_gate_closed = True
 
+        # Release only parked work subscriptions, after every slot is fenced.
+        # Neither the registration nor an active claim or attempt is cancelled.
+        self._claim_loop_wake.set()
+        for slot in (self, *self._claim_slots):
+            if slot._waiting_for_work:
+                cancel = getattr(slot.client, "cancel_waits", None)
+                if callable(cancel):
+                    try:
+                        cancel()
+                    except Exception as exc:
+                        _LOGGER.warning("work wait cancellation failed: %s", type(exc).__name__)
+
     def _wait_for_cleanup_quiescence(self, *, attempts: bool = True) -> None:
         owner = self._handoff_accounting_owner
         with owner._handoff_condition:
