@@ -443,11 +443,23 @@ class _DarwinCustodyPeer:
             if not select.select([self.channel], [], [], remaining)[0]:
                 raise PackHostBootstrapError("Runtime custody acknowledgement timed out")
 
-    def _await_ack(self, kind: str) -> None:
+    def _await_ack(self, kind: str) -> str | None:
         deadline = time.monotonic() + _CUSTODY_EXCHANGE_TIMEOUT_SECONDS
         try:
-            if self.receive(deadline=deadline) != ["ack", self.attempt, kind]:
+            message = self.receive(deadline=deadline)
+            crossed = None
+            # Runtime may have sent freeze just as we reported a real wait.
+            # Consume only that one matching frame, then require the original
+            # wait ACK within the original deadline before answering freeze.
+            if (kind == "wait" and self.phase == "running" and isinstance(message, list)
+                    and len(message) == 4 and message[:2] == ["freeze", self.attempt]
+                    and isinstance(message[2], str) and re.fullmatch(r"[0-9a-f]{32}", message[2])
+                    and message[3] == self.digest):
+                crossed = message[2]
+                message = self.receive(deadline=deadline)
+            if message != ["ack", self.attempt, kind]:
                 raise PackHostBootstrapError(f"Runtime refused the custody {kind}")
+            return crossed
         except (OSError, PackHostBootstrapError):
             # A late acknowledgement has no request ID. Never reuse this
             # exchange for another helper, even if local tracking continues.
@@ -496,10 +508,12 @@ class _DarwinCustodyPeer:
                 if not owner.settled or owner.pid != pid or owner.code != process.returncode:
                     raise PackHostBootstrapError("Runtime custody requires a settled original task wait")
             self.send(["wait", self.attempt, [*self.admissions[pid], process.returncode]])
-            self._await_ack("wait")
+            crossed = self._await_ack("wait")
             self._waited.add(pid)
             del self._children[pid]
             self._drained.notify_all()
+            if crossed is not None:
+                self._freeze(crossed, self.digest)
 
     def _remove_registration(self) -> bool:
         """Drop this attempt's registration so no stale marker survives the host."""

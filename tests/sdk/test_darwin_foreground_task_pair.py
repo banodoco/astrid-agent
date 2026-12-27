@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import select
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -57,9 +58,17 @@ def run_tasks(host, **kwargs):
                 assert task_scope.wait(process, timeout=5) == 7*i
         finally:
             generic_host._terminate_process_group(process, grace_seconds=0.5)
+            if mode == "crossed":
+                # The child has been reaped. Queue its real wait only after
+                # the supervisor has left the ordinary event loop.
+                (root / "ready").touch()
+                deadline = time.monotonic() + 8
+                while not (root / "report").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert (root / "report").exists()
             host._untrack_process(process)
         assert output.read_text() == str(process.pid)
-    if mode != "active":
+    if mode not in ("active", "crossed"):
         (root / "ready").touch()
     if mode == "cli":
         assert host._shutdown.wait(10)
@@ -102,7 +111,7 @@ raise TimeoutError("Runtime did not release its foreground host")
 """
 
 
-@pytest.mark.parametrize("mode, codes", [("early", [0, 7]), ("active", [-15]), ("cli", [0])])
+@pytest.mark.parametrize("mode, codes", [("early", [0, 7]), ("active", [-15]), ("cli", [0]), ("crossed", [0])])
 def test_native_foreground_tasks_are_reaped_by_the_original_host(tmp_path, mode, codes):
     from runtime_protocol import services
 
@@ -125,6 +134,16 @@ def test_native_foreground_tasks_are_reaped_by_the_original_host(tmp_path, mode,
             time.sleep(0.02)
         assert supervisor.snapshot()[0]["state"] == "running", (root / "service-pack-host.log").read_text()
         owner = supervisor._services[0].darwin_host
+        if mode == "crossed":
+            send = owner.send
+
+            def send_after_wait_queued(message):
+                if message[0] == "freeze":
+                    (root / "report").touch()
+                    assert select.select([owner.channel], [], [], 3)[0]
+                send(message)
+
+            owner.send = send_after_wait_queued
         if mode == "cli":
             send = owner.send
 

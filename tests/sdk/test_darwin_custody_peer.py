@@ -887,6 +887,49 @@ def test_freeze_cannot_invent_a_child_wait(monkeypatch, tmp_path):
         assert path.exists() and not peer._waited
 
 
+@pytest.mark.parametrize("kind", ["crossed", "foreign", "changed", "bad-nonce", "repeat", "wrong-ack", "no-ack"])
+def test_real_wait_crossing_freeze_still_needs_its_own_ack(tmp_path, monkeypatch, kind):
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair()
+    with server, client:
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        peer.phase = "running"
+        child = SimpleNamespace(pid=4242, returncode=7)
+        runtime = _RuntimeSide(server)
+        key = [child.pid, os.getpid(), 17, 23]
+        runtime.send(["ack", ATTEMPT, "admit"])
+        peer.admit(*key, process=child)
+        runtime.expect(["admit", ATTEMPT, key])
+        freeze = ["freeze", ATTEMPT, NONCE, digest]
+        if kind == "foreign":
+            freeze[1] = "b" * 32
+        elif kind == "changed":
+            freeze[3] = "f" * 64
+        elif kind == "bad-nonce":
+            freeze[2] = ""
+        runtime.send(freeze)
+        if kind == "repeat":
+            runtime.send(freeze)
+        if kind == "no-ack":
+            monkeypatch.setattr(host_bootstrap, "_CUSTODY_EXCHANGE_TIMEOUT_SECONDS", 0.02)
+        else:
+            runtime.send(["ack", ATTEMPT, "admit" if kind == "wrong-ack" else "wait"])
+        if kind != "crossed":
+            with pytest.raises(host_bootstrap.PackHostBootstrapError):
+                peer.report_wait(child)
+            assert peer.phase == "failed" and path.exists() and not peer._waited
+            assert peer._children[child.pid] is child
+            return
+        runtime.send(["ack", ATTEMPT, "sealed"])
+        peer.report_wait(child)
+        runtime.expect(["wait", ATTEMPT, [*key, 7]])
+        runtime.expect(["sealed", ATTEMPT, NONCE, "ack"])
+        runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
+        runtime.send(["exit", ATTEMPT, NONCE])
+        assert peer.serve() == 0 and not path.exists()
+
+
 def test_seal_handshake_cannot_drop_registration_before_runtime_checks(tmp_path, monkeypatch):
     path, digest = _registration(tmp_path)
     server, client = socket.socketpair()
