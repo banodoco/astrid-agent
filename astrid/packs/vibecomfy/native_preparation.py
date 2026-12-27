@@ -204,6 +204,7 @@ def native_node_probe_program():
 def run_native_doctor(argv, endpoint, expected_schema_sha256, request_timeout, *, schema_provider_type, schema_digest):
     """Run the original doctor in JSON mode against one fresh, owner-bound target schema."""
     import vibecomfy.commands.doctor as doctor
+    import vibecomfy.node_packs as node_packs
     from vibecomfy.cli import main
 
     object_info = _read_object_info(endpoint, request_timeout)
@@ -218,10 +219,18 @@ def run_native_doctor(argv, endpoint, expected_schema_sha256, request_timeout, *
     # Only this short-lived native command receives the provider. The original
     # doctor retains all model, pin, drift, reconciliation and compile checks.
     doctor.get_schema_provider = owned_provider
+    # VibeComfy's generated CORE_COMFY_CLASSES records the pinned ComfyUI
+    # revision; it is advisory, and here it is not the authority in hand. The
+    # owned engine's sealed /object_info is, so no static inventory may
+    # discharge a workflow class this engine does not report: reconciliation
+    # has to prove the engine that is about to run the workflow loads it.
+    advisory_classes = node_packs.CORE_COMFY_CLASSES
+    node_packs.CORE_COMFY_CLASSES = frozenset()
     try:
         return main([*argv, '--json'])
     finally:
         doctor.get_schema_provider = original
+        node_packs.CORE_COMFY_CLASSES = advisory_classes
 
 
 def native_doctor_program():
