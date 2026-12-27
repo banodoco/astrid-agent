@@ -898,3 +898,67 @@ def test_seal_handshake_cannot_drop_registration_before_runtime_checks(tmp_path,
         with pytest.raises(host_bootstrap.PackHostBootstrapError, match="timed out"):
             peer._freeze(NONCE, digest)
         assert path.exists() and peer.phase == "failed"
+
+
+def test_foreground_main_waits_for_release_after_stdin_eof(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from astrid.core.execution import generic_host
+
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair()
+    with server, client, ThreadPoolExecutor(max_workers=2) as pool:
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        peer.phase = "running"
+        monkeypatch.setattr(host_bootstrap, "_DARWIN_CUSTODY_PEER", peer)
+        monkeypatch.setattr(host_bootstrap, "_CUSTODY_EXCHANGE_TIMEOUT_SECONDS", 3)
+        # Keep the simulated foreground command's process setup local.
+        local_os = SimpleNamespace(**vars(os))
+        local_os.environ, local_os.chdir = {}, lambda cwd: None
+        local_sys = SimpleNamespace(**vars(sys))
+        local_sys.path = list(sys.path)
+        monkeypatch.setattr(host_bootstrap, "os", local_os)
+        monkeypatch.setattr(host_bootstrap, "sys", local_sys)
+        cli_returning = threading.Event()
+
+        def foreground(*args, **kwargs):
+            raise host_bootstrap._ForegroundHost(["astrid.core.execution.generic_host"], {}, tmp_path)
+
+        def finish():
+            cli_returning.set()
+            return 0
+
+        monkeypatch.setattr(host_bootstrap, "ensure_pack_host", foreground)
+        monkeypatch.setattr(generic_host, "_cli", finish)
+        served = pool.submit(peer.serve)
+        runtime = _RuntimeSide(server)
+        runtime.send(["freeze", ATTEMPT, NONCE, digest])
+        runtime.expect(["sealed", ATTEMPT, NONCE, "ack"])
+        # Runtime closes stdin here. Fully cleaned-up CLI work can now
+        # return before the daemon has read even the seal acknowledgement.
+        main = pool.submit(host_bootstrap.run_pack_host_foreground, {})
+        assert cli_returning.wait(2)
+        with pytest.raises(TimeoutError):
+            main.result(timeout=0.05)
+        runtime.send(["ack", ATTEMPT, "sealed"])
+        runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
+        with pytest.raises(TimeoutError):
+            main.result(timeout=0.05)
+        runtime.send(["exit", ATTEMPT, NONCE])
+        assert main.result(timeout=2) == served.result(timeout=2) == 0
+        assert peer.phase == "released"
+
+
+def test_foreground_drain_only_waits_during_settlement_and_is_bounded(tmp_path, monkeypatch):
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair()
+    with server, client:
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        monkeypatch.setattr(host_bootstrap, "_CUSTODY_EXCHANGE_TIMEOUT_SECONDS", 0.02)
+        peer.phase = "running"
+        peer.finish_foreground_drain()
+        peer.phase = "settled"
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="did not release"):
+            peer.finish_foreground_drain()

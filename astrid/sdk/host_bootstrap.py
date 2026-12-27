@@ -540,9 +540,18 @@ class _DarwinCustodyPeer:
                 continue
             if (isinstance(message, list) and self.phase == "settled" and self.nonce is not None
                     and message == ["exit", self.attempt, self.nonce]):
-                self.phase = "released"
+                with self._drained:
+                    self.phase = "released"
+                    self._drained.notify_all()
                 return 0
             raise PackHostBootstrapError("Runtime custody exchange is out of order")
+
+    def finish_foreground_drain(self) -> None:
+        """Keep the main thread alive if stdin EOF raced the daemon peer."""
+        with self._drained:
+            if self.phase in ("sealing", "settled") and not self._drained.wait_for(
+                    lambda: self.phase == "released", _CUSTODY_EXCHANGE_TIMEOUT_SECONDS):
+                raise PackHostBootstrapError("Runtime custody did not release the foreground host")
 
 
 _SCOPE_GATE = """\
@@ -2958,7 +2967,13 @@ def run_pack_host_foreground(value: Mapping[str, Any]) -> int:
             if path and path not in sys.path:
                 sys.path.insert(0, path)
         sys.argv = launch.argv[launch.argv.index("astrid.core.execution.generic_host"):]
-        return _cli()
+        status = _cli()
+        # EOF requests host cleanup before Runtime acknowledges the seal.
+        # A daemon thread alone cannot keep the process alive for settlement.
+        peer = _DARWIN_CUSTODY_PEER
+        if peer is not None:
+            peer.finish_foreground_drain()
+        return status
     raise PackHostBootstrapError("foreground pack host requires a complete Runtime worker handoff")
 
 
