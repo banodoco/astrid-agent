@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import random
 import re
 import shutil
 import subprocess
@@ -59,11 +60,15 @@ def _path_without_node() -> str:
 
 def _media_project(tmp_path: Path):
     sources = {}
+    # The gradient seed controls geometry. FFmpeg samples default colors independently.
     for index in range(3):
+        seed = index + 3
+        colors = random.Random(seed)
         path = tmp_path / f"v{index}.mp4"
         subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
-             f"gradients=size=160x90:duration=8:rate={FPS}:speed=0.02:seed={index + 3}",
+             f"gradients=size=160x90:duration=8:rate={FPS}:speed=0.02:seed={seed}"
+             f":c0=0x{colors.getrandbits(24):06x}:c1=0x{colors.getrandbits(24):06x}",
              "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p", str(path)],
             check=True,
         )
