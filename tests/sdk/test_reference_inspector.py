@@ -110,9 +110,12 @@ def test_port_previews_edits_and_reconciles_real_publications(runtime, public_in
     assert disabled["ok"] and disabled["data"]["status"] == "unavailable"
     assert disabled["data"]["choices"] == [] and disabled["data"]["saved"] == control
 
+    # Construct outside the send path so a malformed fixture cannot masquerade as a lost reply.
+    lost_reply = WorkspaceClientError(0, "unavailable", "lost reply")
+
     def lost(*args, **kwargs):
         env.send(*args, **kwargs)
-        raise WorkspaceClientError("lost reply")
+        raise lost_reply
 
     reset = {**current, "request_id": "reset-9", "reset": True}
     env.generated.commit_timeline = lost

@@ -222,9 +222,11 @@ def test_runtime_reference_cli_uses_real_media_and_commits_once_per_gesture(
     assert projected == {**request, "controls": first["controls"]} and "controls" not in request
     from astrid.sdk.workspace_client import WorkspaceClientError
 
+    lost_ack = WorkspaceClientError(0, "unavailable", "lost ACK")
+
     def lose_ack(*args, **kwargs):
         env.send(*args, **kwargs)
-        raise WorkspaceClientError("lost ACK")
+        raise lost_ack
 
     reset_command = ["--reset", "--expected-revision", first["revision"], "--idempotency-key", "reset-9"]
     env.generated.commit_timeline = lose_ack
