@@ -34,7 +34,7 @@ from typing import Any, Mapping, Sequence
 from astrid.core.contracts.errors import AstridError
 from astrid.core.generation.placement import PRICE_CARD_FIELDS, compare_pricing
 from astrid.core.util.secrets import load_local_api_key_with_source
-from astrid.packs.cloud_tools import deployment_registry
+from astrid.packs.cloud_tools import deployment_registry, reference_pricing
 from astrid.packs.cloud_tools.overlay import (
     OverlayRefusal,
     load_overlay,
@@ -264,16 +264,20 @@ def pin_report(profile: str | None = None, *,
     machine's pack-shipped reference and flags any divergence; a reference with no entry for the
     profile/GPU is reported as a gap, never silently trusted.
     """
-    reference = deployment_pricing() if reference is None else reference
     selected = _selected_profile(profile)
     if selected is None:
+        reference = deployment_pricing() if reference is None else reference
         return {"pinned": False, "profile": None, "reference": reference,
                 "reason": f"no deployment profile selected (set {deployment_registry.PROFILE_ENV})"}
     try:
         record = deployment_registry.select(selected, data_root=data_root)
         document = deployment_registry.read_document(selected, data_root=data_root)
-    except deployment_registry.DeploymentPinRefused as exc:
-        return {"pinned": False, "profile": selected, "reference": reference, "reason": str(exc)}
+        # Loading the reference imports the machine, which also resolves the active profile.
+        reference = deployment_pricing() if reference is None else reference
+    except (deployment_registry.DeploymentPinRefused, UnicodeDecodeError) as exc:
+        reason = "deployment profile must be UTF-8" if isinstance(exc, UnicodeDecodeError) else str(exc)
+        return {"pinned": False, "profile": selected, "reason": reason,
+                "reference": reference_pricing.unpriced_summary() if reference is None else reference}
     entry = document["deployments"][deployment_registry.identity_key(record["build_identity"])]
     price_card = {name: record[name] for name in PRICE_CARD_FIELDS}
     report = {"pinned": True, "profile": selected, "image_id": record["image_id"],
@@ -343,8 +347,19 @@ def _volume_report(modal: Any, client: Any, environment: str) -> dict[str, Any]:
 
 def _status(args: argparse.Namespace) -> int:
     app, environment = args.app, args.env
+    pin = pin_report(args.profile)
+    if pin["profile"] is not None and not pin["pinned"]:
+        return _fail("status", "invalid_profile", pin["reason"], as_json=args.json,
+                     exit_code=EXIT_FAILED, pricing=pin["reference"], pin=pin)
     modal = _modal()
-    client = _client(modal)
+    try:
+        client = _client(modal)
+    except CliRefusal as exc:
+        if exc.code != "credentials_missing":
+            raise
+        # Keep the same offline pin report even when no credentials are configured.
+        return _fail("status", exc.code, str(exc), as_json=args.json,
+                     exit_code=EXIT_FAILED, pricing=pin["reference"], pin=pin)
     functions: dict[str, Any] = {}
     notes: list[str] = []
     for name in FUNCTIONS:
@@ -365,8 +380,8 @@ def _status(args: argparse.Namespace) -> int:
                "timeout": run_job["timeout"],
                "autoscaler": _autoscaler_report(modal, client, app, environment, JOB_FUNCTION),
                "functions": functions, "volume": _volume_report(modal, client, environment),
-               "credentials": _provider_binding(), "pricing": deployment_pricing(),
-               "pin": pin_report(getattr(args, "profile", None)), "notes": notes}
+               "credentials": _provider_binding(), "pricing": pin["reference"],
+               "pin": pin, "notes": notes}
     return _succeed(payload, as_json=args.json, human=_status_human(payload))
 
 
@@ -764,11 +779,4 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(args.command, "invalid_overlay", str(exc), as_json=as_json,
                      exit_code=EXIT_FAILED)
     except CliRefusal as exc:
-        # A missing credential must not hide the pin's price: step 1 of the
-        # cold-start path is "is it priced?", answered with no Modal call.
-        pricing = (deployment_pricing() if args.command == "status"
-                   and exc.code == "credentials_missing" else None)
-        pin = (pin_report(getattr(args, "profile", None)) if args.command == "status"
-               and exc.code == "credentials_missing" else None)
-        return _fail(args.command, exc.code, str(exc), as_json=as_json,
-                     exit_code=EXIT_FAILED, pricing=pricing, pin=pin)
+        return _fail(args.command, exc.code, str(exc), as_json=as_json, exit_code=EXIT_FAILED)
