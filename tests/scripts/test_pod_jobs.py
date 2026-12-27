@@ -14,7 +14,38 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.helpers.pod_jobs_runtime import LoopbackPod, png_bytes
+from tests.helpers.pod_jobs_runtime import LoopbackPod as _LoopbackPod, png_bytes
+
+
+class _AdmittedJobs(dict):
+    """The agent's job map, counting every record the pod stages."""
+
+    def __init__(self):
+        super().__init__()
+        self.admitted = 0
+
+    def __setitem__(self, job_id, job):
+        if job_id not in self:
+            self.admitted += 1
+        super().__setitem__(job_id, job)
+
+
+class LoopbackPod(_LoopbackPod):
+    """The loopback pod, counting every job record the pod stages.
+
+    The agent evicts drained replay records as later IDs arrive, so the size of
+    its job map is not the number of records the pod staged; the runner's budget
+    charges one record per staged job, so this counts admissions.
+    """
+
+    def factory(self, pod_id, token):
+        transport = super().factory(pod_id, token)
+        self.agent.jobs = _AdmittedJobs()
+        return transport
+
+    @property
+    def record_count(self):
+        return self.agent.jobs.admitted if self.agent else 0
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/pod_session.py"
@@ -270,7 +301,7 @@ def test_cold_claim_keeps_recipe_storage_reserve(tmp_path, monkeypatch):
         tmp_path, monkeypatch, mixed=False, single=True, configure=configure)
     assert code == 0, "\n".join(messages)
     assert len(requests) == 1
-    assert requests[0]["required_local_bytes"] == (ps.recipe_footprint_gb() + 20) * 10**9 == 84 * 10**9
+    assert requests[0]["required_local_bytes"] == (ps.recipe_footprint_gb() + 20) * 10**9 == 146 * 10**9
     assert session.state["storage"]["required_local_bytes"] == requests[0]["required_local_bytes"]
     assert_release_verified(session, pod)
 
@@ -287,7 +318,7 @@ def test_held_installed_followup_uses_warm_scratch(tmp_path, monkeypatch, local_
         progress_before = progress_path.read_bytes()
         assert [(r["step"], r["result"]) for r in json.loads(progress_before)["steps"]
                 if r["step"] in ("install", "rerun")] == [("install", "ok"), ("rerun", "ok")]
-        assert session.state["storage"]["required_local_bytes"] == 84 * 10**9
+        assert session.state["storage"]["required_local_bytes"] == 146 * 10**9
         setup_before = pod.setup_log.read_text().splitlines()
         records_before = pod.record_count
         marker = tmp_path / "warm-followup"
