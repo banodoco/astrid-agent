@@ -71,22 +71,59 @@ class RemotionElementGenerationTest(unittest.TestCase):
         self.assertNotIn("@pack-local-elements-animations/fade/component", generated)
 
     def test_public_source_less_winner_preserves_local_owner(self) -> None:
+        from astrid.core.element.registry import ElementRegistry
+        from astrid.core.element.schema import ElementDefinition
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            public_root = root / "rendering" / "probe-card"
+            public_root.mkdir(parents=True)
+            shadow_root = root / "local" / "probe-card"
+            shadow_root.mkdir(parents=True)
+            shadow_component = shadow_root / "component.tsx"
+            shadow_component.write_text("export default function LocalProbeCard() { return null; }\n", encoding="utf-8")
+            winner = ElementDefinition(
+                id="probe-card", kind="effects", root=public_root, source="pack:rendering",
+                editable=False, priority=30, component=public_root / "component.tsx",
+                schema={}, defaults={}, metadata={"pack_id": "rendering"},
+                runtime={"adapter": "remotion"},
+            )
+            shadow = ElementDefinition(
+                id="probe-card", kind="effects", root=shadow_root, source="pack:local",
+                editable=True, priority=30, component=shadow_component,
+                schema={}, defaults={}, metadata={"pack_id": "local"},
+                runtime={"adapter": "remotion"},
+            )
+            with mock.patch.object(
+                gen_effect_registry,
+                "_element_registry",
+                return_value=ElementRegistry((winner, shadow)),
+            ), mock.patch.object(
+                gen_effect_registry,
+                "_public_registry_ids",
+                return_value={"effects": {"probe-card"}, "animations": set(), "transitions": set()},
+            ):
+                generated = gen_effect_registry.generate_element_registry("effects")
+
+        self.assertIn("'probe-card': selectOwnedEffect(", generated)
+        self.assertIn("PUBLIC_EFFECT_REGISTRY['probe-card']", generated)
+        self.assertIn("'local': OwnerElement", generated)
+        self.assertIn("'rendering': PUBLIC_EFFECT_REGISTRY['probe-card']", generated)
+        self.assertNotIn("@pack-rendering-elements-effects/probe-card/component", generated)
+
+    def test_text_card_is_one_rendering_owned_component(self) -> None:
         from astrid.core.element.registry import load_default_registry
 
         registry = load_default_registry(project_root=ROOT)
-        winner = registry.get("effects", "text-card")
-        self.assertEqual(winner.source, "pack:rendering")
-        self.assertFalse(winner.component.is_file())
-        self.assertEqual(winner.metadata["pack_id"], "rendering")
+        text_cards = [element for element in registry.list(kind="effects", include_shadowed=True)
+                      if element.id == "text-card"]
+        self.assertEqual([element.source for element in text_cards], ["pack:rendering"])
+        self.assertTrue(text_cards[0].component.is_file())
 
-        public_ids = gen_effect_registry._public_registry_ids()
-        self.assertIn("text-card", public_ids["effects"])
         generated = gen_effect_registry.generate_element_registry("effects")
-        self.assertIn("'text-card': selectOwnedEffect(", generated)
-        self.assertIn("PUBLIC_EFFECT_REGISTRY['text-card']", generated)
-        self.assertIn("'local': OwnerElement", generated)
-        self.assertIn("'rendering': PUBLIC_EFFECT_REGISTRY['text-card']", generated)
-        self.assertNotIn("@pack-rendering-elements-effects/text-card/component", generated)
+        self.assertIn("@pack-rendering-elements-effects/text-card/component", generated)
+        self.assertIn("'text-card': selectOwnedEffect('text-card', TextCard, {'rendering': TextCard}),", generated)
+        self.assertNotIn("@pack-local-elements-effects/text-card/component", generated)
 
     def test_source_less_transition_keeps_catalog_defaults_and_precedence(self) -> None:
         from astrid.core.element.registry import ElementRegistry

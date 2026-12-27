@@ -6,6 +6,8 @@ existing attested EngineEndpointTransport, not a mock /view replacement.
 from __future__ import annotations
 
 import hashlib
+import json
+import urllib.error
 from types import SimpleNamespace
 import pytest
 from aiohttp import web
@@ -247,19 +249,29 @@ def test_upload_and_output_use_the_shared_relay_deadline(tmp_path, network):
     timeouts = []
     requests = []
 
+    content_name = hashlib.sha256(source.read_bytes()).hexdigest() + ".png"
+
     def opener(request, timeout):
         timeouts.append(timeout)
         requests.append(request)
-        response = (b'{"name":"source.png","subfolder":"astrid/task-1","type":"input"}'
+        if request.get_method() == "HEAD":
+            # A content-named input probes the engine first, under the same relay
+            # deadline as the upload it may trigger. This engine holds no copy
+            # yet, so the upload below still crosses the wire.
+            raise urllib.error.HTTPError(request.full_url, 404, "absent", None, None)
+        response = (json.dumps({"name": content_name, "subfolder": "astrid", "type": "input"}).encode()
                     if request.full_url.endswith("/upload/image") else b"output")
         return io.BytesIO(response)
 
     client._opener = opener
-    client.upload_media(source, task_id="task-1")
+    assert client.upload_media(source, task_id="task-1") == f"astrid/{content_name}"
     client.download_output(DESCRIPTOR, output)
-    assert timeouts == [comfy_target.HTTP_TRANSFER_SECONDS, comfy_target.LOCAL_HTTP_SECONDS]
-    assert timeouts == [15, 30]
-    assert len(requests[0].data) <= comfy_target.MAX_ENGINE_BODY_BYTES
+    assert timeouts == [comfy_target.HTTP_TRANSFER_SECONDS,
+                        comfy_target.HTTP_TRANSFER_SECONDS,
+                        comfy_target.LOCAL_HTTP_SECONDS]
+    assert timeouts == [15, 15, 30]
+    upload = next(request for request in requests if request.full_url.endswith("/upload/image"))
+    assert len(upload.data) <= comfy_target.MAX_ENGINE_BODY_BYTES
     assert output.read_bytes() == b"output"
 
 
@@ -432,6 +444,7 @@ def test_managed_audio_rejects_remote_inputs_and_restricts_probe(tmp_path, monke
 def test_upload_bounds_and_freezes_bytes_before_probe(tmp_path, monkeypatch):
     source = tmp_path / 'clip.mp4'
     source.write_bytes(b'original')
+    content_name = hashlib.sha256(b'original').hexdigest() + '.mp4'
     client = ComfyTargetClient(ComfyTarget('http://127.0.0.1:8188', 'attached'))
     monkeypatch.setattr(comfy_target, 'MAX_UPLOAD_BYTES', 7)
     monkeypatch.setattr(comfy_target, 'managed_media_type', lambda *a: pytest.fail('oversized media was probed'))
@@ -451,13 +464,18 @@ def test_upload_bounds_and_freezes_bytes_before_probe(tmp_path, monkeypatch):
         def read(self, size):
             if getattr(self, 'done', False): return b''
             self.done = True
-            return b'{"name":"clip.mp4","subfolder":"astrid/task-1","type":"input"}'
+            return json.dumps({"name": content_name, "subfolder": "astrid", "type": "input"}).encode()
     def opener(request, **kwargs):
+        if request.get_method() == "HEAD":
+            # The content probe reaches the engine before the upload; these bytes
+            # are not held yet, so the upload below still carries the frozen data
+            # the hash was taken over.
+            raise urllib.error.HTTPError(request.full_url, 404, "absent", None, None)
         assert b'original' in request.data
         assert b'changed' not in request.data
         return Response()
     client._opener = opener
-    assert client.upload_media(source, task_id='task-1', kind='audio', expected_sha256=hashlib.sha256(b'original').hexdigest()) == 'astrid/task-1/clip.mp4'
+    assert client.upload_media(source, task_id='task-1', kind='audio', expected_sha256=hashlib.sha256(b'original').hexdigest()) == f'astrid/{content_name}'
 
 
 def test_local_playlist_cannot_open_remote_protocol(tmp_path):
@@ -507,3 +525,147 @@ def test_network_share_refused_before_filesystem_access(remote, monkeypatch):
     client = ComfyTargetClient(ComfyTarget('http://127.0.0.1:8188', 'attached'))
     with pytest.raises(ValueError, match='network share'):
         client.upload_media(remote, task_id='task-1', kind='audio')
+
+
+class _ComfyInputStore:
+    """A fake ComfyUI input store that answers the client's own probe for real.
+
+    An upload is named by its content digest, so the client asks the engine
+    (HEAD /view) whether it already holds that name before deciding to send the
+    bytes. Only a real HTTP answer exercises that decision, so this is a server
+    rather than an injected opener. ComfyUI keeps whatever name it already
+    holds, so a second write of one name lands under a copy name instead.
+    """
+
+    def __init__(self) -> None:
+        import json as _json
+        import threading
+        from email.parser import BytesParser
+        from email.policy import default
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlsplit
+
+        store = self
+        self.files: dict[tuple[str, str], bytes] = {}
+        self.uploads: list[tuple[str, str]] = []
+        self.requests: list[tuple[str, str]] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args) -> None:
+                pass
+
+            def _send(self, status: int, payload: bytes = b"", length: int | None = None) -> None:
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload) if length is None else length))
+                self.end_headers()
+                if payload:
+                    self.wfile.write(payload)
+
+            def do_HEAD(self) -> None:
+                parsed = urlsplit(self.path)
+                store.requests.append(("HEAD", parsed.path))
+                query = parse_qs(parsed.query)
+                key = (query.get("subfolder", [""])[0], query.get("filename", [""])[0])
+                if parsed.path != "/view" or key not in store.files:
+                    self._send(404)
+                    return
+                self._send(200, length=len(store.files[key]))
+
+            def do_POST(self) -> None:
+                store.requests.append(("POST", urlsplit(self.path).path))
+                if self.path != "/upload/image":
+                    self._send(404)
+                    return
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                message = BytesParser(policy=default).parsebytes(
+                    b"Content-Type: " + self.headers["Content-Type"].encode()
+                    + b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+                parts = {part.get_param("name", header="content-disposition"): part
+                         for part in message.iter_parts()}
+                subfolder = parts["subfolder"].get_content()
+                filename = parts["image"].get_filename()
+                data = parts["image"].get_payload(decode=True)
+                name = filename
+                if (subfolder, name) in store.files:
+                    stem, dot, suffix = filename.rpartition(".")
+                    name = f"{stem} (1){dot}{suffix}"
+                store.files[(subfolder, name)] = data
+                store.uploads.append((subfolder, name))
+                self._send(200, _json.dumps({"name": name, "subfolder": subfolder,
+                                             "type": "input"}).encode())
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def client(self) -> ComfyTargetClient:
+        return ComfyTargetClient(ComfyTarget(self.url, "attached"))
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+@pytest.fixture
+def comfy_inputs():
+    store = _ComfyInputStore()
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+def test_a_repeated_input_uploads_nothing_and_keeps_one_engine_name(comfy_inputs, tmp_path):
+    """The same bytes under a new local name and a new job send nothing again."""
+    payload = b"synthetic image input"
+    digest = hashlib.sha256(payload).hexdigest()
+    expected = f"astrid/{digest}.png"
+    first = tmp_path / "first.png"
+    second = tmp_path / "another-name.png"
+    first.write_bytes(payload)
+    second.write_bytes(payload)
+    assert comfy_inputs.client().upload_media(first, task_id="task-1") == expected
+    assert comfy_inputs.uploads == [("astrid", f"{digest}.png")]
+    assert comfy_inputs.client().upload_media(second, task_id="task-2") == expected
+    assert comfy_inputs.uploads == [("astrid", f"{digest}.png")]
+
+
+def test_the_unchanged_upload_branch_is_not_re_executed_against_a_fake_comfyui(comfy_inputs, tmp_path):
+    """A second job on the same content writes nothing: its only request is the probe."""
+    source = tmp_path / "source.png"
+    source.write_bytes(b"synthetic image input")
+    binding = comfy_inputs.client().upload_media(source, task_id="task-1")
+    comfy_inputs.requests.clear()
+    assert comfy_inputs.client().upload_media(source, task_id="task-2") == binding
+    assert comfy_inputs.requests == [("HEAD", "/view")]
+    assert comfy_inputs.uploads == [("astrid", binding.removeprefix("astrid/"))]
+
+
+def test_a_changed_input_crosses_the_wire_again(comfy_inputs, tmp_path):
+    """A changed input must not reuse the name the engine holds for other bytes."""
+    source = tmp_path / "source.png"
+    source.write_bytes(b"one")
+    first = comfy_inputs.client().upload_media(source, task_id="task-1")
+    source.write_bytes(b"two")
+    second = comfy_inputs.client().upload_media(source, task_id="task-2")
+    assert first != second
+    assert comfy_inputs.uploads == [
+        ("astrid", f"{hashlib.sha256(b'one').hexdigest()}.png"),
+        ("astrid", f"{hashlib.sha256(b'two').hexdigest()}.png"),
+    ]
+
+
+def test_a_wrong_size_shared_file_is_never_repaired_or_reused(comfy_inputs, tmp_path):
+    """Bytes the engine holds under the content name must not be trusted or fixed."""
+    payload = b"synthetic image input"
+    digest = hashlib.sha256(payload).hexdigest()
+    comfy_inputs.files[("astrid", f"{digest}.png")] = b"wrong size"
+    source = tmp_path / "source.png"
+    source.write_bytes(payload)
+    assert comfy_inputs.client().upload_media(source, task_id="task-1") == "astrid/task-1/source.png"
+    assert comfy_inputs.files[("astrid", f"{digest}.png")] == b"wrong size"
+    assert comfy_inputs.uploads == [("astrid/task-1", "source.png")]

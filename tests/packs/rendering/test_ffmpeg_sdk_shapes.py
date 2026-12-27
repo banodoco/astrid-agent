@@ -141,10 +141,13 @@ def test_hold_with_source_bounds_is_a_trimmed_clip_and_hold_wins() -> None:
     assert _clip_range(clip, 30).source_to == 3.0  # from + duration, not ``to``
 
 
-def test_audio_must_not_overrun_the_picture_in_frames() -> None:
+def test_audio_may_overrun_the_picture_in_frames() -> None:
+    # Plan 136 SWN-10: the render runs to the end of the last clip, audio
+    # included, so audio past the picture is admitted (it was refused).
     timeline = _sdk_cut_list(30, [30])
     timeline["clips"][-1]["hold"] = timeline["clips"][-1]["to"] = 1.1  # 33 frames > 30
-    assert any("ends outside the visual frame bounds" in r for r in structural_reasons(timeline))
+    assert not any("ends outside the visual frame bounds" in r for r in structural_reasons(timeline))
+    assert structural_reasons(timeline) == []
 
 
 def test_a_one_frame_gap_is_supported() -> None:

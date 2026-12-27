@@ -18,9 +18,9 @@ from typing import Any
 
 from astrid.core.element.registry import (
     ElementRegistry,
-    lookup_default_registry,
     clear_default_registry_cache,
     load_default_registry,
+    lookup_default_registry,
 )
 from astrid.core.element.schema import ElementKind
 from astrid.core.foundation.paths import PACKAGE_ROOT, REPO_ROOT, WORKSPACE_ROOT
@@ -50,11 +50,12 @@ def _validate_kind(kind: str) -> ElementKind:
     return _registry().element_kind_registry.normalize(kind)
 
 
-def _registry(theme: str | Path | None = None, *, project_slug: str | None = None) -> ElementRegistry:
+def _registry(theme: str | Path | None = None, *, project_slug: str | None = None,
+              blocking: bool = False) -> ElementRegistry:
     # Timeline theme slugs are authoring metadata.  They cannot select
     # executable element definitions; only discovered Astrid packs do that.
     del theme, project_slug
-    return load_default_registry(project_root=TOOLS_DIR)
+    return load_default_registry(project_root=TOOLS_DIR, blocking=blocking)
 
 
 def _clear_registry_cache() -> None:
@@ -67,7 +68,9 @@ def list_element_ids(
     *,
     project_slug: str | None = None,
 ) -> list[str]:
-    registry = _registry(theme, project_slug=project_slug)
+    # Membership answers must notice packs installed after startup (#1564):
+    # wait for the serialized publication when the snapshot is stale.
+    registry = _registry(theme, project_slug=project_slug, blocking=True)
     normalized_kind = registry.element_kind_registry.normalize(kind)
     return [element.id for element in registry.list(kind=normalized_kind)]
 
@@ -87,7 +90,7 @@ def list_element_descriptors(
     Vite-importable TypeScript catalog consumed by Astrid App.
     """
 
-    registry = _registry(project_slug=project_slug)
+    registry = _registry(project_slug=project_slug, blocking=True)
     normalized_kind = (
         registry.element_kind_registry.normalize(kind)
         if kind is not None
@@ -279,10 +282,26 @@ def _renderability(definition: Any, *, files=None) -> dict[str, str]:
     adapter = definition.runtime.get("adapter") if isinstance(definition.runtime, dict) else None
     if adapter == "python":
         # Final renders run the pack's Python entry through the FFmpeg element
-        # pass.  The browser has no Python runtime, so there is no live editor
-        # preview or in-browser export yet (a rendered proxy is the later
-        # stage; the descriptor vocabulary has no value for it today).
-        return {"preview": "blocked", "browserExport": "blocked", "workerExport": "supported"}
+        # pass.  Preview requires a rendered copy; the browser has no Python
+        # runtime for a live preview or in-browser export.
+        return {"preview": "rendered", "browserExport": "blocked", "workerExport": "supported"}
+    if isinstance(adapter, str) and "." in adapter and files is None:
+        # Only a declared, statically valid contribution is a worker renderer.
+        # This is data-only catalog inspection, not executable admission.
+        from astrid.core.element.schema import element_pack_root
+        from astrid.core.pack.loader import load_pack_manifest
+        from astrid.core.pack.validate import read_clip_renderer
+
+        root = element_pack_root(definition.root)
+        if root is not None:
+            try:
+                pack = load_pack_manifest(root / "pack.yaml")
+                owner, name = adapter.split(".", 1)
+                if owner == pack.id and name in pack.rendering:
+                    read_clip_renderer(root, owner, name, pack.rendering[name])
+                    return {"preview": "rendered", "browserExport": "blocked", "workerExport": "supported"}
+            except (OSError, ValueError):
+                pass
     supported = adapter == "remotion" and (definition.component.is_file() if files is None
                                            else definition.component.as_posix() in files)
     if adapter == "remotion" and not supported:

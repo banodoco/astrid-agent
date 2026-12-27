@@ -253,17 +253,26 @@ class FamilyHelpIsExecutableTest(unittest.TestCase):
         self.assertIn("shots", result.stdout)
 
     def test_removed_packs_family_is_rejected(self) -> None:
-        """``packs`` is no longer a top-level family: it exits 2 with an
-        unknown-command error instead of running the old pack CLI."""
-        result = subprocess.run(
+        """Plan 135 ``I15`` restored ``python -m astrid packs`` parity: the
+        ``packs`` family routes to the pack CLI (exit 0), while a genuinely
+        unknown verb still exits 2 with an unknown-command error."""
+        routed = subprocess.run(
             [sys.executable, "-m", "astrid", "packs", "list", "--json"],
             capture_output=True,
             text=True,
             env=_repo_env(),
             timeout=30,
         )
-        self.assertEqual(result.returncode, 2, "packs must be an unknown command")
-        self.assertIn("unknown command 'packs'", result.stderr)
+        self.assertEqual(routed.returncode, 0, "packs list must route to the pack CLI")
+        unknown = subprocess.run(
+            [sys.executable, "-m", "astrid", "definitely-not-a-verb"],
+            capture_output=True,
+            text=True,
+            env=_repo_env(),
+            timeout=30,
+        )
+        self.assertEqual(unknown.returncode, 2, "an unknown verb must exit 2")
+        self.assertIn("unknown command 'definitely-not-a-verb'", unknown.stderr)
 
 
 # ---------------------------------------------------------------------------

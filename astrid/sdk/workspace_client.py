@@ -10,8 +10,11 @@ from __future__ import annotations
 import errno
 import ipaddress
 import json
+import math
 import os
 import stat
+import sys
+import time
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Mapping
@@ -41,6 +44,13 @@ RECONFIGURE_ACTION = "run the Astrid install line again"
 # finish server-side after that, and the lost acknowledgement surfaces as a timeout.
 WORKSPACE_REQUEST_TIMEOUT_SECONDS = 300.0
 
+# After a Runtime restart, every write is refused with realm_admission_failed
+# while deferred history verification runs. Idempotency-keyed writes can be
+# resent safely, so wait out that one refusal (honouring its
+# retry_after_seconds) instead of failing the CLI command.
+_VERIFICATION_MAX_WAIT_SECONDS = 600.0
+_VERIFICATION_DEFAULT_RETRY_SECONDS = 3.0
+
 
 # Generated operations that only read Runtime state.  A timed-out read changed
 # nothing; a timed-out write may still land, so it is reported as unknown.
@@ -60,6 +70,98 @@ def _timeout_report(operation: str, timeout: Any, details: Any) -> tuple[str, di
     if seconds is not None:
         report["timeout_seconds"] = seconds
     return f"runtime request timed out: the Runtime did not answer {operation}{after}; {outcome}", report
+
+
+def _verification_count(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value >= 0 and value.is_integer():
+        return int(value)
+    return None
+
+
+def _verification_seconds(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
+        return float(value)
+    return None
+
+
+def _pending_verification_progress(
+    code: str, details: Any
+) -> tuple[int | None, int | None, float | None] | None:
+    """Progress of Runtime's pending-verification refusal, or None if not pending.
+
+    Only ``realm_admission_failed`` whose nested verification status is
+    still pending counts: a failed verification (or any other refusal,
+    including one whose message merely mentions progress) is never waited
+    out. Counts and the retry delay are read only from the structured
+    fields the Runtime sends flat and under ``verification``
+    (``history_rows_checked``, ``history_rows_total``,
+    ``retry_after_seconds``); the message text is never parsed.
+    """
+    if code != "realm_admission_failed":
+        return None
+    report = dict(details) if isinstance(details, Mapping) else {}
+    verification = report.get("verification")
+    if not isinstance(verification, Mapping):
+        return None
+    if verification.get("state") != "pending":
+        return None
+
+    def pick_count(key: str) -> int | None:
+        for source in (verification, report):
+            count = _verification_count(source.get(key))
+            if count is not None:
+                return count
+        return None
+
+    retry_after = None
+    for source in (verification, report):
+        retry_after = _verification_seconds(source.get("retry_after_seconds"))
+        if retry_after is not None:
+            break
+    return (
+        pick_count("history_rows_checked"),
+        pick_count("history_rows_total"),
+        retry_after,
+    )
+
+
+def _capture_streams(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> tuple[list[tuple[Any, int]], bool]:
+    """Record seekable stream positions; flag streams that cannot be resent."""
+    streams: list[tuple[Any, int]] = []
+    unseekable = False
+    for value in (*args, *kwargs.values()):
+        if value is None or isinstance(value, (bytes, str, Mapping)):
+            continue
+        if not callable(getattr(value, "read", None)):
+            continue
+        if callable(getattr(value, "seek", None)) and callable(getattr(value, "tell", None)):
+            try:
+                position = value.tell()
+            except Exception:  # noqa: BLE001 - a stream that raises on tell() cannot be positioned, so it is unseekable
+                unseekable = True
+                continue
+            if isinstance(position, int) and not isinstance(position, bool):
+                streams.append((value, position))
+            else:
+                unseekable = True
+        else:
+            unseekable = True
+    return streams, unseekable
+
+
+def _rewind_streams(streams: list[tuple[Any, int]]) -> bool:
+    try:
+        for stream, position in streams:
+            stream.seek(position)
+    except Exception:  # noqa: BLE001 - a stream that raises on seek() cannot be rewound, so the write is not resent
+        return False
+    return True
 
 
 def _reconfigure(field: str, message: str) -> "WorkspaceClientError":
@@ -232,6 +334,14 @@ class WorkspaceClient:
     This facade translates its exceptions into Astrid's stable error type.
     """
 
+    # Verified connection state, unset until read: ``_last_handshake`` is the
+    # explicit Astrid handshake and ``_last_health`` the last health this
+    # connection read.  Bound reads carry the handshake's actor and realm with
+    # health's Runtime instance and boot session; a facade built without
+    # ``__init__`` has verified nothing and carries no authority.
+    _last_handshake: Any = None
+    _last_health: Any = None
+
     def __init__(self, endpoint: str, token: str):
         self.endpoint, self.token = resolve_runtime_connection(endpoint, token)
         self._generated = GeneratedWorkspaceClient(
@@ -248,7 +358,6 @@ class WorkspaceClient:
         # Populated after the explicit Astrid handshake.  On-demand local
         # Runtime work must use the authenticated actor as its executor.
         self.actor_id: str | None = None
-        self._last_handshake: Any | None = None
 
     def _call_generated(self, operation: str, *args: Any, **kwargs: Any) -> Any:
         """Invoke one generated operation and normalize its typed value."""
@@ -290,7 +399,7 @@ class WorkspaceClient:
                 "get_preferences", "update_preferences", "get_user_app_state", "update_user_app_state",
                 "import_project_media", "get_project_media_import",
                 "list_project_objects", "get_project_object_location", "create_media_relation", "list_media_relations",
-                "get_object", "head_object", "admit_task", "get_task", "list_project_tasks",
+                "get_object", "head_object", "admit_task", "get_task", "wait_for_task", "list_project_tasks",
                 "cancel_task", "retry_task", "cancel_run", "retry_run", "get_run",
                 "list_project_runs", "list_run_events", "list_managed_outputs",
                 "list_events",  # Includes the from_=latest polling cursor.
@@ -326,7 +435,57 @@ class WorkspaceClient:
                 ) from exc
             if not callable(generated):
                 raise AttributeError(f"generated workspace operation is not callable: {operation!r}")
-            value = generated(*args, **kwargs)
+            # Only an idempotency-keyed write may be resent while Runtime
+            # verifies history; a stream body must be rewindable to resend.
+            key = kwargs.get("idempotency_key")
+            resendable = isinstance(key, str) and bool(key.strip())
+            streams, unseekable_stream = _capture_streams(args, kwargs)
+            # The bound is wall-clock from the first attempt, so request
+            # time counts towards it, not only time spent sleeping.
+            started = time.monotonic()
+            deadline = started + _VERIFICATION_MAX_WAIT_SECONDS
+            while True:
+                try:
+                    value = generated(*args, **kwargs)
+                    break
+                except WorkspaceClientError:
+                    raise
+                except Exception as exc:  # generated ApiError has stable fields
+                    code = str(getattr(exc, "code", "transport_error"))
+                    message = str(getattr(exc, "message", exc))
+                    details = getattr(exc, "details", {})
+                    if code == "transport_timeout":
+                        message, details = _timeout_report(operation, getattr(self._generated, "timeout", None), details)
+                    converted = WorkspaceClientError(
+                        int(getattr(exc, "status", 0)),
+                        code,
+                        message,
+                        details,
+                        request_id=str(getattr(exc, "request_id", "")),
+                    )
+                    progress = (
+                        _pending_verification_progress(code, details)
+                        if resendable and not unseekable_stream else None
+                    )
+                    if progress is None:
+                        raise converted from exc
+                    checked, total, retry_after = progress
+                    wait = retry_after if retry_after else _VERIFICATION_DEFAULT_RETRY_SECONDS
+                    now = time.monotonic()
+                    if now + wait > deadline:
+                        # Give up with the original refusal, marked
+                        # structurally so callers can tell the wait ran out.
+                        converted.details["verification_wait_exhausted"] = True
+                        converted.details["verification_wait_seconds"] = now - started
+                        raise converted from exc
+                    if not _rewind_streams(streams):
+                        raise converted from exc
+                    if checked is not None and total is not None:
+                        progress_line = f"verifying history {checked}/{total}, retrying in {wait:g}s"
+                    else:
+                        progress_line = f"verifying history, retrying in {wait:g}s"
+                    print(progress_line, file=sys.stderr, flush=True)
+                    time.sleep(wait)
         except WorkspaceClientError:
             raise
         except Exception as exc:  # generated ApiError has stable fields
@@ -373,12 +532,39 @@ class WorkspaceClient:
     # product adapter's typed vocabulary and keep generated operation names in
     # one explicit mapping.
     def health(self) -> Any:
-        return self._call_generated("health")
+        value = self._call_generated("health")
+        self._last_health = value
+        return value
 
     def handshake(self, client_name: str, client_version: str, requested_scopes: list[str]) -> Any:
         value = self._call_generated("handshake", client_name, client_version, requested_scopes)
         self._last_handshake = value
         return value
+
+    def expected_authority(self) -> dict[str, str] | None:
+        """The frozen receiving authority this connection has verified, or ``None``.
+
+        The contract (``workspace-v1`` parameter ``ExpectedAuthority``) requires
+        the bound enumeration and lifecycle-event reads (``listProjects``,
+        ``listProjectTasks``, ``listTimelines``, ``listRunEvents``, ``listEvents``)
+        to carry ``expected_authority``: the verified handshake's actor and realm
+        plus the Runtime instance and boot session reported by health.  The Runtime
+        refuses an omitted condition with 400; the read never becomes an ordinary
+        authenticated read.  A connection that has not verified both a handshake
+        and a health identity carries none.
+        """
+        handshake, health = self._last_handshake, self._last_health
+        if not isinstance(handshake, Mapping) or not isinstance(health, Mapping):
+            return None
+        authority = {
+            "actor_id": handshake.get("actor_id"),
+            "realm_id": handshake.get("realm_id"),
+            "runtime_instance_id": health.get("runtime_instance_id"),
+            "runtime_session_id": health.get("runtime_session_id"),
+        }
+        if any(not isinstance(value, str) or not value.strip() for value in authority.values()):
+            return None
+        return authority
 
     @property
     def supports_verified_timeline_head(self) -> bool:
@@ -451,7 +637,9 @@ class WorkspaceClient:
         )
 
     def list_projects(self, *, cursor: str | None = None, limit: int = 50) -> Any:
-        return self._call_generated("list_projects", cursor=cursor, limit=limit)
+        return self._call_generated(
+            "list_projects", cursor=cursor, limit=limit, expected_authority=self.expected_authority()
+        )
 
     def select_project(self, project: str, *, scope: str = "workspace", idempotency_key: str | None = None) -> Any:
         return self._call_generated("select_project", project, scope=scope, idempotency_key=idempotency_key)
@@ -530,7 +718,9 @@ class WorkspaceClient:
         return self._call_generated("update_timeline_document", project_id, timeline_id, expected_version=expected_version, config=config, registry=registry, slug=slug, name=name, idempotency_key=idempotency_key)
 
     def list_timelines(self, project_id: str, *, cursor: str | None = None, limit: int = 50) -> Any:
-        return self._call_generated("list_timelines", project_id, cursor=cursor, limit=limit)
+        return self._call_generated(
+            "list_timelines", project_id, cursor=cursor, limit=limit, expected_authority=self.expected_authority()
+        )
 
     def commit_timeline(
         self,
@@ -860,6 +1050,13 @@ class WorkspaceClient:
         idempotency_key: str,
         filename: str | None = None,
     ) -> Any:
+        """Ingest bytes as a project object.
+
+        Returns the ``{data, receipt}`` envelope: the ingested object
+        descriptor is under ``result["data"]`` and the committed receipt
+        is under ``result["receipt"]``. For a prepared-scene upload, the
+        prepared-scene envelope is under ``result["data"]``.
+        """
         return self._call_generated(
             "ingest_project_object",
             project_id,
@@ -1124,6 +1321,26 @@ class WorkspaceClient:
     def get_task(self, task_id: str) -> Any:
         return self._call_generated("get_task", task_id)
 
+    def supports_task_waits(self, *, refresh: bool = False) -> bool:
+        """Whether this Runtime delivers committed task snapshots itself.
+
+        The generated client only provides the waiting read after the SP-15
+        re-pin; the capability is negotiated in the handshake so an older or
+        rented Runtime keeps the caller's existing poll.
+        """
+        if not callable(getattr(self._generated, "wait_for_task", None)):
+            return False
+        handshake = self._last_handshake
+        if handshake is None or refresh:
+            handshake = self.handshake("astrid-task-wait", "1", [])
+        capabilities = (handshake.get("capabilities", ()) if isinstance(handshake, Mapping)
+                        else getattr(handshake, "capabilities", ()))
+        return "task_waits.v1" in capabilities
+
+    def wait_for_task(self, task_id: str, *, cursor: str | None = None,
+                      timeout_seconds: float = 25.0) -> Any:
+        return self._call_generated("wait_for_task", task_id, cursor=cursor, timeout_seconds=timeout_seconds)
+
     def get_executor(self, executor_id: str) -> Any:
         """Read the exact Runtime executor registration and readiness witness."""
         return self._call_generated("get_executor", executor_id)
@@ -1159,7 +1376,13 @@ class WorkspaceClient:
         return self._call_generated("control_remote_credential", task_id, control)
 
     def list_project_tasks(self, project_id: str, *, cursor: str | None = None, limit: int = 50) -> Any:
-        return self._call_generated("list_project_tasks", project_id, cursor=cursor, limit=limit)
+        return self._call_generated(
+            "list_project_tasks",
+            project_id,
+            cursor=cursor,
+            limit=limit,
+            expected_authority=self.expected_authority(),
+        )
 
     def list_managed_outputs(self, task_id: str) -> Any:
         """Read Runtime-owned managed output associations for one task."""
@@ -1207,11 +1430,18 @@ class WorkspaceClient:
         from_: str | None = None,
     ) -> Any:
         return self._call_generated(
-            "list_events", cursor=cursor, limit=limit, aggregate_id=aggregate_id, from_=from_
+            "list_events",
+            cursor=cursor,
+            limit=limit,
+            aggregate_id=aggregate_id,
+            from_=from_,
+            expected_authority=self.expected_authority(),
         )
 
     def list_run_events(self, run_id: str, *, cursor: str | None = None, limit: int = 50) -> Any:
-        return self._call_generated("list_run_events", run_id, cursor=cursor, limit=limit)
+        return self._call_generated(
+            "list_run_events", run_id, cursor=cursor, limit=limit, expected_authority=self.expected_authority()
+        )
 
     def list_generations(
         self,

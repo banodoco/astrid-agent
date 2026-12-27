@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import importlib.abc
 import importlib.util
+import json
 import keyword
 import os
 import re
+import shutil
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
@@ -172,6 +175,101 @@ def validate_selected_pack_map(selected: Mapping[str, Mapping[str, str]], *, ver
             raise ValueError("admitted capability source digest changed")
         result[pack_id] = dict(entry)
     return result
+
+
+@dataclass(frozen=True)
+class RendererSource:
+    """Identity admitted for one renderer request, never reconstructed at launch."""
+
+    pack_id: str
+    root: Path
+    source_digest: str
+    project_root: Path
+    relocation: tuple[tuple[str, str], ...] = ()
+
+
+def _require_renderer_origin(root: Path, pack_id: str, project_root: Path) -> None:
+    from astrid.core.pack.discovery import discover_pack_metadata
+
+    discovered = next(
+        (item for item in discover_pack_metadata(project_root=project_root)
+         if item.id == pack_id and item.pack_dir.resolve() == root),
+        None,
+    )
+    if discovered is None or discovered.source_kind not in {"source", "local"}:
+        origin = discovered.source_kind if discovered is not None else "undiscovered"
+        raise ValueError(f"renderer pack {pack_id!r} has ineligible origin {origin!r}; "
+                         "only bundled and trusted local source packs may execute clip renderers")
+
+
+def verify_renderer_source(source: RendererSource) -> None:
+    """Re-use the selected-pack custody gate on the exact admitted digest."""
+
+    validate_selected_pack_map(
+        {source.pack_id: {"root": str(source.root), "source_digest": source.source_digest}},
+        verified_relocations={source.pack_id: dict(source.relocation)} if source.relocation else None,
+    )
+    original = Path(dict(source.relocation)["original_root"]) if source.relocation else source.root
+    _require_renderer_origin(original, source.pack_id, source.project_root)
+
+
+def admit_renderer_source(root: Path, *, project_root: Path | None = None) -> RendererSource:
+    """Admit only bundled and trusted local source packs; env is inspection-only.
+
+    When the host supplies a selected map, its digest is authoritative. A
+    direct render request without that handoff admits the discovered source
+    once here; launch must check that same digest, not a fresh one.
+    """
+    from astrid.core.foundation.paths import REPO_ROOT
+    from astrid.core.pack.identity import pack_digest
+
+    project_root = Path(project_root or REPO_ROOT).resolve()
+    root = Path(root).resolve(strict=True)
+    pack_id = root.name
+    selected_raw = os.environ.get("ASTRID_SELECTED_PACK_MAP")
+    relocations_raw = os.environ.get("ASTRID_VERIFIED_PACK_RELOCATIONS", "{}")
+    relocation = {}
+    original = root
+    if selected_raw is not None:
+        selected = json.loads(selected_raw)
+        relocations = json.loads(relocations_raw)
+        checked = validate_selected_pack_map(selected, verified_relocations=relocations)
+        entry = checked.get(pack_id)
+        if entry is None or entry["root"] != str(root):
+            raise ValueError(f"renderer pack {pack_id!r} is absent from the admitted selected pack map")
+        digest = entry["source_digest"]
+        relocation = relocations.get(pack_id, {})
+        if relocation:
+            original = Path(relocation["original_root"])
+    else:
+        if json.loads(relocations_raw):
+            raise ValueError("renderer pack relocation requires an admitted selected pack map")
+        digest = None
+    _require_renderer_origin(original, pack_id, project_root)
+    source = RendererSource(pack_id, root, digest if digest is not None else pack_digest(root),
+                            project_root, tuple(sorted(relocation.items())))
+    verify_renderer_source(source)
+    return source
+
+
+def capture_renderer_source(source: RendererSource, destination: Path) -> Path:
+    """Capture only digest-covered bytes for the isolated child.
+
+    In particular, do not hand the child stale bytecode or an excluded cache
+    directory. Verify the capture against the admitted digest before launch.
+    """
+    from astrid.core.pack.identity import pack_digest
+
+    verify_renderer_source(source)
+    def ignored(directory: str, names: list[str]) -> set[str]:
+        return {name for name in names
+                if name in _EXCLUDED_DIRS or name.endswith((".pyc", ".pyo"))
+                or (Path(directory) == source.root and name == "PIN")}
+
+    shutil.copytree(source.root, destination, symlinks=True, ignore=ignored)
+    if pack_digest(destination) != source.source_digest:
+        raise ValueError("admitted capability source digest changed during renderer capture")
+    return destination
 
 
 def selected_pack_environment(selected: Mapping[str, Mapping[str, str]], *,

@@ -15,7 +15,9 @@ from astrid.packs.timeline.cli_common import need_project
 def _open(parsed):
     from astrid.sdk.timeline.commit_session import Timeline
 
-    return Timeline.open(need_project(parsed), parsed.ref, client=parsed.client)
+    timeline = Timeline.open(need_project(parsed), parsed.ref, client=parsed.client)
+    timeline._commit_via = "cli"
+    return timeline
 
 
 def _error(exc):

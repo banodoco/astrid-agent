@@ -158,15 +158,10 @@ def test_input_rejected_diagnostic_keeps_only_allowlisted_facts(machine_case, re
     c = machine_case
     frame = {"code": "input_rejected", "category": "input", "node_id": "1", "node_class": "TextToSpeech",
              "field": "speaker", "constraint": "enum"}
-    original = c.pod.exec
-
-    def with_frame(command, timeout=600):
-        if command.startswith("tail -c") and command.endswith("/stdout"):
-            return 0, FRAME + json.dumps(frame) + "\n", ""
-        return original(command, timeout)
-
+    # SP-4: the failed job's own command pipes the diagnostic producer's frame into
+    # its report, which is exactly the bytes the one return archive carries back.
+    c.pod.report_filter = lambda _stdout: FRAME + json.dumps(frame) + "\n"
     c.pod.fail_jobs = {" generate cpu-image "}
-    c.pod.exec = with_frame
     _run(c, receipts)
     receipt = _only(receipts)
     assert receipt["stage"] == "workflow_validation" and receipt["stage_basis"] == "diagnostic"
@@ -451,7 +446,18 @@ def test_a_non_runpod_machine_failure_writes_no_runpod_receipt_and_no_timing(tmp
             Host(), SimpleNamespace(id="vibecomfy.run"), {}, {"kind": "other"}, (context, selected), {},
             root=tmp_path, output_root=tmp_path / "out", cancelled=lambda: False, cancel_signal=None,
             task_id="task", attempt_id="a1", fence=1, terminal=terminal)
-    assert seen["timing"] is None and terminal == {}
+    assert seen["timing"] is None
+    # SP-5: the fail-closed path records ONE shared machine execution receipt — the
+    # run was never fetched, so it published nothing — and never a RunPod receipt.
+    # The receipt carries only the shared, provider-neutral contract fields: no
+    # RunPod identity, no timing and no private provider text (the RuntimeError
+    # message is never copied into it).
+    assert terminal == {"machine": {"execution_receipt": {
+        "schema": "astrid.execution-receipt.v1", "schema_version": 1,
+        "request_digest": None, "transport": "machine", "outcome": "not_fetched",
+        "task_id": "task", "attempt_id": "a1", "outputs": [],
+    }}}
+    assert "no capacity" not in json.dumps(terminal) and "private" not in json.dumps(terminal)
     assert not (tmp_path / "failures").exists()
 
 

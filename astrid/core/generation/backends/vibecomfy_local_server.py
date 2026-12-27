@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import time
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 
 from ..vibecomfy_runtime_root import vibecomfy_runtime_root
 from .comfy_target import (
+    ComfyEventStream,
     ComfyTarget,
     ComfyTargetClient,
     validate_identity,
@@ -25,18 +28,90 @@ __all__ = [
 ]
 
 
-class TargetRuntimeClient:
-    """Adapt the selected G22 client to VibeComfy's existing async runner."""
+def _comfy_rejection_body(exc: HTTPError) -> dict[str, Any] | None:
+    """Read a refused prompt body once, leaving it readable for ComfyUI's own report.
 
-    def __init__(self, client: ComfyTargetClient) -> None:
+    ``HTTPError.read`` is bound to the response when the error is built, so the
+    file object and the bound reader both take a fresh copy of the body: the
+    runtime's queue-failure report reads the same refusal after this.
+    """
+    raw = exc.read()
+    if not raw:
+        return None
+    exc.fp = io.BytesIO(raw)
+    exc.read = exc.fp.read
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+class TargetRuntimeClient:
+    """Adapt the selected G22 client to VibeComfy's existing async runner.
+
+    ComfyUI is the validator of last resort, so the structured refusal it answers
+    a refused ``/prompt`` with is kept here — the 400 body, or the ``node_errors``
+    beside an accepted envelope — for the engine to report in Astrid's words
+    instead of ComfyUI's payload.
+
+    Completion is pushed: the attempt subscribes to the engine's event stream
+    before it submits, and ``await_prompt_completion`` returns when the engine
+    announces this prompt's terminal event, so the runner reads the final
+    history entry once instead of polling it.
+    """
+
+    def __init__(self, client: ComfyTargetClient, *, on_event: Any = None) -> None:
         self.client = client
         self.server_url = client.http_origin
+        self.rejection: dict[str, Any] | None = None
+        # This attempt's subscription, opened before the prompt is submitted.
+        self.events: ComfyEventStream | None = None
+        # The run's observer: every event read on that subscription — each
+        # progress step, each preview — is handed to it as it arrives.
+        self.on_event = on_event
 
     async def _post_prompt(self, prompt: dict[str, Any]) -> Any:
-        return await asyncio.to_thread(self.client.submit_prompt, {"prompt": prompt})
+        self._subscribe_before_submit()
+        try:
+            result = await asyncio.to_thread(self.client.submit_prompt, {"prompt": prompt})
+        except HTTPError as exc:
+            self.rejection = _comfy_rejection_body(exc)
+            raise
+        if isinstance(result, dict) and result.get("node_errors"):
+            self.rejection = result
+        return result
+
+    def _subscribe_before_submit(self) -> None:
+        """Open the event socket, or leave this attempt on the history poll."""
+        try:
+            self.events = self.client.open_event_stream(on_event=self.on_event)
+        except Exception:  # noqa: BLE001 -- a route with no socket keeps the history poll
+            self.events = None
+
+    async def await_prompt_completion(self, prompt_id: str, *, deadline: float, on_event: Any = None) -> None:
+        """Return once the engine announces this prompt's terminal event.
+
+        Every event read on the way is handed to ``on_event`` — this call's
+        observer, else the one this attempt was opened with — so the caller
+        follows the run instead of hearing only that it ended. Every read is
+        bounded by ``deadline``. A caller whose attempt has no subscription
+        gets ``PushUnavailable`` and polls the engine's history instead.
+        """
+        stream = self.events
+        if stream is None:
+            raise _push_unavailable("no engine event subscription was opened before this prompt")
+        await asyncio.to_thread(stream.wait_for_prompt, prompt_id, deadline=deadline, on_event=on_event)
 
     async def history(self, prompt_id: str) -> Any:
         return await asyncio.to_thread(self.client.history, prompt_id)
+
+
+def _push_unavailable(detail: str) -> Exception:
+    """The runner's own refusal type: completion falls back to the history poll."""
+    from vibecomfy.runtime.client import PushUnavailable
+
+    return PushUnavailable(detail)
 
 
 class AttachedArtifacts:

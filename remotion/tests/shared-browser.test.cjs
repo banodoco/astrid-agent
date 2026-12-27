@@ -7,7 +7,8 @@ const {test} = require('node:test');
 
 // Pure module: no renderer, Chromium or network. The Remotion version comes from a
 // fake installed package under a temp project root.
-const {sharedBrowserExecutable, sharedBrowserRoot, browserRelativePath, BROWSER_ENV} = require('../shared-browser.mjs');
+const {sharedBrowserExecutable, sharedBrowserRoot, sharedBrowserMode, browserRelativePath,
+  chromeModeForExecutable, CHROME_FOR_TESTING, BROWSER_ENV} = require('../shared-browser.mjs');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-browser-'));
 const project = path.join(tmp, 'project');
@@ -48,6 +49,46 @@ test('layout matches Remotion download paths for each supported platform', () =>
   const linuxX64Executable = amazonLinux2023 ? 'headless_shell' : 'chrome-headless-shell';
   assert.equal(browserRelativePath('linux', 'x64'), path.join('chrome-headless-shell', 'linux64', 'chrome-headless-shell-linux64', linuxX64Executable));
   assert.equal(browserRelativePath('win32', 'x64'), path.join('chrome-headless-shell', 'win64', 'chrome-headless-shell-win64', 'chrome-headless-shell.exe'));
+});
+
+test('chrome for testing layout matches Remotion download paths', () => {
+  assert.equal(browserRelativePath('darwin', 'arm64', CHROME_FOR_TESTING),
+    path.join('chrome-for-testing', 'mac-arm64', 'chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'));
+  assert.equal(browserRelativePath('darwin', 'x64', CHROME_FOR_TESTING),
+    path.join('chrome-for-testing', 'mac-x64', 'chrome-mac-x64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'));
+  assert.equal(browserRelativePath('linux', 'x64', CHROME_FOR_TESTING), path.join('chrome-for-testing', 'linux64', 'chrome-linux64', 'chrome'));
+  assert.equal(browserRelativePath('linux', 'arm64', CHROME_FOR_TESTING), path.join('chrome-for-testing', 'linux-arm64', 'chrome-linux64', 'chrome'));
+  assert.equal(browserRelativePath('win32', 'x64', CHROME_FOR_TESTING), path.join('chrome-for-testing', 'win64', 'chrome-win64', 'chrome.exe'));
+  assert.equal(browserRelativePath('freebsd', 'x64', CHROME_FOR_TESTING), null);
+  // The default mode is unchanged: existing shared caches keep resolving.
+  assert.equal(browserRelativePath('darwin', 'arm64'), browserRelativePath('darwin', 'arm64', 'headless-shell'));
+});
+
+test('chromeModeForExecutable reads the mode back out of Remotion layouts', () => {
+  assert.equal(chromeModeForExecutable(undefined), null);
+  assert.equal(chromeModeForExecutable(null), null);
+  assert.equal(chromeModeForExecutable(''), null);
+  for (const [platform, arch] of [['darwin', 'arm64'], ['linux', 'x64'], ['win32', 'x64']]) {
+    const shell = browserRelativePath(platform, arch);
+    assert.equal(chromeModeForExecutable(`/cache/4.0.509/${shell}`), 'headless-shell', shell);
+    const testing = browserRelativePath(platform, arch, CHROME_FOR_TESTING);
+    assert.equal(chromeModeForExecutable(`/cache/4.0.509/${testing}`), CHROME_FOR_TESTING, testing);
+  }
+  assert.equal(chromeModeForExecutable('/opt/browsers/chrome'), CHROME_FOR_TESTING);
+  assert.equal(chromeModeForExecutable('C:\\browsers\\chrome.exe'), CHROME_FOR_TESTING);
+  assert.equal(chromeModeForExecutable('/usr/lib/chromium_headless_shell-1223/chrome-linux/headless_shell'), 'headless-shell');
+});
+
+test('sharedBrowserMode follows the resolved shared copy and its override', () => {
+  const shared = path.join(root, '9.9.9', browserRelativePath('darwin', 'arm64'));
+  fs.mkdirSync(path.dirname(shared), {recursive: true});
+  fs.writeFileSync(shared, '');
+  assert.equal(sharedBrowserMode({env: {}, projectRoot: project, root, platform: 'darwin', arch: 'arm64'}), 'headless-shell');
+  assert.equal(sharedBrowserMode({env: {}, projectRoot: path.join(tmp, 'empty'), root, platform: 'darwin', arch: 'arm64'}), null);
+  const chrome = path.join(tmp, 'chrome-mac-arm64', 'Google Chrome for Testing');
+  fs.mkdirSync(path.dirname(chrome), {recursive: true});
+  fs.writeFileSync(chrome, '');
+  assert.equal(sharedBrowserMode({env: {[BROWSER_ENV]: chrome}, projectRoot: project, root}), CHROME_FOR_TESTING);
 });
 
 test('unsupported platforms resolve to no shared browser', () => {
@@ -97,6 +138,54 @@ test('unsupported platform fetch prints one note and never calls ensureBrowser',
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, '');
   assert.equal(result.stderr.trim(), 'Skipping shared Chrome Headless Shell fetch on unsupported platform freebsd/x64; renders will report the missing browser.');
+  assert.equal(fs.existsSync(fetchMarker), false);
+});
+
+test('fetch asks for the standard headless-shell chrome mode', () => {
+  const fixture = path.join(tmp, 'chrome-mode');
+  const remotion = path.join(fixture, 'remotion');
+  const renderer = path.join(remotion, 'node_modules', '@remotion', 'renderer');
+  const downloaded = path.join(remotion, 'node_modules', '.remotion', 'chrome-headless-shell');
+  const downloadedExecutable = path.join(downloaded, browserRelativePath().replace(/^chrome-headless-shell[/\\]/, ''));
+  const optionsPath = path.join(fixture, 'ensure-options.json');
+  fs.mkdirSync(path.join(remotion, 'scripts'), {recursive: true});
+  fs.mkdirSync(renderer, {recursive: true});
+  fs.writeFileSync(path.join(remotion, 'package.json'), '{"type":"module"}');
+  fs.writeFileSync(path.join(renderer, 'package.json'), JSON.stringify({name: '@remotion/renderer', version: '4.0.509', type: 'module', exports: './index.js'}));
+  fs.writeFileSync(path.join(renderer, 'index.js'), `import fs from 'node:fs'; import path from 'node:path'; export async function ensureBrowser(options) { fs.writeFileSync(${JSON.stringify(optionsPath)}, JSON.stringify(options ?? null)); fs.mkdirSync(path.dirname(${JSON.stringify(downloadedExecutable)}), {recursive: true}); fs.writeFileSync(${JSON.stringify(downloadedExecutable)}, 'fake browser'); return {path: 'fake'}; }`);
+  fs.copyFileSync(path.join(__dirname, '..', 'scripts', 'fetch-shared-browser.mjs'), path.join(remotion, 'scripts', 'fetch-shared-browser.mjs'));
+  fs.copyFileSync(path.join(__dirname, '..', 'shared-browser.mjs'), path.join(remotion, 'shared-browser.mjs'));
+
+  const childEnv = {...process.env, HOME: path.join(fixture, 'home'), USERPROFILE: path.join(fixture, 'home')};
+  delete childEnv.ASTRID_REMOTION_BROWSER_EXECUTABLE;
+  const result = spawnSync(process.execPath, ['scripts/fetch-shared-browser.mjs'], {cwd: remotion, encoding: 'utf8', env: childEnv});
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /shared browser ready/);
+  assert.equal(JSON.parse(fs.readFileSync(optionsPath, 'utf8')).chromeMode, 'headless-shell');
+});
+
+test('a renderer package without a version skips the fetch instead of throwing', () => {
+  const fixture = path.join(tmp, 'no-version');
+  const remotion = path.join(fixture, 'remotion');
+  const renderer = path.join(remotion, 'node_modules', '@remotion', 'renderer');
+  const fetchMarker = path.join(fixture, 'ensure-called');
+  fs.mkdirSync(path.join(remotion, 'scripts'), {recursive: true});
+  fs.mkdirSync(renderer, {recursive: true});
+  fs.writeFileSync(path.join(remotion, 'package.json'), '{"type":"module"}');
+  // Importable tree, no version: remotionRendererVersion() returns null.
+  fs.writeFileSync(path.join(renderer, 'package.json'), JSON.stringify({name: '@remotion/renderer', type: 'module', exports: './index.js'}));
+  fs.writeFileSync(path.join(renderer, 'index.js'), `export async function ensureBrowser() { await import('node:fs').then(({default: fs}) => fs.writeFileSync(${JSON.stringify(fetchMarker)}, 'called')); }`);
+  fs.copyFileSync(path.join(__dirname, '..', 'scripts', 'fetch-shared-browser.mjs'), path.join(remotion, 'scripts', 'fetch-shared-browser.mjs'));
+  fs.copyFileSync(path.join(__dirname, '..', 'shared-browser.mjs'), path.join(remotion, 'shared-browser.mjs'));
+
+  const result = spawnSync(process.execPath, ['scripts/fetch-shared-browser.mjs'], {
+    cwd: remotion,
+    encoding: 'utf8',
+    env: {...process.env, HOME: path.join(fixture, 'home'), USERPROFILE: path.join(fixture, 'home')},
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /@remotion\/renderer is not installed under/);
   assert.equal(fs.existsSync(fetchMarker), false);
 });
 

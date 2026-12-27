@@ -240,12 +240,26 @@ class GenerationResult:
                 recovery=error_raw.get("recovery", ""),
             )
 
+        # Settled payloads may carry only the manifest, which records the
+        # backend's measured duration; never let rehydration lose it to the
+        # 0 default. An explicit positive top-level value wins.
+        duration_ms = data.get("duration_ms", 0)
+        if not duration_ms:
+            manifest = data.get("manifest")
+            candidate = manifest.get("duration_ms") if isinstance(manifest, dict) else None
+            if isinstance(candidate, bool):
+                candidate = None
+            elif isinstance(candidate, float) and candidate.is_integer():
+                candidate = int(candidate)
+            if isinstance(candidate, int) and candidate > 0:
+                duration_ms = candidate
+
         return cls(
             image_paths=image_paths,
             seed_used=data.get("seed_used", 0),
             model_actual=data.get("model_actual", ""),
             cost_usd=data.get("cost_usd"),
-            duration_ms=data.get("duration_ms", 0),
+            duration_ms=duration_ms,
             applied_features=list(data.get("applied_features", [])),
             dropped_features=list(data.get("dropped_features", [])),
             request_id=data.get("request_id"),
