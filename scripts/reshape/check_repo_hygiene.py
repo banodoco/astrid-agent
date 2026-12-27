@@ -98,7 +98,7 @@ TRACKED_PATH_ALLOWLISTS = (
     "astrid/packs/*/rendering/elements/**/assets/*",
     "astrid/packs/h3_av/workflows/**/mask_*.png",
     # Authored sample timeline stills a world tracks on purpose (see its README).
-    "astrid/packs/rendering/worlds/*/stills/t*_640x360.png",
+    "astrid/packs/threejs_worlds/worlds/*/stills/t*_640x360.png",
     # Docs *about* credentials (setup/reference prose), never credential values.
     "docs/**/*credentials*.md",
 )
