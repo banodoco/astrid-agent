@@ -313,3 +313,33 @@ def test_generated_claim_preserves_lease_expiry(world, monkeypatch, supported, r
     task = host._execute_claimed_task(claim)
     assert task["lease_expires_at"] == expiry
     assert len(heartbeats) == renewals
+
+
+def test_shutdown_fences_every_slot_before_cancelling_only_parked_waits(caplog):
+    """A failed cancellation must leave other parked slots able to exit."""
+    cancelled = []
+
+    def make_slot(name, parked):
+        def cancel():
+            assert all(slot._shutdown.is_set() and slot._handoff_claim_gate_closed for slot in slots)
+            assert root._claim_loop_wake.is_set()
+            cancelled.append(name)
+            if name == "first":
+                raise OSError("private diagnostic")
+
+        return SimpleNamespace(
+            managed_tool_session=SimpleNamespace(_lock=threading.Lock()),
+            _shutdown=threading.Event(),
+            _handoff_condition=threading.Condition(),
+            _handoff_claim_gate_closed=False,
+            _waiting_for_work=parked,
+            client=SimpleNamespace(cancel_waits=cancel),
+        )
+
+    root = make_slot("owner", False)
+    root._claim_loop_wake = threading.Event()
+    root._claim_slots = (make_slot("first", True), make_slot("busy", False), make_slot("last", True))
+    slots = (root, *root._claim_slots)
+    GenericPackHost._begin_shutdown(root)
+    assert cancelled == ["first", "last"]
+    assert "OSError" in caplog.text and "private diagnostic" not in caplog.text

@@ -7176,32 +7176,6 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             raise
 
 
-    def _begin_shutdown(self) -> None:
-        """Fence admission before waiting for any retained work or cleanup."""
-        with self.managed_tool_session._lock:
-            self._shutdown.set()
-            with self._handoff_condition:
-                self._handoff_claim_gate_closed = True
-        # Fence every serving slot before any session release can block or
-        # report uncertainty. A failed release must not leave a sibling live.
-        for slot in self._claim_slots:
-            with slot.managed_tool_session._lock:
-                slot._shutdown.set()
-                with slot._handoff_condition:
-                    slot._handoff_claim_gate_closed = True
-
-        # Release only parked work subscriptions, after every slot is fenced.
-        # Neither the registration nor an active claim or attempt is cancelled.
-        self._claim_loop_wake.set()
-        for slot in (self, *self._claim_slots):
-            if slot._waiting_for_work:
-                cancel = getattr(slot.client, "cancel_waits", None)
-                if callable(cancel):
-                    try:
-                        cancel()
-                    except Exception as exc:
-                        _LOGGER.warning("work wait cancellation failed: %s", type(exc).__name__)
-
     def _wait_for_cleanup_quiescence(self, *, attempts: bool = True) -> None:
         owner = self._handoff_accounting_owner
         with owner._handoff_condition:
