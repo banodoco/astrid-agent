@@ -188,7 +188,11 @@ def active(*, environ: Mapping[str, str] | None = None,
 
 def quote_pin(*, expected_profile: str | None = None,
               expected_record: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """The selected build, complete price comparison and identity for a read-only review."""
+    """The selected build, complete price comparison and identity for a read-only review.
+
+    The mapping also carries the environment export the offline status check
+    needs, so a caller can hand both to the operator it asks to review.
+    """
     from astrid.core.generation.placement import compare_pricing
     from astrid.packs.cloud_tools import reference_pricing
 
@@ -211,6 +215,7 @@ def quote_pin(*, expected_profile: str | None = None,
     return {"pinned": True, "profile": profile, "image_id": record["image_id"],
             "gpu": record["gpu"], "build_identity": record["build_identity"], "source": source,
             "price_card": card, "reference": reference, "surface": surface,
+            "env": {PROFILE_ENV: profile},
             "quote_pin": hashlib.sha256(body.encode("utf-8")).hexdigest()}
 
 

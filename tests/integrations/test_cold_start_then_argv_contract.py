@@ -227,7 +227,8 @@ def test_unpinned_import_reconciles_the_original_json_before_operator_selection(
     assert imported["missing_classes"] == ["H3MotionContext"]
     fix, = imported["fixes"]
     assert fix["scope"] == "read_only"
-    then = fix["then_argv"]
+    # A setup-contract fix carries its command in instruction.then_argv.
+    then = fix["instruction"]["then_argv"]
     assert then[:3] == ["astrid", "generate", "requirements"]
     assert Path(then[3]).read_bytes() == source.read_bytes()
     plan = _invoke(then, 2, capsys)
@@ -248,13 +249,22 @@ def _assert_priced_stop(quote, capsys, tmp_path, monkeypatch):
     assert len(target["provider_binding"]) == len(target["request_sha256"]) == 64
     fix, = quote["fixes"]
     assert (fix["id"], fix["scope"], fix["who"]) == ("review-modal-price", "read_only", "human")
-    then = fix["then_argv"]
+    then = fix["instruction"]["then_argv"]
     quoted = fix["details"]["pin"]
     assert then == ["astrid", "cloud_tools", "status", "--profile", "h3",
                     "--quote-pin", quoted["quote_pin"], "--json"]
+    # The status check selects its profile from the environment, so the fix emits
+    # the export the command needs beside the command itself.
+    assert fix["details"]["export"] == {deployment_registry.PROFILE_ENV: "h3"}
+    assert f"{deployment_registry.PROFILE_ENV}=h3" in fix["instruction"]["step"]
     report = _invoke(then, 0, capsys)
     pin = report["pin"]
     assert report["local_only"] and pin == quoted
+    # Applying only the emitted export is enough for the emitted command to run.
+    monkeypatch.delenv(deployment_registry.PROFILE_ENV, raising=False)
+    for name, value in fix["details"]["export"].items():
+        monkeypatch.setenv(name, value)
+    assert _invoke(then, 0, capsys)["pin"] == quoted
     assert pin["pinned"] and pin["profile"] == "h3" and pin["image_id"] == "im-fixture"
     surface = pin["surface"]
     assert surface["pinned_usd_micros"] == 600

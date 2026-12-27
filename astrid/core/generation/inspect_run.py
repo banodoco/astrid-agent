@@ -1016,8 +1016,11 @@ def import_workflow_file(
             # Do not silently drop any explicit --add mappings in a retry.
             payload["fixes"] = [{
                 "id": "preview-missing-packs", "who": "agent", "scope": "read_only",
-                "then_argv": ["astrid", "generate", "requirements",
-                              str(bundle_dir / "source.json"), "--placement", "modal", "--json"],
+                "instruction": {
+                    "step": ("Reconcile the unpinned classes by running requirements on the generated "
+                             "source JSON before installing anything."),
+                    "then_argv": ["astrid", "generate", "requirements",
+                                  str(bundle_dir / "source.json"), "--placement", "modal", "--json"]},
             }]
     return payload
 

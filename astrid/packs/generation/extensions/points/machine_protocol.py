@@ -315,10 +315,25 @@ class Machine:
                 or not isinstance(pin.get("quote_pin"), str)
                 or not re.fullmatch(r"[a-f0-9]{64}", pin["quote_pin"])):
             raise ValueError("the deployment has no valid quote pin")
+        # The status check selects the profile from the environment and only compares
+        # ``--profile``, so a shell without that export refuses the check. The export
+        # the command depends on therefore travels with the command.
+        raw_export = pin.get("env")
+        export = ({name: value for name, value in raw_export.items()
+                   if isinstance(name, str) and name and isinstance(value, str) and value}
+                  if isinstance(raw_export, Mapping) else {})
+        step = "Review the local deployment pin and both prices offline; no provider is opened."
+        if export:
+            step += (" Run it with "
+                     + " ".join(f"{name}={value}" for name, value in sorted(export.items()))
+                     + " exported: the status check selects the profile from that environment and only "
+                       "compares --profile, so the flag alone is refused.")
         return {"id": f"review-{self.contribution.key}-price", "who": "human", "scope": "read_only",
-                "then_argv": ["astrid", self.contribution.pack, "status", "--profile", pin["profile"],
-                              "--quote-pin", pin["quote_pin"], "--json"],
-                "details": {"pin": deepcopy(pin), "action": (
+                "instruction": {"step": step,
+                                "then_argv": ["astrid", self.contribution.pack, "status",
+                                              "--profile", pin["profile"], "--quote-pin",
+                                              pin["quote_pin"], "--json"]},
+                "details": {"pin": deepcopy(pin), "export": export, "action": (
                     "Review the local deployment pin and both prices. Give the operator the "
                     "provider_binding, request_sha256 and project_id for a separate PaidCallApproval.")}}
 
