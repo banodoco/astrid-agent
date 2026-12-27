@@ -566,7 +566,6 @@ def _reference_pricing(ceiling: int | None = 660_000) -> dict[str, Any]:
 def test_status_reports_the_resolved_pin_beside_the_reference(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
     monkeypatch.setenv(PROFILE_ENV, "h3")
-    monkeypatch.setattr(cli, "deployment_pricing", lambda: _reference_pricing(660_000))
     assert cli.main(_pin_argv("h3", **{"--usd-micros-per-second": "1000", "--json": None})) == 0
     capsys.readouterr()  # drop the pin output
 
@@ -574,9 +573,37 @@ def test_status_reports_the_resolved_pin_beside_the_reference(tmp_path, monkeypa
     assert report["pinned"] is True and report["profile"] == "h3"
     assert report["image_id"] == "im-pinned" and report["source"].startswith("astrid cloud_tools pin")
     assert report["surface"]["pinned_usd_micros"] == 1000 * 600 + 5 + 6 + 7
-    assert report["surface"]["reference_usd_micros"] == 660_000
-    assert report["surface"]["effective_usd_micros"] == 660_000
+    # The reference is the pack's own price for the pinned GPU, never the machine's
+    # environment-resolved profile.
+    assert report["reference"] == reference_pricing.reference_summary("L40S", max_run_seconds=600)
+    assert report["surface"]["reference_usd_micros"] == 542 * 600
+    assert report["surface"]["effective_usd_micros"] == 1000 * 600 + 5 + 6 + 7
     assert report["surface"]["diverges"] is True and report["surface"]["source"] == report["source"]
+
+
+def test_status_prices_the_reference_from_the_requested_profile_not_the_environment(tmp_path, monkeypatch):
+    """R1.3: ``--profile`` alone decides the reported pin *and* its reference.
+
+    The reference for ``--profile h3`` comes from the pack's own source priced for h3's GPU, so a
+    priced profile is never reported ``unpriced`` just because ``ASTRID_MODAL_DEPLOYMENT_PROFILE``
+    is unset or names another profile. Fetching it through the machine — which resolves the
+    profile from the environment — is exactly the defect.
+    """
+    _write_profile(tmp_path, "h3", _document("h3", entries=[
+        _record(identity=_identity(gpu="L40S"), image_id="im-l40s",
+                baked_manifest_sha256=_seal("baked"), object_info_sha256=_seal("oi"))]))
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+
+    report = cli.pin_report("h3", data_root=tmp_path)
+
+    assert report["pinned"] is True and report["profile"] == "h3" and report["gpu"] == "L40S"
+    assert report["reference"]["priced"] is True
+    assert report["reference"] == reference_pricing.reference_summary("L40S", max_run_seconds=600)
+    assert report["surface"]["reference_usd_micros"] == 542 * 600
+    assert "reference_missing" not in report["surface"]
+
+    monkeypatch.setenv(PROFILE_ENV, "ghost")  # a profile the pack prices nothing for
+    assert cli.pin_report("h3", data_root=tmp_path)["reference"]["priced"] is True
 
 
 def test_status_reports_an_unpinned_profile_honestly(tmp_path, monkeypatch):
@@ -596,7 +623,6 @@ def test_status_reports_a_profile_that_is_not_recorded(tmp_path):
 def test_status_envelope_carries_the_pin_when_credentials_are_missing(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
     monkeypatch.setenv(PROFILE_ENV, "h3")
-    monkeypatch.setattr(cli, "deployment_pricing", lambda: _reference_pricing(660_000))
     assert cli.main(_pin_argv("h3", **{"--json": None})) == 0
     capsys.readouterr()
 
@@ -607,7 +633,7 @@ def test_status_envelope_carries_the_pin_when_credentials_are_missing(tmp_path, 
     status = cli.main(["status", "--json"])
     payload = json.loads(capsys.readouterr().out)
     assert status == cli.EXIT_FAILED and payload["error"]["code"] == "credentials_missing"
-    assert payload["pricing"] == _reference_pricing(660_000)
+    assert payload["pricing"] == reference_pricing.reference_summary("L40S", max_run_seconds=600)
     assert payload["pin"]["pinned"] is True and payload["pin"]["surface"]["diverges"] is True
 
 

@@ -257,12 +257,12 @@ def _selected_profile(profile: str | None) -> str | None:
 def pin_report(profile: str | None = None, *,
                reference: Mapping[str, Any] | None = None,
                data_root: str | Path | None = None) -> dict[str, Any]:
-    """The resolved deployment pin, beside the machine's ``deployment_pricing()`` reference.
+    """The resolved deployment pin, beside the pack-shipped reference for its own GPU.
 
     An unpinned profile is reported honestly (``pinned: false`` with the reason), never as a
     zero. A pinned profile renders its operator-recorded ``price_card`` side by side with the
-    machine's pack-shipped reference and flags any divergence; a reference with no entry for the
-    profile/GPU is reported as a gap, never silently trusted.
+    pack's reference price for the GPU *this profile* pins and flags any divergence; a reference
+    with no entry for that GPU is reported as a gap, never silently trusted.
     """
     selected = _selected_profile(profile)
     if selected is None:
@@ -272,8 +272,11 @@ def pin_report(profile: str | None = None, *,
     try:
         record = deployment_registry.select(selected, data_root=data_root)
         document = deployment_registry.read_document(selected, data_root=data_root)
-        # Loading the reference imports the machine, which also resolves the active profile.
-        reference = deployment_pricing() if reference is None else reference
+        # The reference is pack source priced for the GPU this record pins, never the machine's
+        # environment-resolved profile: ``--profile`` alone decides which profile is reported.
+        if reference is None:
+            reference = reference_pricing.reference_summary(
+                record["gpu"], max_run_seconds=record["max_run_seconds"])
     except (deployment_registry.DeploymentPinRefused, UnicodeDecodeError) as exc:
         reason = "deployment profile must be UTF-8" if isinstance(exc, UnicodeDecodeError) else str(exc)
         return {"pinned": False, "profile": selected, "reason": reason,
