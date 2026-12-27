@@ -287,3 +287,29 @@ def test_host_waits_without_empty_claims_or_success_path_sleep(world, monkeypatc
     finally:
         host.shutdown()
         thread.join(3)
+
+
+@pytest.mark.parametrize(("supported", "remaining", "renewals"), [(True, 120, 0), (True, -1, 1), (False, 120, 1)])
+def test_generated_claim_preserves_lease_expiry(world, monkeypatch, supported, remaining, renewals):
+    """The generated AttemptFence and the mapping wire path must carry the same lease."""
+    from datetime import datetime, timedelta, timezone
+
+    from astrid_runtime_client import AttemptFence
+
+    client = WaitingClient(Backend(0))
+    heartbeats = []
+    monkeypatch.setattr(client, "supports_task_waits", lambda: supported)
+    monkeypatch.setattr(client, "heartbeat", lambda *args, **kwargs: heartbeats.append((args, kwargs)))
+    host = GenericPackHost(pack_roots=[world], client=client, attempt_base=world.parent / "attempts")
+
+    def capture(task, **kwargs):
+        assert "_setup_error" not in kwargs, kwargs.get("_setup_error")
+        return task["task"]
+
+    monkeypatch.setattr(host, "run_task", capture)
+    expiry = (datetime.now(timezone.utc) + timedelta(seconds=remaining)).isoformat()
+    claim = AttemptFence(task_id="task", run_id="run", lease_id="lease", attempt_id="attempt",
+                         lease_expires_at=expiry, runtime_epoch=1, fence=1, spec={}, input_object_ids=[])
+    task = host._execute_claimed_task(claim)
+    assert task["lease_expires_at"] == expiry
+    assert len(heartbeats) == renewals

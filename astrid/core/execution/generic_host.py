@@ -14074,6 +14074,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             "admitted_at": getattr(claim, "admitted_at", None),
             "created_at": getattr(claim, "created_at", None),
             "deadline_at": getattr(claim, "deadline_at", None),
+            "lease_expires_at": getattr(claim, "lease_expires_at", None),
         }
         if not claim_data.get("task_id"):
             raise HostError("generated claim operation returned no task_id")
