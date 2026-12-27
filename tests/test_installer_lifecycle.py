@@ -1713,8 +1713,7 @@ def test_real_backend_upgrade_binding_survives_fresh_controller_recovery(tmp_pat
     root, data = tmp_path / "program", tmp_path / "data"
     root.mkdir()
     (root / "versions").mkdir()
-    source = SourceProfile(profile="astrid", runtime_checkout=str(runtime_root),
-                           source_checkout=str(agent_root))
+
     def installed_version(name, release):
         folder = root / "versions" / name
         folder.mkdir()
@@ -1722,9 +1721,15 @@ def test_real_backend_upgrade_binding_survives_fresh_controller_recovery(tmp_pat
         subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(environment)], check=True)
         python = environment / "bin" / "python"
         site = python.parent.parent / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+        # Managed launch requires a real version-local product, including
+        # the selected profile. Keep the checkout outside this launch path.
+        for package in ("astrid", "astrid_runtime_client"):
+            shutil.copytree(agent_root / package, site / package, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copyfile(agent_root / "runtime.lock.json", site / "runtime.lock.json")
+        source = SourceProfile(profile="astrid", runtime_checkout=str(runtime_root), source_checkout=str(site))
         (site / "astrid-f2-sources.pth").write_text(
             "import sys; sys.path[:0]="
-            f"[{str(runtime_root)!r},{str(runtime_root / 'packages/python')!r},{str(agent_root)!r}]\n",
+            f"[{str(runtime_root)!r},{str(runtime_root / 'packages/python')!r},{str(site)!r}]\n",
             encoding="utf-8",
         )
         profile = folder / "profile.json"
@@ -1761,9 +1766,11 @@ def test_real_backend_upgrade_binding_survives_fresh_controller_recovery(tmp_pat
     }
     journal = root / "update-transaction.json"
     write_json(journal, transaction)
+    installer = Installer(root, data, backend, say=lambda _line: None)
+
     def save(step, **details):
-        transaction.update(step=step, **details)
-        write_json(journal, transaction)
+        # The real switched record binds launch to the installer lock we hold.
+        installer._save_update(transaction, step, **details)
 
     @contextmanager
     def installer_scope():
