@@ -17,7 +17,7 @@ from astrid_runtime_client.contract_metadata import SCHEMA_DIGEST
 
 from astrid.core.project.guidance import FIRST_PROJECT_NAME, FIRST_PROJECT_SLUG
 from astrid.sdk.client import AstridClient
-from astrid.sdk.generation import _resolve_invoke_destination
+from astrid.sdk.generation import _resolve_invoke_project
 
 REALM, ACTOR = "realm-7f3a", "owner"
 PROJECT_ID = "project-1"
@@ -96,7 +96,7 @@ def test_bound_reads_carry_the_verified_authority(monkeypatch):
     )
 
     # With no project selected, the generation resolver enumerates projects.
-    assert _resolve_invoke_destination(
+    assert _resolve_invoke_project(
         client=client, out=None, project=None, project_root=None, dry_run=True,
     ) == (None, PROJECT_ID)
 
