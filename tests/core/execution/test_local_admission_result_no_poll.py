@@ -256,8 +256,11 @@ def test_host_waits_without_empty_claims_or_success_path_sleep(world, monkeypatc
     backend = Backend(0)
     backend.wait_entered = threading.Event()
     backend.release.set()
-    host = GenericPackHost(pack_roots=[world], client=WaitingClient(backend), max_concurrency=capacity)
+    host = GenericPackHost(pack_roots=[world], client=WaitingClient(backend), max_concurrency=capacity,
+                           attempt_base=world.parent / "attempts")
     host.discover()
+    # Keep unrelated provider maintenance out of the CPU claim-loop proof.
+    monkeypatch.setattr(host, "_start_machine_reaper", lambda: None)
     outcome = []
 
     def run():
