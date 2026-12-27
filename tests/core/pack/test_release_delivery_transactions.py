@@ -329,3 +329,44 @@ def test_partial_legacy_rollback_keeps_every_untouched_independent_pin(tmp_path)
     assert read_group(root).pins == {"default_two": binding}
     assert _all_user_bytes(root / "default_two") == untouched
     assert (root / "default_one/payload.txt").read_text() == "default v1\n"
+
+
+def _attempt(transaction_id, revision):
+    return {"a" * 8: {"request_digest": "b" * 64, "transaction_id": transaction_id, "revision": revision,
+                      "result": {"changed_ids": ["default_one"], "pack_ids": ["default_one"],
+                                 "confirmed": [], "declined": [], "skipped": [], "soft_cycles": []}}}
+
+
+def test_rollback_keeps_attempt_evidence_out_of_a_predecessor_state_and_replayable(tmp_path):
+    from astrid.core.pack import transaction
+
+    repo = Repository(tmp_path / "repo")
+    root = tmp_path / "home/Astrid/packs"
+    first = install_release_manifest(manifest=repo.defaults_manifest(), packs_root=root)
+    prior = json.loads((root / ".group.json").read_bytes())
+    prior.pop("pins")
+    (root / ".group.json").write_text(json.dumps(prior))
+    repo.write_pack("default_one", "new\n")
+    repo.publish()
+    receipts = []
+    changed = install_release_manifest(manifest=repo.defaults_manifest(), packs_root=root,
+                                       on_prepared=receipts.append)
+    record, = receipts
+    # A companion confirmation committed after the predecessor generation.
+    live = json.loads((root / ".group.json").read_bytes())
+    attempts = _attempt(changed.transaction_id, changed.revision)
+    live["attempts"] = attempts
+    (root / ".group.json").write_text(json.dumps(live))
+    rollback_group(packs_root=root, transaction_id=changed.transaction_id, pack_ids=record["pack_ids"],
+                   expected_pins=record["pins"], expected_previous=(first.transaction_id, first.revision))
+    restored = json.loads((root / ".group.json").read_bytes())
+    # The predecessor reader accepts no field beyond its own fields and pins.
+    assert set(restored) <= {"version", "revision", "transaction_id", "removals", "admissions", "refresh", "pins"}
+    assert "pins" not in restored
+    assert transaction._attempts(root, transaction._state(root)) == attempts
+    # The next commit moves the evidence back into the state it owns.
+    repo.write_pack("default_one", "newer\n")
+    repo.publish()
+    install_release_manifest(manifest=repo.defaults_manifest(), packs_root=root)
+    assert json.loads((root / ".group.json").read_bytes())["attempts"] == attempts
+    assert not (root / ".group-attempts.json").exists()
