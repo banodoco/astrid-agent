@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import math
 import re
+import socket
+import threading
 import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass
 from typing import Any, BinaryIO, Callable, Literal, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from .timeline_commit_types import CommitAcceptedMutation, CommitPreviewResponse, CommitRequest, DocumentPin, HistoryPage, MediaSelection, MediaSelectionQuery, VerifiedDocument, VerifiedDocumentObject, VerifiedMedia
 
 PROTOCOL = "workspace.v1"
 _UNSET = object()
-SCHEMA_DIGEST = "sha256:d21fd2df12ae5dfee1c53095c22f882e51594ed2dc8720aac6b2df55d8c5f520"
-OPERATIONS = ('health', 'handshake', 'getRealm', 'doctor', 'createBackup', 'restoreBackup', 'exportRealm', 'tombstoneRealm', 'recoverRealm', 'purgeRealm', 'listProjects', 'createProject', 'getProject', 'updateProject', 'currentProject', 'selectProject', 'getPreferences', 'updatePreferences', 'getUserAppState', 'updateUserAppState', 'listDocuments', 'createDocument', 'getDocument', 'updateDocument', 'listProjectObjects', 'ingestProjectObject', 'importProjectMedia', 'getProjectMediaImport', 'listProjectTasks', 'listManagedOutputs', 'getManagedOutput', 'adoptManagedOutput', 'getProjectObjectLocation', 'exportManagedOutput', 'updateManagedOutputLifecycle', 'listProjectRuns', 'createTimeline', 'listTimelines', 'getProjectTimeline', 'renameTimeline', 'importTimeline', 'inspectTimeline', 'createTimelineView', 'commitTimeline', 'listTimelineCommits', 'getProjectMediaSelection', 'getProjectVerifiedMedia', 'getProjectVerifiedDocumentObject', 'getProjectVerifiedDocument', 'listProjectParentCompositionRevisions', 'publishParentComposition', 'replaceParentCompositionMedia', 'getProjectParentCompositionRevision', 'restoreProjectParentCompositionRevision', 'createTimelineDocument', 'getProjectShotRevision', 'getProjectTimelineRevision', 'listTimelineHistory', 'replaceTimelineClip', 'diffTimeline', 'archiveTimeline', 'recoverTimeline', 'getShot', 'createProjectShot', 'listProjectShots', 'getProjectShot', 'updateProjectShot', 'archiveProjectShot', 'recoverProjectShot', 'addShotItem', 'removeShotItem', 'promoteProjectShotCandidate', 'reorderShotItems', 'listProjectShotTextBindings', 'setProjectShotTextBinding', 'getProjectShotTextBinding', 'setProjectShotTextBindingById', 'rebindProjectShotTextBinding', 'createProjectReference', 'listProjectReferences', 'getProjectReference', 'updateProjectReference', 'archiveProjectReference', 'recoverProjectReference', 'associateReference', 'setPrimaryReference', 'linkReferences', 'getReference', 'listMediaRelations', 'createMediaRelation', 'getSourceFrameThumbnail', 'ensureSourceFrameThumbnail', 'ingestObject', 'getObject', 'headObject', 'requestClipRender', 'lookupClipRender', 'admitTask', 'claimTask', 'claimDelegatedChild', 'admitDelegatedTask', 'getTask', 'cancelTask', 'retryTask', 'recoverTaskPlacement', 'recordRemoteActivation', 'controlRemoteCredential', 'revokeRemoteActivation', 'getRun', 'cancelRun', 'retryRun', 'listRunEvents', 'listEvents', 'registerExecutor', 'getExecutor', 'getTaskSettlement', 'confirmTaskStopped', 'abandonTask', 'getLocalWorkerGeneration', 'startLocalWorker', 'relinquishLocalWorker', 'listCapabilities', 'registerCapability', 'listGenerations', 'createGeneration', 'getGeneration', 'listVariants', 'createVariant', 'markGenerationVariantsViewed', 'getVariant', 'attachVariantThumbnail', 'markVariantViewed', 'settleAttempt', 'publishRecoverableSnapshot', 'issueChildAuthority', 'prepareReboot', 'checkpointAttempt', 'publishTimelineRender', 'failAttempt', 'heartbeatAttempt', 'requestReboot', 'resumeAttempt')
+SCHEMA_DIGEST = "sha256:74f48b880ff3daad83e303f3d906ce3a55cb60722d373342b24e7e4211b735a2"
+OPERATIONS = ('health', 'handshake', 'getRealm', 'doctor', 'createBackup', 'restoreBackup', 'exportRealm', 'tombstoneRealm', 'recoverRealm', 'purgeRealm', 'listProjects', 'createProject', 'getProject', 'updateProject', 'currentProject', 'selectProject', 'clearProjectSelection', 'getPreferences', 'updatePreferences', 'listGrants', 'getGrantStatus', 'approveGrant', 'revokeGrant', 'reapproveGrant', 'getUserAppState', 'updateUserAppState', 'listDocuments', 'createDocument', 'getDocument', 'updateDocument', 'listProjectObjects', 'ingestProjectObject', 'importProjectMedia', 'getProjectMediaImport', 'listProjectTasks', 'listManagedOutputs', 'getManagedOutput', 'adoptManagedOutput', 'getProjectObjectLocation', 'exportManagedOutput', 'updateManagedOutputLifecycle', 'listProjectRuns', 'createTimeline', 'listTimelines', 'getProjectTimeline', 'renameTimeline', 'importTimeline', 'inspectTimeline', 'createTimelineView', 'commitTimeline', 'listTimelineCommits', 'getProjectMediaSelection', 'getProjectVerifiedMedia', 'getProjectVerifiedDocumentObject', 'getProjectVerifiedDocument', 'listProjectParentCompositionRevisions', 'publishParentComposition', 'replaceParentCompositionMedia', 'getProjectParentCompositionRevision', 'restoreProjectParentCompositionRevision', 'createTimelineDocument', 'getProjectShotRevision', 'getProjectTimelineRevision', 'listTimelineHistory', 'replaceTimelineClip', 'diffTimeline', 'archiveTimeline', 'recoverTimeline', 'getShot', 'createProjectShot', 'listProjectShots', 'getProjectShot', 'updateProjectShot', 'archiveProjectShot', 'recoverProjectShot', 'addShotItem', 'removeShotItem', 'promoteProjectShotCandidate', 'reorderShotItems', 'listProjectShotTextBindings', 'setProjectShotTextBinding', 'getProjectShotTextBinding', 'setProjectShotTextBindingById', 'rebindProjectShotTextBinding', 'createProjectReference', 'listProjectReferences', 'getProjectReference', 'updateProjectReference', 'archiveProjectReference', 'recoverProjectReference', 'associateReference', 'setPrimaryReference', 'linkReferences', 'getReference', 'listMediaRelations', 'createMediaRelation', 'getSourceFrameThumbnail', 'ensureSourceFrameThumbnail', 'ingestObject', 'getObject', 'headObject', 'requestClipRender', 'lookupClipRender', 'admitTask', 'waitForWork', 'waitForTask', 'claimTask', 'claimDelegatedChild', 'admitDelegatedTask', 'getTask', 'cancelTask', 'retryTask', 'recoverTaskPlacement', 'recordRemoteActivation', 'controlRemoteCredential', 'revokeRemoteActivation', 'getRun', 'cancelRun', 'retryRun', 'listRunEvents', 'listEvents', 'registerExecutor', 'getExecutor', 'getTaskSettlement', 'confirmTaskStopped', 'abandonTask', 'getLocalWorkerGeneration', 'startLocalWorker', 'relinquishLocalWorker', 'listCapabilities', 'registerCapability', 'listGenerations', 'createGeneration', 'getGeneration', 'listVariants', 'createVariant', 'markGenerationVariantsViewed', 'getVariant', 'attachVariantThumbnail', 'markVariantViewed', 'settleAttempt', 'publishRecoverableSnapshot', 'issueChildAuthority', 'prepareReboot', 'checkpointAttempt', 'publishTimelineRender', 'failAttempt', 'heartbeatAttempt', 'requestReboot', 'resumeAttempt')
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -213,6 +216,56 @@ class PreferenceResource:
 
     def __getitem__(self, key: str) -> Any:
         return getattr(self, key)
+
+
+GrantKind = Literal["pack", "model", "node"]
+
+
+@dataclass(frozen=True)
+class GrantStatus:
+    grant_id: str
+    state: Literal["absent", "approved", "revoked"]
+    authorized: bool
+    generation: int
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> "GrantStatus":
+        if (not isinstance(value, Mapping) or set(value) != {"grant_id", "state", "authorized", "generation"}
+                or not isinstance(value["grant_id"], str)
+                or re.fullmatch(r"(pack|model|node)-[0-9a-f]{24}", value["grant_id"]) is None
+                or value["state"] not in ("absent", "approved", "revoked")
+                or type(value["generation"]) is not int or value["generation"] < 0
+                or type(value["authorized"]) is not bool
+                or value["authorized"] != (value["state"] == "approved")
+                or (value["generation"] == 0) != (value["state"] == "absent")):
+            raise ApiError(0, "invalid_response", "invalid grant status")
+        return cls(**value)
+
+
+@dataclass(frozen=True)
+class GrantRecord:
+    grant_id: str
+    kind: GrantKind
+    subject: str
+    digest: str
+    state: Literal["approved", "revoked"]
+    generation: int
+    approved_at: str | None
+    revoked_at: str | None
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> "GrantRecord":
+        if (not isinstance(value, Mapping) or set(value) != {"grant_id", "kind", "subject", "digest", "state", "generation", "approved_at", "revoked_at"}
+                or value["kind"] not in ("pack", "model", "node")
+                or not isinstance(value["subject"], str) or not 1 <= len(value["subject"]) <= 96
+                or not isinstance(value["digest"], str) or re.fullmatch(r"sha256:[0-9a-f]{64}", value["digest"]) is None
+                or any(value[k] is not None and not isinstance(value[k], str) for k in ("approved_at", "revoked_at"))):
+            raise ApiError(0, "invalid_response", "invalid grant record")
+        status = GrantStatus.from_json({"grant_id": value["grant_id"], "state": value["state"],
+                                        "generation": value["generation"], "authorized": value["state"] == "approved"})
+        if status.state == "absent" or not status.grant_id.startswith(value["kind"] + "-"):
+            raise ApiError(0, "invalid_response", "invalid grant record state or kind")
+        return cls(**value)
 
 
 @dataclass(frozen=True)
@@ -649,16 +702,20 @@ class WorkspaceClient:
         if not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError("timeout must be finite and positive")
         self.handshake_info: Handshake | None = None
+        self._wait_lock = threading.Lock()
+        self._wait_sockets: set[socket.socket] = set()
+        self._waits_closed = False
 
-    def _request(self, method: str, path: str, *, body: bytes | BinaryIO | None = None, headers: Mapping[str, str] | None = None, expected: tuple[int, ...] = (200,), response_reader: Callable[[Any], bytes] | None = None) -> tuple[int, Mapping[str, str], bytes]:
+    def _request(self, method: str, path: str, *, body: bytes | BinaryIO | None = None, headers: Mapping[str, str] | None = None, expected: tuple[int, ...] = (200,), response_reader: Callable[[Any], bytes] | None = None, cancellable_wait: bool = False) -> tuple[int, Mapping[str, str], bytes]:
         request_headers = {"Accept": "application/json", **dict(headers or {})}
         request_id = request_headers.setdefault("X-Request-ID", f"request-{uuid.uuid4().hex}")
         if self.token:
             request_headers.setdefault("Authorization", f"Bearer {self.token}")
         reading_response = False
         try:
-            if self._transport:
-                status, response_headers, response_body = self._transport(method, path, request_headers, body)
+            if self._transport or cancellable_wait:
+                transport = self._transport or self._wait_transport
+                status, response_headers, response_body = transport(method, path, request_headers, body)
                 if response_reader is not None:
                     reading_response = True
                     with io.BytesIO(response_body) as response:
@@ -775,8 +832,9 @@ class WorkspaceClient:
         _, _, body = self._request("POST", "/v1/projects", body=json.dumps(payload, separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key}, expected=(200, 201))
         return self._mutation_json(body)
 
-    def get_project(self, project_id: str) -> Project:
-        _, _, body = self._request("GET", f"/v1/projects/{_path_part(project_id)}")
+    def get_project(self, project_id: str, *, expected_authority: Mapping[str, str] | None = None) -> Project:
+        query = _query(_authority_query(expected_authority))
+        _, _, body = self._request("GET", f"/v1/projects/{_path_part(project_id)}" + query)
         return Project.from_json(self._json(body))
 
     def update_project(self, project_id: str, *, idempotency_key: str, expected_version: int | None = None, name: str | None = None, metadata: Mapping[str, Any] | None = None) -> Project:
@@ -819,31 +877,71 @@ class WorkspaceClient:
             raise ApiError(0, "invalid_response", "preference response scope does not match request")
         return PreferenceMutationResult(resource, receipt)
 
-    def get_user_app_state(self, key: str) -> AppStateResource:
-        return AppStateResource.from_json(self._json(self._request("GET", f"/v1/app-state/user/{_path_part(key)}")[2]), key)
+    def list_grants(self, kind: GrantKind | None = None) -> list[GrantRecord]:
+        query = "?" + urlencode({"kind": kind}) if kind is not None else ""
+        value = self._json(self._request("GET", "/v1/grants" + query)[2])
+        if set(value) != {"items"} or not isinstance(value["items"], list):
+            raise ApiError(0, "invalid_response", "invalid grant list")
+        return [GrantRecord.from_json(item) for item in value["items"]]
 
-    def update_user_app_state(self, key: str, content: Mapping[str, Any], expected_version: int, idempotency_key: str) -> AppStateResource:
+    def get_grant_status(self, kind: GrantKind, subject: str, digest: str) -> GrantStatus:
+        query = urlencode({"kind": kind, "subject": subject, "digest": digest})
+        return GrantStatus.from_json(self._json(self._request("GET", "/v1/grants/status?" + query)[2]))
+
+    def approve_grant(self, kind: GrantKind, subject: str, digest: str, idempotency_key: str) -> GrantRecord:
+        return self._grant_mutation("/v1/grants/approve", {"kind": kind, "subject": subject, "digest": digest}, idempotency_key)
+
+    def revoke_grant(self, grant_id: str, idempotency_key: str) -> GrantRecord:
+        return self._grant_mutation(f"/v1/grants/{_path_part(grant_id)}/revoke", {}, idempotency_key)
+
+    def reapprove_grant(self, grant_id: str, idempotency_key: str) -> GrantRecord:
+        return self._grant_mutation(f"/v1/grants/{_path_part(grant_id)}/reapprove", {}, idempotency_key)
+
+    def _grant_mutation(self, path: str, payload: Mapping[str, Any], key: str) -> GrantRecord:
+        # A mutation response may be historical; only grant_status is current authority.
+        body = self._request("POST", path, body=json.dumps(payload, separators=(",", ":")).encode(),
+                             headers={"Content-Type": "application/json", "Idempotency-Key": key})[2]
+        return GrantRecord.from_json(self._json(body))
+
+    def get_user_app_state(self, key: str, *, expected_authority: Mapping[str, str] | None = None) -> AppStateResource:
+        query = _query(_authority_query(expected_authority))
+        return AppStateResource.from_json(self._json(self._request("GET", f"/v1/app-state/user/{_path_part(key)}" + query)[2]), key)
+
+    def update_user_app_state(self, key: str, content: Mapping[str, Any], expected_version: int, idempotency_key: str, *,
+                              expected_authority: Mapping[str, str] | None = None) -> AppStateResource:
+        if key.startswith("ext.") and expected_authority is None:
+            raise ValueError("expected_authority is required for extension app-state")
         payload = {"content": content, "expected_version": expected_version}
+        if expected_authority is not None:
+            payload["expected_authority"] = dict(expected_authority)
         value = self._json(self._request("PUT", f"/v1/app-state/user/{_path_part(key)}", body=json.dumps(payload, separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key})[2])
         if not isinstance(value, Mapping) or not {"data", "receipt"}.issubset(value) or value["receipt"] is not None:
             raise ApiError(0, "invalid_response", "app-state mutation requires data and null receipt")
         return AppStateResource.from_json(value["data"], key)
 
-    def create_document(self, project_id: str, document_id: str, kind: str, content: Any, *, idempotency_key: str) -> MutationResult:
+    def create_document(self, project_id: str, document_id: str, kind: str, content: Any, *, idempotency_key: str,
+                        expected_authority: Mapping[str, str] | None = None) -> MutationResult:
         payload = {"document_id": document_id, "kind": kind, "content": content}
+        if expected_authority is not None:
+            payload["expected_authority"] = dict(expected_authority)
         return self._mutation_json(self._request("POST", f"/v1/projects/{_path_part(project_id)}/documents", body=json.dumps(payload, separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key}, expected=(200, 201))[2])
 
-    def list_documents(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: str | None = None) -> tuple[list[ProjectDocument], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + (f"&kind={_path_part(kind)}" if kind is not None else "")
+    def list_documents(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: str | None = None,
+                       expected_authority: Mapping[str, str] | None = None) -> tuple[list[ProjectDocument], str | None]:
+        query = (f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + (f"&kind={_path_part(kind)}" if kind is not None else "")
+                 + (f"&expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}" if expected_authority is not None else ""))
         value = self._json(self._request("GET", f"/v1/projects/{_path_part(project_id)}/documents" + query)[2])
         items, next_cursor = self._page(value)
         return [ProjectDocument.from_json(item) for item in items], next_cursor
 
-    def get_document(self, project_id: str, document_id: str) -> ProjectDocument:
-        return ProjectDocument.from_json(self._json(self._request("GET", f"/v1/projects/{_path_part(project_id)}/documents/{_path_part(document_id)}")[2]))
+    def get_document(self, project_id: str, document_id: str, *, expected_authority: Mapping[str, str] | None = None) -> ProjectDocument:
+        query = (f"?expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}" if expected_authority is not None else "")
+        return ProjectDocument.from_json(self._json(self._request("GET", f"/v1/projects/{_path_part(project_id)}/documents/{_path_part(document_id)}" + query)[2]))
 
-    def update_document(self, project_id: str, document_id: str, *, expected_version: int, idempotency_key: str, content: Any = _UNSET, kind: str | None = None) -> MutationResult:
+    def update_document(self, project_id: str, document_id: str, *, expected_version: int, idempotency_key: str, content: Any = _UNSET, kind: str | None = None,
+                        expected_authority: Mapping[str, str] | None = None) -> MutationResult:
         payload: dict[str, Any] = {"expected_version": expected_version}
+        if expected_authority is not None: payload["expected_authority"] = dict(expected_authority)
         if content is not _UNSET: payload["content"] = content
         if kind is not None: payload["kind"] = kind
         return self._mutation_json(self._request("PATCH", f"/v1/projects/{_path_part(project_id)}/documents/{_path_part(document_id)}", body=json.dumps(payload, separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key})[2])
@@ -901,8 +999,8 @@ class WorkspaceClient:
         result.update({"slug": content.get("slug", timeline_id), "name": content.get("name", timeline_id), "config_version": document.version, "config": dict(config), "registry": dict(registry)})
         return MutationResult(result, document.receipt)
 
-    def list_timelines(self, project_id: str, *, cursor: str | None = None, limit: int = 50) -> tuple[list[Mapping[str, Any]], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "")
+    def list_timelines(self, project_id: str, *, cursor: str | None = None, limit: int = 50, expected_authority: Mapping[str, str] | None = None) -> tuple[list[Mapping[str, Any]], str | None]:
+        query = _query(f"limit={int(limit)}", f"cursor={_path_part(cursor)}" if cursor else "", _authority_query(expected_authority))
         value = self._json(self._request("GET", f"/v1/projects/{_path_part(project_id)}/timelines" + query)[2])
         items, next_cursor = self._page(value)
         return list(items), next_cursor
@@ -1152,8 +1250,8 @@ class WorkspaceClient:
     def link_references(self, project_id: str, link: Mapping[str, Any], *, idempotency_key: str) -> MutationResult:
         return self._mutation_json(self._request("POST", f"/v1/projects/{_path_part(project_id)}/reference-links", body=json.dumps(dict(link), separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key})[2])
 
-    def list_projects(self, *, cursor: str | None = None, limit: int = 50) -> tuple[list[Project], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "")
+    def list_projects(self, *, cursor: str | None = None, limit: int = 50, expected_authority: Mapping[str, str] | None = None) -> tuple[list[Project], str | None]:
+        query = _query(f"limit={int(limit)}", f"cursor={_path_part(cursor)}" if cursor else "", _authority_query(expected_authority))
         _, _, body = self._request("GET", "/v1/projects" + query)
         value = self._json(body)
         items, next_cursor = self._page(value)
@@ -1167,6 +1265,9 @@ class WorkspaceClient:
 
     def current_project(self) -> Mapping[str, Any]:
         return self._json(self._request("GET", "/v1/projects/selection")[2])
+
+    def clear_project_selection(self, *, idempotency_key: str) -> None:
+        self._request("DELETE", "/v1/projects/selection", headers={"Idempotency-Key": idempotency_key}, expected=(204,))
 
     def ingest_object(self, data: bytes, *, media_type: str, idempotency_key: str, filename: str | None = None, upload_binding: Mapping[str, Any] | None = None) -> MutationResult:
         headers = {"Content-Type": media_type, "Idempotency-Key": idempotency_key}
@@ -1309,14 +1410,121 @@ class WorkspaceClient:
         _, _, body = self._request("POST", "/v1/tasks", body=json.dumps(payload, separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key}, expected=(200, 201))
         return self._mutation_json(body)
 
-    def get_task(self, task_id: str) -> Task:
-        _, _, body = self._request("GET", f"/v1/tasks/{_path_part(task_id)}")
+    def cancel_waits(self) -> None:
+        """Close this client's subscriptions. No task or lease is changed."""
+        with self._wait_lock:
+            self._waits_closed = True
+            pending = tuple(self._wait_sockets)
+        for sock in pending:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # The response may already have completed.
+
+    def _wait_transport(self, method, path, headers, body):
+        # Waits need a cancellable socket. Like _urlopen_loopback, use no
+        # proxy and never forward a bearer credential to a remote endpoint.
+        url = self.base_url + path
+        _require_loopback(url)
+        address = urlsplit(url)
+        if address.scheme not in {"http", "https"}:
+            raise ValueError("waits require a loopback HTTP endpoint")
+        connection_type = http.client.HTTPSConnection if address.scheme == "https" else http.client.HTTPConnection
+        connection = connection_type(address.hostname, address.port, timeout=self.timeout)
+        sock = None
+        try:
+            connection.connect()
+            sock = connection.sock
+            with self._wait_lock:
+                if self._waits_closed:
+                    raise ApiError(0, "wait_cancelled", "read subscription closed")
+                self._wait_sockets.add(sock)
+            target = address.path + ("?" + address.query if address.query else "")
+            connection.request(method, target, body=body, headers=headers)
+            with connection.getresponse() as response:
+                return response.status, dict(response.headers), response.read()
+        except (OSError, http.client.HTTPException) as exc:
+            with self._wait_lock:
+                closed = self._waits_closed
+            code = "transport_timeout" if isinstance(exc, TimeoutError) else "transport_error"
+            raise ApiError(0, "wait_cancelled" if closed else code, "read subscription ended",
+                           request_id=headers["X-Request-ID"]) from exc
+        finally:
+            with self._wait_lock:
+                self._wait_sockets.discard(sock)
+            connection.close()
+
+    def _wait_request(self, path, payload, *, task_id=None):
+        info = self.handshake_info
+        if info is not None:
+            if info.protocol != PROTOCOL or info.schema_digest != SCHEMA_DIGEST:
+                raise ApiError(409, "schema_mismatch", "incompatible Runtime for task waits")
+            if "task_waits.v1" not in info.capabilities:
+                raise ApiError(0, "unsupported", "Runtime does not advertise task waits")
+        with self._wait_lock:
+            if self._waits_closed:
+                raise ApiError(0, "wait_cancelled", "read subscription closed")
+        _, _, data = self._request("POST", path, body=json.dumps(payload, allow_nan=False).encode(),
+                                   headers={"Content-Type": "application/json"}, cancellable_wait=True)
+        try:
+            result = self._json(data)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError(0, "invalid_response", "invalid wait response") from exc
+        reason = result.get("reason")
+        epoch = result.get("runtime_epoch")
+        session = result.get("runtime_session_id")
+        if not (isinstance(session, str) and session and type(epoch) is int and epoch > 0):
+            raise ApiError(0, "invalid_response", "missing Runtime identity")
+        if reason == "shutdown" and "cursor" in result and result["cursor"] is None:
+            return result
+        if reason not in ("changed", "timeout") or not isinstance(result.get("cursor"), str) or not result["cursor"]:
+            raise ApiError(0, "invalid_response", "invalid wait reason or cursor")
+        if task_id is not None:
+            task, outputs = result.get("task"), result.get("managed_outputs")
+            if (not isinstance(task, dict) or task.get("task_id") != task_id
+                    or not isinstance(task.get("state"), str) or not isinstance(outputs, dict)
+                    or not isinstance(outputs.get("items"), list) or type(result.get("lease_expired")) is not bool):
+                raise ApiError(0, "invalid_response", "invalid task wait snapshot")
+        else:
+            hints = result.get("capability_ids")
+            allowed = payload["capability_ids"]
+            if (not isinstance(hints, list) or any(not isinstance(cap, str) or not cap for cap in hints)
+                    or len(hints) != len(set(hints)) or (allowed and not set(hints).issubset(allowed))
+                    or result.get("available") is not bool(hints) or bool(hints) != (reason == "changed")):
+                raise ApiError(0, "invalid_response", "invalid work wait snapshot")
+        return result
+
+    def wait_for_task(self, task_id: str, *, cursor: str | None = None, timeout_seconds: float = 25.0,
+                      expected_authority: Mapping[str, str] | None = None) -> Mapping[str, Any]:
+        """Resume a committed task snapshot without reissuing the admission."""
+        payload: dict[str, Any] = {"timeout_seconds": timeout_seconds}
+        if cursor is not None:
+            payload["cursor"] = cursor
+        query = _query(_authority_query(expected_authority))
+        return self._wait_request(f"/v1/tasks/{_path_part(task_id)}/wait{query}", payload, task_id=task_id)
+
+    def wait_for_work(self, *, executor_id: str, capability_ids: list[str], runtime_epoch: int,
+                      target: Mapping[str, Any] | None = None, cursor: str | None = None,
+                      timeout_seconds: float = 25.0) -> Mapping[str, Any]:
+        """Observe eligibility. A worker still needs a successful fenced claim."""
+        payload: dict[str, Any] = {"executor_id": executor_id, "capability_ids": capability_ids,
+                                   "runtime_epoch": runtime_epoch, "timeout_seconds": timeout_seconds}
+        if target is not None:
+            payload["target"] = dict(target)
+        if cursor is not None:
+            payload["cursor"] = cursor
+        return self._wait_request("/v1/tasks/wait-for-work", payload)
+
+    def get_task(self, task_id: str, *, expected_authority: Mapping[str, str] | None = None) -> Task:
+        query = _query(_authority_query(expected_authority))
+        _, _, body = self._request("GET", f"/v1/tasks/{_path_part(task_id)}" + query)
         return Task.from_json(self._json(body))
 
-    def list_project_tasks(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: Literal["root_generation"] | None = None, order: Literal["admitted_desc"] | None = None) -> tuple[list[Task], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "")
-        if kind is not None: query += f"&kind={_path_part(kind)}"
-        if order is not None: query += f"&order={_path_part(order)}"
+    def list_project_tasks(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: Literal["root_generation"] | None = None, order: Literal["admitted_desc"] | None = None, expected_authority: Mapping[str, str] | None = None) -> tuple[list[Task], str | None]:
+        query = _query(f"limit={int(limit)}", f"cursor={_path_part(cursor)}" if cursor else "",
+                       f"kind={_path_part(kind)}" if kind is not None else "",
+                       f"order={_path_part(order)}" if order is not None else "",
+                       _authority_query(expected_authority))
         value = self._json(self._request("GET", f"/v1/projects/{_path_part(project_id)}/tasks" + query)[2])
         items, next_cursor = self._page(value)
         return [Task.from_json(item) for item in items], next_cursor
@@ -1477,21 +1685,25 @@ class WorkspaceClient:
         return list(items), next_cursor
 
 
-    def list_events(self, *, cursor: str | None = None, limit: int = 50, aggregate_id: str | None = None, from_: str | None = None) -> tuple[list[Event], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + (f"&aggregate_id={_path_part(aggregate_id)}" if aggregate_id else "") + (f"&from={_path_part(from_)}" if from_ else "")
+    def list_events(self, *, cursor: str | None = None, limit: int = 50, aggregate_id: str | None = None, from_: str | None = None, expected_authority: Mapping[str, str] | None = None) -> tuple[list[Event], str | None]:
+        query = _query(f"limit={int(limit)}", f"cursor={_path_part(cursor)}" if cursor else "",
+                       f"aggregate_id={_path_part(aggregate_id)}" if aggregate_id else "",
+                       f"from={_path_part(from_)}" if from_ else "", _authority_query(expected_authority))
         _, _, body = self._request("GET", "/v1/events" + query)
         value = self._json(body)
         items, next_cursor = self._page(value)
         return [Event.from_json(item) for item in items], next_cursor
 
-    def list_run_events(self, run_id: str, *, cursor: str | None = None, limit: int = 50) -> tuple[list[Event], str | None]:
-        query = (f"?limit={int(limit)}" if cursor or int(limit) != 50 else "") + (f"&cursor={_path_part(cursor)}" if cursor else "")
+    def list_run_events(self, run_id: str, *, cursor: str | None = None, limit: int = 50, expected_authority: Mapping[str, str] | None = None) -> tuple[list[Event], str | None]:
+        query = _query(f"limit={int(limit)}" if cursor or int(limit) != 50 else "",
+                       f"cursor={_path_part(cursor)}" if cursor else "", _authority_query(expected_authority))
         value = self._json(self._request("GET", f"/v1/runs/{_path_part(run_id)}/events" + query)[2])
         items, next_cursor = self._page(value)
         return [Event.from_json(item) for item in items], next_cursor
 
-    def list_generations(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: str | None = None, model: str | None = None, target: str | None = None, tag: str | None = None) -> tuple[list[Generation], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "")
+    def list_generations(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: str | None = None, model: str | None = None, target: str | None = None, tag: str | None = None,
+                         expected_authority: Mapping[str, str] | None = None) -> tuple[list[Generation], str | None]:
+        query = _query(f"limit={int(limit)}", f"cursor={_path_part(cursor)}" if cursor else "", _authority_query(expected_authority))
         for name, value in (("kind", kind), ("model", model), ("target", target), ("tag", tag)):
             if value is not None:
                 query += f"&{name}={_path_part(value)}"
@@ -1507,8 +1719,9 @@ class WorkspaceClient:
     def get_generation(self, generation_id: str) -> Generation:
         return Generation.from_json(self._json(self._request("GET", f"/v1/generations/{_path_part(generation_id)}")[2]))
 
-    def list_variants(self, generation_id: str, *, cursor: str | None = None, limit: int = 50) -> tuple[list[GenerationVariant], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "")
+    def list_variants(self, generation_id: str, *, cursor: str | None = None, limit: int = 50,
+                      expected_authority: Mapping[str, str] | None = None) -> tuple[list[GenerationVariant], str | None]:
+        query = _query(f"limit={int(limit)}", f"cursor={_path_part(cursor)}" if cursor else "", _authority_query(expected_authority))
         value = self._json(self._request("GET", f"/v1/generations/{_path_part(generation_id)}/variants" + query)[2])
         items, next_cursor = self._page(value)
         return [GenerationVariant.from_json(item) for item in items], next_cursor
@@ -1594,3 +1807,19 @@ class WorkspaceClient:
 def _path_part(value: str) -> str:
     from urllib.parse import quote
     return quote(str(value), safe="")
+
+
+def _query(*parts):
+    joined = "&".join(part for part in parts if part)
+    return "?" + joined if joined else ""
+
+
+def _authority_query(expected_authority):
+    """Encode the frozen authority a caller supplies for a bound read.
+
+    The Runtime refuses a read that omits a required condition; the client
+    forwards whatever the caller supplies.
+    """
+    if expected_authority is None:
+        return ""
+    return "expected_authority=" + _path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))

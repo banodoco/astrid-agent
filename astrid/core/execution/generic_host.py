@@ -7176,20 +7176,6 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             raise
 
 
-    def _begin_shutdown(self) -> None:
-        """Fence admission before waiting for any retained work or cleanup."""
-        with self.managed_tool_session._lock:
-            self._shutdown.set()
-            with self._handoff_condition:
-                self._handoff_claim_gate_closed = True
-        # Fence every serving slot before any session release can block or
-        # report uncertainty. A failed release must not leave a sibling live.
-        for slot in self._claim_slots:
-            with slot.managed_tool_session._lock:
-                slot._shutdown.set()
-                with slot._handoff_condition:
-                    slot._handoff_claim_gate_closed = True
-
     def _wait_for_cleanup_quiescence(self, *, attempts: bool = True) -> None:
         owner = self._handoff_accounting_owner
         with owner._handoff_condition:
@@ -14074,6 +14060,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             "admitted_at": getattr(claim, "admitted_at", None),
             "created_at": getattr(claim, "created_at", None),
             "deadline_at": getattr(claim, "deadline_at", None),
+            "lease_expires_at": getattr(claim, "lease_expires_at", None),
         }
         if not claim_data.get("task_id"):
             raise HostError("generated claim operation returned no task_id")

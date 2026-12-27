@@ -393,6 +393,12 @@ class RuntimeTaskWaitMixin:
                         else getattr(info, "capabilities", ()))
         return "task_waits.v1" in capabilities
 
+    def cancel_waits(self) -> None:
+        """End this worker's subscriptions without touching an admitted attempt."""
+        cancel = getattr(self.generated, "cancel_waits", None)
+        if callable(cancel):
+            cancel()
+
     def wait_for_work(self, *, executor_id: str, capability_ids: list[str],
                       timeout_seconds: float, target: Mapping[str, Any] | None = None):
         """Block on this Runtime until one of ``capability_ids`` may be claimable.
@@ -434,6 +440,8 @@ class GenerationSessionMixin:
         _runtime_registration_fence: str | None
         _remotion_full_preflight: dict[str, tuple[str, dict[str, Any]]]
         _handoff_condition: threading.Condition
+        _handoff_claim_gate_closed: bool
+        _claim_slots: tuple[GenericPackHost, ...]
 
         def discover(self) -> tuple[CapabilityRecord, ...]: ...
         def _preflight(self, capability_id: str | None = None, *,
@@ -743,6 +751,32 @@ class GenerationSessionMixin:
         supported = getattr(self.client, "supports_task_waits", None)
         return bool(callable(supported) and supported())
 
+    def _begin_shutdown(self) -> None:
+        """Fence admission before waiting for any retained work or cleanup."""
+        with self.managed_tool_session._lock:
+            self._shutdown.set()
+            with self._handoff_condition:
+                self._handoff_claim_gate_closed = True
+        # Fence every serving slot before any session release can block or
+        # report uncertainty. A failed release must not leave a sibling live.
+        for slot in self._claim_slots:
+            with slot.managed_tool_session._lock:
+                slot._shutdown.set()
+                with slot._handoff_condition:
+                    slot._handoff_claim_gate_closed = True
+
+        # Release only parked work subscriptions, after every slot is fenced.
+        # Neither the registration nor an active claim or attempt is cancelled.
+        self._claim_loop_wake.set()
+        for slot in (self, *self._claim_slots):
+            if slot._waiting_for_work:
+                cancel = getattr(slot.client, "cancel_waits", None)
+                if callable(cancel):
+                    try:
+                        cancel()
+                    except Exception as exc:
+                        _host()._LOGGER.warning("work wait cancellation failed: %s", type(exc).__name__)
+
     def _wait_for_ready_work(self, timeout_seconds: float, *, capability_ids=None):
         """Block on the Runtime for work instead of sleeping between empty claims.
 
@@ -766,6 +800,9 @@ class GenerationSessionMixin:
         wake = self._handoff_accounting_owner._claim_loop_wake
         wake.set()
         try:
+            # A shutdown during preflight may have seen no subscription yet.
+            if self._shutdown.is_set():
+                return False
             result = self.client.wait_for_work(executor_id=self.executor_id, capability_ids=capability_ids,
                 target=_host()._configured_claim_target(), timeout_seconds=max(0.0, min(25.0, timeout_seconds)))
             if self._shutdown.is_set() or _host()._claim_field(result, "reason") == "shutdown":
@@ -953,6 +990,8 @@ class GenerationSessionMixin:
                         deadlines.append(self._machines_observed_at
                                          + float(os.environ.get("ASTRID_MACHINE_LIVENESS_SECONDS") or 60.0))
                     next_wake = min(deadlines)
+                    if self._shutdown.is_set():
+                        break
                     self._claim_loop_wake.wait(
                         None if next_wake == float("inf") else max(0.0, next_wake - time.monotonic()))
                 else:

@@ -196,16 +196,16 @@ class _LoadedRuntime:
         with self.mutex:
             self.read_waits.append(time.monotonic() - wait_started)
             snapshot = self.runtime.tasks[task_id]
-        if (self.dark_after_acks is not None and not self.dark_done
-                and len(self.acks) >= self.dark_after_acks):
-            # Hand the store to the load thread between this read and the
-            # renewal that follows it, so the heartbeat is the stalled request.
-            self._dark_request.set()
-            if not self._dark_acquired.wait(2.0):
-                raise TimeoutError("test load thread did not take the runtime store")
         return snapshot
 
     def heartbeat(self, task_id, lease_token, *, attempt_id, fence, progress=None):
+        if (self.dark_after_acks is not None and not self.dark_done
+                and len(self.acks) >= self.dark_after_acks):
+            # Start contention only when the next renewal is actually due.
+            # A fresh lease may defer the heartbeat past several task reads.
+            self._dark_request.set()
+            if not self._dark_acquired.wait(2.0):
+                raise TimeoutError("test load thread did not take the runtime store")
         wait_started = time.monotonic()
         with self.mutex:
             wait = time.monotonic() - wait_started
