@@ -347,6 +347,19 @@ def _volume_report(modal: Any, client: Any, environment: str) -> dict[str, Any]:
 
 def _status(args: argparse.Namespace) -> int:
     app, environment = args.app, args.env
+    if args.quote_pin is not None:
+        # A local price review must never open the provider, even if the
+        # operator changed profiles or edited the same profile in place.
+        try:
+            pin = deployment_registry.quote_pin()
+            if pin["profile"] != args.profile or pin["quote_pin"] != args.quote_pin:
+                raise ValueError("quote no longer matches the selected deployment")
+        except (OSError, ValueError):
+            return _fail("status", "quote_pin_changed",
+                         "The selected deployment or price changed or is unavailable. Re-quote before approval.",
+                         as_json=args.json, exit_code=EXIT_FAILED)
+        return _succeed({"ok": True, "command": "status", "local_only": True, "pin": pin,
+                         "pricing": pin["reference"]}, as_json=args.json, human=_pin_human(pin))
     pin = pin_report(args.profile)
     if pin["profile"] is not None and not pin["pinned"]:
         return _fail("status", "invalid_profile", pin["reason"], as_json=args.json,
@@ -700,6 +713,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"Modal environment (default {DEFAULT_ENVIRONMENT}).")
     status.add_argument("--profile",
                         help="Report this allowlisted profile's resolved pin beside the pricing reference.")
+    status.add_argument("--quote-pin", metavar="SHA256",
+                        help="Review only the quoted --profile and prices offline. Refuse any change.")
     _add_json(status)
     status.set_defaults(handler=_status)
 

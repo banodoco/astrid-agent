@@ -86,6 +86,10 @@ DEPLOYMENT_PROFILE_ENV = deployment_registry.PROFILE_ENV
 #: (Plan 146 F9): an agent that can write the runtime data root can edit this card, and
 #: that edit can only ever raise the bound it is compared against.
 DEPLOYMENT = deployment_registry.active()
+# An imported machine is shared across registry instances. Never reinterpret
+# it as a different approved profile or an edited build in a long-lived host.
+_LOADED_PROFILE = os.environ.get(DEPLOYMENT_PROFILE_ENV, "").strip()
+_LOADED_RECORD = json.dumps(DEPLOYMENT, sort_keys=True)
 
 RESULT_SCHEMA = "astrid.cloud_tools.result/v1"
 MANIFEST_NAME = "manifest.json"
@@ -276,6 +280,10 @@ def validate_policy(policy: Mapping[str, Any]) -> None:
     reference = policy.get("approval_ref")
     if reference is not None and (not isinstance(reference, str) or not _SHA256.match(reference)):
         raise ValueError("approval_ref must be the host's paid call approval digest")
+    if (os.environ.get(DEPLOYMENT_PROFILE_ENV, "").strip() != _LOADED_PROFILE
+            or json.dumps(deployment_registry.active(), sort_keys=True) != _LOADED_RECORD):
+        raise ModalRefusal("the deployment changed since this machine loaded; "
+                           "start a fresh process and re-quote before approval")
     conservative_ceiling(DEPLOYMENT)
     return None
 
@@ -660,6 +668,9 @@ class _Modal:
 
     def binding(self, *, pack_roots, holds, credentials, environ):
         return _Owner(credentials)
+
+    def quote_pin(self):
+        return deployment_registry.quote_pin(expected_profile=_LOADED_PROFILE, expected_record=DEPLOYMENT)
 
     def validate_policy(self, policy):
         return validate_policy(policy)
