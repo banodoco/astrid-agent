@@ -179,6 +179,9 @@ class InvocationResult:
     replayed: bool = False
     replayed_task_id: str | None = None
     replayed_from: str | None = None
+    # Plan 37 G4: the ``destination`` result block, set after settlement by
+    # ``astrid.sdk.generation._apply_destination``.
+    destination: Mapping[str, Any] | None = None
     _child_output_binding: _ChildOutputBinding | None = field(
         default=None, init=False, repr=False, compare=False,
     )
@@ -276,24 +279,28 @@ class InvocationResult:
         return rows[n]
 
     def to_dict(self) -> dict[str, Any]:
-        return _json_safe_mapping(
-            {
-                "capability_id": self.capability_id,
-                "capability_type": self.capability_type,
-                "native_kind": self.native_kind,
-                "ok": self.ok,
-                "error": self.error,
-                "manifest_path": self.manifest_path,
-                "run_id": self.run_id,
-                "run_root": self.run_root,
-                "outputs": self.outputs,
-                "executor_version": self.executor_version,
-                "raw_result": self.raw_result,
-                "kernel_run_id": self.kernel_run_id,
-                "kernel_task_id": self.kernel_task_id,
-                "kernel_attempt_id": self.kernel_attempt_id,
-            }
-        )
+        payload: dict[str, Any] = {
+            "capability_id": self.capability_id,
+            "capability_type": self.capability_type,
+            "native_kind": self.native_kind,
+            "ok": self.ok,
+            "error": self.error,
+            "manifest_path": self.manifest_path,
+            "run_id": self.run_id,
+            "run_root": self.run_root,
+            "outputs": self.outputs,
+            "executor_version": self.executor_version,
+            "raw_result": self.raw_result,
+            "kernel_run_id": self.kernel_run_id,
+            "kernel_task_id": self.kernel_task_id,
+            "kernel_attempt_id": self.kernel_attempt_id,
+        }
+        # Plan 37 R2.2: carry the destination block on the wire when one was set,
+        # so ``--no-wait --json`` and every ``to_dict()`` caller see it. Omitted
+        # entirely when absent, keeping today's receipt shape unchanged.
+        if self.destination is not None:
+            payload["destination"] = self.destination
+        return _json_safe_mapping(payload)
 
 
 _MANAGED_OUTPUT_FIELDS = (

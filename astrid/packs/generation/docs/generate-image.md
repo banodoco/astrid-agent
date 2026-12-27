@@ -137,14 +137,17 @@ and the full ComfyUI node graph.
 
 See: `vibecomfy` skill, `astrid/packs/vibecomfy/executors/run/STAGE.md`
 
-## Runtime publication controls
+## Where the result goes
 
-The shared facade accepts `variant_of={"generation_id": "...",
-"variant_id": "..."}` to append exactly one image to an existing generation.
-`primary="preserve"` is the default; `primary="promote"` atomically selects
-the new variant under Runtime generation-version CAS. The source variant must
+One optional `destination` on the request appends exactly one image to an
+existing generation, promotes it to that generation's main result, and places it
+on a timeline — all in the one call. `variant_of` names the source generation (a
+bare id, or `{"generation_id": ..., "variant_id": ...}`), `primary="promote"`
+atomically selects the new variant under Runtime generation-version CAS (the
+default `"preserve"` keeps the current one), and `timeline={"timeline": ...,
+"track": ..., "at": ...}` places the landed output. The source variant must
 belong to the project and have a managed object. These are publication fields,
-not executor inputs, and an ordinary image request still uses
-`generation.publish_v1`. The generation pack skill documents the same controls
-for video and audio and the boundary with media relations, references, and
-timeline replacement.
+not executor inputs; an ordinary image request with no `destination` still uses
+`generation.publish_v1`. The generation pack skill documents the same
+destination for video and audio, and the boundary with media relations,
+references, and timeline replacement.
