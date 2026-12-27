@@ -1,10 +1,9 @@
 import {useCallback, useEffect, useMemo} from 'react';
 import {cancelRender, continueRender, delayRender} from 'remotion';
-// The Three.js Worlds pack owns the live scene surface. The renderer bundles it
-// from the checkout the delivery renderer already runs in (ASTRID_REMOTION_PROJECT_DIR
-// is <checkout>/remotion), never through the rendering pack alias.
-import {SceneSurface} from '../../astrid/packs/threejs_worlds/ui/threejs-live-editor/SceneSurface';
-import type {SceneStatus} from '../../astrid/packs/threejs_worlds/ui/threejs-live-editor/runtime';
+// The Three.js Worlds pack owns the live scene surface. This module resolves it
+// through selected-world-surface, which degrades to a surface that renders nothing
+// when the pack is absent, so the delivery bundle still builds.
+import {SceneSurface, type SceneStatus} from './selected-world-surface';
 
 /** Uses the existing Remotion frame gate and capture; no second export clock. */
 export function LiveSceneClip({source, sourceTime, width, height, alpha = false}: {
