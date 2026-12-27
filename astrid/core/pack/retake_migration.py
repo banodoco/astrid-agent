@@ -168,8 +168,11 @@ def ensure_checklist(documents: Any, project: str, *, title: str, content: Any,
     if decision.status != "create":
         return decision
     identity = checklist_document_id(project, title)
+    # The UUID already identifies project, kind and title. Runtime keys only
+    # accept bounded URL-safe text, so never interpolate the free-form title.
+    key = "retake-checklist-" + identity.removeprefix("document:")
     created = documents.create(kind=CHECKLIST_KIND, content=content, project=project, document_id=identity,
-                               idempotency_key=f"retake-checklist:{project}:{title}")
+                               idempotency_key=key)
     if not created.ok:
         return ChecklistResolution("unknown", None, None, (), "The checklist could not be created.")
     return ChecklistResolution("created", identity, CHECKLIST_KIND)
