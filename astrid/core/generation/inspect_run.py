@@ -1010,6 +1010,15 @@ def import_workflow_file(
         payload["next_step"] = _next_step(workflow_path, required)
     else:
         payload["then_argv"] = argv
+        if payload["missing_classes"] and not refs:
+            # The bundle replay cannot resolve an unpinned class. Requirements
+            # accepts the original JSON, never the generated Python bundle.
+            # Do not silently drop any explicit --add mappings in a retry.
+            payload["fixes"] = [{
+                "id": "preview-missing-packs", "who": "agent", "scope": "read_only",
+                "then_argv": ["astrid", "generate", "requirements",
+                              str(bundle_dir / "source.json"), "--placement", "modal", "--json"],
+            }]
     return payload
 
 

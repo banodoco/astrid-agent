@@ -440,7 +440,7 @@ def test_a_node_absent_from_the_sealed_projection_is_a_structured_cpu_import_ref
     assert report["refusals"] == [{
         "reason": "cpu_import_failed", "node": "NopeLoader", "pack": modal_worker.APP_NAME,
         "error_class": "ImportError",
-        "fixes": [{"kind": "human", "then_argv": ["astrid", "packs", "install", "NopeLoader"]}]}]
+        "fixes": [{"kind": "human", "then_argv": ["astrid", "cloud_tools", "status", "--json"]}]}]
 
 
 # -- the pin and the deployed GPU ------------------------------------------------------------------------
