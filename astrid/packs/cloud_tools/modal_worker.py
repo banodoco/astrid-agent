@@ -992,8 +992,11 @@ def import_refusals(graph: Any, sealed: Mapping[str, Any]) -> list[dict[str, Any
         kind = node.get("class_type")
         if isinstance(kind, str) and kind and kind not in sealed and kind not in seen:
             seen.add(kind)
+            # A class absent from the sealed image is not an installable
+            # Astrid pack. Inspect the active deployment before an operator
+            # selects a corrected pin. Never derive an install from node text.
             refusals.append(cpu_import_failed(node=kind, pack=APP_NAME, error_class="ImportError",
-                                              then_argv=["astrid", "packs", "install", kind]))
+                                              then_argv=["astrid", "cloud_tools", "status", "--json"]))
     return refusals
 
 

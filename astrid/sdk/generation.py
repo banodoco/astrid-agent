@@ -137,8 +137,9 @@ def _price_card_remediation(exc: BaseException) -> list[dict[str, Any]]:
         return []
     return [{'scope': 'read_only',
              'details': {'who': 'human',
-                         'action': ('Operator must pin the approved deployment image_id and price card in '
-                                    'astrid/packs/cloud_tools/extensions/generation.machine/machine.py '
+                         'action': ('Operator must pin the approved deployment image_id and price card with '
+                                    '`astrid cloud_tools pin --profile <name>` and the approved build facts, '
+                                    'then select the profile with ASTRID_MODAL_DEPLOYMENT_PROFILE=<name> '
                                     f'(see {_PAID_APPROVAL_DOC}) before quoting or running paid Modal calls.'),
                          'operator_doc': _PAID_APPROVAL_DOC,
                          'then_argv': ['astrid', 'cloud_tools', 'status', '--json']}}]

@@ -1439,7 +1439,7 @@ def _import_command(parsed, *, output) -> int:
         print(message, file=sys.stderr)
         return 1
     payload = _redacted_paths(payload, ("bundle_dir", "workflow_path", "then_argv",
-                                        "template_argv", "next_step"))
+                                        "template_argv", "next_step", "fixes"))
     if parsed.json:
         print(json.dumps(payload, indent=2, sort_keys=True), file=output)
     else:
