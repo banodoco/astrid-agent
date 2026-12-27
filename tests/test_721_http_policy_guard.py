@@ -190,7 +190,7 @@ POLICY_OPENINGS = {
 LOOPBACK_HTTP_OPENINGS = {
     ("astrid/core/dev/journey.py", "runtime_request", "urllib.request.urlopen"): (
         1,
-        "7c1a7e7485cdfe2e342282b2ef8885d23e0b0349ec1a138c3d1cc52a78a91349",
+        "8980ed1ad57bb43d4be5c71f1156e862f3a20303906770c31ff43904e9729881",
     ),
     ("astrid/installer/backend.py", "Backend.verify", "urllib.request.build_opener"): (
         1,
