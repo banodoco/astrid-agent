@@ -64,7 +64,9 @@ def _drive(peer: host_bootstrap._DarwinCustodyPeer, admissions: tuple[tuple[int,
         try:
             peer.bind()
             for values in admissions:
-                peer.admit(*values)
+                helper = SimpleNamespace(pid=values[0], returncode=0)
+                peer.admit(*values, process=helper)
+                peer.report_wait(helper)
             outcome["status"] = peer.serve()
         except BaseException as exc:  # surfaced to the test thread, never swallowed
             outcome["error"] = exc
@@ -145,10 +147,11 @@ def test_peer_binds_freezes_settles_and_releases(tmp_path):
         runtime.send(["ack", ATTEMPT, "bind"])
         runtime.expect(["admit", ATTEMPT, [4242, os.getpid(), 17, 23]])
         runtime.send(["ack", ATTEMPT, "admit"])
-        runtime.send(["freeze", ATTEMPT, NONCE, digest])
-        runtime.expect(["sealed", ATTEMPT, NONCE])
         runtime.expect(["wait", ATTEMPT, [4242, os.getpid(), 17, 23, 0]])
         runtime.send(["ack", ATTEMPT, "wait"])
+        runtime.send(["freeze", ATTEMPT, NONCE, digest])
+        runtime.expect(["sealed", ATTEMPT, NONCE, "ack"])
+        runtime.send(["ack", ATTEMPT, "sealed"])
         runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
         assert not path.exists(), "settle must drop the attempt's registration"
         runtime.send(["exit", ATTEMPT, NONCE])
@@ -171,7 +174,8 @@ def test_peer_settles_with_no_admitted_helpers(tmp_path):
         runtime.expect(["bind", ATTEMPT, digest])
         runtime.send(["ack", ATTEMPT, "bind"])
         runtime.send(["freeze", ATTEMPT, NONCE, digest])
-        runtime.expect(["sealed", ATTEMPT, NONCE])
+        runtime.expect(["sealed", ATTEMPT, NONCE, "ack"])
+        runtime.send(["ack", ATTEMPT, "sealed"])
         runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
         assert not path.exists()
         runtime.send(["exit", ATTEMPT, NONCE])
@@ -252,7 +256,7 @@ def test_start_binds_the_published_registration_and_defers_serving(monkeypatch, 
 
     monkeypatch.setattr(
         host_bootstrap, "threading",
-        SimpleNamespace(Thread=_CapturedThread, RLock=threading.RLock))
+        SimpleNamespace(Thread=_CapturedThread, RLock=threading.RLock, Condition=threading.Condition))
     monkeypatch.setenv(host_bootstrap._DARWIN_SERVICE_LAUNCH_FD, str(client.detach()))
     runner = threading.Thread(
         target=lambda: host_bootstrap._start_darwin_custody_peer(
@@ -310,7 +314,9 @@ def test_admit_while_serve_is_parked_keeps_its_own_ack(tmp_path):
 
         def admit() -> None:
             try:
-                admitted["value"] = peer.admit(4242, os.getpid(), 17, 0)
+                helper = SimpleNamespace(pid=4242, returncode=0)
+                admitted["value"] = peer.admit(4242, os.getpid(), 17, 0, process=helper)
+                peer.report_wait(helper)
             except BaseException as exc:
                 admitted["error"] = exc
 
@@ -318,14 +324,15 @@ def test_admit_while_serve_is_parked_keeps_its_own_ack(tmp_path):
         admitter.start()
         runtime.expect(["admit", ATTEMPT, [4242, os.getpid(), 17, 0]])
         runtime.send(["ack", ATTEMPT, "admit"])
+        runtime.expect(["wait", ATTEMPT, [4242, os.getpid(), 17, 0, 0]])
+        runtime.send(["ack", ATTEMPT, "wait"])
         admitter.join(5)
         assert not admitter.is_alive()
         assert admitted == {"value": [4242, os.getpid(), 17, 0]}, admitted
 
         runtime.send(["freeze", ATTEMPT, NONCE, digest])
-        runtime.expect(["sealed", ATTEMPT, NONCE])
-        runtime.expect(["wait", ATTEMPT, [4242, os.getpid(), 17, 0, 0]])
-        runtime.send(["ack", ATTEMPT, "wait"])
+        runtime.expect(["sealed", ATTEMPT, NONCE, "ack"])
+        runtime.send(["ack", ATTEMPT, "sealed"])
         runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
         runtime.send(["exit", ATTEMPT, NONCE])
         worker.join(5)
@@ -401,7 +408,8 @@ def test_wired_helper_is_admitted_and_settles(monkeypatch, tmp_path):
     path, digest = _registration(tmp_path)
     server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     host = GenericPackHost(pack_roots=[])
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read(); sys.exit(7)"],
+                             stdin=subprocess.PIPE)
     try:
         start_sec, start_usec = _child_start(child.pid)
         monkeypatch.setattr(
@@ -418,6 +426,9 @@ def test_wired_helper_is_admitted_and_settles(monkeypatch, tmp_path):
             try:
                 peer.bind()
                 host._track_process(child)
+                child.stdin.close()
+                assert child.wait(timeout=5) == 7
+                host._untrack_process(child)
                 outcome["status"] = peer.serve()
             except BaseException as exc:  # surfaced to the test thread, never swallowed
                 outcome["error"] = exc
@@ -429,17 +440,18 @@ def test_wired_helper_is_admitted_and_settles(monkeypatch, tmp_path):
         runtime.send(["ack", ATTEMPT, "bind"])
         runtime.expect(["admit", ATTEMPT, [child.pid, os.getpid(), start_sec, start_usec]])
         runtime.send(["ack", ATTEMPT, "admit"])
-        runtime.send(["freeze", ATTEMPT, NONCE, digest])
-        runtime.expect(["sealed", ATTEMPT, NONCE])
-        runtime.expect(["wait", ATTEMPT, [child.pid, os.getpid(), start_sec, start_usec, 0]])
+        runtime.expect(["wait", ATTEMPT, [child.pid, os.getpid(), start_sec, start_usec, 7]])
         runtime.send(["ack", ATTEMPT, "wait"])
+        runtime.send(["freeze", ATTEMPT, NONCE, digest])
+        runtime.expect(["sealed", ATTEMPT, NONCE, "ack"])
+        runtime.send(["ack", ATTEMPT, "sealed"])
         runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
         assert not path.exists(), "settle must drop the attempt's registration"
         runtime.send(["exit", ATTEMPT, NONCE])
         worker.join(5)
         assert not worker.is_alive()
         assert outcome == {"status": 0}
-        assert child.pid in {process.pid for process in host._active_processes}
+        assert child not in host._active_processes
     finally:
         child.terminate()
         child.wait()
@@ -480,10 +492,11 @@ def test_peer_admits_a_zero_start_usec(tmp_path):
         runtime.send(["ack", ATTEMPT, "bind"])
         runtime.expect(["admit", ATTEMPT, [4242, os.getpid(), 17, 0]])
         runtime.send(["ack", ATTEMPT, "admit"])
-        runtime.send(["freeze", ATTEMPT, NONCE, digest])
-        runtime.expect(["sealed", ATTEMPT, NONCE])
         runtime.expect(["wait", ATTEMPT, [4242, os.getpid(), 17, 0, 0]])
         runtime.send(["ack", ATTEMPT, "wait"])
+        runtime.send(["freeze", ATTEMPT, NONCE, digest])
+        runtime.expect(["sealed", ATTEMPT, NONCE, "ack"])
+        runtime.send(["ack", ATTEMPT, "sealed"])
         runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
         runtime.send(["exit", ATTEMPT, NONCE])
         worker.join(5)
@@ -528,7 +541,8 @@ def test_serve_thread_and_host_loop_share_the_channel_without_racing(monkeypatch
     path, digest = _registration(tmp_path)
     server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     host = GenericPackHost(pack_roots=[])
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read(); sys.exit(7)"],
+                             stdin=subprocess.PIPE)
     try:
         start_sec, start_usec = _child_start(child.pid)
         monkeypatch.setattr(
@@ -541,6 +555,7 @@ def test_serve_thread_and_host_loop_share_the_channel_without_racing(monkeypatch
         monkeypatch.setattr(host_bootstrap, "_DARWIN_CUSTODY_PEER", peer)
 
         runtime = _RuntimeSide(server)
+        sealed = threading.Event()
         runtime_failure: list[BaseException] = []
 
         def drive_runtime() -> None:
@@ -550,8 +565,10 @@ def test_serve_thread_and_host_loop_share_the_channel_without_racing(monkeypatch
                 runtime.expect(["admit", ATTEMPT, [child.pid, os.getpid(), start_sec, start_usec]])
                 runtime.send(["ack", ATTEMPT, "admit"])
                 runtime.send(["freeze", ATTEMPT, NONCE, digest])
-                runtime.expect(["sealed", ATTEMPT, NONCE])
-                runtime.expect(["wait", ATTEMPT, [child.pid, os.getpid(), start_sec, start_usec, 0]])
+                runtime.expect(["sealed", ATTEMPT, NONCE, "ack"])
+                runtime.send(["ack", ATTEMPT, "sealed"])
+                sealed.set()
+                runtime.expect(["wait", ATTEMPT, [child.pid, os.getpid(), start_sec, start_usec, 7]])
                 runtime.send(["ack", ATTEMPT, "wait"])
                 runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
                 runtime.send(["exit", ATTEMPT, NONCE])
@@ -577,6 +594,10 @@ def test_serve_thread_and_host_loop_share_the_channel_without_racing(monkeypatch
         worker = threading.Thread(target=serve, daemon=True)
         worker.start()
         host._track_process(child)
+        assert sealed.wait(5)
+        child.stdin.close()
+        assert child.wait(timeout=5) == 7
+        host._untrack_process(child)
 
         driver.join(5)
         worker.join(5)
@@ -584,7 +605,7 @@ def test_serve_thread_and_host_loop_share_the_channel_without_racing(monkeypatch
         assert not worker.is_alive()
         assert runtime_failure == []
         assert outcome == {"status": 0}
-        assert child.pid in {process.pid for process in host._active_processes}
+        assert child not in host._active_processes
     finally:
         child.terminate()
         child.wait()
@@ -618,7 +639,8 @@ def test_refused_admission_leaves_nothing_tracked_and_settle_removes_registratio
         runtime.expect(["bind", ATTEMPT, digest])
         runtime.send(["ack", ATTEMPT, "bind"])
         runtime.send(["freeze", ATTEMPT, NONCE, digest])
-        runtime.expect(["sealed", ATTEMPT, NONCE])
+        runtime.expect(["sealed", ATTEMPT, NONCE, "ack"])
+        runtime.send(["ack", ATTEMPT, "sealed"])
         runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
         runtime.send(["exit", ATTEMPT, NONCE])
         worker.join(5)
@@ -779,3 +801,100 @@ def test_registration_changed_after_publish_cannot_bind(tmp_path, monkeypatch):
                 state_path=path, attempt=ATTEMPT, published_digest=digest)
         server.settimeout(1.0)
         assert server.recv(1) == b""
+
+
+@pytest.mark.parametrize("authorized", [True, False])
+def test_foreground_task_retains_its_group_and_executes_only_after_ack(tmp_path, monkeypatch, authorized):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from astrid.core.execution import generic_host, task_scope
+
+    path, digest = _registration(tmp_path)
+    marker = tmp_path / "ran"
+    host = generic_host.GenericPackHost(pack_roots=[])
+    server, client = socket.socketpair()
+    with server, client, ThreadPoolExecutor(max_workers=1) as loop:
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        peer.phase = "running"
+        runtime = _RuntimeSide(server)
+        monkeypatch.setattr(host_bootstrap, "_DARWIN_CUSTODY_PEER", peer)
+        # Keep the actual platform for task_scope and the subprocess module.
+        darwin = SimpleNamespace(platform="darwin", executable=sys.executable)
+        monkeypatch.setattr(host_bootstrap, "sys", darwin)
+        monkeypatch.setattr(task_scope, "sys", darwin)
+        captured = []
+        launched = threading.Event()
+
+        def capture(pid):
+            captured.append(pid)
+            launched.set()
+            return dict(pid=pid, uid=os.getuid(), pgid=os.getpgid(pid), start_sec=17, start_usec=23)
+
+        monkeypatch.setattr(host_bootstrap, "_capture_native_host_launch_identity", capture)
+        command = [sys.executable, "-I", "-c",
+                   "import os,sys; open(sys.argv[1], 'w').write(str(os.getpid())); sys.exit(7)", str(marker)]
+        future = loop.submit(generic_host.spawn_task_scope, command, cwd=tmp_path)
+        assert launched.wait(5)
+        pid, = captured
+        identity = [pid, os.getpid(), 17, 23]
+        runtime.expect(["admit_scope", ATTEMPT, identity])
+        assert os.getpgid(pid) == os.getsid(pid) == pid
+        assert not marker.exists() and not future.done()
+        runtime.send(["ack", ATTEMPT, "admit_scope" if authorized else "admit"])
+        process = future.result(timeout=5)
+        host._track_process(process)
+        assert process in host._active_processes
+        assert task_scope.wait(process, timeout=5) == (7 if authorized else 125)
+        if authorized:
+            with pytest.raises(host_bootstrap.PackHostBootstrapError, match="settled original task wait"):
+                peer.report_wait(process)
+        generic_host._terminate_process_group(process, grace_seconds=0.1)
+        assert marker.exists() == authorized
+        finished = loop.submit(host._untrack_process, process)
+        if authorized:
+            assert marker.read_text() == str(pid)
+            runtime.expect(["wait", ATTEMPT, [*identity, 7]])
+            runtime.send(["ack", ATTEMPT, "wait"])
+        else:
+            assert peer.phase == "failed"
+            assert not peer.admissions
+        finished.result(timeout=5)
+        assert process not in host._active_processes
+        assert not peer._children
+
+
+def test_freeze_cannot_invent_a_child_wait(monkeypatch, tmp_path):
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair()
+    with server, client:
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        peer.phase = "running"
+        child = SimpleNamespace(pid=4242, returncode=None)
+        runtime = _RuntimeSide(server)
+        runtime.send(["ack", ATTEMPT, "admit"])
+        peer.admit(4242, os.getpid(), 17, 23, process=child)
+        runtime.expect(["admit", ATTEMPT, [4242, os.getpid(), 17, 23]])
+        for invalid in (child, SimpleNamespace(pid=4242, returncode=0)):
+            with pytest.raises(host_bootstrap.PackHostBootstrapError, match="original child"):
+                peer.report_wait(invalid)
+        monkeypatch.setattr(host_bootstrap, "_CUSTODY_EXCHANGE_TIMEOUT_SECONDS", 0.01)
+        runtime.send(["ack", ATTEMPT, "sealed"])
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="incomplete child waits"):
+            peer._freeze(NONCE, digest)
+        runtime.expect(["sealed", ATTEMPT, NONCE, "ack"])
+        assert path.exists() and not peer._waited
+
+
+def test_seal_handshake_cannot_drop_registration_before_runtime_checks(tmp_path, monkeypatch):
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair()
+    with server, client:
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        peer.phase = "running"
+        monkeypatch.setattr(host_bootstrap, "_CUSTODY_EXCHANGE_TIMEOUT_SECONDS", 0.02)
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="timed out"):
+            peer._freeze(NONCE, digest)
+        assert path.exists() and peer.phase == "failed"

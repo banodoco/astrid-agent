@@ -399,12 +399,15 @@ class _DarwinCustodyPeer:
         self.digest = digest
         self.pending = bytearray()
         self.admissions: dict[int, list[int]] = {}
+        self._children: dict[int, subprocess.Popen] = {}
+        self._waited: set[int] = set()
         self.nonce: str | None = None
         self.phase = "starting"
         # The channel is shared: the host loop drives bind/admit/freeze while the
         # serve thread waits in receive().  Serialize every exchange so a parked
         # serve-thread read can never consume a host-loop exchange's ack.
         self._lock = threading.RLock()
+        self._drained = threading.Condition(self._lock)
 
     def send(self, command: list[Any]) -> None:
         with self._lock:
@@ -458,8 +461,9 @@ class _DarwinCustodyPeer:
             self._await_ack("bind")
             self.phase = "running"
 
-    def admit(self, pid: int, parent_pid: int, start_sec: int, start_usec: int) -> list[int]:
-        """Record one helper admitted into this private session, Runtime-first."""
+    def admit(self, pid: int, parent_pid: int, start_sec: int, start_usec: int, *,
+              process: subprocess.Popen | None = None, scope: bool = False) -> list[int]:
+        """Bind the original child before allowing a gated task to execute."""
         with self._lock:
             if self.phase != "running":
                 raise PackHostBootstrapError("Runtime custody admission outside the running phase")
@@ -469,10 +473,33 @@ class _DarwinCustodyPeer:
             if value[0] <= 1 or value[1] != os.getpid() or value[0] in self.admissions \
                     or value[2] <= 0 or not 0 <= value[3] < 1_000_000:
                 raise PackHostBootstrapError("Runtime custody admission is not this process's own child")
-            self.send(["admit", self.attempt, value])
-            self._await_ack("admit")
+            if ((process is not None and process.pid != pid)
+                    or (scope and not getattr(process, "_astrid_task_scope", False))):
+                raise PackHostBootstrapError("Runtime custody admission has no matching scope owner")
+            kind = "admit_scope" if scope else "admit"
+            self.send([kind, self.attempt, value])
+            self._await_ack(kind)
             self.admissions[value[0]] = value
+            if process is not None:
+                self._children[pid] = process
             return value
+
+    def report_wait(self, process: subprocess.Popen) -> None:
+        """Report the original owner's consuming wait after tree cleanup."""
+        with self._drained:
+            pid = process.pid
+            if (self.phase not in ("running", "sealing") or self._children.get(pid) is not process
+                    or type(process.returncode) is not int):
+                raise PackHostBootstrapError("Runtime custody requires an original child wait")
+            if getattr(process, "_astrid_scope_gated", False):
+                owner = process._astrid_foreground_wait
+                if not owner.settled or owner.pid != pid or owner.code != process.returncode:
+                    raise PackHostBootstrapError("Runtime custody requires a settled original task wait")
+            self.send(["wait", self.attempt, [*self.admissions[pid], process.returncode]])
+            self._await_ack("wait")
+            self._waited.add(pid)
+            del self._children[pid]
+            self._drained.notify_all()
 
     def _remove_registration(self) -> bool:
         """Drop this attempt's registration so no stale marker survives the host."""
@@ -492,10 +519,14 @@ class _DarwinCustodyPeer:
             if digest != self.digest:
                 raise PackHostBootstrapError("Runtime custody freeze names another registration")
             self.nonce, self.phase = nonce, "sealing"
-            self.send(["sealed", self.attempt, nonce])
-            for value in self.admissions.values():
-                self.send(["wait", self.attempt, [*value, 0]])
-                self._await_ack("wait")
+            self.send(["sealed", self.attempt, nonce, "ack"])
+            self._await_ack("sealed")
+            # Runtime checks membership and closes stdin after sealed. Let
+            # the ordinary shutdown owner finish each task and report its
+            # real wait. Never manufacture an exit status for a live child.
+            if not self._drained.wait_for(lambda: self.admissions.keys() == self._waited,
+                                          _CUSTODY_EXCHANGE_TIMEOUT_SECONDS):
+                raise PackHostBootstrapError("Runtime custody has incomplete child waits")
             self.send(["settled", self.attempt, self.nonce, self.digest, self._remove_registration()])
             self.phase = "settled"
 
@@ -514,6 +545,57 @@ class _DarwinCustodyPeer:
             raise PackHostBootstrapError("Runtime custody exchange is out of order")
 
 
+_SCOPE_GATE = """\
+import os, sys
+gate = int(sys.argv[1])
+if os.read(gate, 1) != b'G':
+    os._exit(125)
+os.close(gate)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
+
+
+def spawn_foreground_scope(launch, argv, **kwargs):
+    """Keep the original private task session, gating exec on Runtime's ACK."""
+    peer = _DARWIN_CUSTODY_PEER
+    if sys.platform != "darwin" or peer is None:
+        return launch(argv, **kwargs)
+    with peer._lock:
+        if peer.phase != "running":
+            raise PackHostBootstrapError("Runtime custody is closed to new task scopes")
+        reader, writer = os.pipe()
+        try:
+            kwargs["pass_fds"] = (*kwargs.get("pass_fds", ()), reader)
+            process = launch([sys.executable, "-I", "-S", "-c", _SCOPE_GATE, str(reader), *argv], **kwargs)
+            # The normal tracking and cleanup path owns this Popen even on a
+            # refusal. Closing the pipe then exits the gate without exec.
+            process._astrid_scope_gated = True
+            try:
+                from astrid.core.execution.task_scope import retain_foreground_wait
+                retain_foreground_wait(process)
+                identity = _capture_native_host_launch_identity(process.pid)
+                peer.admit(process.pid, os.getpid(), identity["start_sec"], identity["start_usec"],
+                           process=process, scope=True)
+                process._astrid_darwin_peer = peer
+                os.write(writer, b"G")
+            except Exception:
+                logging.getLogger(__name__).exception("Darwin task scope gate refused for pid %s", process.pid)
+            return process
+        finally:
+            os.close(writer)
+            os.close(reader)
+
+
+def untrack_owned_helper(process: subprocess.Popen, tracked: set[subprocess.Popen], lock) -> None:
+    """Keep local ownership until any required wait is acknowledged."""
+    peer = getattr(process, "_astrid_darwin_peer", None) if sys.platform == "darwin" else None
+    if peer is not None:
+        peer.report_wait(process)
+        del process._astrid_darwin_peer
+    with lock:
+        tracked.discard(process)
+
+
 def admit_darwin_custody_helper(process: subprocess.Popen) -> None:
     """Admit one helper the pack host created into its Darwin custody exchange.
 
@@ -521,13 +603,14 @@ def admit_darwin_custody_helper(process: subprocess.Popen) -> None:
     reap a bound child. Off Darwin, and whenever no custody peer is being served,
     admission is a strict no-op so the ordinary host loop is unaffected.
     """
-    if sys.platform != "darwin":
+    if sys.platform != "darwin" or getattr(process, "_astrid_scope_gated", False):
         return
     peer = _DARWIN_CUSTODY_PEER
     if peer is None:
         return
     identity = _capture_native_host_launch_identity(process.pid)
-    peer.admit(process.pid, os.getpid(), identity["start_sec"], identity["start_usec"])
+    peer.admit(process.pid, os.getpid(), identity["start_sec"], identity["start_usec"], process=process)
+    process._astrid_darwin_peer = peer
 
 
 def track_owned_helper(process: subprocess.Popen, tracked: set[subprocess.Popen], lock) -> None:
