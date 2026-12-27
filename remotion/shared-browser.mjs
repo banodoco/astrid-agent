@@ -15,6 +15,10 @@ import {fileURLToPath} from 'node:url';
 // Overrides the shared location (an explicit path must exist; it is never ignored).
 export const BROWSER_ENV = 'ASTRID_REMOTION_BROWSER_EXECUTABLE';
 
+// Remotion's two browser modes: the lean chrome-headless-shell tree (default)
+// and a full Chrome for Testing build, which some GPU captures launch instead.
+export const CHROME_FOR_TESTING = 'chrome-for-testing';
+
 // Remotion evaluates remotion.config.ts (and what it imports) as bundled CommonJS, where import.meta is empty:
 // an unconditional fileURLToPath(import.meta.url) here threw while the config loaded, so no render could start.
 // Native ESM (the frame worker, the scripts) keeps the module-relative default; the config loader runs from
@@ -36,7 +40,7 @@ export const sharedBrowserRoot = ({
   return path.posix.join(xdg && path.posix.isAbsolute(xdg) ? xdg : path.posix.join(home, '.cache'), name);
 };
 
-// Remotion's own layout inside a download: chrome-headless-shell/<platform>/<dir>/<executable>.
+// Remotion's own layout inside a download: <chromeMode>/<platform>/<dir>/<executable>.
 export function browserPlatformDir(platform = process.platform, arch = process.arch) {
   if (platform === 'darwin' && arch === 'arm64') return 'mac-arm64';
   if (platform === 'darwin' && arch === 'x64') return 'mac-x64';
@@ -46,9 +50,15 @@ export function browserPlatformDir(platform = process.platform, arch = process.a
   return null;
 }
 
-export function browserRelativePath(platform = process.platform, arch = process.arch) {
+export function browserRelativePath(platform = process.platform, arch = process.arch, chromeMode = 'headless-shell') {
   const dir = browserPlatformDir(platform, arch);
   if (!dir) return null;
+  if (chromeMode === CHROME_FOR_TESTING) {
+    if (platform === 'win32') return path.join(CHROME_FOR_TESTING, dir, 'chrome-win64', 'chrome.exe');
+    if (platform !== 'darwin') return path.join(CHROME_FOR_TESTING, dir, 'chrome-linux64', 'chrome');
+    return path.join(CHROME_FOR_TESTING, dir, `chrome-${dir}`,
+      'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing');
+  }
   const exe = platform === 'win32' ? 'chrome-headless-shell.exe' : 'chrome-headless-shell';
   const linuxHeadlessShell = platform === 'linux' &&
     (arch === 'arm64' || isAmazonLinux2023());
@@ -95,4 +105,25 @@ export function sharedBrowserExecutable({
   if (!relative) return null;
   const candidate = path.join(root, version, relative);
   return fs.existsSync(candidate) ? candidate : null;
+}
+
+// Which Remotion chrome mode an executable belongs to; null for no path.
+// Remotion's own trees settle this: a chrome-for-testing download, or one that
+// names the headless shell explicitly.
+export function chromeModeForExecutable(executable) {
+  if (!executable) return null;
+  const segments = String(executable).replace(/\\/g, '/').split('/');
+  if (segments.includes(CHROME_FOR_TESTING)) return CHROME_FOR_TESTING;
+  if (segments.includes('chrome-headless-shell') || segments.includes('headless_shell')) return 'headless-shell';
+  const last = segments[segments.length - 1];
+  if (last === 'chrome' || last.toLowerCase() === 'chrome.exe' || last === 'Google Chrome for Testing') {
+    return CHROME_FOR_TESTING;
+  }
+  return 'headless-shell';
+}
+
+// The mode to launch the shared copy with, or null when none resolves (Remotion
+// then keeps its own default).
+export function sharedBrowserMode(opts) {
+  return chromeModeForExecutable(sharedBrowserExecutable(opts));
 }

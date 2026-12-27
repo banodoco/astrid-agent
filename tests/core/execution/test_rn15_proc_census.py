@@ -16,6 +16,13 @@ def _birth(path, tick):
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux /proc census")
 
+_BOOT = "boot"
+
+
+def _birth(path, tick):
+    return groups.platform.linux_birth_id(str(tick), boot_id=_BOOT,
+                                         pidns_inode=(path / "ns/pid").stat().st_ino)
+
 
 def _proc_tree(tmp_path, monkeypatch):
     boot = tmp_path / "sys/kernel/random/boot_id"

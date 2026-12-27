@@ -432,66 +432,73 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
     worker.start()
     try:
         with contextlib.ExitStack() as stack:
-            managed_records = None
-            if target_kind == "runpod":
-                if execute_uploaded_job:
-                    from tests.integrations._pinned_source import owned_cpu_peer
-                    stack.enter_context(owned_cpu_peer(provider, pinned_install, monkeypatch))
-                    from astrid.core.generation.engine_local_server import ensure_local_engine_server
-                    worker_root = Path(pinned_install[3]).resolve()
-                    assert Path(os.environ["ASTRID_ENGINE_ROOT"]).resolve() == worker_root
-                    # `owned_cpu_peer` stops the install fixture's starter before
-                    # replacing tiny_http.py with the test peer. Re-establish the
-                    # supervised owner on this worker-only root, as the managed
-                    # CPU engine harness does, before the uploaded job prepares.
-                    ensure_local_engine_server("comfyui")
-                setup = client.invoke_result("runpod.setup", kind="action", project=None,
-                    inputs={"placement_policy": json.dumps({"kind": "runpod", "engine": "comfyui", "preferences": preferences})},
-                    wait=True, timeout_seconds=90, poll_seconds=0.02, read_managed_outputs=False)
-                assert setup.ok
-                claim_machine(client)
-                controls = dict(placement="runpod", client=client, project=project_id, wait=True)
-            elif target_kind == "attached":
-                # A human's ComfyUI already holds the models its engines' install receipts list (as a
-                # provisioned pod does after its install); the RunPod setup never ran against it.
-                from astrid.core.generation import entries
-                files = [path for engine in dict.fromkeys(("comfyui", *entries.runpod_engines()))
-                         for path in receipt_files(provider._receipt_for(engine))]
-                provider.comfy.installed_files = lambda: files
-                url = stack.enter_context(_attached_comfy(provider.comfy))
-                controls = dict(placement=url, client=client, project=project_id, wait=True)
-            else:
-                managed_records = stack.enter_context(_managed_local_engine(provider, tmp_path, monkeypatch))
-                controls = dict(placement="managed", client=client, project=project_id, wait=True)
-            if trusted_inventory:
-                # Trust exercises execution with unverified declarations, rather than real weights.
-                # Give the stand-in ComfyUI its declared loader names so /prompt can execute;
-                # focused trust tests separately cover an incomplete advertised inventory.
-                from astrid.core.generation import entries
-                from vibecomfy.model_assets import _referenced_model_values
-                declared = []
-                for identifier in SLOT_DEFAULTS[slot]:
-                    workflow = entries._load_entry_workflow(entries.find_entry(identifier))
-                    for reference in _referenced_model_values(workflow):
-                        declared.extend((reference['value'], reference['subdir'] + '/' + reference['value']))
-                installed = provider.comfy.installed_files
-                provider.comfy.installed_files = lambda: [*installed(), *declared]
+            try:
+                managed_records = None
+                if target_kind == "runpod":
+                    if execute_uploaded_job:
+                        from tests.integrations._pinned_source import owned_cpu_peer
+                        stack.enter_context(owned_cpu_peer(provider, pinned_install, monkeypatch))
+                        from astrid.core.generation.engine_local_server import ensure_local_engine_server
+                        worker_root = Path(pinned_install[3]).resolve()
+                        assert Path(os.environ["ASTRID_ENGINE_ROOT"]).resolve() == worker_root
+                        # `owned_cpu_peer` stops the install fixture's starter before
+                        # replacing tiny_http.py with the test peer. Re-establish the
+                        # supervised owner on this worker-only root, as the managed
+                        # CPU engine harness does, before the uploaded job prepares.
+                        ensure_local_engine_server("comfyui")
+                    setup = client.invoke_result("runpod.setup", kind="action", project=None,
+                        inputs={"placement_policy": json.dumps({"kind": "runpod", "engine": "comfyui", "preferences": preferences})},
+                        wait=True, timeout_seconds=90, poll_seconds=0.02, read_managed_outputs=False)
+                    assert setup.ok
+                    claim_machine(client)
+                    controls = dict(placement="runpod", client=client, project=project_id, wait=True)
+                elif target_kind == "attached":
+                    # A human's ComfyUI already holds the models its engines' install receipts list (as a
+                    # provisioned pod does after its install); the RunPod setup never ran against it.
+                    from astrid.core.generation import entries
+                    files = [path for engine in dict.fromkeys(("comfyui", *entries.runpod_engines()))
+                             for path in receipt_files(provider._receipt_for(engine))]
+                    provider.comfy.installed_files = lambda: files
+                    url = stack.enter_context(_attached_comfy(provider.comfy))
+                    controls = dict(placement=url, client=client, project=project_id, wait=True)
+                else:
+                    managed_records = stack.enter_context(_managed_local_engine(provider, tmp_path, monkeypatch))
+                    controls = dict(placement="managed", client=client, project=project_id, wait=True)
+                if trusted_inventory:
+                    # Trust exercises execution with unverified declarations, rather than real weights.
+                    # Give the stand-in ComfyUI its declared loader names so /prompt can execute;
+                    # focused trust tests separately cover an incomplete advertised inventory.
+                    from astrid.core.generation import entries
+                    from vibecomfy.model_assets import _referenced_model_values
+                    declared = []
+                    for identifier in SLOT_DEFAULTS[slot]:
+                        workflow = entries._load_entry_workflow(entries.find_entry(identifier))
+                        for reference in _referenced_model_values(workflow):
+                            declared.extend((reference['value'], reference['subdir'] + '/' + reference['value']))
+                    installed = provider.comfy.installed_files
+                    provider.comfy.installed_files = lambda: [*installed(), *declared]
+                    if managed_records is not None:
+                        write_peer_inventory(provider, managed_records)
+                result = call(GenerationFacade(), controls, tmp_path)
                 if managed_records is not None:
-                    write_peer_inventory(provider, managed_records)
-            result = call(GenerationFacade(), controls, tmp_path)
-            if managed_records is not None:
-                read_peer_events(provider, managed_records)
-            yield client, project_id, provider, result
+                    read_peer_events(provider, managed_records)
+                yield client, project_id, provider, result
+            finally:
+                (tmp_path / "provider-http-events.json").write_text(json.dumps(
+                    {"events": provider.events, "commands": provider.commands,
+                     "rejections": provider.comfy.rejections, "bridge_rejections": provider.bridge_rejections}, indent=1, default=str))
+                executor = getattr(provider, "execution_executor", None)
+                if executor is not None:
+                    executor.shutdown(wait=True, cancel_futures=True)
+                # The stand-ins (an attached ComfyUI, the pod, the owned CPU peer) outlive the host,
+                # as a human's ComfyUI does. An attempt publishes its result before its finally
+                # releases the managed session, so shutdown can find that session still current;
+                # it fences the adapter and repeats the scoped prompt cancellation, which the
+                # endpoint must still answer.
+                host._shutdown.set()
+                worker.join(timeout=35)
+                host.shutdown()
     finally:
-        (tmp_path / "provider-http-events.json").write_text(json.dumps(
-            {"events": provider.events, "commands": provider.commands,
-             "rejections": provider.comfy.rejections, "bridge_rejections": provider.bridge_rejections}, indent=1, default=str))
-        executor = getattr(provider, "execution_executor", None)
-        if executor is not None:
-            executor.shutdown(wait=True, cancel_futures=True)
-        host._shutdown.set()
-        worker.join(timeout=35)
-        host.shutdown()
         daemon.stop()
         if agent_server is not None:
             agent_server.shutdown()
@@ -938,3 +945,35 @@ def _video_source_av(path, seconds=2.4, size="1024x576"):
     subprocess.run([*command, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(path)],
                    check=True, timeout=120)
     return path
+
+
+def test_attached_comfy_outlives_host_shutdown_of_an_unreleased_attempt(tmp_path, monkeypatch, real_runtime,
+                                                                        tuple_sources):
+    """The attached stand-in serves until the host has released its last attempt.
+
+    The host publishes a task's result before its finally cancels the attempt's
+    witnessed prompts and releases the managed session. A caller that observed
+    the result can reach host shutdown while that release is still pending;
+    shutdown then fences the still-current adapter and repeats the scoped
+    cancellation against the attached ComfyUI. A stand-in stopped ahead of the
+    host refuses that cancellation and leaves custody unresolved.
+    """
+    from astrid.core.execution.managed_tool_session import ManagedToolSession
+    shutting_down = threading.Event()
+    begin_shutdown, release = GenericPackHost._begin_shutdown, ManagedToolSession.release
+
+    def observed_shutdown(self):
+        shutting_down.set()
+        return begin_shutdown(self)
+
+    def held_release(self, **kwargs):
+        assert shutting_down.wait(60), "the host never began shutting down"
+        return release(self, **kwargs)
+
+    monkeypatch.setattr(GenericPackHost, "_begin_shutdown", observed_shutdown)
+    monkeypatch.setattr(ManagedToolSession, "release", held_release)
+    with _drive(("audio", "music"), tmp_path, monkeypatch, real_runtime, tuple_sources, target_kind="attached",
+                call=_capability_call(("audio", "music"))) as (client, project_id, provider, result):
+        assert result.ok, json.dumps(result.to_dict(), default=str)[:4000]
+        assert client.tasks.show(result.task_id).data["state"] == "succeeded"
+    assert provider.comfy.prompts and not provider.comfy.rejections

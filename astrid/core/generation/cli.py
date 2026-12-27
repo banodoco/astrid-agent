@@ -6,9 +6,11 @@ import argparse
 import contextlib
 import json
 import logging
+import os
 import sys
 import tempfile
 import time
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from contextvars import ContextVar
 from pathlib import Path
@@ -119,9 +121,23 @@ class _NonEmptyRef(_Once):
         super().__call__(parser, namespace, value, option_string)
 
 
+# The boundary B report link is a help-only detail. The requirements subparser
+# carries this placeholder and resolves it while rendering, so building the
+# parser — and the gateway's own census of its subcommands — never imports the
+# admission stack (Plan 54 SP-17).
+_REPORT_LINK = '__ASTRID_REPORT_LINK__'
+
+
 class _GenerationParser(argparse.ArgumentParser):
     json_errors = False
     requirements_errors = False
+
+    def format_help(self) -> str:
+        text = super().format_help()
+        if _REPORT_LINK in text:
+            from astrid.core.generation.requirements_admission import BETA_ISSUE_URL
+            text = text.replace(_REPORT_LINK, BETA_ISSUE_URL)
+        return text
 
     def error(self, message):
         if self.requirements_errors:
@@ -169,6 +185,17 @@ def _entry_help(description: dict[str, Any]) -> str:
              "Modes: " + ", ".join(description["modes"])]
     if description.get("license_notice"):
         lines.append(description["license_notice"])
+    if description.get("source") == "grouped":
+        lines.append("Owner: " + ", ".join(description.get("owners") or [description.get("pack")]))
+        for item in description["implementations"]:
+            marker = "*" if item["selected"] else " "
+            lines.append(f" {marker} {description['id']}@{item['id']}  {item['entry']}  engine={item['engine']}"
+                         f"  {item['availability']}" + (f": {item['reason']}" if item.get("reason") else ""))
+        problem = description.get("selection_error")
+        if problem:
+            lines.append(f"Selection: {problem['message']}")
+            if problem.get("fix"):
+                lines.append(f"  fix: {problem['fix']}")
     selected = description.get("mode")
     schemas = {selected: description} if selected else description.get("mode_descriptions", {})
     for mode, schema in schemas.items():
@@ -197,6 +224,8 @@ def _intent_groups(description: dict[str, Any]) -> str:
             lines.append(f"  {contribution['id']}: {contribution['skill_section']}")
             lines.append(f"    Choose when: {contribution['choose_when']}")
             lines.append(f"    Gives up: {contribution['gives_up']}")
+            if 'library' in contribution:
+                lines.append(f"    Library: {json.dumps(contribution['library'], sort_keys=True, ensure_ascii=False)}")
         lines.append('')
     return '\n'.join(lines).rstrip() or 'No intent sections declared.'
 
@@ -238,6 +267,24 @@ def _attached_workflow_endpoint(parsed: argparse.Namespace) -> str:
         return targets.normalize_target({'endpoint': endpoint}).endpoint
     except (targets.TargetConfigError, ValueError) as exc:
         raise ValueError(settings.ATTACHED_REFUSAL) from exc
+
+
+def _grouped_request(parsed: argparse.Namespace, values: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve ``--entry TOOL[@IMPLEMENTATION]`` once, before any Runtime or provider is touched.
+
+    Returns the description the request continues with and the selection, which carries the
+    inputs renamed to the implementation's own ports. The tool's values go to the SDK unchanged:
+    it binds them by the same selection.
+    """
+    from astrid.core.generation import settings
+    from astrid.core.generation.entries import select_grouped, validate_grouped_inputs
+
+    pins = settings.read_snapshot(None).content.get('defaults', {})
+    selection = select_grouped(parsed.entry, kind=parsed.modality, mode=parsed.mode,
+                               engine=getattr(parsed, 'engine', None), pins=pins)
+    inputs = validate_grouped_inputs(selection, values)
+    return ({'id': selection['tool'], 'kind': selection['kind'], 'source': 'grouped',
+             'mode': selection['mode']}, {**selection, 'inputs': inputs})
 
 
 def _json_inputs(path: str) -> dict[str, Any]:
@@ -301,8 +348,13 @@ def _parser(
         command.add_argument("--execution", action=_Once, help="Catalog execution backend, when explicitly selected.")
         command.add_argument(
             "--placement", action=_Once, default='auto', metavar="PLACEMENT",
-            help="auto (default), managed, a loopback ComfyUI URL, or runpod.",
+            help="auto (default), managed, a loopback ComfyUI URL, runpod or modal.",
         )
+        command.add_argument("--approval-ref", action=_Once, metavar="DIGEST",
+                             help="Host-issued approval digest for one paid per-call machine call; "
+                                  "requires an explicit --placement machine kind.")
+        command.add_argument("--max-lifetime", action=_Once, type=float, metavar="SECONDS",
+                             help="Bound one paid call's lifetime in seconds. Default: the machine's own bound.")
         command.add_argument("--project", help="Project ID or slug; otherwise use the selected project.")
         command.add_argument("--out", help="Caller-local output file or directory (default: ./outputs/<task-id>/).")
         command.add_argument("--dry-run", action="store_true", help="Show the generation plan without running it.")
@@ -354,6 +406,11 @@ def _parser(
                          help='With --as-entry: save the entry and queue nothing on any target.')
     command.add_argument('--inputs-json', action=_Once, metavar='FILE')
     command.add_argument("--placement", action=_Once, default="auto")
+    command.add_argument("--approval-ref", action=_Once, metavar="DIGEST",
+                         help="Host-issued approval digest for one paid per-call machine call; "
+                              "requires an explicit --placement machine kind.")
+    command.add_argument("--max-lifetime", action=_Once, type=float, metavar="SECONDS",
+                         help="Bound one paid call's lifetime in seconds. Default: the machine's own bound.")
     command.add_argument("--mode", action=_Once, help="Workflow mode, when it cannot be inferred.")
     command.add_argument("--project")
     command.add_argument("--out")
@@ -380,27 +437,69 @@ def _parser(
     command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
     command.add_argument('--json', action='store_true')
     if include_requirements:
-        command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file; never install or run it.')
+        # Raw epilog: the report link must reach the reader unbroken. It is the
+        # one boundary B label's report link (RS1.5 boundary_status), resolved
+        # when this help renders rather than when a request is parsed.
+        command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file '
+                                 '(read-only), or apply an approved plan with --apply DIGEST.',
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog='Apply imports FILE into the saved entry named by --entry NAME and\n'
+                                        'records its action record and lock there (an ENTRY-only form is not\n'
+                                        'supported). It needs a one-time custody enrollment first:\n'
+                                        '  astrid generate requirements-enroll\n'
+                                        'A failed, restarted or interrupted apply continues with --resume;\n'
+                                        'a retry is never a new start.\n'
+                                        'On macOS and Windows apply is a beta: the approval protection is not '
+                                        'yet proven there.\nReport problems at ' + _REPORT_LINK)
         command.add_argument('source', metavar='FILE', help='JSON workflow file (ENTRY and Python are not supported).')
         command.add_argument('--placement', action=_Once, default='auto')
         command.add_argument('--add', action='append', default=[], metavar='URL[@REF]')
         command.add_argument('--add-model', action='append', default=[], metavar='DEST=URL#sha256')
-        command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
+        command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[],
+                             help='user_env, or --consent code=CODE from the plan to approve node code outside '
+                                  'the catalog or baked pins.')
+        command.add_argument('--apply', action=_Once, metavar='DIGEST',
+                             help='Install exactly the approved plan with this digest. Code outside the catalog '
+                                  'or baked pins also needs --consent code=CODE. Needs --entry NAME. Beta on '
+                                  'macOS and Windows (see below).')
+        command.add_argument('--entry', action=_Once, metavar='NAME',
+                             help='With --apply: the saved entry that receives FILE, the action record and '
+                                  'the lock.')
+        intent = command.add_mutually_exclusive_group()
+        intent.add_argument('--resume', action='store_true',
+                            help='With --apply: continue the recorded operation for DIGEST after a failure, '
+                                 'restart or interruption; only remaining actions run.')
+        intent.add_argument('--inspect', action='store_true',
+                            help='With --apply: show the recorded operation for DIGEST (read-only).')
+        command.add_argument('--recover', action='store_true',
+                             help='With --apply --resume: recover an interrupted download or acknowledge a '
+                                  'publication only from independently verified evidence.')
         command.add_argument('--dry-run', action='store_true', help='Preview only (also the default).')
         command.add_argument('--json', action='store_true', help='Print the exact plan as JSON (also the default).')
+        command = sub.add_parser('requirements-enroll',
+                                 help='Enroll the one-time custody home that requirements --apply needs.',
+                                 description='Create the owner-only custody home and witness that '
+                                             '`generate requirements --apply` records its operations in, for the '
+                                             'Runtime realm and actor of this verified session. Apply never '
+                                             'enrolls on its own. These files keep other users out; they do not '
+                                             'protect against other programs running as you.')
+        command.add_argument('--reenroll', action='store_true',
+                             help='After an Astrid or VibeComfy upgrade: enroll a new custody home. Operations '
+                                  'in the old home are not carried forward.')
+        command.add_argument('--json', action='store_true', help='Print the result as JSON (also the default).')
     command = sub.add_parser('fetch-models', help='Show, then download on confirmation, the models an entry lacks on your own ComfyUI.')
     command.add_argument('entry')
     command.add_argument('mode')
     command.add_argument('--comfy-url', required=True)
     command.add_argument('--apply', metavar='PLAN_SHA256', help='Download exactly the plan with this digest.')
     command.add_argument('--json', action='store_true')
-    from os import environ
-
-    from astrid.core.generation import comfy_portable
+    # The portable installer's package and its file-lock dependency are heavy
+    # and are only needed by the command itself, so its user-local default is
+    # resolved at dispatch, not while building the parser the help path renders
+    # (Plan 54 SP-27).
     command = sub.add_parser('install-comfyui', help='Show, then on confirmation set up, a separate ComfyUI Portable install on this computer.',
                              description='Set up a separate ComfyUI Portable install on this computer at no cost.')
-    command.add_argument('--destination', type=Path,
-                         default=comfy_portable.default_destination(environ, sys.platform))
+    command.add_argument('--destination', type=Path, default=None)
     action = command.add_mutually_exclusive_group()
     action.add_argument('--apply', metavar='OFFER_SHA256', help='Install exactly the offer with this digest.')
     action.add_argument('--restore', metavar='ATTACHMENT_SHA256',
@@ -461,6 +560,26 @@ def _parser(
     command.add_argument('--json', action='store_true')
     command.add_argument('--logs', action='store_true', help='Print the collected failure logs.')
     command.add_argument('--name', help='Print only the named failure log (requires --logs).')
+    command = sub.add_parser('inspect', help='Inspect one generation attempt\'s on-disk evidence (read-only).')
+    command.add_argument('target', nargs='?',
+                         help='A result file or attempt directory, or a task/attempt id; omit for the newest.')
+    command.add_argument('--compiled-prompt', action='store_true',
+                         help='Include the whole compiled API prompt (large).')
+    command.add_argument('--nodes', metavar='FILTER',
+                         help='Comma-separated class substrings or exact node ids; returns only those nodes.')
+    command.add_argument('--trace', action='store_true', help='Include the terminal and history trace.')
+    command.add_argument('--outputs', action='store_true',
+                         help='Verify each delivered artifact exists on disk.')
+    command.add_argument('--json', action='store_true')
+    command = sub.add_parser('import', help='Import a raw ComfyUI API JSON workflow into a canonical bundle.')
+    command.add_argument('file', help='Raw ComfyUI API JSON workflow file.')
+    command.add_argument('--out', help='Bundle directory (default: workflows/<id>).')
+    command.add_argument('--id', dest='workflow_id', metavar='WORKFLOW_ID',
+                         help='Workflow id (default: a slug derived from FILE).')
+    command.add_argument('--add', action='append', default=[], metavar='URL@COMMIT[:ClassA,ClassB]',
+                         help='Pin one custom-node repository at an exact 40-char commit.')
+    command.add_argument('--replace', action='store_true', help='Overwrite an existing workflow.py.')
+    command.add_argument('--json', action='store_true')
     return parser
 
 
@@ -488,8 +607,8 @@ def _values(parsed):
 
 def _parse_codex_ref(value):
     """Parse --ref as PATH [role=TEXT], preserving the caller's ordering."""
-    from pathlib import Path
     import shlex
+    from pathlib import Path
 
     parts = shlex.split(value)
     if not parts:
@@ -607,9 +726,22 @@ def _workflow_comfy_url(parsed: argparse.Namespace) -> dict[str, str]:
     return {'comfy_url': url} if url else {}
 
 
-def _workflow_command(parsed: argparse.Namespace, *, output=None) -> int:
+def _workflow_command(parsed: argparse.Namespace, *, output=None, parser=None) -> int:
     """Route authored workflows through the same target admission as entries."""
     output = sys.stdout if output is None else output
+    try:
+        # The paid approval and its bound are settled here, before any Runtime
+        # connection or source retention, so a mistyped approval or bound is a
+        # usage error instead of a refused paid call.
+        placement = cli_shared.placement_request(parsed.placement, parsed.approval_ref, parsed.max_lifetime)
+    except (TypeError, ValueError) as exc:
+        if parser is None:
+            raise
+        parser.error(str(exc))
+    if placement is None:
+        # ``auto`` keeps the target route; the facade resolves the saved default.
+        placement = "auto"
+    placement_kind = placement.get("kind") if isinstance(placement, dict) else placement
     from astrid.core.generation import entries
 
     try:
@@ -669,14 +801,14 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None) -> int:
         saved_code_approvals = authorize_nodes(source_nodes, placement_class=resolved.kind,
             consent=parsed.consent, entry=previous, retry_argv=retry)
     from astrid.core.generation.placement import is_runpod_placement
-    if is_runpod_placement(parsed.placement) and not parsed.dry_run and not parsed.no_run:
+    if is_runpod_placement(placement_kind) and not parsed.dry_run and not parsed.no_run:
         # Same order as entries: the local dry run (with its preflight) before a claimed machine
         # is required, and before --as-entry writes anything.
-        _generate_facade().workflow(workflow=path, placement=parsed.placement, mode=parsed.mode,
+        _generate_facade().workflow(workflow=path, placement=placement, mode=parsed.mode,
             inputs=values, dry_run=True, client=None, project=parsed.project, out=parsed.out,
             **_controls(parsed))
         from astrid.sdk.generation import _require_claimed_machine
-        _require_claimed_machine(parsed.placement)
+        _require_claimed_machine(placement_kind)
     if parsed.as_entry:
         entries.resolve_workflow_inputs(path, values, mode=parsed.mode,
                                         required=not parsed.no_run, **_workflow_comfy_url(parsed))
@@ -689,8 +821,13 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None) -> int:
             # Retained additions and the canonical import can change the actual
             # node set. Validate that exact bundle, then attach its records to
             # the same unpublished revision before VibeComfy commits it.
+            staged_workflow = entries._load_entry_workflow(staged)
+            # A bundle that builds here can still be unreadable later when
+            # its declared source member was not carried into the staged
+            # revision; refuse publication instead of reporting a save.
+            entries.require_declared_source_member(staged_workflow, Path(staged['bundle']))
             actual_nodes = entries.engine_table()['comfyui'].workflow_requirements(
-                [entries._load_entry_workflow(staged)])['extra']['nodes']
+                [staged_workflow])['extra']['nodes']
             approved = require_approved_nodes(actual_nodes, saved_code_approvals, placement_class=resolved.kind)
             write_entry_approvals(revision, approved)
 
@@ -703,7 +840,7 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None) -> int:
     def generate(client=None):
         facade = _generate_facade()
         if not parsed.as_entry:
-            return facade.workflow(workflow=path, placement=parsed.placement, mode=parsed.mode,
+            return facade.workflow(workflow=path, placement=placement, mode=parsed.mode,
                 inputs=values, dry_run=parsed.dry_run, client=client,
                 project=parsed.project, out=parsed.out, **_controls(parsed))
         from astrid.sdk.generation import _explicit_workflow_needs, _load_model_registry
@@ -712,7 +849,7 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None) -> int:
         if mode not in entry['modes']:
             selected = dict(entry, modes=[mode], needs=_explicit_workflow_needs(entry['needs']))
         return facade._generate_on_target(registry=_load_model_registry(), model=None,
-            mode=mode, modality=selected['kind'], placement=parsed.placement, execution=None,
+            mode=mode, modality=selected['kind'], placement=placement, execution=None,
             inputs=values, dry_run=False, workflow_entry=selected,
             client=client, project=parsed.project, out=parsed.out, **_controls(parsed))
     if parsed.dry_run:
@@ -833,11 +970,16 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     if parsed.modality == 'requirements':
         from astrid.core.generation.requirements import main as requirements_main
         return requirements_main(parsed, output=output)
+    if parsed.modality == 'requirements-enroll':
+        from astrid.core.generation.requirements_enrollment import main as enroll_main
+        return enroll_main(parsed, output=output)
     if parsed.modality == 'fetch-models':
         from astrid.core.generation.asset_gaps import main as fetch_models_main
         return fetch_models_main(parsed)
     if parsed.modality == 'install-comfyui':
         from astrid.core.generation import comfy_portable
+        if parsed.destination is None:
+            parsed.destination = comfy_portable.default_destination(os.environ, sys.platform)
         return comfy_portable.main(parsed, stderr=sys.stderr)
     if parsed.modality == 'targets':
         return _targets_command(parsed)
@@ -855,6 +997,10 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         return 2 if payload['status'] == 'blocked' else 0
     if parsed.modality == 'failure':
         return _failure_command(parsed)
+    if parsed.modality == 'inspect':
+        return _inspect_command(parsed, output=output)
+    if parsed.modality == 'import':
+        return _import_command(parsed, output=output)
     if parsed.modality == 'release':
         with _open_client() as client:
             result = _generate_facade().release(engine=parsed.engine, placement=parsed.placement,
@@ -904,17 +1050,17 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
                     description = describe_entry(parsed.workflow, mode=parsed.mode,
                         **({'intent': True} if parsed.intent else {}))
             else:
-                description = describe_entry(parsed.entry, mode=parsed.mode,
-                    **({'intent': True} if parsed.intent else {}))
+                from astrid.core.generation.entries import describe_grouped
+                description = (describe_grouped(parsed.entry, parsed.mode)
+                               or describe_entry(parsed.entry, mode=parsed.mode,
+                                                 **({'intent': True} if parsed.intent else {})))
         except (ValueError, KeyError) as exc:
             parser.error(str(exc))
         print(json.dumps(description, indent=2, sort_keys=True) if parsed.json
               else _intent_groups(description) if parsed.intent else _entry_help(description))
         return 0
     if parsed.modality == "workflow":
-        if output is sys.stdout:
-            return _workflow_command(parsed)
-        return _workflow_command(parsed, output=output)
+        return _workflow_command(parsed, output=output, parser=parser)
     if parsed.model and parsed.entry and parsed.model != parsed.entry:
         parser.error("--model and --entry select different generation entries")
     if parsed.modality == 'audio' and parsed.mode == 'workflow' and not parsed.entry:
@@ -1004,12 +1150,19 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         from .entries import _EntryDiscovery
         discovery = timed_call("entry discovery", _EntryDiscovery)
 
+    selection = None
     if parsed.entry or parsed.inputs_json:
         try:
             from astrid.sdk.command_timing import timed_call
-            description, values = timed_call("entry lookup", discovery.resolve_entry_inputs,
-                selector, values,
-                mode=parsed.mode, kind=parsed.modality)
+
+            from .entries import grouped_rows_for
+            if parsed.entry and grouped_rows_for(selector):
+                # A grouped tool: the one selection every later step carries (describe, dry run, submission).
+                description, selection = timed_call("entry lookup", _grouped_request, parsed, values)
+            else:
+                description, values = timed_call("entry lookup", discovery.resolve_entry_inputs,
+                    selector, values,
+                    mode=parsed.mode, kind=parsed.modality)
         except (ValueError, KeyError, TypeError) as exc:
             if parser.json_errors:
                 from astrid.sdk.generation import GenerationInputError
@@ -1024,14 +1177,26 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     values.update(codex_inputs)
     from astrid.sdk.exceptions import AstridSDKError
 
+    try:
+        # The approved call and its bound are decided here, before any Runtime
+        # connection: an unusable approval must not reach a paid transport.
+        placement = cli_shared.placement_request(parsed.placement, parsed.approval_ref, parsed.max_lifetime)
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
+    if placement is None:
+        # ``auto`` keeps the target route; the facade resolves the saved default.
+        placement = "auto"
     kwargs: dict[str, Any] = {
-        "placement": parsed.placement,
+        "placement": placement,
         "dry_run": parsed.dry_run,
         **values,
         **_controls(parsed),
     }
     if parsed.entry:
         kwargs["entry"] = parsed.entry
+        if selection is not None:
+            # Submission re-resolves the tool and must land on what this command validated.
+            kwargs["expect_selection"] = selection['digest']
     else:
         kwargs["model"] = parsed.model
     for name in ("mode", "execution", "project", "out"):
@@ -1050,8 +1215,9 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         if discovery is not None:
             # An explicit entry is refused locally, with the invocation preflight a submission runs,
             # before a claimed machine is required. No facade or Runtime is touched on the way.
-            offline_request_preflight(selector, mode=kwargs.get('mode'), inputs=values,
-                                      discovery=discovery)
+            offline_request_preflight(
+                selection['entry'] if selection is not None else selector, mode=kwargs.get('mode'),
+                inputs=selection['inputs'] if selection is not None else values, discovery=discovery)
         _require_claimed_machine(parsed.placement)
     from .delivery import admitted_project, open_url_for
     admitted = None
@@ -1067,8 +1233,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         requirements = None
         if parsed.dry_run:
             from .entries import inspect_entry_inputs
-            row = discovery.find_entry(selector) if discovery is not None else None
-            requirements = inspect_entry_inputs(row, values)
+            row = discovery.find_entry(selection['entry'] if selection is not None else selector) if discovery is not None else None
+            requirements = inspect_entry_inputs(row, selection['inputs'] if selection is not None else values)
         if (parsed.dry_run and not (requirements and requirements.handle_ids)) or (_KIND_SPEC[parsed.modality].get('prompt_only_guard') and _prompt_only_video(
                 model=parsed.model, entry=parsed.entry, inputs=values)):
             # Let the facade refuse before opening a Runtime connection.
@@ -1214,6 +1380,73 @@ def _kept_failure(before: set[tuple[str | None, int | None]], *, kind: str = 'ru
         _logger.debug("Could not read the retained failure context", exc_info=True)
 
 
+def _redacted_paths(payload: Mapping[str, Any], keys: Sequence[str]) -> dict[str, Any]:
+    """One path spelling for both streams, so stderr and stdout never disagree."""
+    from astrid.core._shared.log_redaction import redact_log
+
+    def redact(value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_log(value)
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        if isinstance(value, Mapping):
+            return {name: redact(item) for name, item in value.items()}
+        return value
+
+    return {**payload, **{key: redact(payload[key]) for key in keys if key in payload}}
+
+
+def _inspect_command(parsed, *, output) -> int:
+    """Read one attempt's evidence; a settled run is read back through Runtime."""
+    from astrid.core._shared.log_redaction import redact_log
+    from astrid.core.contracts.errors import redact_credential_data
+    from astrid.core.generation import inspect_run
+
+    try:
+        payload = inspect_run.inspect_attempt(
+            parsed.target, compiled_prompt=parsed.compiled_prompt, nodes=parsed.nodes,
+            trace=parsed.trace, outputs=parsed.outputs,
+        )
+    except inspect_run.InspectError as exc:
+        message = redact_log(str(exc))
+        if parsed.json:
+            print(json.dumps({'ok': False, 'error': message}, indent=2, sort_keys=True), file=output)
+        print(message, file=sys.stderr)
+        return 1
+    payload = _redacted_paths(payload, ("source", "compiled_prompt_source"))
+    if parsed.json:
+        # Order is the contract: ``warnings`` is always the first key, so do not sort.
+        print(json.dumps(redact_credential_data(payload), indent=2), file=output)
+    else:
+        print(inspect_run.render_summary(payload), file=output)
+    return 0
+
+
+def _import_command(parsed, *, output) -> int:
+    """Write a canonical VibeComfy bundle from a raw ComfyUI API JSON file."""
+    from astrid.core._shared.log_redaction import redact_log
+    from astrid.core.generation import inspect_run
+
+    try:
+        payload = inspect_run.import_workflow_file(
+            parsed.file, out=parsed.out, workflow_id=parsed.workflow_id,
+            add=parsed.add, replace=parsed.replace,
+        )
+    except (inspect_run.InspectError, ValueError, OSError) as exc:
+        message = redact_log(str(exc) or type(exc).__name__)
+        if parsed.json:
+            print(json.dumps({'ok': False, 'error': message}, indent=2, sort_keys=True), file=output)
+        print(message, file=sys.stderr)
+        return 1
+    payload = _redacted_paths(payload, ("bundle_dir", "workflow_path", "then_argv",
+                                        "template_argv", "next_step"))
+    if parsed.json:
+        print(json.dumps(payload, indent=2, sort_keys=True), file=output)
+    else:
+        print(inspect_run.render_import_summary(payload), file=output)
+    return 0
+
+
 def subcommand_names() -> tuple[str, ...]:
     """Every subcommand this CLI defines, read from its own parser."""
     for action in _parser(include_requirements=True)._actions:
@@ -1265,14 +1498,17 @@ def _main_with_errors(argv: list[str] | None = None) -> int:
     output = _generation_output.get()
     if output is None:
         output = sys.stdout
-    from astrid.core.generation.preflight import generation_error
-    from astrid.sdk.generation import _NO_MACHINE
     before: set[tuple[str | None, int | None]] = set()
-    from astrid.core.generation.placement import is_runpod_placement
     selected = argv[argv.index('--placement') + 1:][:1] if '--placement' in argv else []
     kind = selected[0] if selected else ''
     preview = argv[:1] == ['requirements']
-    runpod = not preview and is_runpod_placement(kind)
+    # Only a named placement needs the placement model, and only a failure needs
+    # the error bridge. Keeping both off the parse/help path is Plan 54 SP-27.
+    runpod = False
+    if kind and not preview:
+        from astrid.core.generation.placement import is_runpod_placement
+
+        runpod = is_runpod_placement(kind)
     if runpod:
         try:
             from astrid.core.generation.placement import _runpod_leases
@@ -1295,6 +1531,9 @@ def _main_with_errors(argv: list[str] | None = None) -> int:
         finally:
             _generation_output.reset(token)
     except (RuntimeError, ValueError, OSError, ImportError) as exc:
+        from astrid.core.generation.preflight import generation_error
+        from astrid.sdk.generation import _NO_MACHINE
+
         if preview:
             from astrid.core.generation.preflight import GenerationReadinessError
             # Only the already-sanitized preview/producer refusal crosses this

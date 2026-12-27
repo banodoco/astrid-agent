@@ -1,0 +1,8 @@
+{
+  "kind": "authored_api_graph",
+  "pack": "short_video_pack",
+  "workflow_id": "short_video_comfy",
+  "graph": "workflow.json",
+  "deterministic": true,
+  "note": "A Wan 2.1 text-to-video API graph, stored bare (`{node_id: {class_type, inputs}}`) as the pinned VibeComfy loader accepts it. The author entry declares its own ports, so describe never loads this graph; execution does."
+}

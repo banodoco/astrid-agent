@@ -11,8 +11,10 @@ rest.  **`--mode` is required** (SD-005).
 
 The direct executor backend loop is `music`. The typed SDK facade accepts
 `mode="tts"` and routes it to `generation.generate_speech`, which emits exact
-speech plus WordBoundary timing; direct action invocation of `tts` remains a
-clear validation error. `sfx` remains reserved for a future action.
+speech plus WordBoundary timing, and `mode="sfx"` to the ComfyUI Foley entry
+(`astrid generate audio --mode sfx`). Direct action invocation of `tts` or `sfx`
+is refused with an `AstridError` (`input_rejected`, field `mode`) naming where
+that mode runs.
 
 ## Starting models (cloud)
 
@@ -176,7 +178,7 @@ rejected at argparse.
 ## Validation rules
 
 1. **Missing `--mode`** → rejected at argparse (required argument, SD-005).
-2. **Mode `tts` / `sfx`** → rejected with "not wired this sprint".
+2. **Mode `tts` / `sfx`** → refused with an `AstridError` naming the route that serves it.
 3. **Missing `requires`** (only `prompt` for the music models above) → hard-fail
    BEFORE any HTTP call.
 4. **`--execution` must name a registered backend** such as `local` or `cloud`.

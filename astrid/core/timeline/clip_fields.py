@@ -126,9 +126,32 @@ def is_reserved(name: str) -> bool:
     return name in _load()[1]
 
 
-@lru_cache(maxsize=1)
+_animations_cache: tuple[tuple[tuple[str, int, int], ...], Mapping[str, frozenset[str]]] | None = None
+
+
+def _animations_fingerprint() -> tuple[tuple[str, int, int], ...]:
+    files = []
+    for path in sorted(_ANIMATIONS_DIR.glob("*/element.yaml")):
+        try:
+            stamp = path.stat()
+        except OSError:
+            files.append((str(path), -1, -1))
+            continue
+        files.append((str(path), stamp.st_size, stamp.st_mtime_ns))
+    return tuple(files)
+
+
 def _animations() -> Mapping[str, frozenset[str]]:
-    """Allowed animation identifiers and phases from the V3 pack manifests."""
+    """Allowed animation identifiers and phases from the V3 pack manifests.
+
+    Cached by manifest fingerprint so an animation installed after startup
+    is discovered without a restart (#1564); unchanged manifests keep
+    serving the cached mapping.
+    """
+    global _animations_cache
+    fingerprint = _animations_fingerprint()
+    if _animations_cache is not None and _animations_cache[0] == fingerprint:
+        return _animations_cache[1]
     out: dict[str, frozenset[str]] = {}
     for path in sorted(_ANIMATIONS_DIR.glob("*/element.yaml")):
         try:
@@ -145,7 +168,9 @@ def _animations() -> Mapping[str, frozenset[str]]:
             phases = frozenset(str(value) for value in phase)
         if isinstance(meta, Mapping) and isinstance(meta.get("id"), str):
             out[meta["id"]] = phases
-    return MappingProxyType(out)
+    result = MappingProxyType(out)
+    _animations_cache = (_animations_fingerprint(), result)
+    return result
 
 
 def _animation_ids(phase: str) -> list[str]:

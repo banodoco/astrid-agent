@@ -39,7 +39,7 @@ from runtime_protocol import platform
 from runtime_protocol.dirfd import filesystem as os
 
 from astrid.core.execution.platform_helpers import owned_by_current_user, process_control_report
-from astrid.core.execution.process_group import process_birth_identity
+from astrid.core.execution.process_group import linux_birth_scope, process_birth_identity
 
 OWNERSHIP_ROOT = "/tmp/astrid-runpod-worker-owners"
 _SAFE_ID = re.compile(r"[A-Za-z0-9_.:/@+-]{1,512}\Z")
@@ -62,6 +62,20 @@ def _identity(value: str) -> str:
     if not isinstance(value, str) or not _SAFE_ID.fullmatch(value):
         raise WorkerProcessError("ownership identifiers must be bounded secret-free identifiers")
     return value
+
+
+def _birth_identity(value: Any) -> str:
+    """Accept a canonical Linux birth scope, else a safe non-Linux birth token.
+
+    Linux birth ids carry the ``proc-start-ticks:<tick>;boot:<id>;pidns:<inode>``
+    scope, whose ``;`` separators never appear in an ownership identifier.  The
+    strict ``_SAFE_ID`` charset still governs pod/account/executor/incarnation ids.
+    """
+    if isinstance(value, str) and linux_birth_scope(value) is not None:
+        return value
+    if isinstance(value, str) and _SAFE_ID.fullmatch(value):
+        return value
+    raise WorkerProcessError("process birth identity must be a bounded secret-free identifier")
 
 
 def _absolute(value: str) -> Path:
@@ -176,7 +190,7 @@ class WorkerProcessHandle:
         for field in ("pid", "pgid", "sid", "lock_fd"):
             if type(row[field]) is not int or row[field] < (0 if field == "lock_fd" else 1):
                 raise WorkerProcessError("invalid process identity in ownership marker")
-        _identity(row["birth_id"])
+        _birth_identity(row["birth_id"])
         _absolute(row["marker_path"])
         _absolute(row["lock_path"])
         return cls(**row)

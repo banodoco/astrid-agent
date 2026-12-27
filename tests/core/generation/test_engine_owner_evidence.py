@@ -11,6 +11,7 @@ import sys
 import time
 
 import pytest
+from runtime_protocol import platform
 
 from astrid.core.execution import process_group
 from astrid.core.generation import engine_custody as custody

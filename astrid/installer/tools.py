@@ -104,7 +104,16 @@ def validate_manifest(value: dict) -> dict:
     omp_source(value["tools"]["omp"])
     if value["tools"]["node"]["version"] != "20.19.4":
         raise ValueError("Remotion requires Node 20.19.4.")
-    validate_default_packs(value.get("packs", {}))
+    packs = value.get("packs", {})
+    validate_default_packs(packs)
+    # Requested IDs are roots. The canonical transaction expands approved
+    # companions; installed recovery verifies the resulting selected closure.
+    if "requested_packs" in value:
+        requested = value["requested_packs"]
+        if (not isinstance(requested, (list, tuple))
+                or any(not isinstance(pack_id, str) for pack_id in requested)
+                or len(requested) != len(set(requested)) or not set(requested) <= set(packs)):
+            raise ValueError("Installed release manifests require requested_packs to name unique approved pins.")
     if "pack_build" in value:
         validate_pack_build(value["pack_build"])
     return value

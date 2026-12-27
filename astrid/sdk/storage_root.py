@@ -19,6 +19,8 @@ CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "astrid-runtime.j
 STATE_HOME_ENV = "ASTRID_STATE_HOME"
 XDG_STATE_HOME_ENV = "XDG_STATE_HOME"
 
+MACHINE_ATTEMPTS = "machine-attempts"
+
 
 def _safe_absolute(value: str | Path, *, base: Path) -> Path:
     path = Path(value).expanduser()
@@ -31,6 +33,61 @@ def _safe_absolute(value: str | Path, *, base: Path) -> Path:
         if current.is_symlink():
             raise ValueError(f"Astrid runtime data root contains a symlink component: {path}")
     return path
+
+
+def _user_state_root() -> Path:
+    """The persistent support root of a wheel: user-owned, never a checkout, project or pack."""
+    return _safe_absolute(Path.home() / ".astrid-data", base=Path.home())
+
+
+def _holds_machine_state(directory: Path) -> bool:
+    try:
+        return directory.is_dir() and any(directory.iterdir())
+    except OSError:
+        # Present but unreadable state cannot be proved absent.
+        return True
+
+
+def _relocated_machine_state_error(selected: Path, existing: Path) -> ValueError:
+    return ValueError(
+        f"machine attempts and paid approvals already exist at {existing}, while this "
+        f"installation would use {selected}. Choose one explicitly with {DATA_ROOT_ENV} "
+        "before paid or per-call generation; no journal was moved, replaced or selected "
+        "automatically."
+    )
+
+
+def resolve_machine_attempt_directory() -> Path:
+    """Return the private directory of machine-attempt journals and paid approvals.
+
+    Host state must stay outside the implementation checkout, the user's projects
+    and every pack root. The support root's ``machine-attempts`` directory is the
+    durable location wherever it can be one. A checkout's checked-in default
+    (``.astrid-data`` inside the repository) cannot, so there the persistent
+    user-state root takes its place. Either way a location that already holds
+    attempts or approvals is never left for an empty one, which would issue a
+    second budget for the same approval. An explicit ``ASTRID_RUNTIME_DATA_ROOT``
+    is a deliberate choice. This function only reads; it never creates or moves
+    state.
+    """
+    from astrid.core.foundation.project_paths import PROJECTS_ROOT_ENV
+
+    selected = resolve_runtime_data_root() / MACHINE_ATTEMPTS
+    user_state = _user_state_root() / MACHINE_ATTEMPTS
+    if not os.environ.get(DATA_ROOT_ENV, "").strip():
+        if selected.resolve().is_relative_to(CONFIG_PATH.parent.parent.resolve()):
+            selected, existing = user_state, selected
+        else:
+            existing = user_state
+        if existing != selected and _holds_machine_state(existing):
+            raise _relocated_machine_state_error(selected, existing)
+    projects = os.environ.get(PROJECTS_ROOT_ENV, "").strip()
+    if projects and selected.resolve().is_relative_to(Path(projects).expanduser().resolve()):
+        raise ValueError(
+            f"machine attempts and paid approvals must stay outside the user projects root "
+            f"{projects}; choose another support root with {DATA_ROOT_ENV}"
+        )
+    return selected
 
 
 def resolve_xdg_runtime_root() -> Path | None:
@@ -203,7 +260,7 @@ def resolve_runtime_data_root(*, fallback: bool = True) -> Path | None:
     # A wheel does not ship the source checkout's top-level config. Keep its
     # fallback persistent and cwd-independent rather than silently falling
     # back to the neutral launcher's old external support tree.
-    return _safe_absolute(Path.home() / ".astrid-data", base=Path.home()) if fallback else None
+    return _user_state_root() if fallback else None
 
 
 def ensure_no_unmigrated_runtime(data_root: Path) -> None:
@@ -257,5 +314,6 @@ __all__ = [
     "DATA_ROOT_ENV",
     "UPGRADE_ACTION",
     "ensure_no_unmigrated_runtime",
+    "resolve_machine_attempt_directory",
     "resolve_runtime_data_root",
 ]

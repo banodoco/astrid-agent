@@ -403,3 +403,31 @@ def test_function_preimported_video_and_audio(realm, tmp_path, free_edit):  # no
     assert len(evaluations) == 1
     timeline.undo(publications=[result["receipt"]["receipt_id"]])
     assert not opened(session).bundle["parent"]["clips"]
+
+
+def test_function_media_label(realm, tmp_path):  # noqa: F811
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    tl = opened(session)
+    opening = tmp_path / '00-opening.png'
+    Image.new('RGB', (16, 12), 'red').save(opening)
+    voice = wav(tmp_path / 'voice.wav')
+
+    def place(t):
+        t.add(opening, at=0, hold=1, id='opening', label='Opening')
+        t.add(voice, at=0, hold=1, id='voice')
+
+    result = tl.commit(place, idempotency_key='media-label')
+    parent = result['data']['canonical_document']['parent_revision']['payload']
+    clips = {row['id']: row for row in parent['clips']}
+    assert clips['opening']['label'] == 'Opening'
+    assert 'label' not in clips['voice']
+
+    def place_in_shot(t):
+        shot = t.add_shot('Labelled', at=2, duration=2, id='labelled-shot')
+        shot.add(voice, at=0, hold=1, id='shot-voice', label='Shot voice')
+
+    tl.commit(place_in_shot, idempotency_key='media-label-shot')
+    shot_clips = opened(session).bundle['shots']['labelled-shot']['internal_timeline']['clips']
+    labelled = {row['id']: row for row in shot_clips}
+    assert labelled['shot-voice']['label'] == 'Shot voice'

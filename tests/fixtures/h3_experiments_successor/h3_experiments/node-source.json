@@ -1,0 +1,16 @@
+{
+  "repository": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment.git",
+  "commit": "14cc4824d965f7c900b427b4d2d0241c8e7df58c",
+  "license": "MIT",
+  "license_url": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/LICENSE",
+  "object_info": {
+    "pack_slug": "ComfyUI-MiniMaxH3-Experiment",
+    "git_commit": "14cc4824d965f7c900b427b4d2d0241c8e7df58c",
+    "classes": [
+      "H3ExperimentsMaskProfile",
+      "H3ExperimentsOmniReferenceBlend",
+      "H3ExperimentsVirtualHeadStart",
+      "H3ExperimentsGeneratedTimelineOffset"
+    ]
+  }
+}

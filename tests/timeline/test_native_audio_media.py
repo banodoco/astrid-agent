@@ -86,3 +86,57 @@ def test_native_audio_birth_refuses_invalid_audio_inputs_without_mutation(owner,
         with pytest.raises(CommandError):
             execute(bundle, [track_command, media_command], verified_media=bad_verified)
         assert bundle == before
+
+
+def _frame_window_case():
+    """#5371 F40: a 24 fps window exact in integer frames, whose IEEE-754 sum
+    overshoots the source duration by ~2e-15 (from=200/24, to=(200+170)/24
+    against a 370/24 s source)."""
+    fps = 24
+    window = {"from": 200 / fps, "to": 200 / fps + 170 / fps, "hold": 170 / fps}
+    document, _old, media, verified = inputs("audio")
+    verified = [dict(row, duration_seconds=370 / fps) for row in verified]
+    return bundle_from_document(document), media, verified, window
+
+
+@pytest.mark.parametrize("owner", ["parent", "occurrence"])
+def test_native_audio_birth_accepts_exact_frame_window_with_float_overshoot(owner):
+    bundle, media, verified, window = _frame_window_case()
+    lane_owner, track = ("parent", "voice") if owner == "parent" else ("occurrence:occ-a", "voice")
+    track_command = capture_track_create(bundle, lane_owner, {"id": track, "kind": "audio"})
+    with_track = execute(bundle, [track_command]).bundle
+    row = {"id": "audio-child", "clipType": "audio", "asset": media["asset"], "track": track,
+           "at": 0.125, "speed": 1, **window}
+    if owner == "parent":
+        media_command = capture_clip_add_media(with_track, row, media, verified_media=verified)
+    else:
+        media_command = capture_occurrence_add_media(
+            with_track, "occurrence:occ-a", row, media, verified_media=verified)
+    plan = execute(bundle, [track_command, media_command], verified_media=verified)
+    clip = State(plan.bundle).entity(lane_owner + "/clip:audio-child")
+    assert (clip["from"], clip["to"], clip["hold"]) == (window["from"], window["to"], window["hold"])
+
+
+@pytest.mark.parametrize("owner", ["parent", "occurrence"])
+@pytest.mark.parametrize("failure", ["hold-mismatch", "overlong-window"])
+def test_native_audio_birth_still_refuses_a_real_window_error(owner, failure):
+    bundle, media, verified, window = _frame_window_case()
+    lane_owner, track = ("parent", "voice") if owner == "parent" else ("occurrence:occ-a", "voice")
+    track_command = capture_track_create(bundle, lane_owner, {"id": track, "kind": "audio"})
+    with_track = execute(bundle, [track_command]).bundle
+    bad = dict(window)
+    if failure == "hold-mismatch":
+        bad["hold"] = window["hold"] + 0.5
+    else:
+        bad["to"] = window["to"] + 0.5
+        bad["hold"] = bad["to"] - bad["from"]
+    row = {"id": "audio-child", "clipType": "audio", "asset": media["asset"], "track": track,
+           "at": 0.125, "speed": 1, **bad}
+    before = copy.deepcopy(with_track)
+    with pytest.raises(CommandError):
+        if owner == "parent":
+            capture_clip_add_media(with_track, row, media, verified_media=verified)
+        else:
+            capture_occurrence_add_media(
+                with_track, "occurrence:occ-a", row, media, verified_media=verified)
+    assert with_track == before

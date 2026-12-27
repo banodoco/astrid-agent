@@ -210,8 +210,7 @@
           "modality": "image"
         }
       ],
-      "duration": 5,
-      "continuation": true
+      "duration": 5
     }
   }
 ]

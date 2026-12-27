@@ -497,3 +497,82 @@ def test_no_open_materializes_without_launching(monkeypatch, tmp_path: Path) -> 
     assert result.data["open_requested"] is False
     assert result.data["opened"] is False
     assert "--no-open" in result.data["open_error"]
+
+
+def _quiet_open(monkeypatch) -> None:
+    monkeypatch.setattr("astrid.sdk.project_render.platform.system", lambda: "Darwin")
+    monkeypatch.setattr("astrid.sdk.project_render.subprocess.run", lambda argv, check: None)
+
+
+@pytest.mark.parametrize("problem", [None, "the file has no video stream"])
+def test_open_reports_the_local_playability_it_verified(monkeypatch, tmp_path: Path, problem) -> None:
+    _quiet_open(monkeypatch)
+    monkeypatch.setattr("astrid.sdk.project_render.playable_video_problem", lambda path: problem)
+
+    result = RemoteRuns(_Runtime()).open(cache_root=tmp_path)
+
+    assert result.ok
+    assert result.data["playable"] is (problem is None)
+    assert result.data.get("playable_error") == problem
+    # The user's own playback confirmation stays a separate fact.
+    assert result.data["playback_confirmed"] is False
+
+
+@pytest.mark.skipif(not __import__("shutil").which("ffmpeg"), reason="needs ffmpeg to make a real video")
+def test_playability_probe_accepts_a_real_video_and_refuses_other_bytes(tmp_path: Path) -> None:
+    from astrid.sdk.project_render import playable_video_problem
+
+    video = tmp_path / "ok.mp4"
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "testsrc=size=64x48:rate=10:duration=1", "-pix_fmt", "yuv420p", str(video)], check=True)
+    junk = tmp_path / "junk.mp4"
+    junk.write_bytes(b"not a video")
+
+    assert playable_video_problem(video) is None
+    assert playable_video_problem(junk) is not None
+
+
+def test_open_refuses_a_publication_that_belongs_to_another_task_or_attempt(monkeypatch, tmp_path: Path) -> None:
+    _quiet_open(monkeypatch)
+    for field, value in (("task_id", "T-other"), ("attempt_id", "an-earlier-attempt")):
+        runtime = _Runtime()
+        original = runtime.get_task
+
+        def get_task(task_id, original=original, field=field, value=value):
+            task = original(task_id)
+            task["attempt_id"] = "A-current"
+            task["result"]["outputs"][0][field] = value
+            return task
+
+        runtime.get_task = get_task
+
+        result = RemoteRuns(runtime).open(cache_root=tmp_path)
+
+        assert not result.ok
+        assert result.error.code == "integrity_error"
+        assert "another task or attempt" in result.error.message
+
+
+@pytest.mark.parametrize(("head", "newer"), [(2, False), (3, True)])
+def test_open_reports_the_pinned_version_and_newer_edits_without_changing_either(
+    monkeypatch, tmp_path: Path, head: int, newer: bool,
+) -> None:
+    _quiet_open(monkeypatch)
+    runtime = _Runtime()
+    runtime.runs = [{"run_id": "R-v2", "project_id": "P-1", "capability_id": "rendering.render", "status": "completed",
+                     "created_at": "2026-01-01", "task_ids": ["T-v2"], "spec": {"spec": {"timeline_ref": "TL-main"}}}]
+    runtime.get_project = lambda ref: {"project_id": "P-1", "slug": ref}
+    runtime.list_timelines = lambda project_id, *, cursor=None, limit=50: [
+        [{"timeline_id": "TL-main", "slug": "main", "config_version": head}], None]
+    original = runtime.get_task
+    runtime.get_task = lambda task_id: {
+        **original(task_id),
+        "spec": {"spec": {"timeline_ref": "TL-main", "inputs": {
+            "output_name": "review.mp4", "timeline_authority": {"config_version": 2}}}},
+    }
+
+    result = RemoteRuns(runtime).open(project="demo", timeline="main", cache_root=tmp_path)
+
+    assert result.ok
+    assert result.data["timeline_version"] == 2
+    assert result.data["newer_edits"] is newer

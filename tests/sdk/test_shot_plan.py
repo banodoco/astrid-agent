@@ -659,6 +659,38 @@ def test_shot_media_rounds_only_sub_half_frame_boundary_overruns(tmp_path, realm
             video, at=0, range=(0, 1 + 1 / 30), id='overrun'), label='One frame over')
 
 
+def test_shot_add_trimmed_within_shot_commits(tmp_path, realm):
+    import subprocess
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline._common import TimelineEditError
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    video = tmp_path / 'video.mp4'
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=red:s=32x32:r=30:d=4',
+                    '-pix_fmt', 'yuv420p', str(video)], check=True)
+    tl = Timeline.open(candidate['project_id'], candidate['timeline_id'], client=session.client,
+                       outbox_path=tmp_path / 'outbox.json')
+
+    def build(t):
+        ranged = t.add_shot('Trimmed range', at=0, duration=1, id='trimmed-range')
+        ranged.add(video, at=0, range=(0, 4), id='range-trimmed').trim(0, 1)
+        held = t.add_shot('Trimmed hold', at=1, duration=1, id='trimmed-hold')
+        held.add(video, at=0, hold=4, id='hold-trimmed').trim(0, 0.5)
+
+    result = tl.commit(build, label='Trim within shot')
+    assert result['status'] == 'accepted'
+    ranged = tl.bundle['shots']['trimmed-range']['internal_timeline']['clips'][0]
+    held = tl.bundle['shots']['trimmed-hold']['internal_timeline']['clips'][0]
+    assert (ranged['from'], ranged['to'], ranged['hold']) == (0, 1, 1)
+    assert (held['from'], held['to'], held['hold']) == (0, 0.5, 0.5)
+
+    with pytest.raises(TimelineEditError, match=r'media ends .* ms after its shot'):
+        tl.commit(lambda t: t.add_shot('Untrimmed', at=3, duration=1, id='untrimmed').add(
+            video, at=0, range=(0, 4), id='untrimmed-clip'), label='Untrimmed')
+
+
 @pytest.mark.parametrize('kind', ['audio', 'image'])
 def test_same_local_media_can_be_placed_twice_in_one_commit(tmp_path, realm, kind):
     import subprocess

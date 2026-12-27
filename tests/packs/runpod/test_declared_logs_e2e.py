@@ -15,7 +15,12 @@ from astrid.core.execution.generic_host import GenericPackHost
 from astrid.core.generation import cli
 from astrid.core.generation.engine_custody import engine_log_path
 from astrid.packs.runpod import failure_receipt, machine
-from astrid.packs.runpod.remote_placement import MANIFEST_MARK, RESULT_MARK, manifest_command
+from astrid.packs.runpod.remote_placement import (
+    MANIFEST_MARK,
+    RESULT_MARK,
+    manifest_command,
+    return_archive_command,
+)
 from astrid.sdk.contracts import DomainResult
 from tests.test_generic_host import FakeRuntime, _write_manifest
 
@@ -33,6 +38,9 @@ def test_remote_logs_are_collectable_by_host_after_machine_is_gone(tmp_path, exi
     (job_dir / 'stderr').write_text('remote stderr\n')
     (run_root / 'result.json').write_text('{}\n')
     (out / 'engine.log').write_text('engine output\n')
+    # A completed generation leaves its result manifest in ``out``; the fetch
+    # authenticates it and collects the declared entries (SP-36).
+    (out / 'manifest.json').write_text(json.dumps({'schema_version': 1, 'outputs': []}) + '\n')
     from astrid.core._shared import run_logs
     run_logs.declare(out, run_logs.LogDecl('engine', 'engine', 'engine.log'))
 
@@ -49,6 +57,11 @@ def test_remote_logs_are_collectable_by_host_after_machine_is_gone(tmp_path, exi
                            if line.startswith(MANIFEST_MARK))
     with (job_dir / 'stdout').open('a') as stdout:
         stdout.write(f'{RESULT_MARK}{{}}\n{MANIFEST_MARK}{manifest_digest}\n')
+    # The pod tees its job stdout into the run's report, then builds the one
+    # return archive the controller reads back (SP-4); everything the run left
+    # is captured before the job is gone.
+    (run_root / 'report.txt').write_text((job_dir / 'stdout').read_text())
+    subprocess.run(['bash', '-c', return_archive_command(str(run_root))], check=True, timeout=60)
 
     class Ops:
         def exec(self, command, timeout):
@@ -147,6 +160,8 @@ sys.exit(2)
     with (job_dir / 'stdout').open('w') as stdout, (job_dir / 'stderr').open('w') as stderr:
         completed = subprocess.run(['bash', str(command)], stdout=stdout, stderr=stderr, timeout=60, check=False)
     assert completed.returncode == 2
+    (run_root / 'report.txt').write_text((job_dir / 'stdout').read_text())
+    subprocess.run(['bash', '-c', return_archive_command(str(run_root))], check=True, timeout=60)
 
     class Ops:
         def exec(self, command, timeout):
@@ -198,6 +213,7 @@ sys.exit(2)
     engine_copy = out / 'logs/engine.log'
     data = engine_copy.read_bytes()
     engine_copy.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+    subprocess.run(['bash', '-c', return_archive_command(str(run_root))], check=True, timeout=60)
     with pytest.raises(machine.MachineError, match='exit 2') as tampered:
         owner.fetch(run, tmp_path / 'tampered')
     bad_receipt = failure_receipt.record_failure({'failure': tampered.value, 'stage': 'fetch', 'lease': lease, 'run': run},

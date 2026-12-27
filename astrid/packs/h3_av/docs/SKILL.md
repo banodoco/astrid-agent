@@ -73,7 +73,9 @@ to inspect holes and their sources. These installed JSON recipes are starting
 points, not snippets to copy into the skill:
 
 - [source-free](recipes/source-free.json): generate a whole audiovisual shot.
-- [references](recipes/references.json): generate with reference media.
+- [references](recipes/references.json): generate with reference media, including
+  a previs or blocking video as a `<Video 1>` reference for camera move and
+  timing, with the move also written out ("pushes in continuously, no cut").
 - [character-swap](recipes/character-swap.json): use a video performance and
   replacement image with the Character Swap adapter.
 - [continuation](recipes/continuation.json): keep a captured prefix and extend it.
@@ -99,5 +101,5 @@ input contract; see
 `astrid generate video --entry h3 --help`. Inspect the selected occurrence,
 resolved assets, boundaries and warnings. `--write FILE` saves a filled request;
 reopen it through normal request admission with the same asset map before
-submitting through the same entry without `--dry-run` when ready. A dry run proves admission, not visual or voice quality. H3 inference
+submitting through the same entry without `--dry-run` when ready. A dry run proves admission, not visual or voice quality. A submission without `--dry-run` waits; if you admit with `--no-wait`, follow each task with `astrid tasks follow <task> --project <P>` in the background instead of polling `astrid tasks show`, so a failed job is never missed. H3 inference
 requires a qualified RunPod worker; see [compute profiles](../../../../docs/reference/compute-profiles.md).

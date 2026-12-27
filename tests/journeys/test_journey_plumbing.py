@@ -621,6 +621,31 @@ def test_generator_pure_parts() -> None:
         "profile": "astrid", "source_checkout": "/a", "runtime_checkout": "/r", "runtime_environment": "/env"}
 
 
+def test_media_only_publication_copies_only_a_valid_resolution() -> None:
+    media = [{"object_id": "sha256:aa", "digest": "sha256:aa", "resolution": "640x360"},
+             {"object_id": "sha256:bb", "digest": "sha256:bb"},
+             {"object_id": "sha256:cc", "digest": "sha256:cc", "resolution": "0x0"},
+             {"object_id": "sha256:dd", "digest": "sha256:dd", "resolution": "abc"}]
+    assets = reference_realm.media_only_publication("proj", media)["parent_composition"]["registry"]["assets"]
+    assert assets["clip1"] == {"media_id": "sha256:aa", "content_sha256": "aa", "type": "video", "resolution": "640x360"}
+    assert "resolution" not in assets["clip2"] and "resolution" not in assets["clip3"] and "resolution" not in assets["clip4"]
+    assert [assets[f"clip{n}"]["media_id"] for n in (2, 3, 4)] == ["sha256:bb", "sha256:cc", "sha256:dd"]
+
+
+@pytest.mark.ffmpeg
+def test_probed_resolution_reports_the_real_clip_size(tmp_path: Path) -> None:
+    outputs = []
+    for name, kwargs, expected in (("big.mp4", {}, "640x360"),
+                                   ("tiny.mp4", {"seconds": reference_realm.TINY_CLIP_SECONDS,
+                                                 "size": reference_realm.TINY_CLIP_SIZE}, "320x180")):
+        output = tmp_path / name
+        subprocess.run(reference_realm.ffmpeg_clip_argv(output, 0, **kwargs), check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        outputs.append((output, expected))
+    assert [reference_realm.probed_resolution(output) for output, _ in outputs] == [expected for _, expected in outputs]
+    assert reference_realm.probed_resolution(tmp_path / "missing.mp4") is None
+
+
 # integration: builds a realm with the Runtime package (a second checkout) in subprocesses.
 @pytest.mark.integration
 @pytest.mark.ffmpeg
@@ -656,9 +681,11 @@ def test_generated_reference_is_a_valid_stopped_reference(tmp_path: Path) -> Non
     assert seed["previous"] == {"revision_id": bootstrap["revision_id"], "publication_id": bootstrap["publication_id"]}
     assert (seed["receipt"]["command_kind"], seed["receipt"]["idempotency_key"]) == ("timeline.commit", "journey-publish")
     # The timeline content is the media-only publication: clips at 0, 4 and 8 s on one visual track, each naming its clip.
-    media = [objects[f"clip{n}.mp4"] for n in (1, 2, 3)]
+    # The realm holds each generated clip's real probed resolution in its asset record.
+    media = [{**objects[f"clip{n}.mp4"], "resolution": "640x360"} for n in (1, 2, 3)]
     publication = reference_realm.media_only_publication(project["project_id"], media)
     assert parent["payload"] == reference_realm.seeded_parent(publication)
+    assert {asset["resolution"] for asset in parent["payload"]["registry"]["assets"].values()} == {"640x360"}
     assert [c["at"] for c in parent["payload"]["clips"]] == [0, 4, 8]
     assert parent["payload"]["config"]["tracks"] == [{"id": "video", "kind": "visual", "label": "Video"}]
     assert sorted(m["media_id"] for m in parent["dependency_manifest"]["media"]) == sorted(m["object_id"] for m in media)

@@ -181,6 +181,10 @@ def test_image_facade_forwards_recipe_and_keeps_promptless_upscale(monkeypatch, 
             ok=True, raw_result={"payload": {GENERATION_RESULT_KEY: GenerationResult(run_dir=tmp_path).to_dict(), "returncode": 0}},
         )
 
+    # The cloud path resolves its provider credential before dispatch. The mocked
+    # invoke never sends anything, so a dummy key satisfies the precondition
+    # without changing what this forwarding test asserts.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     monkeypatch.setattr(sdk, "invoke", fake_invoke)
     astrid.generate.image(
         model="z-image", mode="t2i", execution="cloud", project="demo",

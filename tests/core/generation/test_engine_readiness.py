@@ -200,6 +200,7 @@ def installation(tmp_path_factory, request):
     a04_source = request.param == "comfyui-a04"
     version = COMFY_VERSION if engine == ENGINE else "0.43.2"
     mp = pytest.MonkeyPatch()
+    request.addfinalizer(mp.undo)  # Undo on setup failure too, so a broken double can never leak process-wide.
     tmp = tmp_path_factory.mktemp("readiness")
     mp.setenv("TMPDIR", str(tmp))  # Existing ProcessCustody native scratch belongs to this test.
     root = tmp / "install"

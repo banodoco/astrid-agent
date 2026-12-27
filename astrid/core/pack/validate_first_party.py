@@ -27,6 +27,39 @@ ValidationContext = Literal["standalone", "assembled"]
 
 
 @dataclass(frozen=True)
+class SkippedPackEntry:
+    """One manifest entry validation deliberately did not check.
+
+    ``authoring_only`` entries live in the pack tree for authors, so the
+    canonical validator skips them as runtime resources. The report names
+    each one with reason ``authoring_only`` instead of omitting it silently.
+    """
+
+    pack_id: str | None
+    path: str
+    kind: str
+    authoring_reason: str
+
+    @property
+    def id(self) -> str:
+        return self.path
+
+    @property
+    def reason(self) -> str:
+        return "authoring_only"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pack_id": self.pack_id,
+            "id": self.path,
+            "path": self.path,
+            "kind": self.kind,
+            "reason": self.reason,
+            "authoring_reason": self.authoring_reason,
+        }
+
+
+@dataclass(frozen=True)
 class PackRootValidation:
     """Static result for one explicit pack root in an aggregate check."""
 
@@ -42,6 +75,7 @@ class PackRootValidation:
     skill_exports: tuple[str, ...]
     errors: tuple[str, ...]
     warnings: tuple[str, ...]
+    skipped: tuple[SkippedPackEntry, ...] = ()
 
     @property
     def active(self) -> bool:
@@ -85,6 +119,10 @@ class PackValidationReport:
         ]
 
     @property
+    def skipped(self) -> tuple[SkippedPackEntry, ...]:
+        return tuple(entry for result in self.results for entry in result.skipped)
+
+    @property
     def valid(self) -> bool:
         return not self.errors
 
@@ -113,6 +151,7 @@ class PackValidationReport:
             "valid": self.valid,
             "errors": self.errors,
             "warnings": self.warnings,
+            "skipped": [entry.to_dict() for entry in self.skipped],
             "counts": self.counts,
             "roots": [
                 {
@@ -209,6 +248,7 @@ def validate_pack_roots(
                 skill_exports=metadata["skill_exports"],
                 errors=tuple(errors),
                 warnings=tuple(warnings),
+                skipped=metadata["skipped"],
             )
         )
     return PackValidationReport(
@@ -311,6 +351,30 @@ def _read_pack_metadata(path: Path) -> dict[str, Any]:
         for candidate in sorted(path.rglob("SKILL.md")):
             if not candidate.is_symlink():
                 skill_paths.append(candidate.relative_to(path).as_posix())
+    pack_id = data.get("id") if isinstance(data.get("id"), str) else None
+    skipped_entries: list[SkippedPackEntry] = []
+    raw_authoring_only = data.get("authoring_only")
+    if isinstance(raw_authoring_only, list):
+        for item in raw_authoring_only:
+            if not isinstance(item, dict):
+                continue
+            entry_path = item.get("path")
+            entry_kind = item.get("kind")
+            entry_reason = item.get("reason")
+            if (
+                isinstance(entry_path, str)
+                and entry_path
+                and isinstance(entry_kind, str)
+                and isinstance(entry_reason, str)
+            ):
+                skipped_entries.append(
+                    SkippedPackEntry(
+                        pack_id=pack_id,
+                        path=entry_path,
+                        kind=entry_kind,
+                        authoring_reason=entry_reason,
+                    )
+                )
     return {
         "id": data.get("id") if isinstance(data.get("id"), str) else None,
         "status": data.get("status", "active") if isinstance(data.get("status", "active"), str) else "active",
@@ -322,6 +386,7 @@ def _read_pack_metadata(path: Path) -> dict[str, Any]:
         "skill_description": skill_description,
         "skill_exports": tuple(skill_paths),
         "error": error,
+        "skipped": tuple(skipped_entries),
     }
 
 
@@ -450,6 +515,7 @@ __all__ = [
     "is_first_party_packs_root_candidate",
     "PackRootValidation",
     "PackValidationReport",
+    "SkippedPackEntry",
     "validate_pack_roots",
     "validate_first_party_packs_root",
     "validate_first_party_packs_root_report",

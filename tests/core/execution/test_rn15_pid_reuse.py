@@ -10,6 +10,8 @@ import pytest
 from astrid.core.execution import custody_broker as custody
 from astrid.core.execution import process_group as groups
 
+_BOOT = "boot"
+_PIDNS = "1234"
 
 _CLOCK = {"boot_id": "boot", "pidns_inode": 1234, "time_ns_inode": 7,
           "boottime_offset_ns": 0, "clock_ticks_per_second": 100}

@@ -17,6 +17,9 @@ from runtime_protocol import platform
 from astrid.core.execution import custody_broker as custody
 from astrid.core.execution import process_group as groups
 
+_HELD_BIRTH = "proc-start-ticks:5;boot:boot;pidns:1234"
+_DESCENDANT_BIRTH = "proc-start-ticks:77;boot:boot;pidns:1234"
+
 
 @pytest.fixture
 def without_stdlib_pidfds(monkeypatch):
@@ -205,8 +208,8 @@ def test_pack_host_and_retained_custody_without_stdlib_pidfds(tmp_path, without_
 def test_strict_custody_never_falls_back_when_pidfd_open_is_missing(tmp_path, monkeypatch, runtime_pidfd_provider):
     runtime_pidfd_provider.pidfd_open.side_effect = OSError(errno.ENOSYS, "pidfd_open failed")
     monkeypatch.setattr(platform, "_process_control", "strict")
-    monkeypatch.setattr(groups, "held_child_birth_identity", lambda _pid: "boot:5")
-    monkeypatch.setattr(groups, "process_birth_identity", lambda pid=None: "actor" if pid is None else "boot:5")
+    monkeypatch.setattr(groups, "held_child_birth_identity", lambda _pid: _HELD_BIRTH)
+    monkeypatch.setattr(groups, "process_birth_identity", lambda pid=None: "actor" if pid is None else _HELD_BIRTH)
     owner = custody.ProcessCustody(scope_root=tmp_path)
     with pytest.raises(OSError) as error:
         owner.bind_launch(SimpleNamespace(pid=123))
@@ -215,22 +218,22 @@ def test_strict_custody_never_falls_back_when_pidfd_open_is_missing(tmp_path, mo
 
 @pytest.mark.linux_native
 def test_sandbox_held_launch_is_signalled_through_its_popen(tmp_path, monkeypatch, sandbox_mode):
-    monkeypatch.setattr(groups, "held_child_birth_identity", lambda _pid: "boot:5")
-    monkeypatch.setattr(groups, "process_birth_identity", lambda pid=None: "actor" if pid is None else "boot:5")
+    monkeypatch.setattr(groups, "held_child_birth_identity", lambda _pid: _HELD_BIRTH)
+    monkeypatch.setattr(groups, "process_birth_identity", lambda pid=None: "actor" if pid is None else _HELD_BIRTH)
     monkeypatch.setattr(platform, "signal_process", lambda *_: pytest.fail("held launch signalled by PID"))
     process = SimpleNamespace(pid=123, send_signal=Mock(), poll=Mock(return_value=None))
     owner = custody.ProcessCustody(scope_root=tmp_path)
     owner.bind_launch(process)
     birth, target = owner._handles[123]
-    assert birth == "boot:5" and isinstance(target, custody._CheckedPidTarget) and target.identity is None
-    owner.signal(123, "boot:5", platform.TERM)
+    assert birth == _HELD_BIRTH and isinstance(target, custody._CheckedPidTarget) and target.identity is None
+    owner.signal(123, _HELD_BIRTH, platform.TERM)
     process.send_signal.assert_called_once_with(platform.TERM)
     owner.release_pidfds(only_exited=True)
     assert owner._handles[123][1] is not custody._PIDFD_RELEASED  # still running: still the obligation
     process.poll.return_value = 0
     owner.release_pidfds(only_exited=True)
     assert owner._handles[123][1] is custody._PIDFD_RELEASED
-    owner.signal(123, "boot:5", platform.KILL)  # released: a no-op
+    owner.signal(123, _HELD_BIRTH, platform.KILL)  # released: a no-op
     process.send_signal.assert_called_once()
 
 
