@@ -173,6 +173,13 @@ class AttentionTerm:
     their original mass may explicitly mark every share ``partitioned=True``.
     The freed mass goes only to unheld rows. Other controls can still add
     pulls, but no other share may compete for this redistribution.
+
+    A control whose gains may include a full-strength ``1`` beside fractional
+    ones may instead mark every share ``weighted_partition=True``: the same
+    single redistribution, but each reduction is held against one baseline and
+    the residual is split between the remaining recipients by their weighted
+    baseline — the allocation a standalone ``merge_weights`` computes. One term
+    carries one opt-in, never both.
     """
 
     control: str
@@ -184,6 +191,12 @@ class AttentionTerm:
     # Independent controls keep their existing host-ordered composition.
     partitioned: bool = field(default=False, kw_only=True)
 
+    # Opt in to the owner's *weighted* partition: one redistribution over one
+    # control's disjoint groups where a full-strength gain may stand beside
+    # fractional ones; each reduction is held against one baseline and the
+    # residual is split between the remaining recipients by their weighted baseline.
+    weighted_partition: bool = field(default=False, kw_only=True)
+
     def __post_init__(self) -> None:
         if not isinstance(self.control, str) or not self.control:
             raise PreparationError('an attention term needs the control that declares it')
@@ -194,6 +207,10 @@ class AttentionTerm:
         if type(self.partitioned) is not bool or self.partitioned and (
                 self.mode != 'share' or self.joint is not None or not 0 <= self.amount < 1):
             _refuse(self.control, 'a partition requires disjoint shares with gains in [0, 1)')
+        if type(self.weighted_partition) is not bool or self.weighted_partition and (
+                self.partitioned or self.mode != 'share' or self.joint is not None or self.amount < 0):
+            _refuse(self.control,
+                    'a weighted partition requires disjoint shares with non-negative gains')
 
 
 @dataclass(frozen=True)
@@ -214,12 +231,16 @@ class AttentionPlan:
     ``pulls`` may be stacked and ``shares`` is one redistribution per set of
     rows: a jointly declared group becomes one, and the group order is the
     host's — by rows, never by pack id or declaration order — so a rename or a
-    reorder cannot move the compiled result.
+    reorder cannot move the compiled result. ``partitioned`` says one control
+    owns that redistribution under the single-owner opt-in; ``weighted_partition``
+    says the same redistribution admits a full-strength gain, held against the one
+    baseline and split into its residual recipients by their weighted baseline.
     """
 
     pulls: tuple[tuple[frozenset[int], float], ...]
     shares: tuple[tuple[frozenset[int], float], ...]
     partitioned: bool = False
+    weighted_partition: bool = False
 
 
 def _one_redistribution_per_row(shares: Sequence[ResolvedTerm]) -> tuple[tuple[frozenset[int], float], ...]:
@@ -254,11 +275,18 @@ def plan_attention(layout: PackedLayout, terms: Sequence[AttentionTerm]) -> Atte
                                      term.amount, term.joint))
     shares = [term for term in resolved if term.mode == 'share']
     partitioned = any(term.partitioned for term in terms)
-    if partitioned:
-        owner = next(term.control for term in terms if term.partitioned)
+    weighted_partition = any(term.weighted_partition for term in terms)
+    if partitioned or weighted_partition:
+        if partitioned and weighted_partition:
+            _refuse_pair(next(term.control for term in terms if term.partitioned),
+                         next(term.control for term in terms if term.weighted_partition),
+                         'one declaration cannot mix the two partition opt-ins')
+        owner = next(term.control for term in terms if term.partitioned or term.weighted_partition)
         for term in terms:
-            if term.mode == 'share' and (not term.partitioned or term.control != owner):
-                _refuse_pair(owner, term.control, 'one partition cannot include a competing redistribution')
+            if term.mode == 'share' and (
+                    not (term.partitioned or term.weighted_partition) or term.control != owner):
+                _refuse_pair(owner, term.control,
+                             'one partition cannot include a competing redistribution')
         if any(not term.rows for term in shares):
             _refuse(owner, 'an empty share does not select a packed row')
     for index, first in enumerate(shares):
@@ -273,7 +301,7 @@ def plan_attention(layout: PackedLayout, terms: Sequence[AttentionTerm]) -> Atte
             _refuse_pair(first.control, second.control,
                          f'{first.control} and {second.control} both share the {ATTENTION} rows')
     return AttentionPlan(tuple((term.rows, term.amount) for term in resolved if term.mode == 'pull'),
-                         _one_redistribution_per_row(shares), partitioned)
+                         _one_redistribution_per_row(shares), partitioned, weighted_partition)
 
 
 def _partition_weights(weights: list[float], shares: tuple[tuple[frozenset[int], float], ...]) -> list[float]:
@@ -290,6 +318,32 @@ def _partition_weights(weights: list[float], shares: tuple[tuple[frozenset[int],
         else:
             result.append((weight / free) * remaining if free else 0.0)
     return result
+
+
+def _weighted_partition_weights(weights: list[float],
+                                shares: tuple[tuple[frozenset[int], float], ...]) -> list[float]:
+    """The owner's weighted partition: hold each reduction against one baseline.
+
+    Every covered row keeps ``natural * gain`` of the *natural* (softmax) mass
+    while its gain is below one; a gain of one or more, and every row no share
+    reaches, is a recipient. The held mass comes off the one baseline and the
+    residual is split between recipients in proportion to their weighted
+    baseline ``natural * gain`` — the allocation RAMP's standalone
+    ``merge_weights`` computes. When nothing is free, only the held mass
+    renormalizes.
+    """
+    gain = {row: value for rows, value in shares for row in rows}
+    total = math.fsum(weights)
+    natural = [weight / total if total else 0.0 for weight in weights]
+    weighted = [value * gain.get(index, 1.0) for index, value in enumerate(natural)]
+    held = [value if gain.get(index, 1.0) < 1.0 else 0.0 for index, value in enumerate(weighted)]
+    free = [value - keep for value, keep in zip(weighted, held)]
+    free_total = math.fsum(free)
+    if not free_total:
+        held_total = math.fsum(held)
+        return [value / held_total if held_total else 0.0 for value in held]
+    spread = max(0.0, 1.0 - math.fsum(held)) / free_total
+    return [keep + value * spread for keep, value in zip(held, free)]
 
 
 def compose(layout: PackedLayout, terms: Sequence[AttentionTerm], *, logits: Sequence[float],
@@ -315,7 +369,9 @@ def compose(layout: PackedLayout, terms: Sequence[AttentionTerm], *, logits: Seq
         weights.append(math.exp(values[row] + biases[row]
                                 + math.fsum(amount for rows, amount in plan.pulls if row in rows)))
 
-    if plan.partitioned:
+    if plan.weighted_partition:
+        weights = _weighted_partition_weights(weights, plan.shares)
+    elif plan.partitioned:
         weights = _partition_weights(weights, plan.shares)
     else:
         for rows, gain in plan.shares:

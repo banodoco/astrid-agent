@@ -53,9 +53,11 @@ class RampCaller:
 
     ``gains`` is one ``(gain, rows)`` per distinct strength — exactly the
     ``by_gain`` map ``AnchorAttention.declaration`` builds. Each declared ``share``
-    opts into the host's single-owner partition **only while every gain is in
-    ``[0, 1)``**; a control carrying a gain of exactly ``1`` declares every term
-    unpartitioned and the host composes it unchanged rather than dropping it.
+    opts into the host's single-owner partition **while every gain is in ``[0, 1)``**.
+    A mixed declaration — a full-strength ``1`` beside a fractional gain — asks for
+    the host's explicit **weighted** partition instead: each reduction is held
+    against the one baseline and the residual is split between the remaining
+    recipients by their weighted baseline.
     """
 
     def __init__(self, gains):
@@ -63,10 +65,15 @@ class RampCaller:
 
     def declaration(self, broker):
         gains = sorted(self.gains, key=lambda term: term[0])
-        partitioned = all(0.0 <= gain < 1.0 for gain, _ in gains)
+        if all(0.0 <= gain < 1.0 for gain, _ in gains):
+            return tuple(
+                broker.AttentionTerm(control=CONTROL, mode="share", rows=rows,
+                                     amount=gain, partitioned=True)
+                for gain, rows in gains
+            )
         return tuple(
             broker.AttentionTerm(control=CONTROL, mode="share", rows=rows,
-                                 amount=gain, partitioned=partitioned)
+                                 amount=gain, weighted_partition=True)
             for gain, rows in gains
         )
 
@@ -162,19 +169,20 @@ def test_all_held_rows_renormalize_only_the_held_mass():
     assert row == pytest.approx((0.65 / 0.95, 0.30 / 0.95))
 
 
-# --- 4. A gain of 1 beside a fractional gain: declared, unpartitioned ---------
+# --- 4. A gain of 1 beside a fractional gain: the weighted partition ----------
 
-def test_a_gain_of_one_declares_every_term_unpartitioned_and_composes_unchanged():
+def test_a_gain_of_one_beside_a_fractional_gain_asks_for_the_weighted_partition():
     layout = PackedLayout(rows=3, blocks={"k0": (0,), "k1": (1,), "k2": (2,)})
     caller = RampCaller([(1.0, (0,)), (0.5, (1,))])
     terms = caller.declaration(host.AttentionBroker())
-    assert [term.partitioned for term in terms] == [False, False]  # not dropped
+    assert [term.partitioned for term in terms] == [False, False]         # not the single-owner one
+    assert [term.weighted_partition for term in terms] == [True, True]    # the weighted one
     assert [term.amount for term in terms] == [0.5, 1.0]
-    # The unpartitioned path the host takes when the caller does not opt in.
+    # Held rows keep n*s off the one baseline (row 1 holds 1/3 * 0.5); the gain-1
+    # row (row 0) and the free row (row 2) split the residual 1 - 1/6 by their
+    # weighted baseline (both 1/3): 1/3 * (5/6)/(2/3) = 5/12.
     row = run_through_host(layout, caller, (0.0, 0.0, 0.0))
-    # share {1}->0.5 first: held=1, rest=2, other=(1+2-0.5)/2=1.25 -> [1.25,0.5,1.25]
-    # then share {0}->1.0: held=1.25, rest=1.75, gain==1 -> other=1.0 -> unchanged.
-    assert row == pytest.approx((1.25 / 3.0, 0.5 / 3.0, 1.25 / 3.0))
+    assert row == pytest.approx((5 / 12, 1 / 6, 5 / 12))
 
 
 def test_a_partitioned_term_at_gain_one_is_refused_at_construction():
