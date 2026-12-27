@@ -3178,6 +3178,8 @@ class GenerationFacade:
             raise CapabilityValidationError("generate requires an entry")
         if inputs is not None and not isinstance(inputs, Mapping):
             raise CapabilityValidationError("generate inputs must be an object")
+        if inputs is not None and "destination" in inputs:
+            raise CapabilityValidationError("pass destination to generate, outside model inputs")
         from astrid.core.generation.entries import _EntryDiscovery
 
         sdk_module = importlib.import_module(self.sdk_module_name)
@@ -3199,8 +3201,10 @@ class GenerationFacade:
         except (KeyError, ValueError) as exc:
             raise CapabilityValidationError(str(exc)) from exc
         method = self._typed_command(kind, discovery, registry=registry)
-        return method(entry=entry, placement=placement, destination=destination,
-                      **dict(inputs or {}), **options)
+        # Older typed aliases accept only their existing generation fields.
+        if destination is not None:
+            options["destination"] = destination
+        return method(entry=entry, placement=placement, **dict(inputs or {}), **options)
 
     def _typed_command(self, modality, discovery, *, registry=None):
         """Bind this command's discovery to a built-in typed alias."""
