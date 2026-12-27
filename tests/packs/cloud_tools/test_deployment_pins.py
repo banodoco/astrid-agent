@@ -41,6 +41,9 @@ from astrid.core.generation.placement import (
 from astrid.core.pack.identity import pack_digest
 from astrid.packs.cloud_tools import cli, deployment_registry, modal_worker, reference_pricing
 from astrid.packs.cloud_tools.transport import DEPLOYMENT_FIELDS, check_deployment
+from tests.packs.h3_av.test_rs1_custody import (  # noqa: E402, F401 - fixture: an honest H3 build
+    admitted_build,
+)
 
 PACK_ROOT = Path(modal_worker.__file__).resolve().parent
 REPO_ROOT = PACK_ROOT.parents[2]
@@ -305,6 +308,80 @@ def test_paid_request_is_deterministic_and_moves_with_every_pinned_fact():
     for change in ({"gpu": "H100"}, {"recipe": "linux-x86_64-cu128"},
                    {"base_engine_revision": "0" * 40}, {"overlay_code_digest": _seal("other-overlay")}):
         assert _request(build_identity={**_identity(), **change}) != base
+
+
+PIN = dict(identity=_identity(), image_id="im-approved",
+           baked_manifest_sha256=_seal("baked-approved"), object_info_sha256=_seal("projection-approved"))
+
+
+@pytest.mark.parametrize("change", [
+    {"image_id": "im-rebuilt"},
+    {"baked_manifest_sha256": _seal("baked-rebuilt")},
+    {"build_identity": _identity(overlay=_seal("overlay-rebuilt"))},
+])
+def test_a_re_pinned_deployment_moves_the_h3_paid_request_and_stales_the_approval(
+        change, admitted_build, tmp_path, monkeypatch):  # noqa: F811 - fixture: an honest H3 build
+    """R1.2: the ordinary H3 proposal names the selected profile's pin, so re-pinning the image,
+    manifest or build identity under that profile changes ``paid_request_sha256``, and the host's own
+    admission refuses the approval an operator minted for the previous pin.
+
+    Nothing here is a hand-built proposal: the state is a real build, the proposal comes from
+    :func:`build_commitment_proposal`, and the freeze, retain and comparison steps are the host's own.
+    """
+    from types import SimpleNamespace
+
+    from astrid.core.execution import machine_host
+    from astrid.core.execution.build_commitment import (
+        _prepare_build_execution,
+        freeze_proposal_authority,
+        retain_context,
+    )
+    from astrid.core.execution.machine_run import MachineAttempt
+    from astrid.packs.h3_av.shared import stages
+    from tests.core.generation.test_placement_refused import OfflineApprover
+
+    _, state = admitted_build
+    approver = OfflineApprover(tmp_path, monkeypatch)  # pins ASTRID_RUNTIME_DATA_ROOT for the approvals
+    monkeypatch.setenv(PROFILE_ENV, "h3")
+
+    def admit(record):
+        _write_profile(approver.directory.parent, "h3", _document("h3", entries=[record]))
+        proposal = stages.build_commitment_proposal(state)
+        authority = freeze_proposal_authority(None, proposal)
+        retained = retain_context(authority, task_id="t", attempt_id="a")
+        request = paid_request_sha256(policy=POLICY, metadata=METADATA, files=FILES, execution={},
+                                      build_commitment=authority["build_commitment"])
+        return SimpleNamespace(proposal=proposal, authority=authority,
+                               inputs=_prepare_build_execution(retained, {}), request=request)
+
+    approved = admit(_record(**PIN))
+    # The pin the profile records reaches the ordinary proposal and its frozen authority.
+    assert approved.proposal["image_id"] == "im-approved"
+    assert approved.proposal["baked_manifest_sha256"] == _seal("baked-approved")
+    assert approved.proposal["build_identity"] == _identity()
+    assert approved.authority["build_commitment"]["image_id"] == "im-approved"
+
+    # ``_record`` names the registry entry's ``build_identity`` field ``identity``.
+    fields = {**PIN, **({"identity": change["build_identity"]} if "build_identity" in change else change)}
+    rebuilt = admit(_record(**fields))
+    assert {name: rebuilt.proposal[name] for name in change} == change
+    assert rebuilt.request != approved.request
+
+    attempt = MachineAttempt(account_id="account", project_id="project", provider_binding="a" * 64,
+                             task_id="t", attempt_id="a", approval_sha256="c" * 64, fence=1)
+
+    def job_for(pin, reference):
+        return SimpleNamespace(policy={**POLICY, "approval_ref": reference}, inputs=pin.inputs,
+                               files=tuple(FILES), input_identity=FILES, require_attempt=lambda: attempt)
+
+    # The approval minted from the same pin is the one admission accepts.
+    machine_host._check_paid_job(job_for(approved, approver.issue(request_sha256=approved.request)),
+                                 {"spec": {"authority_context": approved.authority}}, METADATA)
+    # The approval minted before the re-pin is refused by the host's own admission.
+    stale = approver.issue(request_sha256=approved.request)
+    with pytest.raises(HostError, match="approved build or inputs"):
+        machine_host._check_paid_job(job_for(rebuilt, stale),
+                                     {"spec": {"authority_context": rebuilt.authority}}, METADATA)
 
 
 @pytest.mark.parametrize("identity", [
