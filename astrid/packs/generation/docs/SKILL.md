@@ -141,8 +141,7 @@ out.destination   # {"variant": {…}, "timeline": {"status": "placed", "clip_id
 The CLI spells the same request as flags:
 
 ```sh
-"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate image "warmer light" \
-  --entry z-image --variant-of GEN --promote --timeline TL --track V1 --at 12.5 --for 5.0
+"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate image "warmer light" --entry z-image --variant-of GEN --promote --timeline TL --track V1 --at 12.5 --for 5.0
 ```
 
 - `--variant-of GEN` appends the new result as a variant of that generation's
