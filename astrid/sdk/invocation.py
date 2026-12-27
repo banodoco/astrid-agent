@@ -3882,6 +3882,11 @@ def _kernel_invoke(
 
 
 _FAILED_TASK_STATES = frozenset({"failed", "cancelled"})
+# A lost result subscription is repaired for these typed faults; a restart of
+# the Runtime surfaces exactly as a transport fault or an unavailable Runtime.
+_RECONNECT_REPAIR_CODES = frozenset({
+    "transport_error", "transport_timeout", "service_unavailable", "unavailable",
+})
 # Runtime created_at is the commit time of the admission. A fresh admission is
 # stamped after our submit time; allow a little clock skew before calling it old.
 _REPLAY_CLOCK_SKEW = timedelta(seconds=2)
@@ -4250,29 +4255,67 @@ def _wait_for_kernel_task_loop(
     deadline = started + effective_timeout
     reconnect_attempts = 0
 
-    def reconnect_wait(error):
-        """Repair a failed read subscription, never the admitted command.
+    def rebind_tasks():
+        """Point this loop at the client's current task operations after a reconnect."""
+        nonlocal tasks, show, wait, supports_wait
+        tasks = getattr(client, "tasks", None)
+        show = getattr(tasks, "show", None)
+        wait = getattr(tasks, "wait", None)
+        supports_wait = getattr(tasks, "supports_wait", None)
 
-        Bounded fault-path backoff stays separate from the no-poll warm path.
-        Keep the last cursor: a fresh authenticated snapshot repairs missed
-        notifications or a changed Runtime instance without another admission.
+    def rediscover(error):
+        """Follow a restarted Runtime to wherever it is now listening.
+
+        A restart is longer than any fixed short retry budget and may bind a
+        different port, so the connection is re-resolved through the launcher's
+        own bounded discovery (astrid-dev#5289) instead of a cached endpoint.
         """
-        nonlocal reconnect_attempts
+        reconnect = getattr(client, "reconnect", None)
+        if callable(reconnect):
+            return bool(reconnect())
+        probe = getattr(getattr(client, "tasks", None), "supports_wait", None) or supports_wait
+        if callable(probe):
+            return bool(probe(refresh=True))
+        return False
+
+    def reconnect_wait(*, error=None, reason=None):
+        """Repair a lost read subscription, never the admitted command.
+
+        A ``shutdown`` reply means the Runtime is stopping or restarting, which
+        is a disconnect, not a result: the caller keeps the admitted task and
+        the last cursor and resubscribes. Rediscovery and backoff are bounded
+        by the caller's own wait deadline — long enough to span a restart —
+        while the no-poll warm path stays untouched. A refusal or an invalid
+        reply is never retried.
+        """
+        nonlocal reconnect_attempts, event_wait
         code = error.get("code") if isinstance(error, Mapping) else getattr(error, "code", None)
-        if not event_wait or code not in {"transport_error", "transport_timeout"}:
+        if reason != "shutdown" and code not in {"transport_error", "transport_timeout"}:
             return False
-        while reconnect_attempts < 3:
-            delay = .05 * 2 ** reconnect_attempts
+        while True:
+            delay = min(2.0, .05 * 2 ** min(reconnect_attempts, 6))
+            reconnect_attempts += 1
             if deadline is not None and time.monotonic() + delay >= deadline:
                 return False
-            reconnect_attempts += 1
             time.sleep(delay)
             try:
-                return bool(supports_wait(refresh=True))
-            except Exception as exc:  # noqa: BLE001 - a refused refresh probe decides whether to retry
-                if getattr(exc, "code", None) not in {"transport_error", "transport_timeout"}:
+                if not rediscover(error):
+                    continue
+                rebind_tasks()
+                if not callable(wait):
+                    # The Runtime is not serving waits yet; keep rediscovering
+                    # until it is, still inside the caller's deadline.
+                    continue
+            except Exception as exc:  # noqa: BLE001 - a refused discovery decides whether to retry
+                code = getattr(exc, "code", None)
+                # A restart surfaces as transport faults and an unavailable
+                # Runtime; an untyped failure is transient until proven
+                # otherwise. Any other typed refusal is final.
+                if code is not None and code not in _RECONNECT_REPAIR_CODES:
                     return False
-        return False
+                continue
+            event_wait = True
+            return True
 
     previous = None
     queued_diagnostic_emitted = False
@@ -4284,7 +4327,7 @@ def _wait_for_kernel_task_loop(
             else:
                 observed = show(task_id)
         except Exception as exc:
-            if reconnect_wait(exc):
+            if reconnect_wait(error=exc):
                 continue
             return {
                 "ok": False,
@@ -4303,7 +4346,7 @@ def _wait_for_kernel_task_loop(
             error = getattr(observed, "error", None)
             if hasattr(error, "as_dict"):
                 error = error.as_dict()
-            if reconnect_wait(error):
+            if reconnect_wait(error=error):
                 continue
             return {
                 "ok": False,
@@ -4320,6 +4363,12 @@ def _wait_for_kernel_task_loop(
         if event_wait:
             wait_snapshot = dict(data)
             if wait_snapshot.get("reason") == "shutdown":
+                # The Runtime is stopping or restarting. Repair the subscription
+                # and keep following the same admitted task; only a restart that
+                # never returns inside the caller's deadline is a failure.
+                if reconnect_wait(reason="shutdown"):
+                    previous = None
+                    continue
                 return {"ok": False, "kernel_task_id": task_id, "run_id": run_id,
                         "error": {"code": "task_status_unavailable",
                                   "message": "Runtime stopped while following the admitted task"}}, False, ""

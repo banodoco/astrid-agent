@@ -323,3 +323,52 @@ def test_genuine_lease_loss_reports_last_ack_and_keeps_completed_output(
     outputs = sorted(case.root.rglob("answer.txt"))
     assert outputs, sorted(case.root.rglob("*"))
     assert not case.runtime.settlements
+
+
+def test_a_claim_that_already_covers_the_job_renews_nothing(lease_pump_case, monkeypatch):
+    """LS-7: a Runtime that grants the lease with the claim needs no renewal.
+
+    The lease handed over at claim time already covers this attempt, so the
+    warm path must make no heartbeat transaction at all — not at admission and
+    not on the pump's later cycles.
+    """
+    case = lease_pump_case
+    case.task["task"]["lease_expires_at"] = (
+        datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+    monkeypatch.setattr(case.runtime, "supports_task_waits", lambda: True, raising=False)
+    renewals = []
+    original = case.runtime.heartbeat
+
+    def heartbeat(*args, **kwargs):
+        renewals.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(case.runtime, "heartbeat", heartbeat)
+    _success_boundary(case, monkeypatch)
+
+    result = case.host.run_task(case.task, lease_token="lease-result")
+
+    assert result["task"]["status"] == "completed"
+    assert renewals == [], "the fresh covering lease was renewed"
+
+
+def test_a_claim_whose_lease_is_already_due_is_renewed(lease_pump_case, monkeypatch):
+    """The renewal rule only skips a lease that still covers the attempt."""
+    case = lease_pump_case
+    case.task["task"]["lease_expires_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    monkeypatch.setattr(case.runtime, "supports_task_waits", lambda: True, raising=False)
+    renewals = []
+    original = case.runtime.heartbeat
+
+    def heartbeat(*args, **kwargs):
+        renewals.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(case.runtime, "heartbeat", heartbeat)
+    _success_boundary(case, monkeypatch)
+
+    result = case.host.run_task(case.task, lease_token="lease-result")
+
+    assert result["task"]["status"] == "completed"
+    assert renewals, "a claim whose lease was already due went unrenewed"
