@@ -47,7 +47,8 @@ def user_entries() -> list[dict[str, Any]]:
             if row.get("kind") == "audio" and not row.get("modes")
             and any(need.get("code") == "audio_mode_unknown" for need in row.get("needs", []))
             else row for row in rows]
-    return rows + contributed_entries(exclude={row.get("id") for row in rows})
+    # Keep both owners visible so an unqualified collision fails closed in find_entry.
+    return rows + contributed_entries()
 
 
 def _yaml(path: Path) -> Any:
@@ -105,7 +106,7 @@ def contributed_entries(*, exclude: Any = (), registry: Any = None) -> list[dict
         # Contributions are optional; preserve the prior empty projection if discovery fails.
         logger.debug('Could not discover workflow contribution roots', exc_info=True)
         return []
-    # A saved entry shadows a contribution of the same id. Two contributions that share an id
+    # Two contributions that share an id
     # but belong to different packs are both kept: each is a distinct, qualified owner, and
     # picking one silently would lose the other. The same pack seen again in a later root
     # is that pack's own override, so it still yields to the first.
@@ -2165,15 +2166,20 @@ def entry_hooks(entry: Mapping[str, Any], registry: Any = None) -> dict[str, Any
     """The ``build`` / ``after_outputs`` callables of a contributed entry, or ``{}``.
 
     Only entries whose YAML declares a hook (``hooks_declared``) touch the registry.
+    Resolution matches the exact admitted contribution (owner, point
+    contribution, entry, pack root and current bundle revision) and imports
+    that contribution's hooks only — an unrelated pack is never imported.
     """
     if not entry.get('hooks_declared'):
         return {}
     from astrid.core.extensions.registry import ExtensionRegistry
     from astrid.core.generation import workflows
-    for row in workflows.workflow_entries(registry or ExtensionRegistry().load()):
-        if row['id'] == entry['id'] and row.get('contribution') == entry.get('contribution'):
-            return dict(row.get('hooks') or {})
-    return {}
+    registry = registry or ExtensionRegistry().load()
+    contribution = _entry_contribution(entry, registry)
+    if contribution is None:
+        return {}
+    return {name: fn for name in workflows.HOOKS
+            if (fn := workflows.hook(registry, contribution, name)) is not None}
 
 
 def _entry_contribution(entry: Mapping[str, Any], registry: Any = None) -> Any:
@@ -2187,6 +2193,17 @@ def _entry_contribution(entry: Mapping[str, Any], registry: Any = None) -> Any:
         ):
             if entry.get('pack_root') and str(contribution.path.parents[2].resolve()) != entry['pack_root']:
                 return None
+            if entry.get('bundle'):
+                # The projected row must still be the admitted row: a manifest
+                # edited since projection (new ready root/bundle) is stale.
+                try:
+                    current = {row['id']: row for row in workflows.entries(contribution, with_inputs=True)}
+                except Exception:  # noqa: BLE001 - an unprojectable contribution admits nothing
+                    logger.debug('Could not project workflow contribution %s', contribution.id, exc_info=True)
+                    return None
+                row = current.get(entry['id'])
+                if row is None or Path(row['bundle']).resolve() != Path(entry['bundle']).resolve():
+                    return None
             return contribution
     return None
 
