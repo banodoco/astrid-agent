@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from astrid.core.pack.defaults import DefaultAddonSelection
 
 _STATE = ".group.json"
+_ATTEMPTS_SIDECAR = ".group-attempts.json"
 _BUNDLED_CORE_ROOT = Path(__file__).resolve().parents[2] / "packs"
 Refresh = Callable[..., Mapping[str, Any]]
 _HELD: ContextVar[dict[str, bool]] = ContextVar("pack_group_locks", default={})
@@ -499,6 +500,47 @@ def _state(root: Path) -> dict[str, Any]:
     return value
 
 
+def _attempts(root: Path, state: Mapping[str, Any]) -> dict[str, Any]:
+    """The committed companion attempts of one live or retained generation.
+
+    They are carried in the group state or, for a generation restored in an
+    older state format whose reader rejects any additive field, in a sidecar
+    bound to that generation's transaction id. A sidecar naming another
+    transaction is stale evidence and is ignored.
+    """
+    if "attempts" in state:
+        return dict(state["attempts"])
+    path = root / _ATTEMPTS_SIDECAR
+    if not path.exists() and not path.is_symlink():
+        return {}
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise PackInstallError("unsafe_path", "Group attempts record must be a regular file.")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PackInstallError("invalid_state", "Group attempts record cannot be read; restore a complete committed collection.") from exc
+    if not isinstance(value, dict) or set(value) != {"transaction_id", "attempts"} or not isinstance(value["transaction_id"], str):
+        raise PackInstallError("invalid_state", "Group attempts record is malformed.")
+    if value["transaction_id"] != state["transaction_id"]:
+        return {}
+    if not _valid_attempts(value["attempts"]):
+        raise PackInstallError("invalid_state", "Committed companion attempts are malformed.")
+    return dict(value["attempts"])
+
+
+def _write_attempts_sidecar(root: Path, transaction_id: str, attempts: Mapping[str, Any]) -> None:
+    fd, name = tempfile.mkstemp(prefix=".group-attempts-", dir=root)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(_json({"transaction_id": transaction_id, "attempts": dict(attempts)}) + b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, root / _ATTEMPTS_SIDECAR)
+        _sync_directory(root)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def _write_state(root: Path, state: Mapping[str, Any]) -> None:
     fd, name = tempfile.mkstemp(prefix=".group-state-", dir=root)
     try:
@@ -850,7 +892,7 @@ def _retained_collection_bytes(root: Path, changed: frozenset[str]) -> dict[str,
     if not root.is_dir():
         return result
     for top in sorted(root.iterdir()):
-        if top.name in changed or top.name in {_STATE, ".install.lock"}:
+        if top.name in changed or top.name in {_STATE, _ATTEMPTS_SIDECAR, ".install.lock"}:
             continue
         nested = sorted(top.rglob("*")) if top.is_dir() and not top.is_symlink() else []
         for path in (top, *nested):
@@ -1353,7 +1395,7 @@ class _AttemptReplay(Exception):
 
 def _companion_choice(value: Any) -> dict[str, Any]:
     """Freeze one confirmation: the attempt, the preview it was taken from and every decision."""
-    if (not isinstance(value, Mapping) or set(value) - _CHOICE_REQUIRED - {"group_revision"}
+    if (not isinstance(value, Mapping) or set(value) - _CHOICE_REQUIRED - {"group_revision", "review"}
             or _CHOICE_REQUIRED - set(value)):
         raise PackInstallError(
             "invalid_request", "A companion selection names attempt_id, revision, confirmed and declined (and optionally group_revision).")
@@ -1372,7 +1414,45 @@ def _companion_choice(value: Any) -> dict[str, Any]:
         sides[name] = {pack_id: side[pack_id] for pack_id in sorted(side)}
     if set(sides["confirmed"]) & set(sides["declined"]):
         raise PackInstallError("invalid_request", "A companion cannot be both confirmed and declined.")
-    return {"attempt_id": attempt, "revision": revision, "group_revision": group_revision, **sides}
+    choice = {"attempt_id": attempt, "revision": revision, "group_revision": group_revision, **sides}
+    if "review" in value:
+        if not isinstance(value["review"], str) or not _DIGEST.fullmatch(value["review"]):
+            raise PackInstallError("invalid_request", "Invalid management review identity.")
+        choice["review"] = value["review"]
+    return choice
+
+
+def _review_digest(source_identity: str, choice: Mapping[str, Any]) -> str:
+    return hashlib.sha256(_json({"management_source": source_identity,
+                                 "decision": {k: v for k, v in choice.items() if k != "attempt_id"}})).hexdigest()
+
+
+def reviewed_attempt(root: Path, source_identity: str, companions: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Reconcile a lost management reply without resolving a newer release.
+
+    A read miss grants no authority. The writer still checks attempts again
+    under exclusive custody and derives source_identity from its own inputs.
+    """
+    choice = _companion_choice(companions)
+    with group_read_lock(root):
+        record = _attempts(root, _state(root)).get(choice["attempt_id"])
+        if record is None:
+            return None
+        if record["request_digest"] != _review_digest(source_identity, choice):
+            raise PackInstallError("attempt_conflict", "This attempt already committed a different selection.")
+        return {"transaction_id": record["transaction_id"], "revision": record["revision"],
+                "changed_ids": record["result"]["changed_ids"], "replayed": True}
+
+
+def _affected_dependents(facts: Mapping[str, PackFacts], changed: set[str]) -> list[str]:
+    """Include transitive reverse dependencies, even when they are retained."""
+    impacted = set(changed)
+    while True:
+        more = {name for name, item in facts.items() if name not in impacted
+                and impacted.intersection(item.get("dependencies", {}).get("packs", ()))}
+        if not more:
+            return sorted(impacted - changed)
+        impacted.update(more)
 
 
 def _bind_companions(choice: Mapping[str, Any], *, offered: frozenset[str],
@@ -1573,19 +1653,32 @@ def _install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: 
         if approved_pins is None or intent not in {"explicit", "defaults"}:
             raise PackInstallError("invalid_request", "A companion selection needs approved pins and an install or defaults intent.")
         choice = _companion_choice(companions)
-        request_digest = hashlib.sha256(_json({
-            "intent": intent, "origin": origin, "source": str(source), "revision": revision,
-            "packs": packs, "remove": sorted(remove), "reconcile_defaults": reconcile_defaults,
-            "expected_digests": expected_digests, "approved_pins": approved_pins,
-            "release_pins": release_pins, "builds": builds, "toolchain": toolchain,
-            "companions": {name: item for name, item in choice.items() if name != "attempt_id"},
-        })).hexdigest()
+    # Freeze the exact input before companion selection mutates packs, pins and removals.
+    source_inputs = {
+        "intent": intent, "origin": origin, "source": str(source), "revision": revision,
+        "packs": packs, "remove": sorted(remove), "reconcile_defaults": reconcile_defaults,
+        "expected_digests": expected_digests, "approved_pins": approved_pins,
+        "release_pins": release_pins, "builds": builds, "toolchain": toolchain,
+    }
+    source_identity = None
+    if consent is not None and approved_pins is not None:
+        source_identity = hashlib.sha256(_json(source_inputs)).hexdigest()
+    if choice is not None:
+        if "review" in choice:
+            if source_identity is None:
+                raise PackInstallError("invalid_request", "A reviewed decision requires staged consent.")
+            request_digest = _review_digest(source_identity, choice)
+        else:
+            # Preserve the exact digest format used by existing installer and CLI attempts.
+            request_digest = hashlib.sha256(_json({
+                **source_inputs, "companions": {k: v for k, v in choice.items() if k != "attempt_id"},
+            })).hexdigest()
     tx = uuid4().hex
     mark = boundary or (lambda phase: None)
     with group_read_lock(root, exclusive=True) as custody:
         root.mkdir(exist_ok=True)
         old = _state(root)
-        attempts = dict(old.get("attempts", {}))
+        attempts = _attempts(root, old)
         recorded = attempts.get(choice["attempt_id"]) if choice is not None else None
         if recorded is not None:
             if recorded["request_digest"] != request_digest:
@@ -1617,6 +1710,7 @@ def _install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: 
             # The primitive only writes unpublished candidates; a live group
             # commit record forbids standalone mutations that bypass admissions.
             (candidate / _STATE).unlink(missing_ok=True)
+            (candidate / _ATTEMPTS_SIDECAR).unlink(missing_ok=True)
             commit = revision
             provenance: dict[str, dict[str, Any]] = {}
             source_text = None
@@ -1845,6 +1939,11 @@ def _install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: 
                     "removed": sorted(remove),
                 }
                 if companion_selection is not None:
+                    changes["source_identity"] = source_identity
+                    changed = set(remove) | {i for i, row in changes["packs"].items()
+                                             if row["before_digest"] != row["after_digest"]
+                                             or row["before"] != row["after"]}
+                    changes["dependents"] = _affected_dependents(facts, changed)
                     changes["default_addons"] = {
                         "pack_ids": list(companion_selection.pack_ids),
                         "skipped": list(companion_selection.skipped),
@@ -2210,6 +2309,7 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
             candidate.chmod(0o700)
             (candidate / ".install.lock").unlink(missing_ok=True)
             (candidate / _STATE).unlink(missing_ok=True)
+            (candidate / _ATTEMPTS_SIDECAR).unlink(missing_ok=True)
             carried_ids = frozenset(ids)
             carried = _retained_collection_bytes(candidate, carried_ids)
             admissions = dict(state["admissions"])
@@ -2302,15 +2402,22 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
                          "removals": sorted(tombstones), "admissions": admissions,
                          "refresh": {"transaction_id": tx, "revision": state["revision"] + 1,
                                      "changed_ids": list(changed_ids)}}
-            if state.get("attempts"):
-                new_state["attempts"] = state["attempts"]
             # An installer may restore the previous executable as well as its
             # collection. Preserve that generation's pre-binding wire format
             # when no bindings remain; its reader rejects additive fields.
             # A partial rollback must never drop bindings of untouched packs.
             if pin_bindings or "pins" in prior_state:
                 new_state["pins"] = pin_bindings
+            # Replay evidence must survive the rollback, but a predecessor's
+            # reader rejects any state field beyond its own. Only a prior
+            # generation that already carried attempts takes them in state;
+            # otherwise they stay beside it, bound to the new transaction.
+            carried_attempts = _attempts(root, state)
+            if carried_attempts and "attempts" in prior_state:
+                new_state["attempts"] = carried_attempts
             _write_state(candidate, new_state)
+            if carried_attempts and "attempts" not in new_state:
+                _write_attempts_sidecar(candidate, tx, carried_attempts)
             _sync_tree(candidate)
             _sync_directory(retired)
             if on_prepared is not None:
@@ -2332,7 +2439,8 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
                         raise PackInstallError("pin_mismatch", f"Historical source/PIN facts for {pack_id} changed before rollback publication.")
             _retained_build_records(candidate, admissions, new_state["revision"])
             _verify_admitted_pins(candidate, pin_bindings, admissions)
-            if _state(candidate) != new_state:
+            if _state(candidate) != new_state or (
+                    _attempts(candidate, new_state) if carried_attempts else {}) != carried_attempts:
                 raise PackInstallError("invalid_state", "Prepared rollback record changed before publication; retry the transaction.")
             verified_facts, verified_apis = _compose_resulting_facts(
                 facts, _paths(candidate), selected_roots=selected_roots, core_root=core_root,

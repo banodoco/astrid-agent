@@ -104,7 +104,7 @@ def _preview(world: SimpleNamespace, selected=(), declined=()) -> dict:
 def _commit_request(preview: dict, attempt_id: str) -> dict:
     return {"version": 1, "action": "commit", "revision": preview["revision"],
             "selected": sorted(preview["kept"] + preview["add"]),
-            "declined": sorted(preview["remove"]), "identities": preview["identities"],
+            "declined": sorted(preview["remove"]), "identities": preview["identities"], "review": preview["review"],
             "attempt_id": attempt_id}
 
 
