@@ -26,6 +26,7 @@ from astrid.core.extensions import registry as reg
 from astrid.core.extensions.registry import ExtensionRegistry
 from astrid.core.pack import cli_inspect, pack_management
 from astrid.core.pack.relationships import SHARED_CALLER_FIXTURE, build_relationship_view
+from astrid.core.pack.install import PackInstallError
 from astrid.core.pack.transaction import install_group, read_group
 from tests.helpers.steerable_motion import host_packages
 from tests.packs.h3_av.stock_bundle import StockSource
@@ -153,17 +154,24 @@ def _app_view(world: SimpleNamespace) -> dict:
     return _app_settings(world, {"version": 1, "action": "view"})["view"]
 
 
-def _app_preview(world: SimpleNamespace, selected=(), declined=()) -> dict:
+def _app_preview(world: SimpleNamespace, selected=(), declined=(), restored=()) -> dict:
     revision = read_group(world.root).revision
-    return _app_settings(world, {"version": 1, "action": "preview", "revision": revision,
-                                 "selected": list(selected), "declined": list(declined)})["preview"]
+    request = {"version": 1, "action": "preview", "revision": revision,
+               "selected": list(selected), "declined": list(declined)}
+    if restored:
+        request["restored"] = list(restored)
+    return _app_settings(world, request)["preview"]
 
 
 def _app_commit(world: SimpleNamespace, preview: dict, *, selected, declined,
-                attempt: str = ATTEMPT) -> dict:
+                attempt: str = ATTEMPT, restored=()) -> dict:
+    identities = {**preview["identities"], **{pack_id: preview["restorable_identities"][pack_id]
+                                              for pack_id in restored}}
     request = {"version": 1, "action": "commit", "revision": preview["revision"],
                "selected": sorted(selected), "declined": sorted(declined),
-               "identities": preview["identities"], "review": preview["review"], "attempt_id": attempt}
+               "identities": identities, "review": preview["review"], "attempt_id": attempt}
+    if restored:
+        request["restored"] = sorted(restored)
     return _app_settings(world, request)["receipt"]
 
 
@@ -299,6 +307,51 @@ def test_opt_out_survives_upgrade_and_restores(world, capsys):
     assert set(state.paths) == {HOST, "nkd"} and "nkd" not in state.removals
     view, cli = _join(world, "nkd", capsys)
     assert cli["pack"]["installed"] is True and cli["pack"]["origin"] == "user"
+
+
+def test_a_tombstoned_companion_is_restorable_only_by_explicit_restoration(world):
+    """Tombstoned approved companions leave ``offered``, cannot be re-selected, and restore only by name."""
+    preview = _app_preview(world, selected=["nkd"], declined=["ramp", "dials", "context_smashing"])
+    _app_commit(world, preview, selected=["nkd"], declined=["ramp", "dials", "context_smashing"])
+    assert set(read_group(world.root).removals) == {"ramp", "dials", "context_smashing"}
+
+    # The tombstoned three are excluded from the offer and listed apart from it.
+    again = _app_preview(world, selected=["nkd"])
+    assert again["offered"] == ["nkd"]
+    assert again["restorable"] == ["context_smashing", "dials", "ramp"]
+    assert set(again["restorable_identities"]) == set(again["restorable"])
+    assert again["restored"] == [] and again["add"] == []
+    assert {"ramp", "dials", "context_smashing"}.isdisjoint(again["identities"])
+
+    # A non-offered id is rejected, whether it is installed, tombstoned or unknown.
+    for ident in ("ramp", "retake"):
+        with pytest.raises(PackInstallError, match="not offered|approved companions"):
+            _app_preview(world, selected=["nkd", ident])
+        with pytest.raises(PackInstallError, match="not offered|approved companions"):
+            _app_preview(world, selected=["nkd"], declined=[ident])
+    with pytest.raises(PackInstallError, match="not offered|approved companions"):
+        _app_preview(world, selected=["nkd"], restored=["retake"])
+    with pytest.raises(PackInstallError, match="not offered|approved companions"):
+        _app_preview(world, selected=["nkd"], restored=["nkd"])  # offered, not tombstoned
+    with pytest.raises(PackInstallError):  # complete and disjoint: one id, one decision
+        _app_preview(world, selected=["nkd"], declined=["ramp"], restored=["ramp"])
+
+    # Committing a tombstoned id as an ordinary selection is refused and changes nothing.
+    before = read_group(world.root)
+    forged = {"version": 1, "action": "commit", "revision": again["revision"], "selected": ["nkd", "ramp"],
+              "declined": [], "identities": {**again["identities"], "ramp": again["restorable_identities"]["ramp"]},
+              "review": again["review"], "attempt_id": "c" * 32}
+    with pytest.raises(PackInstallError):
+        _app_settings(world, forged)
+    assert read_group(world.root).paths == before.paths
+
+    # An explicit restoration installs exactly the named companion and lifts only its tombstone.
+    named = _app_preview(world, selected=["nkd"], restored=["ramp"])
+    assert named["offered"] == ["nkd"] and named["restored"] == ["ramp"] and named["add"] == ["ramp"]
+    _app_commit(world, named, selected=["nkd"], declined=[], restored=["ramp"], attempt="d" * 32)
+    state = read_group(world.root)
+    assert set(state.paths) == {HOST, "nkd", "ramp"}
+    assert set(state.removals) == {"dials", "context_smashing"}
 
 
 # --- PK-1's caller fixture ------------------------------------------------------------
