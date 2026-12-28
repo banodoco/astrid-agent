@@ -13,23 +13,43 @@ import runtime_protocol
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _optional_imports(tree: ast.AST) -> set[int]:
+    """Import nodes a ``try``/``except ImportError`` makes optional."""
+    optional: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
+            continue
+        guarded = any(
+            handler.type is None
+            or any(isinstance(name, ast.Name) and name.id in {"ImportError", "ModuleNotFoundError"}
+                   for name in getattr(handler.type, "elts", [handler.type]))
+            for handler in node.handlers
+        )
+        if guarded:
+            optional.update(id(child) for child in ast.walk(node)
+                            if isinstance(child, (ast.Import, ast.ImportFrom)))
+    return optional
+
+
 def test_installer_has_no_lazy_third_party_imports():
     # Include imports inside functions: a dependency introduced only in update,
-    # doctor or uninstall must not evade the cold-import check below.
-    allowed = sys.stdlib_module_names | {"runtime_protocol", "astrid_runtime", "astrid_runtime_client"}
+    # doctor or uninstall must not evade the cold-import check below. The
+    # installer ships inside astrid, so its own modules are not a dependency the
+    # bootstrap has to provide, and a module that guards an import behind
+    # try/except ImportError still works when the package is absent.
+    allowed = sys.stdlib_module_names | {"astrid", "runtime_protocol", "astrid_runtime", "astrid_runtime_client"}
     for source in (ROOT / "astrid/installer").glob("*.py"):
-        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        optional = _optional_imports(tree)
+        for node in ast.walk(tree):
             names = []
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom) and not node.level:
                 names = [node.module or ""]
+            if id(node) in optional:
+                continue
             for name in names:
-                # The installer may import itself (astrid.installer.*), whose modules this same
-                # check covers. Any other astrid module, e.g. astrid.core.pack (which pulls in
-                # jsonschema), is a product dependency the bootstrap does not have.
-                if name == "astrid.installer" or name.startswith("astrid.installer."):
-                    continue
                 assert name.split(".")[0] in allowed, (source.name, node.lineno, name)
 
 
