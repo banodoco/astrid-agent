@@ -1395,25 +1395,25 @@ class _AttemptReplay(Exception):
 
 def _companion_choice(value: Any) -> dict[str, Any]:
     """Freeze one confirmation: the attempt, the preview it was taken from and every decision."""
-    if (not isinstance(value, Mapping) or set(value) - _CHOICE_REQUIRED - {"group_revision", "review"}
+    if (not isinstance(value, Mapping) or set(value) - _CHOICE_REQUIRED - {"group_revision", "review", "restored"}
             or _CHOICE_REQUIRED - set(value)):
         raise PackInstallError(
-            "invalid_request", "A companion selection names attempt_id, revision, confirmed and declined (and optionally group_revision).")
+            "invalid_request", "A companion selection names attempt_id, revision, confirmed and declined (and optionally group_revision and restored).")
     attempt, revision, group_revision = value["attempt_id"], value["revision"], value.get("group_revision")
     if (not isinstance(attempt, str) or not _ATTEMPT_ID.fullmatch(attempt)
             or not isinstance(revision, str) or not _SHA.fullmatch(revision)
             or (group_revision is not None and (type(group_revision) is not int or group_revision < 0))):
         raise PackInstallError("invalid_request", "A companion selection needs a valid attempt ID, source revision and group revision.")
     sides: dict[str, dict[str, str]] = {}
-    for name in ("confirmed", "declined"):
+    for name in ("confirmed", "declined", *(("restored",) if "restored" in value else ())):
         side = value[name]
         if (not isinstance(side, Mapping) or any(
                 not isinstance(pack_id, str) or not _ID.fullmatch(pack_id) or pack_id in {"personal", "core", "astrid"}
                 or not isinstance(digest, str) or not _DIGEST.fullmatch(digest) for pack_id, digest in side.items())):
             raise PackInstallError("invalid_request", f"Companion {name} choices map canonical pack IDs to staged digests.")
         sides[name] = {pack_id: side[pack_id] for pack_id in sorted(side)}
-    if set(sides["confirmed"]) & set(sides["declined"]):
-        raise PackInstallError("invalid_request", "A companion cannot be both confirmed and declined.")
+    if len({*sides["confirmed"], *sides["declined"], *sides.get("restored", {})}) != sum(map(len, sides.values())):
+        raise PackInstallError("invalid_request", "A companion decision must be complete and disjoint: confirmed, declined and restored.")
     choice = {"attempt_id": attempt, "revision": revision, "group_revision": group_revision, **sides}
     if "review" in value:
         if not isinstance(value["review"], str) or not _DIGEST.fullmatch(value["review"]):
@@ -1455,14 +1455,47 @@ def _affected_dependents(facts: Mapping[str, PackFacts], changed: set[str]) -> l
         impacted.update(more)
 
 
-def _bind_companions(choice: Mapping[str, Any], *, offered: frozenset[str],
+def _restorable_companions(selection: Any, *, tombstones: set[str], installed: Mapping[str, Any],
+                           pins: Mapping[str, Mapping[str, Any]], source: Any, source_text: str | None,
+                           commit: str | None) -> dict[str, str]:
+    """Tombstoned approved companions of a selected host that one decision may restore.
+
+    A tombstone keeps a declined or removed companion out of the offer, so it
+    cannot be re-selected by the ordinary decision. It is restorable, and only
+    by an explicit named restoration, when its pin is exact, from the staged
+    source and commit, and it is not installed. Returns child -> host.
+    """
+    from astrid.core.pack.defaults import _exact_pin
+
+    found: dict[str, str] = {}
+    for host, child, reason in selection.skipped:
+        pin = pins.get(child)
+        if (reason == "removed" and child in tombstones and child not in installed and _exact_pin(pin)
+                and source_text and pin["repo"].strip() in {str(source), source_text} and pin["commit"] == commit):
+            found.setdefault(child, host)
+    return found
+
+
+def _bind_companions(choice: Mapping[str, Any], *, offered: frozenset[str], restorable: frozenset[str],
                      pins: Mapping[str, Mapping[str, Any]], commit: str | None, group_revision: int) -> None:
-    """Refuse a confirmation not taken from exactly this staged offer."""
+    """Refuse a confirmation not taken from exactly this staged offer.
+
+    The decision is complete and disjoint over the offer: every offered
+    companion is confirmed or declined, and an id outside the offer is refused.
+    A tombstoned companion is accepted only as an explicit restoration of a
+    restorable one, never as a confirmation.
+    """
     if choice["revision"] != commit or (
             choice["group_revision"] is not None and choice["group_revision"] != group_revision):
         raise PackInstallError("stale_preview", "The companion preview was taken at another source or collection revision; review it again.")
+    restored = choice.get("restored", {})
     decided = {**choice["confirmed"], **choice["declined"]}
-    if set(decided) != offered or any(pins[pack_id]["digest"] != digest for pack_id, digest in decided.items()):
+    unoffered = (set(decided) - offered) | (set(restored) - restorable)
+    if unoffered:
+        raise PackInstallError(
+            "invalid_request", "These ids are not offered companions of the selected release: " + ", ".join(sorted(unoffered)) + ".")
+    if offered != set(decided) or any(
+            pins[pack_id]["digest"] != digest for pack_id, digest in {**decided, **restored}.items()):
         raise PackInstallError(
             "stale_preview", "The offered companions or their staged identities changed; every one must be confirmed or declined again.")
 
@@ -1782,15 +1815,24 @@ def _install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: 
 
                 companion_selection, companion_host_seals = plan_companions()
                 offered = frozenset(companion_selection.pack_ids) - frozenset(packs)
+                restorable = _restorable_companions(
+                    companion_selection, tombstones=tombstones, installed=_paths(candidate), pins=approved_pins,
+                    source=source, source_text=source_text, commit=commit)
+                restored = frozenset()
                 if choice is not None:
                     # Revalidate the whole confirmation against what was just
                     # staged, still under custody and before any consent or build.
-                    _bind_companions(choice, offered=offered, pins=approved_pins, commit=commit,
-                                     group_revision=old["revision"])
+                    _bind_companions(choice, offered=offered, restorable=frozenset(restorable),
+                                     pins=approved_pins, commit=commit, group_revision=old["revision"])
                     declined = frozenset(choice["declined"])
-                    if declined:
+                    restored = frozenset(choice.get("restored", {}))
+                    if restored:
+                        # An explicit restoration lifts the tombstone, so the host's
+                        # approved companion is offered by the same selection below.
+                        tombstones -= restored
+                    if declined or restored:
                         companion_selection, companion_host_seals = plan_companions(declined)
-                    if set(companion_selection.pack_ids) - set(packs) != set(choice["confirmed"]):
+                    if set(companion_selection.pack_ids) - set(packs) != set(choice["confirmed"]) | restored:
                         raise PackInstallError(
                             "stale_preview", "A confirmed companion is reachable only through a declined one; review the selection again.")
                     tombstones |= declined
@@ -1959,12 +2001,16 @@ def _install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: 
                         "offered": {pack_id: {"commit": approved_pins[pack_id]["commit"],
                                               "digest": approved_pins[pack_id]["digest"]}
                                     for pack_id in sorted(offered)},
+                        # Tombstoned approved companions that only an explicit restoration installs.
+                        "restorable": {pack_id: {"commit": approved_pins[pack_id]["commit"],
+                                                 "digest": approved_pins[pack_id]["digest"], "host": restorable[pack_id]}
+                                       for pack_id in sorted(restorable)},
                         "group_revision": old["revision"],
                     }
                     if choice is not None:
                         changes["default_addons"].update(
                             attempt_id=choice["attempt_id"], confirmed=sorted(choice["confirmed"]),
-                            declined=sorted(choice["declined"]))
+                            restored=sorted(restored), declined=sorted(choice["declined"]))
                     for pack_id, change in changes["packs"].items():
                         change["permissions"] = validate_canonical_pack(
                             candidate / pack_id, expected_pack_id=pack_id).definition.to_dict()["permissions"]

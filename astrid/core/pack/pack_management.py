@@ -57,8 +57,8 @@ _MAX_IDENTITIES = 64
 # The fixed envelope: exactly these fields, per action, and nothing else.
 _FIELDS = {
     VIEW: frozenset({"version", "action"}),
-    PREVIEW: frozenset({"version", "action", "revision", "selected", "declined"}),
-    COMMIT: frozenset({"version", "action", "revision", "selected", "declined", "identities", "review", "attempt_id"}),
+    PREVIEW: frozenset({"version", "action", "revision", "selected", "declined", "restored"}),
+    COMMIT: frozenset({"version", "action", "revision", "selected", "declined", "restored", "identities", "review", "attempt_id"}),
     CANCEL: frozenset({"version", "action", "attempt_id"}),
 }
 
@@ -120,6 +120,7 @@ def _reviewed_changes(release: Mapping[str, Any], changes: Mapping[str, Any]) ->
     # inventory. Never send local staging paths or the full manifest to the App.
     review["decision"] = _digest({
         **review, "revision": addons["group_revision"], "offered": addons["offered"],
+        "restorable": addons.get("restorable", {}), "restored": addons.get("restored", []),
         "confirmed": addons.get("confirmed", []), "declined": addons.get("declined", []),
         "skipped": addons["skipped"], "removals": changes["removals"],
         "before": {key: item["before_digest"] for key, item in changes["packs"].items()},
@@ -146,6 +147,8 @@ def _payload(request: object) -> dict[str, Any]:
         payload["revision"] = revision
         payload["selected"] = _ids(request.get("selected"), "selected")
         payload["declined"] = _ids(request.get("declined"), "declined")
+        # Explicit restoration of a tombstoned approved companion; omitted means none.
+        payload["restored"] = _ids(request.get("restored", []), "restored")
     if action == COMMIT:
         payload["identities"] = _identities(request.get("identities"))
         payload["review"] = _review(request.get("review"))
