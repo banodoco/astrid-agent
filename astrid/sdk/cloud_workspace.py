@@ -39,7 +39,6 @@ _REFUSAL_ORDER = ("unsupported_envelope_version", "duplicate_format_version", "m
                   "stale_checkpoint_head", "missing_required_client_encryption", "missing_sse_kms", "keys_colocated",
                   "unknown_envelope_key", "forbidden_machine_local_state")
 
-
 class CloudWorkspaceError(ValueError):
     """A refused cloud-workspace operation carrying its stable refusal code."""
 
@@ -47,7 +46,6 @@ class CloudWorkspaceError(ValueError):
         super().__init__(message)
         self.code = code
         self.codes: tuple[str, ...] = tuple(codes) or (code,)
-
 
 @runtime_checkable
 class ObjectStore(Protocol):
@@ -78,26 +76,21 @@ def validate_door_url(url: Any, port: Any) -> str:
 def _canonical(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
-
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(bytes(data)).hexdigest()
 
-
 def digest_of(obj: Any) -> str:
     return "sha256:" + sha256_hex(_canonical(obj))
-
 
 def _key_material(key: bytes | None) -> bytes:
     if not isinstance(key, (bytes, bytearray)) or len(key) != KEY_BYTES:
         raise CloudWorkspaceError("client-side encryption needs an external 32-byte key", code="invalid_encryption_key")
     return bytes(key)
 
-
 def encrypt_blob(plaintext: bytes, key: bytes, aad: bytes = b"") -> bytes:
     """AES-256-GCM under a fresh nonce; the key never travels with the ciphertext."""
     nonce = os.urandom(_NONCE_BYTES)
     return nonce + AESGCM(_key_material(key)).encrypt(nonce, bytes(plaintext), bytes(aad))
-
 
 def decrypt_blob(ciphertext: bytes, key: bytes, aad: bytes = b"") -> bytes:
     data = bytes(ciphertext)
@@ -107,7 +100,6 @@ def decrypt_blob(ciphertext: bytes, key: bytes, aad: bytes = b"") -> bytes:
         return AESGCM(_key_material(key)).decrypt(data[:_NONCE_BYTES], data[_NONCE_BYTES:], bytes(aad))
     except Exception as exc:
         raise CloudWorkspaceError("payload failed authenticated decryption", code="invalid_encryption_key") from exc
-
 
 def envelope_refusals(envelope: Mapping[str, Any], *, media: Sequence[str] | None = None) -> list[str]:
     """Ordered refusal codes for one envelope; an empty list means accepted; ``media`` names the hex digests present."""
@@ -133,7 +125,6 @@ def envelope_refusals(envelope: Mapping[str, Any], *, media: Sequence[str] | Non
     )
     return [code for code in _REFUSAL_ORDER if code in {code for flagged, code in checks if flagged}]
 
-
 def build_envelope(archive: Mapping[str, Any], *, source_project_id: str, source_timeline_id: str, fork_id: str, parent_revision: str, snapshot_head: str, live_head: str, trust_boundary: str = "cloud_operators_outside", client_side_encryption_required: bool = True, archive_sha256: str | None = None, timeline_sha256: str | None = None, media_digests: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Build one ``148a.draft.v1`` envelope exactly as PC-1 renders it."""
     closure = dict(archive)
@@ -142,7 +133,6 @@ def build_envelope(archive: Mapping[str, Any], *, source_project_id: str, source
     encryption = {"trust_boundary": trust_boundary, "sse_kms_required": True, "key_custody": "external_non_colocated", "client_side_encryption_required": bool(client_side_encryption_required)}
     return {"envelope_version": ENVELOPE_VERSION, "archive_version": ARCHIVE_VERSION, "timeline_version": TIMELINE_VERSION, "parent_revision": parent_revision,
             "source_project_id": source_project_id, "source_timeline_id": source_timeline_id, "fork_id": fork_id, "digest_coverage": coverage, "encryption": encryption, "archive": closure}
-
 
 def archive_from_astrid(path: str | Path, *, project_id: str, timeline_id: str, project_name: str, actor_state: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str], set[str]]:
     """Describe one ``.astrid`` archive as an envelope closure, media digests and presence."""
@@ -161,7 +151,6 @@ def archive_from_astrid(path: str | Path, *, project_id: str, timeline_id: str, 
                "timelines": [{"timeline_id": timeline_id, "project_id": project_id, "head_revision": "rev-001", "revisions": ["rev-001"], "nested_edits": [], "selected_take": {"take_id": "take_1", "generation_id": "gen_1", "variant_id": "var_1", "object_id": objects[0]["object_id"], "selected": True}, "unselected_takes": []}], "objects": objects, "effects": effects, "actor_state": dict(actor_state)}
     return closure, declared, set(sizes)
 
-
 def pack_directory(source: str | Path, destination: str | Path) -> Path:
     """Store a verified Runtime backup directory as one ZIP_STORED transport blob, empty directories included."""
     root = Path(source)
@@ -173,7 +162,6 @@ def pack_directory(source: str | Path, destination: str | Path) -> Path:
             elif path.is_file():
                 archive.write(path, relative)
     return Path(destination)
-
 
 def _upload(store: ObjectStore, object_key: str, payload: bytes, envelope: Mapping[str, Any], key: bytes | None) -> str:
     """Encrypt, upload, then read the bytes back and verify them against the envelope digest."""
@@ -187,7 +175,6 @@ def _upload(store: ObjectStore, object_key: str, payload: bytes, envelope: Mappi
     require_sse_kms(metadata)
     return sha256_hex(stored)
 
-
 def _download(store: ObjectStore, object_key: str, key: bytes | None) -> tuple[bytes, dict[str, Any]]:
     """Read one checkpoint back, rejecting any digest, envelope or key fault."""
     data, metadata = store.get(object_key)
@@ -199,7 +186,6 @@ def _download(store: ObjectStore, object_key: str, key: bytes | None) -> tuple[b
         raise CloudWorkspaceError("decrypted payload digest mismatch", code="digest_mismatch")
     return payload, envelope
 
-
 def _create_project(client: Any, project_id: str, name: str, idempotency_key: str) -> str:
     """Pre-create one explicit project; the caller's idempotency key makes it repeat-safe."""
     create = getattr(getattr(client, "projects", None), "create", None)
@@ -210,7 +196,6 @@ def _create_project(client: Any, project_id: str, name: str, idempotency_key: st
         raise CloudWorkspaceError("project creation was refused", code="project_create_failed")
     found = getattr(result, "data", result) or {}
     return str(found.get("project_id") or found.get("id") or project_id)
-
 
 def backup(*, store: ObjectStore, key: bytes | None, object_key: str, archive: Mapping[str, Any], source_project_id: str, source_timeline_id: str, fork_id: str, parent_revision: str, snapshot_head: str, live_head: str, payload: bytes | None = None, payload_path: str | Path | None = None, client: Any | None = None, workdir: str | Path | None = None, media: Sequence[str] | None = None, media_digests: Mapping[str, str] | None = None, trust_boundary: str = "cloud_operators_outside", client_side_encryption_required: bool = True, selection: Any = None) -> dict[str, Any]:
     """Encrypt and upload one verified ``.astrid`` archive or whole-workspace backup."""
@@ -229,7 +214,6 @@ def backup(*, store: ObjectStore, key: bytes | None, object_key: str, archive: M
     return {"object_key": object_key, "archive_sha256": envelope["digest_coverage"]["archive_sha256"], "envelope": envelope, "sse_kms": "aws:kms",
             "ciphertext_sha256": _upload(store, object_key, payload, envelope, key), "encryption": "client-side-aead"}
 
-
 def restore_workspace_backup(*, store: ObjectStore, key: bytes | None, object_key: str, recovery_root: str | Path, restore_fn: Callable[..., Any], provision_actor_fn: Callable[..., Any] | None = None, inventory_fn: Callable[..., Any] | None = None, workdir: str | Path | None = None) -> dict[str, Any]:
     """Restore a verified whole-workspace ``A+B`` backup into a separate recovery root."""
     payload, envelope = _download(store, object_key, key)
@@ -245,7 +229,6 @@ def restore_workspace_backup(*, store: ObjectStore, key: bytes | None, object_ke
             "archive_sha256": envelope["digest_coverage"]["archive_sha256"], "snapshot_head": envelope["digest_coverage"]["snapshot_head"],
             "actor": dict(provision_actor_fn(recovery_root, source_actor)) if provision_actor_fn else {}, "excluded_state_classes": ["device", "machine", "secrets"], "inventory": dict(inventory_fn(recovery_root)) if inventory_fn else {}}
 
-
 def cloud_open(*, store: ObjectStore, key: bytes | None, client: Any, remote_client: Any, source_project_id: str, source_timeline_id: str, remote_project_id: str, fork_id: str, parent_revision: str, actor_state: Mapping[str, Any], object_key: str = "workspaces/148a/a0.astrid.enc", archive_path: str | Path | None = None, selection: Any = None, workdir: str | Path | None = None, project_name: str = "Film A", trust_boundary: str = "cloud_operators_outside", client_side_encryption_required: bool = True, host_service: HostService | None = None, door_port: int = 17341) -> dict[str, Any]:
     """Export film ``A0`` only, publish it encrypted, then fork it into remote project ``A1``."""
     door_url = validate_door_url(host_service.open_tunnel(door_port) if host_service is not None else DOOR_PREFIX + str(door_port), door_port)
@@ -260,7 +243,6 @@ def cloud_open(*, store: ObjectStore, key: bytes | None, client: Any, remote_cli
             "source_timeline_id": source_timeline_id, "parent_revision": parent_revision, "archive_sha256": receipt["archive_sha256"],
             "remote_timeline_id": str(imported.get("timeline_id") or source_timeline_id)}
 
-
 def checkpoint_fork(*, store: ObjectStore, key: bytes | None, client: Any, fork: Mapping[str, Any], object_key: str, fence_writes: Callable[[], Any], flush: Callable[[], Any], actor_state: Mapping[str, Any], snapshot_head: str, live_head: str, archive_path: str | Path | None = None, workdir: str | Path | None = None, project_name: str = "Film A", trust_boundary: str = "cloud_operators_outside", client_side_encryption_required: bool = True) -> dict[str, Any]:
     """Fence writes, flush, then durably upload the remote fork's verified checkpoint."""
     fence_writes()
@@ -272,7 +254,6 @@ def checkpoint_fork(*, store: ObjectStore, key: bytes | None, client: Any, fork:
     receipt = backup(store=store, key=key, object_key=object_key, archive=closure, source_project_id=str(fork.get("source_project_id") or ""), source_timeline_id=str(fork.get("source_timeline_id") or ""), fork_id=str(fork.get("fork_id") or ""), parent_revision=str(fork.get("parent_revision") or ""), snapshot_head=snapshot_head, live_head=live_head, payload_path=path, media=present, media_digests=media_digests, trust_boundary=trust_boundary, client_side_encryption_required=client_side_encryption_required)
     return {"object_key": object_key, "snapshot_head": snapshot_head, "live_head": live_head, "fenced": True, "flushed": True,
             "fork_id": receipt["envelope"]["fork_id"], "archive_sha256": receipt["archive_sha256"], "ciphertext_sha256": receipt["ciphertext_sha256"]}
-
 
 def authorize_terminate(*, store: ObjectStore, key: bytes | None, object_key: str, fork_id: str, live_head: str) -> dict[str, Any]:
     """Allow terminate only when the verified upload matches the latest acknowledged head."""
@@ -289,6 +270,14 @@ def authorize_terminate(*, store: ObjectStore, key: bytes | None, object_key: st
     return {"terminate_allowed": True, "fork_id": fork_id, "object_key": object_key, "bytes": len(payload),
             "snapshot_head": coverage["snapshot_head"], "live_head": coverage["live_head"], "archive_sha256": coverage["archive_sha256"]}
 
+def terminate_fork(*, store: ObjectStore, key: bytes | None, object_key: str, fork_id: str, live_head: str, host_service: HostService, host_id: str, pending_paid_jobs: Sequence[str] = ()) -> dict[str, Any]:
+    """Terminate a fork's host only once settlement is known and the verified checkpoint is the live head."""
+    if pending_paid_jobs:
+        raise CloudWorkspaceError("a paid job's settlement is unknown; reconcile it before terminating", code="unsettled_paid_job")
+    authorization = authorize_terminate(store=store, key=key, object_key=object_key, fork_id=fork_id, live_head=live_head)
+    terminated = host_service.terminate(host_id, authorization=authorization)
+    return {"fork_id": fork_id, "host_id": host_id, "object_key": object_key, "snapshot_head": authorization["snapshot_head"],
+            "live_head": authorization["live_head"], "archive_sha256": authorization["archive_sha256"], "authorization": dict(authorization), "terminated": dict(terminated or {})}
 
 def cloud_pull(*, store: ObjectStore, key: bytes | None, local_client: Any, object_key: str, target_project_id: str, name: str = "Film A (pull)", overwrite: bool = False, archive_path: str | Path | None = None, workdir: str | Path | None = None) -> dict[str, Any]:
     """Pull a verified remote checkpoint into a fresh local sibling, never into ``A0``."""

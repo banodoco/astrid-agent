@@ -565,3 +565,432 @@ def test_whole_workspace_ab_backup_restores_only_with_the_external_key(tmp_path)
     assert restored["actor"]["app_state"] == {"panels": 2} and restored["actor"]["app_state_version"] == 2
     assert restored["actor"]["selected_project_id"] == project_a0
     assert recovery.is_dir() and recovery != realm_root
+
+
+# --------------------------------------------------------------------------------------------
+# PC-3: real Runtime processes. These two cases need the checkout PC-3 names (the one carrying
+# the hardened browser door and the external-key adopt); everywhere else they report a lane skip.
+# --------------------------------------------------------------------------------------------
+
+AGENT_CHECKOUT = Path(cw.__file__).resolve().parents[2]
+RUNNER_DIR = Path(tempfile.mkdtemp(prefix="pc3-runner-"))
+LOCAL_DOOR_PORT = 17340
+REMOTE_DOOR_PORT = 17341
+HOSTED_ORIGIN = "https://astrid.test"
+PLATE = b"plate-bytes" * 8
+VOICE = b"audio-bytes" * 5
+B_ONLY = b"b-only-media" * 9
+B_VOICE = b"b-only-voice" * 7
+R2_ONLY = b"r2-only-media" * 7
+
+
+def _runtime_candidates():
+    """Every checkout that could be the PC-3 Runtime, most specific first."""
+    found = []
+    for candidate in (os.environ.get("ASTRID_RUNTIME_CHECKOUT"), AGENT_CHECKOUT.parent / "astrid-runtime", "/tmp/work-148a/astrid-runtime"):
+        if candidate and Path(candidate).is_dir() and Path(candidate).resolve() not in found:
+            found.append(Path(candidate).resolve())
+    return found
+
+
+def _pc3_runtime():
+    """The Runtime checkout carrying PC-2's door hardening and PC-3a's external-key adopt."""
+    for root in _runtime_candidates():
+        door = root / "runtime_protocol" / "door.py"
+        adopt = root / "astrid_runtime" / "workspace_adopt.py"
+        if door.is_file() and adopt.is_file() and "ALLOWED_DOOR_PORTS" in door.read_text(encoding="utf-8") and "key_path" in adopt.read_text(encoding="utf-8"):
+            return root
+    unavailable("no PC-3 Runtime checkout; set ASTRID_RUNTIME_CHECKOUT to one " + repr([str(path) for path in _runtime_candidates()]))
+
+
+_RUNNER = r'''
+"""PC-3 runtime-side harness: realm, authenticated backup, external-key adopt and a live server."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+spec = json.loads(sys.argv[1])
+sys.path.insert(0, spec["runtime"])
+if spec.get("agent"):
+    sys.path.insert(0, spec["agent"])
+os.environ["ASTRID_RUNTIME_CHECKOUT"] = spec["runtime"]
+
+from runtime_protocol.store import RealmStore
+
+
+def cas_objects(root):
+    """Every CAS object under ``root`` as ``<prefix><rest>``."""
+    return sorted(path.parent.name + path.name for path in (Path(root) / "cas" / "sha256").glob("*/*"))
+
+
+def realm_projects(root):
+    """The project slugs stored in one realm, without opening a writing connection."""
+    database = Path(root) / "realm.sqlite3"
+    if not database.is_file():
+        return []
+    connection = sqlite3.connect("file:" + str(database) + "?mode=ro", uri=True)
+    try:
+        return sorted(row[0] for row in connection.execute("SELECT slug FROM projects"))
+    finally:
+        connection.close()
+
+
+mode = spec["mode"]
+if mode == "realm":
+    store = RealmStore.initialize(Path(spec["root"]), realm_id=spec["realm_id"])
+    store.close()
+    print(json.dumps({"realm_id": spec["realm_id"], "cas_objects": cas_objects(spec["root"])}), flush=True)
+elif mode == "backup":
+    from runtime_protocol.backup import create_backup
+
+    store = RealmStore(spec["root"], allow_deferred_history=False)
+    try:
+        created = create_backup(store, spec["destination"], key_path=spec["key_path"])
+        print(json.dumps({"objects": len(created["cas_manifest"]["objects"])}), flush=True)
+    finally:
+        store.close()
+elif mode == "adopt":
+    from astrid_runtime import workspace_adopt
+    from astrid_runtime.bootstrap import BootstrapConfig, SourceProfile
+    from astrid_runtime.paths import RuntimePaths
+
+    workspace_adopt.bootstrap = lambda *args, **kwargs: object()
+    workspace_adopt._verify_running = lambda *args, **kwargs: {"health": True}
+
+    class Boundary:
+        """The launcher-side boundary check, answered by the realm store itself."""
+
+        def inspect(self, *, realm_root):
+            return RealmStore.inspect_realm(realm_root)
+
+    paths = RuntimePaths.current(data_root=spec["data_root"])
+    config = BootstrapConfig(source_profile=SourceProfile("astrid", spec["source"], spec["source"]))
+    adopt = {"source": spec["source"], "realm_id": spec["realm_id"]}
+    if spec.get("key_path"):
+        adopt["key_path"] = spec["key_path"]
+    result = workspace_adopt.adopt_workspace(paths, Boundary(), config, **adopt)
+    root = Path(paths.realms_dir) / spec["realm_id"]
+    print(json.dumps({"source_kind": result.get("source_kind"), "projects": realm_projects(root), "cas_objects": cas_objects(root)}), flush=True)
+else:
+    from astrid.sdk.timeline.commit import create_runtime_commit_service
+    from runtime_protocol.daemon import RuntimeDaemon
+    from runtime_protocol.door import DoorConfig
+    from tests.helpers.trusted_seed import seed_trusted_parent
+    from tests.timeline.test_authoring_bundle import AUDIO, OLD, _closure, _digest, _replace_values
+
+    realm = Path(spec["realm"])
+    support = Path(spec["support"])
+    support.mkdir(parents=True, exist_ok=True)
+    if not (realm / "realm.sqlite3").exists():
+        RealmStore.initialize(realm, realm_id=spec["realm_id"]).close()
+    door = None
+    if spec.get("door_port"):
+        credential = Path(spec["door_credential"])
+        credential.parent.mkdir(parents=True, exist_ok=True)
+        door = DoorConfig(origin=spec["door_origin"], port=int(spec["door_port"]), credential_file=credential)
+    daemon = RuntimeDaemon(realm, support_root=support, door=door)
+    daemon.start()
+    service = daemon.service
+    service.register_timeline_commit_provider(create_runtime_commit_service())
+
+    def ingest(project_id, payload, media_type, name):
+        return service.ingest(project_id, payload, media_type=media_type, original_name=name, idempotency_key="ing-" + name)["data"]["object_id"]
+
+    def publication(project_id, timeline_id, picture, audio, revision_id):
+        parent, shots, internals = _closure(shared=True)
+        replacements = {OLD: picture, AUDIO: audio, "project-1": project_id}
+        parent, shots, internals = (_replace_values(value, replacements) for value in (parent, shots, internals))
+        parent["content_digest"] = _digest(parent["payload"])
+        shots[0]["content_digest"] = _digest(shots[0]["payload"])
+        internals[0]["content_digest"] = _digest(internals[0]["payload"])
+        return {"project_id": project_id, "timeline_id": timeline_id, "expected_head": None, "parent_revision_id": revision_id,
+                "parent_composition": parent["payload"], "shot_revisions": shots, "internal_timeline_revisions": internals}
+
+    def publish(project_id, timeline_id, revision_id, picture, audio):
+        seed_trusted_parent(service, publication(project_id, timeline_id, picture, audio, revision_id),
+                            idempotency_key="seed-%s-%s" % (timeline_id, revision_id))
+
+    def state(project_id, timeline_id):
+        commits, _ = service._timeline_commits()
+        commits.bootstrap(project_id, timeline_id, authorize=lambda: None)
+        head = commits.head(project_id, timeline_id)
+        rows = service.store.connection().execute(
+            "SELECT digest FROM objects WHERE project_id = ? ORDER BY digest", (project_id,)).fetchall()
+        return {"project_id": project_id, "timeline_id": timeline_id, "revision_id": head["revision_id"],
+                "objects": [row[0] for row in rows]}
+
+    films = {}
+    for film in spec.get("films", []):
+        slug, timeline = film["slug"], film.get("timeline", "main")
+        project = service.create_project({"slug": slug, "name": film["name"]}, idempotency_key="prj-" + slug)["id"]
+        service.create_timeline(project, timeline, idempotency_key="tl-" + slug)
+        digests = []
+        for index, item in enumerate(film.get("media", [])):
+            digests.append(ingest(project, base64.b64decode(item["payload"]), item["media_type"], item["name"]))
+        if film.get("seed") and len(digests) >= 2:
+            publish(project, timeline, "parent-%s-1" % slug, digests[0], digests[-1])
+        films[slug] = {"project_id": project, "timeline_id": timeline, "objects": digests}
+
+    print(json.dumps({"endpoint": daemon.endpoint, "realm": str(realm), "realm_id": service.realm["id"], "support": str(support),
+                      "credential_file": str(daemon.credential_path), "door_endpoint": daemon.door_endpoint, "films": films}), flush=True)
+
+    for line in sys.stdin:
+        command = json.loads(line)
+        op = command.pop("op")
+        try:
+            if op == "state":
+                reply = state(command["project"], command["timeline"])
+            elif op == "edit":
+                picture, audio = command.get("picture"), command["audio"]
+                if command.get("ingest"):
+                    picture = ingest(command["project"], base64.b64decode(command["ingest"]), command.get("media_type", "video/mp4"),
+                                     command.get("name", "take.mp4"))
+                publish(command["project"], command["timeline"], command["revision_id"], picture, audio)
+                reply = state(command["project"], command["timeline"])
+                reply["picture"] = picture
+            elif op == "fence":
+                reply = {"fenced": True}
+            elif op == "flush":
+                handle = os.open(str(realm), os.O_RDONLY)
+                os.fsync(handle)
+                os.close(handle)
+                reply = {"flushed": True}
+            elif op == "stop":
+                daemon.stop()
+                print(json.dumps({"stopped": True}), flush=True)
+                break
+            else:
+                raise ValueError("unknown op " + op)
+        except Exception as exc:  # noqa: BLE001 - the harness reports failures to its driver
+            print(json.dumps({"error": "%s: %s" % (type(exc).__name__, exc)}), flush=True)
+        else:
+            print(json.dumps(reply), flush=True)
+'''
+
+
+def _runner_script():
+    script = RUNNER_DIR / "pc3_runtime_runner.py"
+    if not script.exists():
+        script.write_text(_RUNNER, encoding="utf-8")
+    return script
+
+
+def _environment(runtime):
+    environment = {**os.environ, "PYTHONPATH": str(runtime), "PYTHONDONTWRITEBYTECODE": "1", "ASTRID_RUNTIME_CHECKOUT": str(runtime)}
+    environment.pop("PYTEST_CURRENT_TEST", None)
+    return environment
+
+
+def _run(runtime, spec, *, check=True, timeout=300):
+    payload = {"runtime": str(runtime), "agent": str(AGENT_CHECKOUT), **spec}
+    done = subprocess.run([sys.executable, str(_runner_script()), json.dumps(payload)], capture_output=True, text=True,
+                          timeout=timeout, cwd=str(runtime), env=_environment(runtime), stdin=subprocess.DEVNULL)
+    if check and done.returncode != 0:
+        raise AssertionError("runtime runner %s failed (%s):%s%s" % (spec.get("mode"), done.returncode, done.stdout[-1500:], done.stderr[-3000:]))
+    return done
+
+
+def _reply(done):
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def _media(payload, media_type, name):
+    return {"payload": base64.b64encode(payload).decode(), "media_type": media_type, "name": name}
+
+
+FILM_A = {"slug": "prj_a0", "name": "Film A", "timeline": "main", "seed": True,
+          "media": [_media(PLATE, "video/mp4", "plate.mp4"), _media(VOICE, "audio/wav", "vo.wav")]}
+FILM_B = {"slug": "prj_b", "name": "Film B", "timeline": "b-main", "seed": True,
+          "media": [_media(B_ONLY, "video/mp4", "b-only.mp4"), _media(B_VOICE, "audio/wav", "b-only.wav")]}
+
+
+class _Server:
+    """One live Runtime process, driven over a JSON line protocol on its stdin and stdout."""
+
+    def __init__(self, process, ready, runtime):
+        self.process = process
+        self.ready = ready
+        self.runtime = runtime
+
+    @property
+    def endpoint(self):
+        return self.ready["endpoint"]
+
+    @property
+    def realm(self):
+        return Path(self.ready["realm"])
+
+    @property
+    def credential_file(self):
+        return Path(self.ready["credential_file"])
+
+    def command(self, **payload):
+        self.process.stdin.write(json.dumps(payload) + "\n")
+        self.process.stdin.flush()
+        line = self.process.stdout.readline()
+        if not line:
+            raise AssertionError("the Runtime process ended unexpectedly: " + self.process.stderr.read()[-3000:])
+        reply = json.loads(line)
+        if "error" in reply:
+            raise AssertionError(reply["error"])
+        return reply
+
+    def kill(self):
+        self.process.kill()
+        self.process.wait(timeout=60)
+
+    def stop(self):
+        if self.process.poll() is None:
+            try:
+                self.command(op="stop")
+                self.process.wait(timeout=60)
+            except Exception:
+                self.process.kill()
+                self.process.wait(timeout=60)
+
+
+def _serve(runtime, workdir, name, *, realm_id, films=(), door_port=None, door_origin=None):
+    root = workdir / name
+    credential = root / "astrid-door.json"
+    spec = {"mode": "serve", "realm": str(root / "realm"), "support": str(root / "support"), "realm_id": realm_id,
+            "films": list(films), "door_origin": door_origin, "door_credential": str(credential), "door_port": door_port}
+    process = subprocess.Popen([sys.executable, str(_runner_script()), json.dumps({"runtime": str(runtime), "agent": str(AGENT_CHECKOUT), **spec})],
+                               cwd=str(runtime), env=_environment(runtime), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    line = process.stdout.readline()
+    if not line:
+        process.kill()
+        raise AssertionError("the Runtime did not start: " + process.stderr.read()[-4000:])
+    server = _Server(process, json.loads(line), runtime)
+    if door_port is not None:
+        _provision_door(server, credential, actor="astrid-door-" + name)
+    return server
+
+
+def _api(server, path, method="GET", *, token=None, payload=None):
+    connection = http.client.HTTPConnection("127.0.0.1", int(server.endpoint.rsplit(":", 1)[1]), timeout=60)
+    try:
+        body = json.dumps(payload).encode() if payload is not None else None
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        headers["Authorization"] = "Bearer " + (token or server.credential_file.read_text(encoding="utf-8").strip())
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
+def _provision_door(server, path, *, actor):
+    token = secrets.token_urlsafe(24)
+    status, body = _api(server, "/v1/credentials", "POST", payload={"actor_id": actor, "credential": token, "scope": "astrid"})
+    assert status in (200, 201), (status, body)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "scope": "astrid", "actor_id": actor, "token": token}), encoding="utf-8")
+    path.chmod(0o600)
+
+
+def _door(port, path, *, origin, method="GET", body=None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    try:
+        connection.putrequest(method, path, skip_host=True)
+        connection.putheader("Host", "127.0.0.1:%d" % port)
+        if origin is not None:
+            connection.putheader("Origin", origin)
+        if body is not None:
+            connection.putheader("Content-Type", "application/json")
+        connection.endheaders(body)
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
+def _runtime_client(server, *, name, actor="owner"):
+    from astrid.sdk import AstridClient
+
+    return AstridClient.open(endpoint=server.endpoint, credential=server.credential_file, realm_id=server.ready["realm_id"],
+                             actor_id=actor, client_name=name, client_version="stage1", protocol_version="workspace.v1")
+
+
+def _cas_object(realm, digest):
+    bare = str(digest).removeprefix("sha256:")
+    path = Path(realm) / "cas" / "sha256" / bare[:2] / bare[2:]
+    return path.read_bytes() if path.is_file() else None
+
+
+def _digest(payload):
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _port_open(port):
+    import socket
+
+    with socket.socket() as probe:
+        probe.settimeout(0.5)
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
+class LocalHostService:
+    """The consumer side of the host-service boundary: a loopback tunnel plus a recorded terminate()."""
+
+    def __init__(self, *, url=None):
+        self.tunnels = []
+        self.terminations = []
+        self._url = url
+
+    def open_tunnel(self, port):
+        self.tunnels.append(port)
+        return self._url if self._url is not None else "http://127.0.0.1:%d" % port
+
+    def terminate(self, host_id, *, authorization):
+        self.terminations.append((host_id, dict(authorization)))
+        return {"host_id": host_id, "state": "terminated", "snapshot_head": authorization["snapshot_head"]}
+
+
+def _project_state(server, project):
+    return server.command(op="state", project=project)
+
+
+@pytest.mark.integration
+def test_pack_directory_keeps_empty_directories_so_a_zero_object_realm_backup_restores(tmp_path):
+    runtime = _pc3_runtime()
+    realm, backup, key_file = tmp_path / "realm", tmp_path / "backup", tmp_path / "operator.key"
+    created = _reply(_run(runtime, {"mode": "realm", "root": str(realm), "realm_id": "film"}))
+    assert created["cas_objects"] == []
+    made = _reply(_run(runtime, {"mode": "backup", "root": str(realm), "destination": str(backup), "key_path": str(key_file)}))
+    assert made["objects"] == 0 and (backup / "cas" / "sha256").is_dir() and not any((backup / "cas").rglob("*/*"))
+    payload = cw.pack_directory(backup, tmp_path / "backup.zip").read_bytes()
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        assert "cas/sha256/" in archive.namelist(), "pack_directory dropped the empty cas/sha256 directory of a 0-object realm"
+
+    retained = tmp_path / "retained-operator.key"
+    retained.write_bytes(key_file.read_bytes())
+    key_file.unlink()
+    store = FakeS3Store(KEY)
+    cw.backup(store=store, key=KEY, object_key="ws/zero.enc", payload=payload, archive=_portable_archive(),
+              media_digests={"obj_shared_plate": OLD, "obj_a0_take_sel": AUDIO}, source_project_id="prj_a0",
+              source_timeline_id="main", fork_id="fork_ab", parent_revision="rev-004", snapshot_head="rev-004", live_head="rev-004")
+
+    def adopt(staging, recovery_root, *, key_path=None):
+        spec = {"mode": "adopt", "source": str(staging), "data_root": str(recovery_root), "realm_id": "film"}
+        return _run(runtime, {**spec, **({"key_path": str(key_path)} if key_path else {})}, check=False)
+
+    def restore(staging, recovery_root, *, key=None):
+        return adopt(staging, recovery_root, key_path=retained)
+
+    # The manifest's recorded key is gone; the retained non-colocated key is the only way in.
+    restored = cw.restore_workspace_backup(store=store, key=KEY, object_key="ws/zero.enc", recovery_root=tmp_path / "recovery",
+                                           restore_fn=restore, workdir=tmp_path / "staging")
+    assert restored["envelope_refusals"] == [] and restored["snapshot_head"] == "rev-004"
+    assert (tmp_path / "recovery" / "runtime" / "realms" / "film" / "cas" / "sha256").is_dir()
+
+    retained.write_bytes(WRONG_KEY)
+    wrong = adopt(Path(restored["staging"]), tmp_path / "wrong-recovery", key_path=retained)
+    assert wrong.returncode != 0 and "does not match manifest realm" in wrong.stderr
+    missing = adopt(Path(restored["staging"]), tmp_path / "missing-recovery")
+    assert missing.returncode != 0 and "key" in missing.stderr.lower()
+    assert not (tmp_path / "missing-recovery").exists()
