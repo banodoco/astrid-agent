@@ -21,6 +21,14 @@ Nothing here names a curve (the pack owns the curve that supplies a gain) and
 nothing here derives a ceiling from the sequence (the pack owns that reading
 too). A ceiling arrives as a constructor parameter, so the finally agreed
 numbers drop in with no rework: :class:`AttentionGuard`.
+
+The one ``share`` redistribution is computed by a kernel the capability matrix
+carries (:data:`KERNELS`): ``dense-bias`` is the materialised ``[B,H,Q,K]`` path
+kept exactly as it was, and ``fused-span-mass`` computes the same row from the
+resolved spans without ever building that bias. The frozen ``inputs.md`` D5
+budget refuses a dense bias at :data:`D5_DENSE_TOKEN_CEILING` tokens and above,
+and refuses any kernel declaring a peak VRAM delta or a step-time overhead past
+its own ceiling — before the sampling step, never absorbed.
 """
 from __future__ import annotations
 
@@ -44,12 +52,23 @@ __all__ = [
     'AttentionPlan',
     'AttentionRefusal',
     'AttentionTerm',
+    'D5_DENSE_TOKEN_CEILING',
+    'D5_PEAK_VRAM_DELTA_BYTES',
+    'D5_STEP_TIME_OVERHEAD',
+    'DENSE_KERNEL',
+    'FUSED_KERNEL',
+    'KERNELS',
+    'KernelEntry',
+    'KernelSpec',
     'PackedLayout',
     'REMEDY',
+    'admit_kernel',
     'compose',
     'plan_attention',
+    'redistribute',
     'resolve',
     'sample_under_guard',
+    'select_kernel',
 ]
 
 #: The contract's own closing clause, verbatim from the admission module's
@@ -349,15 +368,208 @@ def _weighted_partition_weights(weights: list[float],
     return [keep + value * spread for keep, value in zip(held, free)]
 
 
+#: The frozen ``inputs.md`` D5 budget (owner, 26 December 2026): the ceilings a
+#: kernel must meet before the broker will run it. A kernel declaring a peak VRAM
+#: delta or a step-time overhead past either figure is refused, never absorbed,
+#: and a dense ``[B,H,Q,K]`` attention bias is refused outright at
+#: ``D5_DENSE_TOKEN_CEILING`` tokens and above.
+D5_PEAK_VRAM_DELTA_BYTES = 256 << 20
+D5_STEP_TIME_OVERHEAD = 0.05
+D5_DENSE_TOKEN_CEILING = 12_288
+
+#: The two kernels the capability matrix carries, by name.
+DENSE_KERNEL = 'dense-bias'
+FUSED_KERNEL = 'fused-span-mass'
+
+
+def _dense_redistribution(weights: Sequence[float],
+                          shares: tuple[tuple[frozenset[int], float], ...]) -> list[float]:
+    """The one ``share`` over a materialised ``[B,H,Q,K]`` bias.
+
+    The broker's original single path, unchanged: every share in the host's
+    order, each share's held and remaining mass computed by scanning the whole
+    row, and the row scaled in place.
+    """
+    weights = list(weights)
+    for rows, gain in shares:
+        held = math.fsum(weight for row, weight in enumerate(weights) if row in rows)
+        rest = math.fsum(weight for row, weight in enumerate(weights) if row not in rows)
+        if not rest:
+            continue  # no mass outside the shared rows: there is nothing to move
+        other = (held + rest - gain * held) / rest if gain < 1 else 1.0
+        weights = [weight * (gain if row in rows else other) for row, weight in enumerate(weights)]
+    return weights
+
+
+def _fused_redistribution(weights: Sequence[float],
+                          shares: tuple[tuple[frozenset[int], float], ...]) -> list[float]:
+    """The same ``share``, fused from the resolved spans and never materialised.
+
+    The dense kernel asks, per share, for the mass held inside the share and the
+    mass left outside it, over a full ``[B,H,Q,K]`` bias. This kernel folds each
+    span to two scalars instead — the mass the span owns and the one factor every
+    row outside it picks up — so each row's final scale is read off the span that
+    owns it and no dense bias is ever built. Row for row it agrees with
+    :func:`_dense_redistribution`.
+    """
+    spans = tuple(shares)
+    if not spans:
+        return list(weights)
+    total = math.fsum(weights)
+    steps: list[tuple[frozenset[int], float, float, float, bool]] = []
+    outside = 1.0
+    for rows, gain in spans:
+        held = outside * math.fsum(weights[row] for row in sorted(rows))
+        rest = total - held
+        moved = bool(rest)
+        other = (total - gain * held) / rest if moved and gain < 1 else 1.0
+        steps.append((rows, gain, outside, other, moved))
+        if moved:
+            total = held * gain + rest * other
+        outside *= other
+    scale = dict.fromkeys(range(len(weights)), outside)
+    suffix = 1.0
+    for rows, gain, before, other, moved in reversed(steps):
+        factor = before * (gain if moved else 1.0) * suffix
+        for row in rows:
+            scale[row] = factor
+        suffix *= other
+    return [weight * scale[row] for row, weight in enumerate(weights)]
+
+
+@dataclass(frozen=True)
+class KernelSpec:
+    """What one row-redistribution kernel may serve, and what it declares it costs.
+
+    ``operators`` are the ``attention`` verbs the kernel serves — today the one
+    ``share`` redistribution; ``token_ceiling`` is the longest request it may
+    serve. ``peak_vram_delta_bytes`` and ``step_time_overhead`` are the two costs
+    it declares against standalone RAMP, the figures the frozen D5 budget caps.
+    """
+
+    name: str
+    operators: frozenset[str]
+    token_ceiling: int
+    peak_vram_delta_bytes: int
+    step_time_overhead: float
+
+
+@dataclass(frozen=True)
+class KernelEntry:
+    """One row of the capability matrix: a kernel's declared spec and the kernel."""
+
+    spec: KernelSpec
+    redistribute: Callable[[Sequence[float], tuple[tuple[frozenset[int], float], ...]], list[float]]
+
+
+#: The capability matrix, in the order selection reads it. ``dense-bias`` is the
+#: broker's original materialised path, kept exactly as it was and admitted only
+#: below ``D5_DENSE_TOKEN_CEILING``; ``fused-span-mass`` computes the same
+#: redistribution from the resolved spans and carries no dense ``[B,H,Q,K]``, so
+#: it serves the lengths the dense kernel may not.
+KERNELS: Mapping[str, KernelEntry] = MappingProxyType({
+    DENSE_KERNEL: KernelEntry(
+        KernelSpec(DENSE_KERNEL, frozenset({'share'}), D5_DENSE_TOKEN_CEILING - 1,
+                   peak_vram_delta_bytes=256 << 20, step_time_overhead=0.05),
+        _dense_redistribution),
+    FUSED_KERNEL: KernelEntry(
+        KernelSpec(FUSED_KERNEL, frozenset({'share'}), 1 << 20,
+                   peak_vram_delta_bytes=24 << 20, step_time_overhead=0.01),
+        _fused_redistribution),
+})
+
+
+def _matrix_spec(name: str) -> KernelSpec:
+    """The spec the matrix carries under ``name``, refused when it carries none."""
+    entry = KERNELS.get(name)
+    if entry is None:
+        _refuse_guard(f'{name!r} is not a kernel the capability matrix carries',
+                      f'name one of {", ".join(sorted(KERNELS))}')
+    return entry.spec
+
+
+def admit_kernel(spec: KernelSpec, *, token_length: int, operator: str = 'share') -> KernelSpec:
+    """Admit one kernel for one request, or refuse it before the sampling step.
+
+    A combination the frozen D5 budget cannot meet is refused rather than
+    absorbed: a declared peak VRAM delta over ``D5_PEAK_VRAM_DELTA_BYTES``, a
+    declared step-time overhead over ``D5_STEP_TIME_OVERHEAD``, an operator the
+    kernel does not serve, or a token length past the kernel's ceiling. Every
+    refusal names the ceiling it exceeded and the one fix.
+    """
+    if spec.peak_vram_delta_bytes > D5_PEAK_VRAM_DELTA_BYTES:
+        _refuse_guard(
+            f'the {spec.name!r} kernel declares a peak VRAM delta of '
+            f'{_mib(spec.peak_vram_delta_bytes)} MiB, over the D5 budget of '
+            f'{_mib(D5_PEAK_VRAM_DELTA_BYTES)} MiB',
+            f'run a kernel that declares at most {_mib(D5_PEAK_VRAM_DELTA_BYTES)} MiB')
+    if spec.step_time_overhead > D5_STEP_TIME_OVERHEAD:
+        _refuse_guard(
+            f'the {spec.name!r} kernel declares a step-time overhead of '
+            f'{spec.step_time_overhead:.0%}, over the D5 budget of {D5_STEP_TIME_OVERHEAD:.0%}',
+            f'run a kernel that declares at most {D5_STEP_TIME_OVERHEAD:.0%} overhead')
+    if operator not in spec.operators:
+        _refuse_guard(
+            f'the {spec.name!r} kernel does not serve the {operator!r} redistribution, only '
+            f'{sorted(spec.operators)}',
+            f'run a kernel that serves the {operator!r} redistribution')
+    if token_length > spec.token_ceiling:
+        _refuse_guard(
+            f'the {spec.name!r} kernel serves at most {spec.token_ceiling} tokens, not {token_length}',
+            f'run a kernel that reaches {token_length} tokens, or lower the token length to '
+            f'{spec.token_ceiling}')
+    return spec
+
+
+def select_kernel(*, token_length: int, operator: str = 'share') -> KernelEntry:
+    """The first kernel the matrix offers for this operator and length.
+
+    Selection reads the matrix in its declared order — the dense path first, the
+    fused kernel behind it — so a length the dense kernel may serve keeps the
+    original path, and a longer one moves to the fused kernel instead of being
+    absorbed. A request no kernel may serve is refused, naming the furthest
+    ceiling the matrix reaches.
+    """
+    for entry in KERNELS.values():
+        try:
+            admit_kernel(entry.spec, token_length=token_length, operator=operator)
+        except AttentionRefusal:
+            continue
+        return entry
+    reach = max(entry.spec.token_ceiling for entry in KERNELS.values())
+    _refuse_guard(
+        f'no kernel in the capability matrix serves the {operator!r} redistribution at '
+        f'{token_length} tokens',
+        f'lower the token length to {reach} or fewer, or add a kernel that reaches further')
+
+
+def redistribute(weights: Sequence[float], shares: tuple[tuple[frozenset[int], float], ...], *,
+                 kernel: str = DENSE_KERNEL) -> list[float]:
+    """The one ``share`` redistribution, computed by the kernel named in ``kernel``.
+
+    The kernel is read from the capability matrix: ``dense-bias`` is the
+    broker's original materialised ``[B,H,Q,K]`` path, so a caller that names
+    nothing gets exactly the row it always got, and ``fused-span-mass`` computes
+    the same row from the resolved spans.
+    """
+    entry = KERNELS.get(kernel)
+    if entry is None:
+        _refuse_guard(f'{kernel!r} is not a kernel the capability matrix carries',
+                      f'name one of {", ".join(sorted(KERNELS))}')
+    return entry.redistribute(weights, shares)
+
+
 def compose(layout: PackedLayout, terms: Sequence[AttentionTerm], *, logits: Sequence[float],
-            mask: Sequence[float] = (), excluded: Iterable[int] = ()) -> tuple[float, ...]:
+            mask: Sequence[float] = (), excluded: Iterable[int] = (),
+            kernel: str = DENSE_KERNEL) -> tuple[float, ...]:
     """Compose admitted writes over one row of logits: the host-fixed order, once.
 
     Resolve the packed-layout selectors, apply the hard exclusions on top of the
     existing mask, sum the pulls, apply the one share, then normalize once. A
     hard zero stays zero: an excluded or masked row is left at zero and neither
     verb can bring it back. The pulls sum with :func:`math.fsum`, whose result
-    does not depend on the order the amounts arrive in.
+    does not depend on the order the amounts arrive in. The one ``share`` is
+    computed by the kernel named in ``kernel``, ``dense-bias`` by default.
     """
     plan = plan_attention(layout, terms)
     values = _numbers(layout.rows, logits, 'logits')
@@ -377,13 +589,7 @@ def compose(layout: PackedLayout, terms: Sequence[AttentionTerm], *, logits: Seq
     elif plan.partitioned:
         weights = _partition_weights(weights, plan.shares)
     else:
-        for rows, gain in plan.shares:
-            held = math.fsum(weight for row, weight in enumerate(weights) if row in rows)
-            rest = math.fsum(weight for row, weight in enumerate(weights) if row not in rows)
-            if not rest:
-                continue  # no mass outside the shared rows: there is nothing to move
-            other = (held + rest - gain * held) / rest if gain < 1 else 1.0
-            weights = [weight * (gain if row in rows else other) for row, weight in enumerate(weights)]
+        weights = redistribute(weights, plan.shares, kernel=kernel)
 
     total = math.fsum(weights)
     if not total:
@@ -441,11 +647,22 @@ class AttentionGuard:
 
 
 def sample_under_guard(guard: AttentionGuard, sample: Callable[[], Any], *, peak_vram_bytes: int,
-                       token_length: int) -> Any:
+                       token_length: int, kernel: str | KernelSpec | None = None) -> Any:
     """Run ``sample``, but only inside every one of the guard's ceilings.
 
     The guard is checked first, so a request over a ceiling is refused before
     the sampling step is entered at all: ``sample`` is never called.
+
+    ``kernel`` names the row-redistribution kernel the step would run, or hands
+    its :class:`KernelSpec` over directly. When it is given the kernel is
+    admitted against the frozen D5 budget first, so a kernel that cannot serve
+    this token length — the dense ``[B,H,Q,K]`` kernel at
+    ``D5_DENSE_TOKEN_CEILING`` tokens and above, or any kernel declaring a peak
+    VRAM delta or a step-time overhead over the budget — is refused before
+    ``sample`` too, rather than silently absorbed.
     """
+    if kernel is not None:
+        spec = kernel if isinstance(kernel, KernelSpec) else _matrix_spec(kernel)
+        admit_kernel(spec, token_length=token_length)
     guard.check(peak_vram_bytes=peak_vram_bytes, token_length=token_length)
     return sample()

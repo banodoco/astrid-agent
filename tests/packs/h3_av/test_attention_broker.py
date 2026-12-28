@@ -37,6 +37,18 @@ from astrid.packs.h3_av.shared.attention_broker import (
 )
 from astrid.packs.h3_av.shared.conformance import CONTRACT_REMEDY, parse_refusal, remedy_for
 from astrid.packs.h3_av.shared.errors import PreparationError
+from astrid.packs.h3_av.shared.attention_broker import (
+    D5_DENSE_TOKEN_CEILING,
+    D5_PEAK_VRAM_DELTA_BYTES,
+    D5_STEP_TIME_OVERHEAD,
+    DENSE_KERNEL,
+    FUSED_KERNEL,
+    KERNELS,
+    KernelSpec,
+    admit_kernel,
+    redistribute,
+    select_kernel,
+)
 
 # --- The RS1.5 row, one softmax row of five keys ------------------------------
 # Unnormalized weights start [1, 2, 1, 4, 5]. Key 3 is hard-excluded and key 4
@@ -246,3 +258,134 @@ def test_the_guard_ceilings_are_constructor_parameters():
     assert calls == []
     with pytest.raises(PreparationError, match='token-length ceiling'):
         AttentionGuard(peak_vram_bytes=1024 * MIB, token_length=-1)
+
+
+# --- The kernel seam: one ``share`` redistribution, two kernels ---------------
+
+#: Every algebra fixture above, as a declaration: the fused span-mass kernel must
+#: compile the same row the materialised dense kernel does for each of them.
+FIXTURE_DECLARATIONS = (
+    (SHARE, PULL_A, PULL_B),
+    (AttentionTerm('aa.share', 'share', (1, 3), 2.0), PULL_A, PULL_B),
+    (SHARE, AttentionTerm('zz.pull-a', 'pull', PULL_A.rows, 0.0),
+     AttentionTerm('zz.pull-b', 'pull', PULL_B.rows, 0.0)),
+    (AttentionTerm('aa.share', 'share', (1, 3), 0.0), PULL_A, PULL_B),
+)
+
+#: A guard whose own ceilings never bind, so the frozen D5 budget is what refuses.
+D5_GUARD = AttentionGuard(peak_vram_bytes=8192 * MIB, token_length=1 << 20)
+
+
+def test_the_matrix_carries_both_kernels_and_keeps_the_dense_path_at_its_ceiling():
+    assert set(KERNELS) == {DENSE_KERNEL, FUSED_KERNEL}
+    dense, fused = KERNELS[DENSE_KERNEL].spec, KERNELS[FUSED_KERNEL].spec
+    assert dense.token_ceiling == D5_DENSE_TOKEN_CEILING - 1
+    assert fused.token_ceiling >= D5_DENSE_TOKEN_CEILING
+    for spec in (dense, fused):
+        assert 'share' in spec.operators
+        assert spec.peak_vram_delta_bytes <= D5_PEAK_VRAM_DELTA_BYTES
+        assert spec.step_time_overhead <= D5_STEP_TIME_OVERHEAD
+
+
+@pytest.mark.parametrize('order', [1, -1], ids=['declared', 'reversed'])
+def test_the_fused_kernel_matches_the_materialised_row_on_every_algebra_fixture(order):
+    """Row for row, the fused span-mass kernel compiles what the dense kernel materialises."""
+    for declaration in FIXTURE_DECLARATIONS:
+        terms = declaration[::order]
+        materialised = compose(LAYOUT, terms, logits=LOGITS, mask=MASK, excluded=EXCLUDED)
+        fused = compose(LAYOUT, terms, logits=LOGITS, mask=MASK, excluded=EXCLUDED,
+                        kernel=FUSED_KERNEL)
+        assert fused == pytest.approx(materialised, rel=1e-9)
+        assert fused[3:] == (0.0, 0.0)  # the fused kernel preserves the holds too
+
+
+def test_the_fused_kernel_matches_on_disjoint_spans_and_a_joint_redistribution():
+    layout = PackedLayout(rows=3)
+    declarations = (
+        (AttentionTerm('zz.share', 'share', (0,), 0.5),
+         AttentionTerm('aa.share', 'share', (1, 2), 0.5)),
+        (AttentionTerm('aa.share', 'share', (0, 1), 0.5, joint='lift'),
+         AttentionTerm('zz.share', 'share', (1, 2), 0.5, joint='lift')),
+    )
+    for terms in declarations:
+        materialised = compose(layout, terms, logits=(0.0, log(2), log(3)))
+        assert compose(layout, terms, logits=(0.0, log(2), log(3)),
+                       kernel=FUSED_KERNEL) == pytest.approx(materialised, rel=1e-9)
+
+
+def test_the_two_kernels_agree_on_the_bare_row_they_are_handed():
+    """The seam is the redistribution itself: the same row in, the same row out."""
+    row = (1.0, 2.0, 1.0, 4.0, 5.0)
+    for shares in (((frozenset({1, 3}), 0.5),),
+                   ((frozenset({0}), 0.5), (frozenset({1, 2}), 0.5)),
+                   ((frozenset({0, 1, 2}), 0.5),),   # no mass outside the span
+                   ((frozenset({1, 3}), 2.0),),       # a gain above one
+                   ((frozenset({1, 3}), 0.0),)):      # a zero share
+        assert redistribute(row, shares, kernel=FUSED_KERNEL) == \
+            pytest.approx(redistribute(row, shares, kernel=DENSE_KERNEL), rel=1e-12)
+
+
+def test_the_kernel_seam_sits_below_the_plan():
+    """Choosing a kernel moves no row of the plan: only the arithmetic runs differently."""
+    plan = plan_attention(LAYOUT, FIXTURE_DECLARATIONS[0])
+    assert plan.shares == ((frozenset({1, 3}), 0.5),)
+    assert compose(LAYOUT, FIXTURE_DECLARATIONS[0], logits=LOGITS, mask=MASK, excluded=EXCLUDED,
+                   kernel=FUSED_KERNEL) == pytest.approx(
+        compose(LAYOUT, FIXTURE_DECLARATIONS[0], logits=LOGITS, mask=MASK, excluded=EXCLUDED))
+
+
+def test_an_unknown_kernel_name_is_refused_rather_than_absorbed():
+    with pytest.raises(AttentionRefusal, match='magic-bias'):
+        redistribute((1.0, 1.0), (), kernel='magic-bias')
+
+
+# --- D5: the frozen budget refuses before the sampling step -------------------
+
+def test_the_dense_kernel_is_refused_at_the_d5_ceiling_before_sampling():
+    calls: list[str] = []
+    with pytest.raises(AttentionRefusal) as caught:
+        sample_under_guard(D5_GUARD, lambda: calls.append('sampled'),
+                           peak_vram_bytes=1024 * MIB, token_length=D5_DENSE_TOKEN_CEILING,
+                           kernel=DENSE_KERNEL)
+    assert calls == []  # the sampling step is never entered
+    message = str(caught.value)
+    assert f'{D5_DENSE_TOKEN_CEILING - 1} tokens' in message  # the ceiling it exceeded
+    assert str(D5_DENSE_TOKEN_CEILING) in message
+    assert caught.value.fix in message                        # and the one fix
+
+
+@pytest.mark.parametrize('token_length', [D5_DENSE_TOKEN_CEILING - 1, D5_DENSE_TOKEN_CEILING])
+def test_the_fused_kernel_is_admitted_either_side_of_the_dense_ceiling(token_length):
+    calls: list[str] = []
+    run = sample_under_guard(D5_GUARD, lambda: calls.append('sampled') or 'done',
+                             peak_vram_bytes=1024 * MIB, token_length=token_length,
+                             kernel=FUSED_KERNEL)
+    assert run == 'done' and calls == ['sampled']
+
+
+def test_the_matrix_moves_a_long_dense_request_to_the_fused_kernel():
+    assert select_kernel(token_length=D5_DENSE_TOKEN_CEILING - 1).spec.name == DENSE_KERNEL
+    assert select_kernel(token_length=D5_DENSE_TOKEN_CEILING).spec.name == FUSED_KERNEL
+
+
+@pytest.mark.parametrize('spec', [
+    KernelSpec('greedy-bias', frozenset({'share'}), 1 << 20,
+               peak_vram_delta_bytes=D5_PEAK_VRAM_DELTA_BYTES + MIB, step_time_overhead=0.0),
+    KernelSpec('slow-bias', frozenset({'share'}), 1 << 20,
+               peak_vram_delta_bytes=0, step_time_overhead=D5_STEP_TIME_OVERHEAD + 0.01),
+])
+def test_an_over_budget_kernel_is_refused_rather_than_absorbed(spec):
+    calls: list[str] = []
+    with pytest.raises(AttentionRefusal) as caught:
+        sample_under_guard(D5_GUARD, lambda: calls.append('sampled'),
+                           peak_vram_bytes=1024 * MIB, token_length=D5_DENSE_TOKEN_CEILING,
+                           kernel=spec)
+    assert calls == []
+    assert caught.value.fix in str(caught.value)
+
+
+def test_a_kernel_is_admitted_for_the_operator_it_declares_and_no_other():
+    spec = KERNELS[FUSED_KERNEL].spec
+    assert admit_kernel(spec, token_length=D5_DENSE_TOKEN_CEILING) is spec
+    with pytest.raises(AttentionRefusal, match='redistribute'):
+        admit_kernel(spec, token_length=1024, operator='redistribute')
