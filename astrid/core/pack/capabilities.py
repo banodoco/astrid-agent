@@ -194,6 +194,7 @@ def _manifest_facts(root: Path | None) -> Mapping[str, Any]:
     return {
         "dependencies": data.get("dependencies", {}),
         "normal_entrypoints": agent.get("normal_entrypoints", []) if isinstance(agent, Mapping) else [],
+        "public_operations": agent.get("public_operations") if isinstance(agent, Mapping) else None,
     }
 
 
@@ -301,6 +302,34 @@ def _declared_operations(fields: Mapping[str, Any], *, where: str) -> tuple[Oper
     return operation_contracts(fields.get("operations"), where=where)
 
 
+def _entry_operations(entry: Mapping[str, Any], pack_id: str, registry: Any) -> tuple[OperationContract, ...]:
+    """Project a host's public contracts only onto its admitted, matching entry."""
+    where = f"entry {entry.get('id')!r}"
+    if "operations" in entry:
+        return _declared_operations(entry, where=where)
+    # Strict workflow schemas do not accept entry.operations. A host may
+    # instead publish the contract once, in its own agent.public_operations.
+    owner = _entry_contribution(entry, registry)
+    if owner is None or owner.pack != pack_id:
+        return ()
+    listed = owner.fields.get("entries", ())
+    if not any(isinstance(row, Mapping) and row.get("id") == entry.get("id") for row in listed):
+        return ()
+    declared = _manifest_facts(owner.path.parents[2]).get("public_operations")
+    if declared is None:
+        return ()
+    if not isinstance(declared, list):
+        raise ValueError(f"{where}: agent.public_operations must be a list")
+    contracts = []
+    for row in declared:
+        if not isinstance(row, Mapping) or not isinstance(row.get("entry"), str):
+            raise ValueError(f"{where}: each agent.public_operations item needs an entry")
+        if row["entry"] == entry.get("id"):
+            # The host owns the default. Keep unknown fields for normal validation.
+            contracts.append({k: v for k, v in row.items() if k not in ("entry", "default")})
+    return operation_contracts(contracts or None, where=where)
+
+
 # ------------------------------------------------------------------ static listing
 
 
@@ -331,7 +360,7 @@ def describe_public_entries(
     operations: list[dict[str, Any]] = []
     for entry in _entries_for(entries, pack_id, roots):
         try:
-            contracts = _declared_operations(entry, where=f"entry {entry.get('id')!r}")
+            contracts = _entry_operations(entry, pack_id, registry)
         except ValueError as exc:
             contracts = ()
             rows.append({"id": str(entry.get("id", "")), "kind": entry.get("kind"),
@@ -480,15 +509,31 @@ def preflight(
                        f"ask for one of: {', '.join(known) or 'no admitted pack'}")
 
     rows = _entries_for(entries, parsed.host, roots)
-    entry = next((row for row in rows if str(row.get("id", "")) == parsed.entry), None)
-    if entry is None:
+    matched = [row for row in rows if str(row.get("id", "")) == parsed.entry]
+    if not matched:
         declared = ", ".join(sorted(str(row.get("id", "")) for row in rows)) or "none"
         return _refuse(answer, UNAVAILABLE,
                        f"{parsed.host} declares no public entry {parsed.entry!r}",
                        f"ask for one of: {declared}")
 
+    if len(matched) != 1:
+        return _refuse(answer, UNAVAILABLE, f"{parsed.host}.{parsed.entry} is ambiguous",
+                       "restore a single admitted host entry and preview again")
+    entry = matched[0]
+    host = _entry_contribution(entry, registry)
+    if (host is None or host.pack != parsed.host or host.status == "experimental" or
+            not any(isinstance(row, Mapping) and row.get("id") == parsed.entry
+                    for row in host.fields.get("entries", ()))):
+        return _refuse(answer, UNAVAILABLE, f"{parsed.host}.{parsed.entry} is not an admitted contribution",
+                       "restore the host entry and preview again")
     try:
-        contracts = _declared_operations(entry, where=f"entry {parsed.entry!r}")
+        host = registry._require_current(host)
+    except Exception as exc:  # noqa: BLE001 - a changed contribution is a refusal
+        return _refuse(answer, UNAVAILABLE, str(exc), "reload the host entry and preview again")
+    answer["host_entry"] = {"contribution": host.id, "point": host.point, "api": host.api,
+                            "digest": host.digest, "version": host.version, "scope": host.scope}
+    try:
+        contracts = _entry_operations(entry, parsed.host, registry)
     except ValueError as exc:
         return _refuse(answer, UNAVAILABLE, str(exc),
                        f"fix the operations declared by {parsed.host}.{parsed.entry}")
@@ -539,7 +584,16 @@ def preflight(
                            verdict.get("reason") or f"{parsed.host}.{parsed.entry} refuses this request",
                            verdict.get("fix") or "adjust the shot or ask the host for its supported inputs")
 
-    choices, limitations = _provider_rows(parsed, points, registry, index_packs, roots)
+    component = parsed.component
+    if not component and parsed.input_id and shot is not None:
+        component = next((item.get("component", "") for item in shot.get("inputs", ())
+                          if isinstance(item, Mapping) and item.get("input_id") == parsed.input_id), "")
+    supported = answer["applicability"]["components"]
+    if component and supported and component not in supported:
+        answer["applicability"]["applicable"] = False
+        return _refuse(answer, NOT_APPLICABLE, f"the host does not support {component!r}",
+                       "choose a component covered by this host")
+    choices, limitations = _provider_rows(parsed, points, registry, index_packs, roots, component=component)
     answer["choices"] = choices
     answer["limitations"].extend(limitations)
     answer["status"] = NONE if not choices else (OK if len(choices) == 1 else CHOOSE)
@@ -548,7 +602,8 @@ def preflight(
             f"no admitted provider implements {parsed.operation} v{parsed.version}",
             "generate without the effect: stock generation stays usable, and a provider can be "
             "installed and selected later"))
-    answer["selection_revision"] = _selection_revision(parsed, choices, group)
+    answer["selection_revision"] = _selection_revision(
+        parsed, choices, group, host=host, contract=contract, component=component)
     return answer
 
 
@@ -656,7 +711,7 @@ def _host_verdict(value: Any, *, where: str) -> dict[str, Any]:
 
 
 def _provider_rows(parsed: CapabilityQuery, points: Sequence[Any], registry: Any,
-                   index_packs: Mapping[str, Any], roots: Mapping[str, Path],
+                   index_packs: Mapping[str, Any], roots: Mapping[str, Path], *, component: str,
                    ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Admitted contributions under the host's points that implement the operation."""
     choices: list[dict[str, Any]] = []
@@ -689,8 +744,16 @@ def _provider_rows(parsed: CapabilityQuery, points: Sequence[Any], registry: Any
                     f"{contribution.id} implements {parsed.operation} at {declared}, not v{parsed.version}",
                     f"ask for a version {contribution.id} declares, or update {contribution.id}"))
                 continue
+            if component and not any(not item.components or component in item.components for item in compatible):
+                limitations.append(_remedy(
+                    f"{contribution.id} does not cover {component!r}",
+                    "select a provider that covers this component or reset the effect"))
+                continue
             choices.append({
                 "provider": contribution.id,
+                "point_version": point.version,
+                "scope": contribution.scope,
+                "version": contribution.version,
                 "owner": point.owner,
                 "point": point.id,
                 "pack": contribution.pack,
@@ -712,13 +775,18 @@ def _provider_rows(parsed: CapabilityQuery, points: Sequence[Any], registry: Any
     return choices, limitations
 
 
-def _selection_revision(parsed: CapabilityQuery, choices: Sequence[Mapping[str, Any]],
-                        group: Any) -> str:
+def _selection_revision(parsed: CapabilityQuery, choices: Sequence[Mapping[str, Any]], group: Any, *,
+                        host: Any, contract: OperationContract, component: str) -> str:
     """A content-derived revision for one preview; a later inventory yields another."""
     payload = {
         "contract_version": CAPABILITY_CONTRACT_VERSION,
         "query": parsed.to_dict(),
-        "choices": [{"provider": row["provider"], "api": row["api"], "digest": row["digest"]}
+        "component": component,
+        "host_entry": [host.pack, host.id, host.point, host.api, host.version, host.digest, host.scope,
+                       str(host.path.parents[2].resolve())],
+        "contract": contract.to_dict(),
+        "choices": [{key: row[key] for key in ("owner", "point", "point_version", "pack", "provider",
+                                                "api", "version", "digest", "scope", "components")}
                     for row in choices],
         "revision": group.revision if group is not None else 0,
     }
@@ -770,14 +838,15 @@ def recheck_selection(
     intent = {"operation": parsed.operation, "version": parsed.version,
               "provider": provider, "digest": digest}
     current = answer["selection_revision"]
-    choice = next((row for row in answer["choices"] if row["provider"] == provider), None)
-    if choice is None:
+    matched = [row for row in answer["choices"] if row["provider"] == provider]
+    if len(matched) != 1:
         return {"status": UNAVAILABLE, "intent": intent, "revision": current,
                 "limitations": answer["limitations"], "remedies": [_remedy(
                     f"{provider} is not an admitted compatible provider for "
                     f"{parsed.operation} v{parsed.version}",
                     "restore the pinned provider, re-select a compatible one with a new preview, "
                     "or reset the effect")]}
+    choice = matched[0]
     if revision != current:
         return {"status": CONFLICT, "intent": intent, "revision": current, "remedies": [_remedy(
             "the selection was previewed against an older inventory",
@@ -787,8 +856,55 @@ def recheck_selection(
             f"{provider} changed since the preview",
             "preview the operation again before submitting")]}
     return {"status": OK, "intent": intent, "revision": current, "choices": answer["choices"],
-            "binding": {"operation": parsed.operation, "version": parsed.version,
-                        "provider": provider, "digest": choice["digest"]}}
+            "binding": {"host": parsed.host, "entry": parsed.entry, "host_entry": answer["host_entry"],
+                        "owner": choice["owner"], "point": choice["point"], "pack": choice["pack"],
+                        "operation": parsed.operation, "version": parsed.version, "provider": provider,
+                        "digest": choice["digest"], "selection_revision": current}}
+
+
+def recheck_workflow_operations(
+    entry: Mapping[str, Any], selections: tuple[Mapping[str, Any], ...], *,
+    shot: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Bind the host's inspected selections against a fresh installed inventory.
+
+    Call at input admission and again before dispatch. Never infer a provider
+    from a request, rewrite the host's controls or fall back to another entry.
+    """
+    from astrid.core.extensions.registry import ExtensionRegistry
+    from astrid.core.pack.transaction import group_read_lock, read_group
+
+    if not isinstance(selections, tuple) or not selections:
+        raise ValueError("the host must return a non-empty tuple of operation selections")
+    if not isinstance(entry, Mapping) or not entry.get("pack_root") or not entry.get("contribution"):
+        raise ValueError("the selected host entry is no longer available; restore it or reset the effect")
+    root = Path(entry["pack_root"]).resolve()
+    with group_read_lock(root.parent):
+        group = read_group(root.parent)
+        registry = ExtensionRegistry().load()
+        rows = _workflow_entries()
+        index = build_agent_index()
+        bindings = []
+        for selected in selections:
+            if not isinstance(selected, Mapping):
+                raise ValueError("an inspected operation selection must be a mapping")
+            host = selected.get("host")
+            if (not isinstance(host, str) or host not in group.paths or group.paths[host].resolve() != root
+                    or selected.get("entry") != entry.get("id")):
+                raise ValueError("the selected host or entry changed; preview again or reset the effect")
+            if (selected.get("shot_occurrence") and (not shot or shot.get("occurrence") != selected["shot_occurrence"])
+                    or selected.get("expected_revision") and (not shot or shot.get("revision") != selected["expected_revision"])):
+                raise ValueError("the selected shot changed; preview again or reset the effect")
+            checked = recheck_selection(selected, registry=registry, index=index,
+                                        entries=rows, group=group, shot=shot)
+            if checked["status"] != OK:
+                remedy = checked["remedies"][0]
+                raise ValueError(f"{remedy['reason']}. {remedy['fix']}")
+            binding = checked["binding"]
+            if binding["host_entry"]["contribution"] != entry["contribution"]:
+                raise ValueError("the host contribution changed; preview again or reset the effect")
+            bindings.append(binding)
+        return bindings
 
 
 __all__ = [
@@ -807,4 +923,5 @@ __all__ = [
     "parse_query",
     "preflight",
     "recheck_selection",
+    "recheck_workflow_operations",
 ]
