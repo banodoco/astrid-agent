@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -38,6 +39,9 @@ from typing import Any
 from astrid.packs.vibecomfy.job_state import pin_environment
 
 __all__ = [
+    "FAST_LANE",
+    "FULL_PATH",
+    "RESIDENT_ENV",
     "FastLaneError",
     "FastLaneKey",
     "FastLaneSession",
@@ -48,11 +52,15 @@ __all__ = [
     "installation_identity",
     "input_shape",
     "local_fast_lane",
+    "resident_session",
 ]
 
 #: The lane a job took. Named where a job record is written and read.
 FULL_PATH = "full"
 FAST_LANE = "fast"
+
+#: The marker the retained generation child (LS-8) sets in its own process.
+RESIDENT_ENV = "ASTRID_GENERATION_SESSION"
 
 
 class FastLaneError(RuntimeError):
@@ -310,9 +318,13 @@ class FastLaneSession:
             outputs=outputs,
             reused=reused,
         )
+        return facts, self.record_job(record)
+
+    def record_job(self, record: JobRecord) -> JobRecord:
+        """Write one job's record: which lane it took and what it produced."""
         with self._lock:
             self._records.append(record)
-        return facts, record
+        return record
 
     # -- invalidation -----------------------------------------------------
 
@@ -419,3 +431,16 @@ def local_fast_lane() -> LocalFastLane:
         if _PROCESS_LANE is None:
             _PROCESS_LANE = LocalFastLane()
         return _PROCESS_LANE
+
+
+def resident_session(target: str) -> FastLaneSession | None:
+    """This interpreter's fast-lane session for *target*, or ``None`` outside one.
+
+    Only the retained generation child (LS-8, ``ASTRID_GENERATION_SESSION=1``)
+    serves several jobs in one interpreter, so only there can a later job reuse
+    an earlier one's facts. Every per-job process answers ``None`` and keeps
+    today's full path.
+    """
+    if os.environ.get(RESIDENT_ENV) != "1":
+        return None
+    return local_fast_lane().session_for(target=target)
