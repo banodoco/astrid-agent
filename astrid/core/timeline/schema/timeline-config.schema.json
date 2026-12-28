@@ -544,7 +544,32 @@
           "type": "string"
         },
         "fps": {
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "numerator": {
+                  "type": "number"
+                },
+                "denominator": {
+                  "type": "number"
+                }
+              }
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            }
+          ]
         },
         "file": {
           "type": "string"
@@ -597,7 +622,32 @@
           "type": "string"
         },
         "fps": {
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "numerator": {
+                  "type": "number"
+                },
+                "denominator": {
+                  "type": "number"
+                }
+              }
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            }
+          ]
         },
         "generationId": {
           "type": "string"
