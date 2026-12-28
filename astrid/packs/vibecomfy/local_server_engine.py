@@ -521,6 +521,46 @@ def run_local_server(
     task_identity: str, attempt_identity: str | None, run_inputs: Mapping[str, Any] | None,
     workflow_conversion_object_info_sha256: str | None = None,
 ) -> ProductionRunResult:
+    """Run one attached job through one held, guarded Comfy transport pair.
+
+    The session owns the pair for the whole job; every attempt takes exactly one
+    client from it. A refusal that provably wrote no prompt may prepare once
+    more, with fresh target facts, and never revives a retired generation.
+    """
+    from astrid.core.generation.backends.comfy_held import ComfyTargetSession
+    from astrid.core.generation.backends.comfy_target import ComfyRequestNotStarted, ComfyTarget
+
+    with ComfyTargetSession(ComfyTarget(comfy_url, "attached")) as session:
+        for preparation in range(2):
+            try:
+                return _run_local_server(
+                    resolved, destination, comfy_url=comfy_url, comfy_output_dir=comfy_output_dir,
+                    task_identity=task_identity, attempt_identity=attempt_identity, run_inputs=run_inputs,
+                    workflow_conversion_object_info_sha256=workflow_conversion_object_info_sha256,
+                    session=session,
+                )
+            except Exception as exc:
+                # Vibe preserves the typed transport result in its exception
+                # chain. Only an unsent prompt permits one full re-preparation:
+                # new client, schema, media checks and approval. A failed read
+                # after acceptance or a lost POST acknowledgement cannot retry.
+                cause, seen = exc, set()
+                while cause is not None and id(cause) not in seen:
+                    seen.add(id(cause))
+                    if isinstance(cause, ComfyRequestNotStarted) and cause.prompt_not_started:
+                        break
+                    cause = cause.__cause__ or cause.__context__
+                else:
+                    raise
+                if preparation:
+                    raise
+
+
+def _run_local_server(
+    resolved: Any, destination: Path, *, comfy_url: str, comfy_output_dir: str,
+    task_identity: str, attempt_identity: str | None, run_inputs: Mapping[str, Any] | None,
+    workflow_conversion_object_info_sha256: str | None = None, session,
+) -> ProductionRunResult:
     from vibecomfy.runtime.run import run_sync
     from vibecomfy.runtime.session import SessionConfig
 
@@ -558,7 +598,6 @@ def run_local_server(
     if attempt_identity is not None:
         values["attempt_id"] = attempt_identity
     config = SessionConfig.from_dict(values)
-    from astrid.core.generation.backends.comfy_target import ComfyTarget, ComfyTargetClient
     from astrid.core.generation.managed_preparation import read_preparation
     prepared = read_preparation(task=task_identity, attempt=attempt_identity, endpoint=url)
     # An attested engine (the host prepared and health-checked it for this exact
@@ -593,7 +632,7 @@ def run_local_server(
         stop_handlers.install()
         from astrid.core.generation.progress import write_event
         while True:
-            client = ComfyTargetClient(ComfyTarget(url, "attached"))
+            client = session.client()
             # ComfyUI's own progress and preview events reach the caller through
             # this attempt's subscription: each step lands in the progress file
             # the host forwards, so the command line, the SDK and the App follow
@@ -654,7 +693,8 @@ def run_local_server(
                     result = run_sync(
                         record, attempt_bundle, server_url=url, config=config, schema_provider=provider,
                         server_client=runtime_client,
-                        artifact_client=AttachedArtifacts(client, legacy_output_directory=output_directory),
+                        artifact_client=AttachedArtifacts(client, legacy_output_directory=output_directory,
+                                                          runtime_client=runtime_client),
                         **({"run_context": context} if context is not None else {}),
                     )
                 except Exception as exc:
