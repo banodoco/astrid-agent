@@ -48,3 +48,25 @@ def capture_shot_set(bundle, select, *, values=None, clear=()):
     args = {'values': copy.deepcopy({} if values is None else values), 'clear': list(clear)}
     return execute(bundle, [{'schema_version': 1, 'op': 'shot.set', 'version': '1',
                              'select': select, 'args': args, 'intent': dict(SHOT_INTENT)}]).commands[0]
+
+
+def reference_plan_target(bundle, occurrence):
+    """Locate a single occurrence's editable plan without changing its guide or timeline clips."""
+    from astrid.sdk.shot_plan import IDENTIFIED_VERSION, ShotPlanError, read_plan, validate_plan
+
+    placements = bundle.get("placements") or []
+    matched = [row for row in placements if row.get("occurrence_id") == occurrence]
+    if len(matched) != 1:
+        raise ShotPlanError("reference edits need a unique shot occurrence")
+    shot_id = matched[0].get("shot_id")
+    if shot_id not in (bundle.get("shots") or {}):
+        raise ShotPlanError("reference shot no longer exists")
+    if sum(row.get("shot_id") == shot_id for row in placements) != 1:
+        raise ShotPlanError("shared shot would change other occurrences, use an independent shot")
+    plan = read_plan(bundle["shots"][shot_id])
+    if not isinstance(plan, dict) or plan.get("version") != IDENTIFIED_VERSION:
+        raise ShotPlanError("run timelines shots plan convert --input-ids before editing references")
+    revision = (bundle.get("base_parent") or {}).get("revision_id")
+    if not isinstance(revision, str) or not revision:
+        raise ShotPlanError("the timeline has no revision to guard")
+    return shot_id, revision, validate_plan(plan, stored=True)

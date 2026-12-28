@@ -231,16 +231,18 @@ def test_shot_plan_media_is_written_in_canonical_form() -> None:
 
     client = SimpleNamespace(media=_media(_Transport()))
     plan = {
-        "inputs": {"references": [D3[7:]], "masks": [D1], "voice": {"media": "1234abcd", "range": [1, 2]}},
+        "inputs": [{"media": D3[7:], "note": "Match the look."},
+                   {"media": D1, "use": "mask", "note": "Isolate the face."},
+                   {"media": "1234abcd", "use": "voice", "range": [1, 2], "note": "Use this line."}],
         "takes": [{"media": D3[7:], "note": "x"}],
     }
     out = canonical_plan_media(client, "demo", plan)
-    assert out["inputs"]["references"] == [D3]
-    assert out["inputs"]["masks"] == [D1]
-    assert out["inputs"]["voice"] == {"media": D3, "range": [1, 2]}
+    assert out["inputs"] == [{"media": D3, "note": "Match the look."},
+                             {"media": D1, "use": "mask", "note": "Isolate the face."},
+                             {"media": D3, "use": "voice", "range": [1, 2], "note": "Use this line."}]
     assert out["takes"] == [{"media": D3, "note": "x"}]
     with pytest.raises(ShotPlanError, match="ambiguous"):
-        canonical_plan_media(client, "demo", {"inputs": {"references": ["74b9c3d7"]}})
+        canonical_plan_media(client, "demo", {"inputs": [{"media": "74b9c3d7", "note": "Match."}]})
 
 
 def test_timelines_assets_prints_the_canonical_digest(capsys, monkeypatch) -> None:

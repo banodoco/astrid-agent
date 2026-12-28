@@ -194,8 +194,12 @@ def test_visualize_parser_takes_mask_compare_and_against():
 def test_shot_uses_its_planned_span_mask_and_latest_take():
     from astrid.sdk.shot_plan import PLAN_KEY
 
+    from tempfile import TemporaryDirectory
+
     client, ids = _client(m=(_mask_image(), "image/png"), t=(_frame(100), "image/png"))
-    plan = {"version": 1, "method": ["M"], "status": "take_ready", "inputs": {"masks": [ids["m"]]},
+    reference = {"media": ids["t"], "note": "Match the lighting."}
+    mask = {"media": ids["m"], "use": "mask", "note": "Isolate the face."}
+    plan = {"version": 1, "method": ["M"], "status": "take_ready", "inputs": [reference, mask],
             "takes": [{"generation": "run-1", "media": ids["t"]}]}
     bundle = {"shots": {"s1": {"payload": {"metadata": {"name": "02c Blue pill", PLAN_KEY: plan}}}},
               "placements": [{"shot_id": "s1", "occurrence_id": "o1", "placement": {"start_ms": 12167},
@@ -204,7 +208,14 @@ def test_shot_uses_its_planned_span_mask_and_latest_take():
     parsed._bundle = bundle
     request = clip.prepare(parsed)
     assert parsed.range == "12.167..16.457" and parsed.shot is None
-    assert request["mask"] == ids["m"] and "inputs.masks" in request["mask_from"]
+    assert request["mask"] == ids["m"] and "inputs[use=mask].media" in request["mask_from"]
+    plan["inputs"] = [reference]
+    reference_only = _parsed(client, shot="02c", region="mask")
+    reference_only._bundle = bundle
+    with TemporaryDirectory() as directory:
+        captured = _captured(Path(directory))
+        with pytest.raises(clip.ClipError, match="--region mask needs --mask <media>"):
+            clip.draw(captured, clip.prepare(reference_only), parsed=reference_only, inputs={})
     assert request["take"] == ids["t"] and "latest take" in request["take_from"]
     parsed = _parsed(client, shot="nope", region="top")
     parsed._bundle = bundle
