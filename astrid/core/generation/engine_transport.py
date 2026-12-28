@@ -25,6 +25,15 @@ ROUTE_RETRY_PAUSE_SECONDS = 0.5
 # VibeComfy client's fixed 30 s prompt/history timeout, so that caller always
 # observes the outcome rather than abandoning a request still being retried.
 LOCAL_EXCHANGE_SECONDS = 25.0
+# The claim's channel is held open for the claim's lifetime: one HTTP/1.1
+# client, one pooled connection, reused by every exchange of a warm job. The
+# client's own timeout is the per-request ceiling; each exchange's remaining
+# caller budget bounds it further.
+CHANNEL_SECONDS = REQUEST_SECONDS
+# Grace on top of an exchange's budget while its result crosses back from the
+# channel's loop. The loop stops after this, so a lost channel never wedges a
+# caller's thread.
+CHANNEL_JOIN_SECONDS = 5.0
 
 
 def _peer_closed(sock):
@@ -35,6 +44,80 @@ def _peer_closed(sock):
         return bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
     except (OSError, ValueError):
         return True
+
+
+class _HeldChannel:
+    """One loop and one keep-alive HTTP client, held for the claim's lifetime.
+
+    The claim's channel opens on the first exchange and is kept until
+    ``close()``: a warm job's later exchanges reuse its connection instead of
+    paying a new TLS round trip each time, and no connection is opened on a
+    warm job while the machine keeps the channel open. Requests are serialised
+    through the one loop, so the one client is never in two threads at once.
+    A lost channel (a peer that closed it, or a restart) fails the exchange
+    exactly as a fresh connection would: the caller's own rule decides whether
+    the request may be sent again, never this channel. ``close()`` and a later
+    exchange may each be first, so the channel restarts on demand.
+    """
+
+    def __init__(self, factory):
+        self._factory = factory
+        self._lock = threading.Lock()
+        self._loop = None
+        self._thread = None
+        self._client = None
+
+    def _start(self):
+        """Make the loop current. The caller holds ``self._lock``."""
+        if self._loop is not None:
+            return
+        started = threading.Event()
+
+        def serve():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            self._loop = loop
+            started.set()
+            loop.run_forever()
+
+        self._thread = threading.Thread(target=serve, name="astrid-engine-channel", daemon=True)
+        self._thread.start()
+        if not started.wait(CHANNEL_JOIN_SECONDS):
+            raise TransportError("engine channel did not start")
+
+    async def _carry(self, operation):
+        """Run one operation on the held client; the first builds it here."""
+        if self._client is None:
+            self._client = self._factory()
+        return await operation(self._client)
+
+    def run(self, operation, timeout):
+        """Send one request over the held channel and return its outcome."""
+        with self._lock:
+            self._start()
+            future = asyncio.run_coroutine_threadsafe(self._carry(operation), self._loop)
+            try:
+                return future.result(timeout)
+            except TimeoutError:
+                future.cancel()
+                raise
+
+    def close(self):
+        """Release the held connection and its loop; a later exchange restarts it."""
+        with self._lock:
+            loop, client, thread = self._loop, self._client, self._thread
+            self._loop = self._client = self._thread = None
+        if loop is None:
+            return
+        if client is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(client.aclose(), loop).result(CHANNEL_JOIN_SECONDS)
+            except Exception:  # a peer already gone is not this channel's failure
+                pass
+        loop.call_soon_threadsafe(loop.stop)
+        if thread is not None:
+            thread.join(timeout=CHANNEL_JOIN_SECONDS)
+        loop.close()
 
 
 class _GatewayServer(ThreadingHTTPServer):
@@ -90,6 +173,7 @@ class EngineEndpointTransport:
         self._server = None
         self._thread = None
         self._lock = threading.RLock()
+        self._channel = _HeldChannel(lambda: self._client(CHANNEL_SECONDS))
 
     @property
     def endpoint(self):
@@ -104,14 +188,21 @@ class EngineEndpointTransport:
             return f"http://127.0.0.1:{self._server.server_port}"
 
     def _client(self, timeout):
-        """One HTTPS client for one actual claimed-agent request.
+        """The claim's one HTTPS client, held by its channel for the claim.
 
         This is the same sanctioned HTTPX egress HttpsPodTransport uses for the
         exact pod origin: environment proxy/CA configuration applies, redirects
         are never followed and the URL is always the validated claimed origin.
+        Its pool holds one connection that is never expired between exchanges —
+        the claim's lifetime is the channel's lifetime — and each exchange's
+        own budget bounds that exchange.
         """
+        import httpx
+
         from astrid.core.util.http import trusted_async_httpx_client
-        return trusted_async_httpx_client(timeout=timeout, follow_redirects=False)
+        return trusted_async_httpx_client(
+            timeout=timeout, follow_redirects=False,
+            limits=httpx.Limits(max_connections=1, max_keepalive_connections=1, keepalive_expiry=None))
 
     def _route_deadline(self):
         """The caller's absolute local deadline; otherwise the lifecycle grace."""
@@ -132,19 +223,20 @@ class EngineEndpointTransport:
                     blocks.append(block)
                 return response.status_code, response.headers, b"".join(blocks)
 
-    async def _exchange(self, method, target, headers, body, *, deadline, limit, abandoned=None):
-        """Send one frozen request; retry ONLY the provider's empty no-route 404.
+    def _exchange(self, method, target, headers, body, *, deadline, limit, abandoned=None):
+        """Send one frozen request over the claim's held channel.
 
-        Method, target, headers (including the original bearer) and body bytes
-        are fixed before this loop and resent unchanged. An empty-bodied 404
-        never reached the agent (the agent's own 404s carry a JSON body), so a
-        prompt cannot have been accepted. A network error, timeout, 502, any
-        nonempty 404 or other reply is returned/raised at once: after a lost
-        reply prompt acceptance is unknown and must not be replayed. Every
-        attempt is at most 15 seconds and all of them share one deadline. When
-        the deadline leaves no room for another attempt, or the local caller has
-        gone away, the last no-route reply is returned unchanged, still meaning
-        "not delivered".
+        Retry ONLY the provider's empty no-route 404: method, target, headers
+        (including the original bearer) and body bytes are fixed before this
+        loop and resent unchanged. An empty-bodied 404 never reached the agent
+        (the agent's own 404s carry a JSON body), so a prompt cannot have been
+        accepted. A network error, timeout, 502, any nonempty 404 or other
+        reply is returned/raised at once: after a lost reply prompt acceptance
+        is unknown and must not be replayed. Every attempt is at most 15
+        seconds, all of them share one deadline and all of them ride the one
+        connection the channel already holds. When the deadline leaves no room
+        for another attempt, or the local caller has gone away, the last
+        no-route reply is returned unchanged, still meaning "not delivered".
         """
         from runpod_lifecycle.https import HttpsPodTransport
 
@@ -154,9 +246,10 @@ class EngineEndpointTransport:
             if remaining <= 0:
                 raise DeadlineExceeded("endpoint caller deadline exceeded")
             budget = min(REQUEST_SECONDS, remaining)
-            async with self._client(budget) as client:
-                status, response_headers, data = await self._attempt(
-                    client, method, target, headers, body, budget=budget, limit=limit)
+            status, response_headers, data = self._channel.run(
+                lambda client, budget=budget: self._attempt(
+                    client, method, target, headers, body, budget=budget, limit=limit),
+                budget + CHANNEL_JOIN_SECONDS)
             # Same classifier as the lifecycle transport's route grace.
             if not HttpsPodTransport.route_unavailable(SimpleNamespace(status_code=status, content=data)):
                 return status, response_headers, data
@@ -167,7 +260,7 @@ class EngineEndpointTransport:
             remaining = deadline - time.monotonic()
             if remaining <= ROUTE_RETRY_PAUSE_SECONDS:
                 return status, response_headers, data
-            await asyncio.sleep(ROUTE_RETRY_PAUSE_SECONDS)
+            time.sleep(ROUTE_RETRY_PAUSE_SECONDS)
             if abandoned is not None and abandoned():
                 return status, response_headers, data
 
@@ -178,7 +271,7 @@ class EngineEndpointTransport:
 
         handler.close_connection = True
         deadline = min(self._route_deadline(), time.monotonic() + LOCAL_EXCHANGE_SECONDS)
-        headers = {"Authorization": "Bearer " + bearer, "Connection": "close",
+        headers = {"Authorization": "Bearer " + bearer, "Connection": "keep-alive",
                    "Accept-Encoding": "identity"}
         try:
             if (handler.headers.get("Transfer-Encoding")
@@ -204,9 +297,9 @@ class EngineEndpointTransport:
                 blocks.append(block)
                 remaining -= len(block)
             body = b"".join(blocks)
-            status, response_headers, data = asyncio.run(self._exchange(
+            status, response_headers, data = self._exchange(
                 handler.command, target, headers, body, deadline=deadline, limit=ENGINE_BODY_LIMIT,
-                abandoned=lambda: _peer_closed(handler.connection)))
+                abandoned=lambda: _peer_closed(handler.connection))
         except DeadlineExceeded:
             return handler.reply(504, {"error": "engine caller deadline exceeded"})
         except (httpx.HTTPError, OSError, TimeoutError):
@@ -351,10 +444,10 @@ class EngineEndpointTransport:
         if deadline <= time.monotonic():
             raise DeadlineExceeded("endpoint health deadline exceeded")
         try:
-            status, _headers, data = asyncio.run(self._exchange(
+            status, _headers, data = self._exchange(
                 "GET", urlsplit(self.endpoint.url).path + "/object_info",
-                {"Authorization": "Bearer " + self._bearer(), "Connection": "close",
-                 "Accept-Encoding": "identity"}, b"", deadline=deadline, limit=32 * 1024 * 1024))
+                {"Authorization": "Bearer " + self._bearer(), "Connection": "keep-alive",
+                 "Accept-Encoding": "identity"}, b"", deadline=deadline, limit=32 * 1024 * 1024)
             if status != 200:
                 raise TransportError("endpoint object_info rejected")
             value = json.loads(data)
@@ -371,6 +464,7 @@ class EngineEndpointTransport:
                 self._server.server_close()
                 self._thread.join(timeout=5)
                 self._server = self._thread = None
+        self._channel.close()
 
     def __enter__(self):
         return self

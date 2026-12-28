@@ -707,3 +707,73 @@ def test_no_route_retry_stops_when_local_caller_abandons(endpoint, network, loca
         assert len(network["attempts"]) == settled
     assert 1 <= settled <= 5
     assert not [u for u in network["upstream"] if u[1] == "/queue"]
+
+
+# ---- SP-8: the claim's held-open channel -------------------------------------
+
+def _keeping_alive(handler_class):
+    """The machine side of SP-8's contract: honour HTTP/1.1 persistence.
+
+    The pinned pod agent closes after every reply, so a claim needs a machine
+    that keeps its channel open (the lifecycle half of SP-8). This models that
+    side only: the real relay, bearer check, policy and framing all still run.
+    """
+    class KeepingAlive(handler_class):
+        def send_header(self, keyword, value):
+            if keyword.lower() == "connection":
+                self.close_connection = False
+                return super().send_header(keyword, "keep-alive")
+            return super().send_header(keyword, value)
+
+        def end_headers(self):
+            self.close_connection = False
+            return super().end_headers()
+
+    return KeepingAlive
+
+
+def test_warm_job_opens_no_new_connection_on_the_held_channel(endpoint, network, local_tls):
+    """SP-8 proof: a warm job reuses the claim's one held-open channel."""
+    network["server"].RequestHandlerClass = _keeping_alive(network["server"].RequestHandlerClass)
+    with EngineEndpointTransport(endpoint, pod_id="pod123", agent_port=8000) as transport:
+        for _ in range(3):
+            assert transport.object_info(deadline=time.monotonic() + 10) == network["objects"]
+        with httpx.Client(trust_env=False) as client:
+            assert client.get(transport.server_url + "/object_info").status_code == 200
+        assert [a[4] for a in network["attempts"]] == ["delivered"] * 4
+        assert len(network["proxy"].connects) == 1  # no connection opened on a warm job
+    assert_only_claimed_egress(network)
+    assert len(network["proxy"].connects) == 1
+
+
+def test_reuse_is_negotiated_never_assumed_with_a_closing_machine(endpoint, network, local_tls):
+    """The pinned agent closes each reply: the channel reopens, never double-sends."""
+    with EngineEndpointTransport(endpoint, pod_id="pod123", agent_port=8000) as transport:
+        for _ in range(3):
+            assert transport.object_info(deadline=time.monotonic() + 10) == network["objects"]
+    assert len(network["proxy"].connects) == 3
+    assert [a[4] for a in network["attempts"]] == ["delivered"] * 3
+
+
+def test_lost_channel_fails_closed_and_is_never_replayed(endpoint, network, local_tls):
+    """A job that loses the channel fails closed exactly as today: one attempt."""
+    network["server"].RequestHandlerClass = _keeping_alive(network["server"].RequestHandlerClass)
+    _script(network, "POST", "/prompt", ["drop"])
+    payload = b'{"prompt":{"1":{"class_type":"Example","inputs":{}}},"client_id":"fixed"}'
+    with EngineEndpointTransport(endpoint, pod_id="pod123", agent_port=8000,
+                                 deadline=time.monotonic() + 20) as transport:
+        assert transport.object_info(deadline=time.monotonic() + 10) == network["objects"]
+        held = len(network["proxy"].connects)  # the claim's channel is already open
+        with httpx.Client(trust_env=False) as client:
+            assert client.post(transport.server_url + "/prompt", content=payload,
+                               headers={"Content-Type": "application/json"}).status_code == 502
+            # Acceptance unknown: never a second submission of this job.
+            assert client.post(transport.server_url + "/prompt", content=payload).status_code == 409
+        assert len(network["proxy"].connects) == held
+        prompt_attempts = [a for a in network["attempts"] if a[1].endswith("/prompt")]
+        assert [a[4] for a in prompt_attempts] == ["drop"]
+        assert all(a[3] == payload for a in prompt_attempts)
+        # The lost channel leaves no state behind: the next exchange is delivered.
+        assert transport.object_info(deadline=time.monotonic() + 10) == network["objects"]
+    assert [a[4] for a in network["attempts"]][-1] == "delivered"
+    assert_only_claimed_egress(network)
