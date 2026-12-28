@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -295,3 +300,256 @@ def test_stock_group_candidate_delivers_the_published_baseline_and_rolls_back(ve
     assert tree_snapshot(root) == kept
     assert read_group(root).removals == ("dials", "nkd")
     assert pack_digest(root / sb.HOST) == published[sb.HOST]["digest"]
+
+
+# --- One attempt-bound companion confirmation through the installer's prepare and apply. ---
+#
+# A real release whose host offers two companions. The confirmation names the attempt, the
+# release commit and the staged digest of every offered companion. Every case reads the
+# collection, its attempt evidence and the receipt back from disk; a "restart" is a new process.
+
+ATTEMPT = "companion-attempt-1"
+
+
+@pytest.fixture
+def offered(venue):
+    repo, root, candidate = venue
+    release = SimpleNamespace(repo=repo, root=root, candidate=candidate)
+
+    def publish(name: str, payload: str = "v1"):
+        for pack_id in ("host", "nkd", "ramp"):
+            repo.write_pack(pack_id, f"{pack_id} {payload}\n")
+        host = repo.work / "host/pack.yaml"
+        host.write_text(host.read_text().split("default_addons:")[0] + "default_addons: [nkd, ramp]\n")
+        repo.publish()
+        manifest = {"agent": {"sha": "fixture"}, "requested_packs": ["host"],
+                    "packs": repo.defaults_manifest(("host", "nkd", "ramp"))["packs"]}
+        return candidate(name, manifest), manifest
+
+    def choice(manifest, attempt=ATTEMPT, confirmed=("nkd",), declined=("ramp",)):
+        pins = manifest["packs"]
+        return {"attempt_id": attempt, "revision": pins["host"]["commit"],
+                "confirmed": {i: pins[i]["digest"] for i in confirmed},
+                "declined": {i: pins[i]["digest"] for i in declined}}
+
+    release.publish, release.choice = publish, choice
+    return release
+
+
+_FRESH_PROCESS = """
+import json, os, sys, time
+from pathlib import Path
+from astrid.core.pack.install import PackInstallError
+from astrid.installer import default_packs as delivery
+
+folder, manifest, request = Path(sys.argv[1]), json.loads(sys.argv[2]), json.loads(sys.argv[3])
+delivery._version = delivery.installed_release_manifest = lambda *args, **kwargs: (folder, manifest)
+
+def boundary(phase):
+    if phase == request.get("die_at"):
+        os._exit(73)
+    if phase == request.get("hold_at"):
+        Path(request["marker"]).write_text(phase)
+        time.sleep(request["hold"])
+
+try:
+    previous = Path(request["previous"]) if request.get("previous") else None
+    if request["operation"] == "prepare":
+        value = delivery.prepare(request["companions"])
+    else:
+        value = delivery.apply(previous=previous, boundary=boundary, companions=request["companions"])
+    print(json.dumps(value))
+except PackInstallError as exc:
+    print(json.dumps({"error": exc.code}))
+"""
+
+
+def _spawn(folder, manifest, companions, operation="apply", **extra):
+    request = {"operation": operation, "companions": companions, **extra}
+    return subprocess.Popen([sys.executable, "-B", "-c", _FRESH_PROCESS, str(folder), json.dumps(manifest),
+                             json.dumps(request)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def _finish(process, *, code=0):
+    out, err = process.communicate(timeout=300)
+    assert process.returncode == code, err
+    return json.loads(out) if out.strip() else None
+
+
+def _state(root: Path) -> dict:
+    return json.loads((root / ".group.json").read_bytes())
+
+
+def _attempts(root: Path) -> dict:
+    sidecar = root / ".group-attempts.json"
+    return _state(root).get("attempts") or (json.loads(sidecar.read_bytes())["attempts"] if sidecar.exists() else {})
+
+
+def _receipt(folder: Path) -> dict:
+    return json.loads((folder / "default-packs.json").read_bytes())
+
+
+def test_first_decline_is_one_publication_that_ordinary_default_repair_never_repeats(offered):
+    from tests.core.pack.test_transaction import tree_snapshot
+
+    folder, manifest = offered.publish("first")
+    root, confirmation = offered.root, offered.choice(manifest)
+    prepared = delivery.prepare(confirmation)
+    # Staging is a private proof: the user's collection does not exist yet.
+    assert not root.exists()
+    stage = read_group(folder / "default-packs-stage/packs")
+    assert (stage.transaction_id, stage.revision) == (prepared["transaction_id"], prepared["revision"])
+    assert set(stage.paths) == {"host", "nkd"} and stage.removals == ("ramp",)
+
+    applied = delivery.apply(companions=confirmation)
+    assert applied["status"] == "applied"
+    assert applied["companions"] == {"confirmed": ["nkd"], "declined": ["ramp"]}
+    group = read_group(root)
+    assert set(group.paths) == {"host", "nkd"} and group.removals == ("ramp",) and group.revision == 1
+    assert not (root / "ramp").exists()
+    evidence = _attempts(root)[ATTEMPT]
+    assert evidence["transaction_id"] == group.transaction_id == applied["publication"]["transaction_id"]
+    assert (evidence["result"]["confirmed"], evidence["result"]["declined"]) == (["nkd"], ["ramp"])
+    assert _receipt(folder)["status"] == "applied"
+    assert delivery.needs_repair() == {"needed": False}
+    assert delivery.apply(previous=folder)["status"] == "unchanged"
+
+    # Ordinary default repair of the same release is a different publication: no attempt is
+    # taken, none is added, the decline is kept and the receipt carries no confirmation.
+    shutil.rmtree(root / "nkd")
+    assert delivery.needs_repair() == {"needed": True}
+    repaired = delivery.apply(previous=folder)
+    assert repaired["status"] == "applied" and "companions" not in repaired
+    assert repaired["publication"]["transaction_id"] != evidence["transaction_id"]
+    assert set(read_group(root).paths) == {"host", "nkd"} and read_group(root).removals == ("ramp",)
+    assert verify_release_default(root / "nkd", manifest["packs"]["nkd"])["origin"] == "default"
+    assert set(_attempts(root)) == {ATTEMPT} and _attempts(root)[ATTEMPT] == evidence
+
+    # The confirmation is still answered from its own commit, not from the repair that followed it.
+    before = tree_snapshot(root)
+    replay = delivery.apply(previous=folder, companions=confirmation)
+    assert replay == {"status": "replayed", "manifest_sha256": replay["manifest_sha256"],
+                      "transaction_id": evidence["transaction_id"], "revision": evidence["revision"]}
+    assert tree_snapshot(root) == before
+
+
+@pytest.mark.parametrize("phase", ["before_swap", "swapped"])
+def test_a_process_lost_before_or_after_publication_is_recovered_by_the_retry_from_a_fresh_process(offered, phase):
+    folder, manifest = offered.publish("interrupted")
+    root, confirmation = offered.root, offered.choice(manifest)
+    delivery.prepare(confirmation)
+    _finish(_spawn(folder, manifest, confirmation, die_at=phase), code=73)
+
+    receipt = _receipt(folder)
+    assert receipt["status"] == "prepared" and receipt["companions"] == {"confirmed": ["nkd"], "declined": ["ramp"]}
+    if phase == "before_swap":
+        # Nothing was published and nothing of the attempt was kept.
+        assert not (root / ".group.json").exists() and not (root / ".group-attempts.json").exists()
+    else:
+        published = read_group(root)
+        assert (published.transaction_id, published.revision) == (
+            receipt["publication"]["transaction_id"], receipt["publication"]["revision"])
+        assert published.removals == ("ramp",) and set(_attempts(root)) == {ATTEMPT}
+
+    retry = _finish(_spawn(folder, manifest, confirmation))
+    group = read_group(root)
+    assert set(group.paths) == {"host", "nkd"} and group.removals == ("ramp",) and group.revision == 1
+    if phase == "before_swap":
+        assert retry["status"] == "applied" and retry["publication"]["revision"] == 1
+    else:
+        assert retry == {"status": "replayed", "manifest_sha256": retry["manifest_sha256"],
+                         "transaction_id": receipt["publication"]["transaction_id"], "revision": 1}
+    final = _receipt(folder)
+    assert final["status"] == "applied" and final["publication"]["transaction_id"] == group.transaction_id
+    assert _attempts(root)[ATTEMPT]["transaction_id"] == group.transaction_id
+    assert delivery.needs_repair() == {"needed": False}
+
+
+def test_racing_confirmations_publish_once_and_a_changed_one_is_refused(offered):
+    folder, manifest = offered.publish("racing")
+    root, confirmation = offered.root, offered.choice(manifest)
+    delivery.prepare(confirmation)
+    marker = folder / "winner-holds-custody"
+    winner = _spawn(folder, manifest, confirmation, hold_at="before_swap", marker=str(marker), hold=8)
+    deadline = time.monotonic() + 180
+    while not marker.exists():
+        assert winner.poll() is None and time.monotonic() < deadline, "the first confirmation never reached publication"
+        time.sleep(0.05)
+    identical = _spawn(folder, manifest, confirmation)
+    changed = _spawn(folder, manifest, offered.choice(manifest, confirmed=("ramp",), declined=("nkd",)))
+    won = _finish(winner)
+    assert won["status"] == "applied"
+    published = read_group(root)
+    assert (published.transaction_id, published.revision) == (won["publication"]["transaction_id"], 1)
+    assert _finish(identical) == {"status": "replayed", "manifest_sha256": won["manifest_sha256"],
+                                  "transaction_id": published.transaction_id, "revision": 1}
+    assert _finish(changed) == {"error": "attempt_conflict"}
+    assert read_group(root).transaction_id == published.transaction_id
+    assert set(read_group(root).paths) == {"host", "nkd"} and read_group(root).removals == ("ramp",)
+    assert _receipt(folder)["status"] == "applied" and set(_attempts(root)) == {ATTEMPT}
+
+
+def test_a_changed_release_payload_cannot_reuse_the_attempt_and_an_update_keeps_the_decision(offered):
+    from tests.core.pack.test_transaction import tree_snapshot
+
+    first, one = offered.publish("one")
+    root = offered.root
+    install_group(source=offered.repo.bare.as_uri(), revision=offered.repo.commit, packs={"user_owned": "user_owned"},
+                  packs_root=root, python_packages={}, origin="user")
+    user = tree_snapshot(root / "user_owned")
+    confirmation = offered.choice(one)
+    delivery.prepare(confirmation)
+    decided = delivery.apply(companions=confirmation)
+    old = {i: (root / i / "payload.txt").read_text() for i in ("host", "nkd")}
+    assert old == {"host": "host v1\n", "nkd": "nkd v1\n"} and decided["status"] == "applied"
+
+    second, two = offered.publish("two", "v2")
+    changed = offered.choice(two)  # the same attempt ID, now naming another commit and other digests
+    delivery.prepare(changed)
+    before = tree_snapshot(root)
+    with pytest.raises(PackInstallError) as conflict:
+        delivery.apply(previous=first, companions=changed)
+    assert conflict.value.code == "attempt_conflict"
+    assert tree_snapshot(root) == before
+    assert not (second / "default-packs.json").exists()  # no publication was prepared for the refused input
+
+    # The release itself still updates through ordinary delivery, and the decision survives it.
+    updated = delivery.apply(previous=first)
+    assert updated["status"] == "applied" and "companions" not in updated
+    assert {i: (root / i / "payload.txt").read_text() for i in ("host", "nkd")} == {"host": "host v2\n", "nkd": "nkd v2\n"}
+    assert read_group(root).removals == ("ramp",) and not (root / "ramp").exists()
+    assert tree_snapshot(root / "user_owned") == user and read_pin(root / "user_owned/PIN")["origin"] == "user"
+    assert _attempts(root)[ATTEMPT]["transaction_id"] == decided["publication"]["transaction_id"]
+    with pytest.raises(PackInstallError) as still:
+        delivery.apply(previous=first, companions=changed)
+    assert still.value.code == "attempt_conflict"
+
+    delivery.rollback(previous=first)
+    assert {i: (root / i / "payload.txt").read_text() for i in ("host", "nkd")} == old
+    assert read_group(root).removals == ("ramp",) and not (root / "ramp").exists()
+    assert tree_snapshot(root / "user_owned") == user and read_pin(root / "user_owned/PIN")["origin"] == "user"
+
+
+def test_rolling_back_a_decision_keeps_the_decline_and_the_evidence_and_never_commits_it_twice(offered):
+    from tests.core.pack.test_transaction import tree_snapshot
+
+    folder, manifest = offered.publish("rollback")
+    root, confirmation = offered.root, offered.choice(manifest)
+    install_group(source=offered.repo.bare.as_uri(), revision=offered.repo.commit, packs={"user_owned": "user_owned"},
+                  packs_root=root, python_packages={}, origin="user")
+    user = tree_snapshot(root / "user_owned")
+    delivery.prepare(confirmation)
+    decided = delivery.apply(companions=confirmation)
+    assert set(read_group(root).paths) == {"host", "nkd", "user_owned"}
+
+    rolled = delivery.rollback()
+    assert rolled["status"] == "rolled_back" and rolled["companions"] == decided["companions"]
+    group = read_group(root)
+    assert set(group.paths) == {"user_owned"} and group.removals == ("ramp",)
+    assert tree_snapshot(root / "user_owned") == user and read_pin(root / "user_owned/PIN")["origin"] == "user"
+    assert _attempts(root)[ATTEMPT]["transaction_id"] == decided["publication"]["transaction_id"]
+
+    # The attempt is spent: the same confirmation is replayed, not published again.
+    before = tree_snapshot(root)
+    assert delivery.apply(companions=confirmation)["status"] == "replayed"
+    assert tree_snapshot(root) == before
