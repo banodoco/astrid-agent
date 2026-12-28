@@ -15,6 +15,7 @@ from astrid.core.execution.guards import read_evidence_status
 from astrid.core.execution.warm_hold import DEFAULT_IDLE_SECONDS
 from tests.core.execution.test_warm_hold import Timers
 from tests.core.generation.test_engine_custody import (
+    _alive,
     _call,
     _request,
 )
@@ -317,6 +318,39 @@ def test_engine_queue_busy_consumes_deadline_until_next_task_end(world, session,
     idle.retain(client)
     timers.fire()
     assert (root / "release-posts").read_text().splitlines() == ["/api/free"]
+
+
+@pytest.mark.linux_native
+def test_a_stuck_managed_engine_is_ended_and_the_next_job_gets_a_fresh_one(world, session):  # noqa: F811
+    """RS1.11 (LS-9): an engine that cannot prove it is quiet is not left fenced.
+
+    This engine answers the idle release without unloading its models, so its
+    quiescence is unproved and its fence has no exit of its own. Astrid owns the
+    process, so it ends it through the custody client it already retains, and the
+    next job prepares and starts a fresh engine instead of adopting that one.
+    """
+    host, idle, timers, _ = world
+    client, payload, recipe, root, mode, started = session
+    _call(client, payload)
+    ended_engine = started.read_text().splitlines()[-1]
+    run(host)
+    idle.retain(client)
+    mode.write_text("freefails")
+    timers.fire()
+    assert idle.status()["last_release"] == "failed"
+    assert idle.status()["engine_end"] == {"status": "ended"}
+    # Astrid ended its own ComfyUI process through the existing process custody.
+    assert not (root / ".astrid-engine/session/session.json").exists()
+    assert not _alive(int(ended_engine)), "the unquiet engine process must be gone"
+    # The next job's preparation starts a fresh engine process.
+    _call(client, payload)
+    assert started.read_text().splitlines()[-1] != ended_engine
+    run(host, task("next-job"))
+    idle.retain(client)
+    mode.write_text("healthy")
+    timers.fire()
+    assert idle.status()["last_release"] == "completed"
+    assert idle.status()["engine_end"] is None, "an engine that proved quiescence is retained"
 
 
 @pytest.mark.linux_native

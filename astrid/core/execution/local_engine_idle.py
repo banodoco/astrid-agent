@@ -9,6 +9,11 @@ ComfyUI 6bfaacc6 server.py:1195-1203 only sets free flags; main.py:386-399
 applies them after execution/history publication. Release cannot interrupt a
 prompt. Admission therefore progresses during release, without a deadline-free
 wait. Preparation RPCs can wait behind release for its own at-most-10s budget.
+
+An engine whose release cannot prove quiescence is never left fenced and
+occupied (Plan 55 RS1.11, design section 6): Astrid owns this process, so the
+same custody client that holds the release holds its stop, and the next job
+prepares and starts a fresh engine.
 """
 from __future__ import annotations
 
@@ -21,6 +26,16 @@ from typing import Any
 from .warm_hold import DEFAULT_IDLE_SECONDS, WarmHolds, _start_timer, idle_seconds
 
 _LOGGER = logging.getLogger(__name__)
+
+#: At-most budget for ending the installation's own engine process. The stop is
+#: the supervisor's own bounded RPC; it never waits on a deadline-free verdict.
+_ENGINE_STOP_SECONDS = 10.0
+
+#: Release outcomes that leave the engine exactly as it is: quiescence was
+#: proved, the engine reported its own work in flight, or the retained client is
+#: no longer this installation's owner and must not touch a successor. Every
+#: other outcome left quiescence unproved.
+_ENGINE_KEPT_STATUSES = frozenset({"completed", "busy", "skipped"})
 
 
 class LocalEngineIdle:
@@ -49,6 +64,7 @@ class LocalEngineIdle:
         self._last_release = None
         self._release_record = None
         self._warning = None
+        self._engine_end = None
         self._on_change = on_change
         self._release_blocked = release_blocked
 
@@ -110,19 +126,52 @@ class LocalEngineIdle:
             warning = None if status == "completed" else f"release returned {status}" + (f": {reason}" if reason else "")
         except Exception as exc:  # noqa: BLE001 - idle release must never fail a task
             record, status, warning = None, "failed", str(exc)
+        ended = self._end_unquiet_engine(supervisor, status)
+        if ended is not None:
+            _LOGGER.warning("local managed engine idle: ended Astrid's own ComfyUI process; "
+                            "the next job starts a fresh one")
         if warning:
             _LOGGER.warning("local managed engine idle release: %s", warning)
         with self._condition:
             self._last_release, self._release_record, self._warning = status, record, warning
+            self._engine_end = ended
+            if ended is not None and self._supervisor is supervisor:
+                # An ended process cannot be the engine a later job reuses: the
+                # next preparation retains and starts its own.
+                self._supervisor = None
             self._releasing -= 1
             self._condition.notify_all()
         self._changed()
+
+    def _end_unquiet_engine(self, supervisor, status):
+        """End Astrid's own ComfyUI process when a release did not prove quiescence.
+
+        Plan 55 RS1.11 (LS-9, design section 6): an engine whose quiescence or
+        process release cannot be proved must not stay fenced and occupied — a
+        later ordinary job would adopt an engine nobody can vouch for. Astrid
+        owns this process, so it proves quiescence through the custody client it
+        already retains, and the next job prepares a fresh engine. The stop is
+        bounded, and a client that cannot stop its own engine keeps the existing
+        retention.
+        """
+        if status in _ENGINE_KEPT_STATUSES:
+            return None
+        stop = getattr(supervisor, "stop_owned", None)
+        if not callable(stop):
+            return None
+        try:
+            stop(deadline=time.monotonic() + _ENGINE_STOP_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - an unproved end is evidence, never a task failure
+            _LOGGER.warning("local managed engine idle end: %s", exc)
+            return {"status": "unresolved", "reason": str(exc)}
+        return {"status": "ended"}
 
     def status(self) -> dict[str, Any]:
         with self._condition:
             return {"active_jobs": self._active_jobs, "closed": self._closed,
                     "last_release": self._last_release, "release_record": self._release_record,
-                    "warning": self._warning, "warm_holds": self._holds.status()}
+                    "warning": self._warning, "engine_end": self._engine_end,
+                    "warm_holds": self._holds.status()}
 
     def close(self):
         with self._condition:
