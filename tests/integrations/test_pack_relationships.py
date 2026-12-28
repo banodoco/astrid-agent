@@ -163,7 +163,7 @@ def _app_commit(world: SimpleNamespace, preview: dict, *, selected, declined,
                 attempt: str = ATTEMPT) -> dict:
     request = {"version": 1, "action": "commit", "revision": preview["revision"],
                "selected": sorted(selected), "declined": sorted(declined),
-               "identities": preview["identities"], "attempt_id": attempt}
+               "identities": preview["identities"], "review": preview["review"], "attempt_id": attempt}
     return _app_settings(world, request)["receipt"]
 
 

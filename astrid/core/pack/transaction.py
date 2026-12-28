@@ -1395,7 +1395,7 @@ class _AttemptReplay(Exception):
 
 def _companion_choice(value: Any) -> dict[str, Any]:
     """Freeze one confirmation: the attempt, the preview it was taken from and every decision."""
-    if (not isinstance(value, Mapping) or set(value) - _CHOICE_REQUIRED - {"group_revision"}
+    if (not isinstance(value, Mapping) or set(value) - _CHOICE_REQUIRED - {"group_revision", "review"}
             or _CHOICE_REQUIRED - set(value)):
         raise PackInstallError(
             "invalid_request", "A companion selection names attempt_id, revision, confirmed and declined (and optionally group_revision).")
@@ -1414,7 +1414,45 @@ def _companion_choice(value: Any) -> dict[str, Any]:
         sides[name] = {pack_id: side[pack_id] for pack_id in sorted(side)}
     if set(sides["confirmed"]) & set(sides["declined"]):
         raise PackInstallError("invalid_request", "A companion cannot be both confirmed and declined.")
-    return {"attempt_id": attempt, "revision": revision, "group_revision": group_revision, **sides}
+    choice = {"attempt_id": attempt, "revision": revision, "group_revision": group_revision, **sides}
+    if "review" in value:
+        if not isinstance(value["review"], str) or not _DIGEST.fullmatch(value["review"]):
+            raise PackInstallError("invalid_request", "Invalid management review identity.")
+        choice["review"] = value["review"]
+    return choice
+
+
+def _review_digest(source_identity: str, choice: Mapping[str, Any]) -> str:
+    return hashlib.sha256(_json({"management_source": source_identity,
+                                 "decision": {k: v for k, v in choice.items() if k != "attempt_id"}})).hexdigest()
+
+
+def reviewed_attempt(root: Path, source_identity: str, companions: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Reconcile a lost management reply without resolving a newer release.
+
+    A read miss grants no authority. The writer still checks attempts again
+    under exclusive custody and derives source_identity from its own inputs.
+    """
+    choice = _companion_choice(companions)
+    with group_read_lock(root):
+        record = _attempts(root, _state(root)).get(choice["attempt_id"])
+        if record is None:
+            return None
+        if record["request_digest"] != _review_digest(source_identity, choice):
+            raise PackInstallError("attempt_conflict", "This attempt already committed a different selection.")
+        return {"transaction_id": record["transaction_id"], "revision": record["revision"],
+                "changed_ids": record["result"]["changed_ids"], "replayed": True}
+
+
+def _affected_dependents(facts: Mapping[str, PackFacts], changed: set[str]) -> list[str]:
+    """Include transitive reverse dependencies, even when they are retained."""
+    impacted = set(changed)
+    while True:
+        more = {name for name, item in facts.items() if name not in impacted
+                and impacted.intersection(item.get("dependencies", {}).get("packs", ()))}
+        if not more:
+            return sorted(impacted - changed)
+        impacted.update(more)
 
 
 def _bind_companions(choice: Mapping[str, Any], *, offered: frozenset[str],
@@ -1615,13 +1653,26 @@ def _install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: 
         if approved_pins is None or intent not in {"explicit", "defaults"}:
             raise PackInstallError("invalid_request", "A companion selection needs approved pins and an install or defaults intent.")
         choice = _companion_choice(companions)
-        request_digest = hashlib.sha256(_json({
-            "intent": intent, "origin": origin, "source": str(source), "revision": revision,
-            "packs": packs, "remove": sorted(remove), "reconcile_defaults": reconcile_defaults,
-            "expected_digests": expected_digests, "approved_pins": approved_pins,
-            "release_pins": release_pins, "builds": builds, "toolchain": toolchain,
-            "companions": {name: item for name, item in choice.items() if name != "attempt_id"},
-        })).hexdigest()
+    # Freeze the exact input before companion selection mutates packs, pins and removals.
+    source_inputs = {
+        "intent": intent, "origin": origin, "source": str(source), "revision": revision,
+        "packs": packs, "remove": sorted(remove), "reconcile_defaults": reconcile_defaults,
+        "expected_digests": expected_digests, "approved_pins": approved_pins,
+        "release_pins": release_pins, "builds": builds, "toolchain": toolchain,
+    }
+    source_identity = None
+    if consent is not None and approved_pins is not None:
+        source_identity = hashlib.sha256(_json(source_inputs)).hexdigest()
+    if choice is not None:
+        if "review" in choice:
+            if source_identity is None:
+                raise PackInstallError("invalid_request", "A reviewed decision requires staged consent.")
+            request_digest = _review_digest(source_identity, choice)
+        else:
+            # Preserve the exact digest format used by existing installer and CLI attempts.
+            request_digest = hashlib.sha256(_json({
+                **source_inputs, "companions": {k: v for k, v in choice.items() if k != "attempt_id"},
+            })).hexdigest()
     tx = uuid4().hex
     mark = boundary or (lambda phase: None)
     with group_read_lock(root, exclusive=True) as custody:
@@ -1888,6 +1939,11 @@ def _install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: 
                     "removed": sorted(remove),
                 }
                 if companion_selection is not None:
+                    changes["source_identity"] = source_identity
+                    changed = set(remove) | {i for i, row in changes["packs"].items()
+                                             if row["before_digest"] != row["after_digest"]
+                                             or row["before"] != row["after"]}
+                    changes["dependents"] = _affected_dependents(facts, changed)
                     changes["default_addons"] = {
                         "pack_ids": list(companion_selection.pack_ids),
                         "skipped": list(companion_selection.skipped),

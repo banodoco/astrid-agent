@@ -25,11 +25,13 @@ transaction, which owns its own durable records.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from astrid.core.pack.install import PackInstallError
 
@@ -56,7 +58,7 @@ _MAX_IDENTITIES = 64
 _FIELDS = {
     VIEW: frozenset({"version", "action"}),
     PREVIEW: frozenset({"version", "action", "revision", "selected", "declined"}),
-    COMMIT: frozenset({"version", "action", "revision", "selected", "declined", "identities", "attempt_id"}),
+    COMMIT: frozenset({"version", "action", "revision", "selected", "declined", "identities", "review", "attempt_id"}),
     CANCEL: frozenset({"version", "action", "attempt_id"}),
 }
 
@@ -84,6 +86,47 @@ def _identities(value: object) -> dict[str, str]:
     return dict(value)
 
 
+def _digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _review(value: object) -> dict[str, Any]:
+    fields = {"commit", "release", "source", "roots", "staged", "removed", "dependents", "decision"}
+    if not isinstance(value, dict) or set(value) != fields:
+        raise PackInstallError("invalid_request", "Resubmit with the complete staged review.")
+    for name in ("commit", "release", "source", "decision"):
+        size = 40 if name == "commit" else 64
+        if not isinstance(value[name], str) or not re.fullmatch(r"[a-f0-9]{%d}" % size, value[name]):
+            raise PackInstallError("invalid_request", f"Invalid review {name}.")
+    staged = _identities(value["staged"])
+    if any(not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in staged.values()):
+        raise PackInstallError("invalid_request", "Invalid staged digest.")
+    roots = _ids(value["roots"], "roots")
+    if not roots or not set(roots).issubset(staged):
+        raise PackInstallError("invalid_request", "Missing staged review root.")
+    return {**value, "staged": staged, "roots": roots,
+            **{name: _ids(value[name], name) for name in ("removed", "dependents")}}
+
+
+def _reviewed_changes(release: Mapping[str, Any], changes: Mapping[str, Any]) -> dict[str, Any]:
+    from astrid.core.pack.defaults import _requested_pack_ids
+
+    addons = changes["default_addons"]
+    review = {"commit": changes["revision"], "source": changes["source_identity"],
+              "release": _digest(release), "roots": list(_requested_pack_ids(release, release["packs"])),
+              "staged": {key: item["after_digest"] for key, item in changes["packs"].items()},
+              "removed": changes["removed"], "dependents": changes["dependents"]}
+    # Bind the complete decision, including declines absent from the installed
+    # inventory. Never send local staging paths or the full manifest to the App.
+    review["decision"] = _digest({
+        **review, "revision": addons["group_revision"], "offered": addons["offered"],
+        "confirmed": addons.get("confirmed", []), "declined": addons.get("declined", []),
+        "skipped": addons["skipped"], "removals": changes["removals"],
+        "before": {key: item["before_digest"] for key, item in changes["packs"].items()},
+    })
+    return _review(review)
+
+
 def _payload(request: object) -> dict[str, Any]:
     """Validate the fixed pack-management v1 request envelope."""
     if not isinstance(request, Mapping):
@@ -105,6 +148,7 @@ def _payload(request: object) -> dict[str, Any]:
         payload["declined"] = _ids(request.get("declined"), "declined")
     if action == COMMIT:
         payload["identities"] = _identities(request.get("identities"))
+        payload["review"] = _review(request.get("review"))
     if action in (COMMIT, CANCEL):
         attempt_id = request.get("attempt_id")
         if not isinstance(attempt_id, str) or not _ATTEMPT_ID.fullmatch(attempt_id):
@@ -156,7 +200,7 @@ def view(*, packs_root: str | Path | None = None, registry: Any = None,
 
 
 def _staged_changes(manifest: Mapping[str, Any], root: Path,
-                    packages: Mapping[str, str]) -> dict[str, Any]:
+                    packages: Mapping[str, str], payload: Mapping[str, Any]) -> dict[str, Any]:
     """Run the real release planning with a declining consent: nothing is published."""
     from astrid.core.pack.release_manifest import install_release_manifest
     seen: dict[str, Any] = {}
@@ -165,8 +209,19 @@ def _staged_changes(manifest: Mapping[str, Any], root: Path,
         seen.update(json.loads(json.dumps(changes)))
         return False
 
+    from astrid.core.pack.defaults import _default_pins
+    _, commit, _, digests = _default_pins(manifest)
+    selected, declined = payload["selected"], payload["declined"]
+    if set(selected) & set(declined) or (set(selected) | set(declined)) - digests.keys():
+        raise PackInstallError("invalid_request", "Choose distinct approved companions.")
+    # An unpublished attempt follows exactly the confirmation's selection,
+    # including omitted defaults and opt-outs. The callback always declines.
+    choice = {"attempt_id": uuid4().hex, "revision": commit, "group_revision": payload["revision"],
+              "confirmed": {key: digests[key] for key in selected},
+              "declined": {key: digests[key] for key in declined}}
     try:
-        install_release_manifest(manifest=manifest, packs_root=root, python_packages=packages, consent=capture)
+        install_release_manifest(manifest=manifest, packs_root=root, python_packages=packages,
+                                 companions=choice, consent=capture)
     except PackInstallError as exc:
         if exc.code != "user_cancelled" or not seen:
             raise
@@ -182,7 +237,7 @@ def preview(payload: Mapping[str, Any], *, packs_root: str | Path | None = None,
     root = Path(packs_root) if packs_root is not None else _collection_root()
     release = _release_manifest(manifest)
     packages = _packages() if python_packages is None else dict(python_packages)
-    changes = _staged_changes(release, root, packages)
+    changes = _staged_changes(release, root, packages, payload)
     plan = changes.get("default_addons") or {}
     if payload["revision"] != plan.get("group_revision"):
         raise PackInstallError("stale_preview", "The pack view is stale; refresh it before previewing.")
@@ -198,11 +253,14 @@ def preview(payload: Mapping[str, Any], *, packs_root: str | Path | None = None,
     if overlap:
         raise PackInstallError("invalid_request",
                                "A companion cannot be both selected and declined: " + ", ".join(overlap) + ".")
-    from astrid.core.pack.transaction import read_group
-    installed = set(read_group(root).paths)
+    # Report the same locked snapshot as staging, even if another writer
+    # publishes immediately after the declining callback returns.
+    installed = {key for key, row in changes["packs"].items() if row["before"] is not None}
+    installed.update(changes["removed"])
     return {"version": PACK_MANAGEMENT_VERSION, "preview": {
         "revision": plan.get("group_revision", 0),
         "commit": changes.get("revision"),
+        "review": _reviewed_changes(release, changes),
         "offered": sorted(offered),
         "identities": {pack_id: item["digest"] for pack_id, item in sorted(offered.items())},
         "add": sorted(pack_id for pack_id in selected if pack_id not in installed),
@@ -217,11 +275,10 @@ def commit(payload: Mapping[str, Any], *, packs_root: str | Path | None = None,
            python_packages: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Forward one approved selection to the group transaction and report its receipt."""
     root = Path(packs_root) if packs_root is not None else _collection_root()
-    release = _release_manifest(manifest)
-    packages = _packages() if python_packages is None else dict(python_packages)
-    from astrid.core.pack.defaults import _default_pins
     from astrid.core.pack.release_manifest import install_release_manifest
-    _source, revision, _packs, _digests = _default_pins(release)
+    from astrid.core.pack.transaction import reviewed_attempt
+
+    reviewed = payload["review"]
     selected, declined = payload["selected"], payload["declined"]
     identities = payload["identities"]
     overlap = sorted(set(selected) & set(declined))
@@ -234,13 +291,29 @@ def commit(payload: Mapping[str, Any], *, packs_root: str | Path | None = None,
             "Commit identities must cover exactly the selected and declined companions.")
     companions = {
         "attempt_id": payload["attempt_id"],
-        "revision": revision,
+        "revision": reviewed["commit"],
+        "review": _digest(reviewed),
         "group_revision": payload["revision"],
         "confirmed": {pack_id: identities[pack_id] for pack_id in sorted(selected)},
         "declined": {pack_id: identities[pack_id] for pack_id in sorted(declined)},
     }
+    recorded = reviewed_attempt(root, reviewed["source"], companions)
+    if recorded is not None:
+        return {"version": PACK_MANAGEMENT_VERSION, "receipt": {
+            "attempt_id": payload["attempt_id"], "preview_revision": payload["revision"], **recorded}}
+
+    release = _release_manifest(manifest)
+    if _digest(release) != reviewed["release"]:
+        raise PackInstallError("stale_preview", "The release changed. Review the current installation again.")
+
+    def verify(changes: Mapping[str, Any]) -> bool:
+        if _reviewed_changes(release, changes) != reviewed:
+            raise PackInstallError("stale_preview", "The staged changes differ from the approved preview.")
+        return True
+
+    packages = _packages() if python_packages is None else dict(python_packages)
     result = install_release_manifest(manifest=release, packs_root=root, python_packages=packages,
-                                      companions=companions)
+                                      companions=companions, consent=verify)
     return {"version": PACK_MANAGEMENT_VERSION, "receipt": {
         "attempt_id": payload["attempt_id"],
         "preview_revision": payload["revision"],
