@@ -56,7 +56,11 @@ def systemd(tmp_path, monkeypatch):
 
 
 def release_nine_record(tmp_path, state):
-    """Write the shape Release 9 wrote: no home key on the record or on its descriptor."""
+    """Write a record without a home key, as Release 9 did.
+
+    The record carries the accepted bootstrap proof, which
+    ``update_job._worker_claimed`` reads: a record without one reads as claimed.
+    """
     root, data = tmp_path / "Astrid", tmp_path / "Workspace"
     (root / "logs").mkdir(parents=True)
     log = root / "logs" / f"update-{OPERATION}.log"
@@ -68,7 +72,19 @@ def release_nine_record(tmp_path, state):
                   "kind": "systemd-user-transient", "name": UNIT, "unit": UNIT,
                   "user": str(os.getuid()), "operation_id": OPERATION, "program_root": str(root),
                   "log_path": str(log), "command": ["/opt/astrid/python", "-I", "-c", "pass"]}
-    record = {**base, "state": state, "message": "Update accepted.", "platform": descriptor}
+    # The accepted bootstrap proof is what `update_job._worker_claimed` reads: a
+    # claimed worker's death is recovery-needed, a never-claimed one is failed,
+    # since nothing was changed. A claim is only valid with its native
+    # descriptor (`update_job._bootstrap_proof_valid`).
+    proof = {"format": update_job.BOOTSTRAP_PROOF_FORMAT, "operation_id": OPERATION,
+             "program_root": str(root), "data_root": str(data), "owner": LABEL,
+             "state": "never-entered",
+             "claim_state": "claimed" if state == "active" else "unclaimed"}
+    if state == "active":
+        proof["native_claim"] = {"operation_id": OPERATION, "program_root": str(root),
+                                 "data_root": str(data), "owner": LABEL, "descriptor": descriptor}
+    record = {**base, "state": state, "message": "Update accepted.", "platform": descriptor,
+              "bootstrap_proof": proof}
     assert "home" not in record and "home" not in descriptor
     write_json(root / "install.json", {"owner": LABEL, "data_root": str(data), "update_job": record})
     return root, record
@@ -99,7 +115,9 @@ def test_sweep_keeps_a_record_without_home_active_while_its_unit_runs(tmp_path, 
 
 
 def test_sweep_resolves_a_record_without_home_once_its_unit_has_finished(tmp_path, systemd):
-    root, _record = release_nine_record(tmp_path, "active")
+    # A record whose unit has finished before the worker claimed the attempt
+    # resolves as failed: nothing was changed, so the old Runtime still serves.
+    root, _record = release_nine_record(tmp_path, "launching")
     systemd.active_state = "inactive"
 
     [result] = update_job.sweep_owned_jobs(root)

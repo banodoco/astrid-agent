@@ -99,6 +99,11 @@ def test_busy_stop_path_matrix_has_no_manager_signal_or_cleanup(tmp_path, monkey
                             backend.root / 'versions' / 'candidate' / 'profile.json', {})
         monkeypatch.setattr(backend, 'stage', Mock(return_value=candidate))
         monkeypatch.setattr(backend, 'validate_candidate', Mock())
+        # The fixture's realm carries only interruption tables, so the online
+        # schema read is stubbed as in tests/test_installer_startup_stop.py; the
+        # busy refusal this test asserts happens at the later fenced stop.
+        monkeypatch.setattr('astrid.installer.core.inspect_schema',
+                            lambda *_args, **_kwargs: {'identity': {'version': 29}, 'target': 33})
     if operation == 'recovery':
         write_json(backend.root / 'update-transaction.json', {'format': 'astrid-install-update/v1',
             'operation_id': 'a' * 32, 'data_root': str(data), 'old': old.document(), 'candidate': None,
@@ -108,7 +113,9 @@ def test_busy_stop_path_matrix_has_no_manager_signal_or_cleanup(tmp_path, monkey
             backend.stop(old, data)
         else:
             mode = 'install' if operation == 'repair' else 'uninstall' if operation in ('uninstall', 'delete-data') else 'update'
-            installer.run(mode, {}, delete_data=operation == 'delete-data')
+            # The served manifest names the installed release; an older manifest is
+            # refused by astrid/installer/core.py::update_required.
+            installer.run(mode, {'release': 1}, delete_data=operation == 'delete-data')
     from astrid.installer.core import is_lifecycle_refusal
     assert is_lifecycle_refusal(raised.value)
     assert raised.value.details is not None, (str(raised.value), repr(raised.value.__cause__))
@@ -295,6 +302,12 @@ def test_cli_preflights_once_and_actual_stop_fences_staged_work(tmp_path, monkey
     monkeypatch.setattr(backend, 'source_checkout_ownership', lambda *_: False)
     monkeypatch.setattr(backend, 'has_workspace', lambda *_: True)
     monkeypatch.setattr('astrid.installer.core.install_launcher', lambda *_: None)
+    # The fixture's realm carries only interruption tables, so the online
+    # workspace read is stubbed as in tests/test_installer_startup_stop.py. The
+    # constant is not the current schema, so the backup and migration this test
+    # rolls back from still run.
+    monkeypatch.setattr('astrid.installer.core.inspect_schema',
+                        lambda *_args, **_kwargs: {'identity': {'version': 29}, 'target': 33})
     marker_before = (backend.root / 'install.json').read_bytes()
     pointer_before = (backend.root / 'current').read_bytes()
     preflight = Mock(wraps=backend.preflight_stop)
@@ -315,8 +328,8 @@ def test_cli_preflights_once_and_actual_stop_fences_staged_work(tmp_path, monkey
         import runtime_protocol.lifecycle as lifecycle
         original_assert_safe = lifecycle.assert_interruption_safe
 
-        def claim_after_last_read_only_check(selected_realm):
-            report = original_assert_safe(selected_realm)
+        def claim_after_last_read_only_check(selected_realm, **kwargs):
+            report = original_assert_safe(selected_realm, **kwargs)
             claim()
             return report
 
@@ -346,7 +359,11 @@ def test_cli_preflights_once_and_actual_stop_fences_staged_work(tmp_path, monkey
     manifest = tmp_path / 'manifest.json'
     write_json(manifest, _valid_cli_manifest(1))
 
-    assert cli.main(['--root', str(backend.root), '--update', '--manifest', str(manifest)]) == 1
+    # A lifecycle refusal that changed nothing is the receipt's "not-updated"
+    # outcome, exit 3 (astrid/installer/outcome.py::settle, "before_stop"); the
+    # idle case rolls back from the sentinel backup failure, exit 1.
+    assert cli.main(['--root', str(backend.root), '--update', '--manifest', str(manifest)]) == (
+        1 if claim_at == 'none' else 3)
     preflight.assert_called_once_with(data)
     assert calls[:3] == ['preflight', 'stage', 'validate']
     assert (backend.root / 'current').read_bytes() == pointer_before
@@ -386,7 +403,9 @@ def test_cli_repair_and_uninstall_preflight_once_before_stop_admission(tmp_path,
         args.append('--uninstall')
     else:
         manifest = tmp_path / 'manifest.json'
-        write_json(manifest, _valid_cli_manifest(0))
+        # The manifest names the installed release: an older one is refused by
+        # astrid/installer/core.py::update_required before the stop.
+        write_json(manifest, _valid_cli_manifest(1))
         args.extend(['--manifest', str(manifest)])
 
     assert cli.main(args) == 1

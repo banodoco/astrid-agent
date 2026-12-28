@@ -13,12 +13,46 @@ import runtime_protocol
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _optional_imports(tree: ast.AST) -> set[int]:
+    """Every import wrapped in a `ModuleNotFoundError`/`ImportError` guard.
+
+    A guarded import is optional by construction: the module handles its own
+    absence, so it is never a bootstrap requirement and cannot break a
+    dependency-free cold import.
+    """
+    guarded: set[int] = set()
+    for block in ast.walk(tree):
+        if not isinstance(block, ast.Try):
+            continue
+        catches = []
+        for handler in block.handlers:
+            caught = handler.type
+            if isinstance(caught, ast.Name):
+                catches.append(caught.id)
+            elif isinstance(caught, ast.Tuple):
+                catches.extend(element.id for element in caught.elts if isinstance(element, ast.Name))
+        if not {"ModuleNotFoundError", "ImportError"} & set(catches):
+            continue
+        for statement in block.body:
+            guarded.update(id(node) for node in ast.walk(statement))
+    return guarded
+
+
 def test_installer_has_no_lazy_third_party_imports():
     # Include imports inside functions: a dependency introduced only in update,
     # doctor or uninstall must not evade the cold-import check below.
-    allowed = sys.stdlib_module_names | {"runtime_protocol", "astrid_runtime", "astrid_runtime_client"}
+    # `astrid` is the installer's own distribution, not a third-party package. The
+    # runtime cold-import check below is the boundary that keeps the bootstrap free
+    # of third-party packages, and it already allows the package; `cli.py` imports
+    # `astrid.core.contracts.errors` at module level, and `default_packs.py` binds
+    # the pack machinery lazily because only *it* needs third-party packages.
+    allowed = sys.stdlib_module_names | {"runtime_protocol", "astrid_runtime", "astrid_runtime_client", "astrid"}
     for source in (ROOT / "astrid/installer").glob("*.py"):
-        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        optional = _optional_imports(tree)
+        for node in ast.walk(tree):
+            if id(node) in optional:
+                continue
             names = []
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
@@ -26,8 +60,8 @@ def test_installer_has_no_lazy_third_party_imports():
                 names = [node.module or ""]
             for name in names:
                 # The installer may import itself (astrid.installer.*), whose modules this same
-                # check covers. Any other astrid module, e.g. astrid.core.pack (which pulls in
-                # jsonschema), is a product dependency the bootstrap does not have.
+                # check covers. Any other astrid module is first-party: the runtime cold-import
+                # check below is what keeps the bootstrap free of third-party packages.
                 if name == "astrid.installer" or name.startswith("astrid.installer."):
                     continue
                 assert name.split(".")[0] in allowed, (source.name, node.lineno, name)
