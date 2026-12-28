@@ -13,7 +13,8 @@ import os
 import stat
 import sys
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -524,6 +525,27 @@ def _refused_before_queueing(runtime_client: Any) -> bool:
     return isinstance(rejection, Mapping) and _accepted_prompt_id(runtime_client) is None
 
 
+@contextmanager
+def _held_target_session(lane: Any, comfy_url: str) -> Iterator[Any]:
+    """The held Comfy transport pair one job runs through, per target inside the resident session.
+
+    A per-job process holds its pair for that job alone, exactly as today. In the
+    retained generation session the pair belongs to the *target* (Plan 55
+    LS-15.1, from the LS-5 review): the first job on this target opens it and
+    every later job — including two jobs running beside each other — is given the
+    same one, so the connection stays warm across jobs and no job opens a pair of
+    its own.
+    """
+    from astrid.core.generation.backends.comfy_held import ComfyTargetSession
+    from astrid.core.generation.backends.comfy_target import ComfyTarget
+
+    if lane is None:
+        with ComfyTargetSession(ComfyTarget(comfy_url, "attached")) as session:
+            yield session
+        return
+    yield lane.held_transport(lambda: ComfyTargetSession(ComfyTarget(comfy_url, "attached")))
+
+
 def run_local_server(
     resolved: Any, destination: Path, *, comfy_url: str, comfy_output_dir: str,
     task_identity: str, attempt_identity: str | None, run_inputs: Mapping[str, Any] | None,
@@ -535,14 +557,13 @@ def run_local_server(
     client from it. A refusal that provably wrote no prompt may prepare once
     more, with fresh target facts, and never revives a retired generation.
     """
-    from astrid.core.generation.backends.comfy_held import ComfyTargetSession
-    from astrid.core.generation.backends.comfy_target import ComfyRequestNotStarted, ComfyTarget
+    from astrid.core.generation.backends.comfy_target import ComfyRequestNotStarted
     from astrid.packs.vibecomfy.fast_lane import resident_session
 
     # Plan 55 LS-15: inside the retained generation session this target's facts
     # outlive one job; a per-job process gets None and keeps today's full path.
     lane = resident_session(comfy_url)
-    with ComfyTargetSession(ComfyTarget(comfy_url, "attached")) as session:
+    with _held_target_session(lane, comfy_url) as session:
         for preparation in range(2):
             try:
                 return _run_local_server(

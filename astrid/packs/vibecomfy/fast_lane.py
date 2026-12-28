@@ -186,11 +186,12 @@ class JobRecord:
 class FastLaneSession:
     """One target's warm-job state, alive while its source is unchanged.
 
-    Holds the prepared facts per key. A job either reuses the facts the first job
-    with its key left behind (``fast_lane_runs``), or runs the full path itself
-    (``full_path_runs``). Thread-safe: a lookup is a read, a first job's record
-    is a write, and neither job ever sees another's per-job process state (that
-    is the landed :mod:`astrid.packs.vibecomfy.job_state`).
+    Holds the prepared facts per key, and the one transport pair this target
+    keeps while its source is unchanged (LS-15.1). A job either reuses the facts
+    the first job with its key left behind (``fast_lane_runs``), or runs the full
+    path itself (``full_path_runs``). Thread-safe: a lookup is a read, a first
+    job's record is a write, and neither job ever sees another's per-job process
+    state (that is the landed :mod:`astrid.packs.vibecomfy.job_state`).
     """
 
     def __init__(self, *, target: str, installation: str) -> None:
@@ -202,6 +203,7 @@ class FastLaneSession:
         self.installation = installation
         self._lock = threading.Lock()
         self._entries: dict[FastLaneKey, PreparedFacts] = {}
+        self._transport: Any = None
         self._records: list[JobRecord] = []
         self._generation = 0
         self._full_path_runs = 0
@@ -269,6 +271,23 @@ class FastLaneSession:
             self._entries[key] = replace(base, object_info=dict(observed))
             self._surface_reads += 1
         return observed
+
+    # -- the held transport (the LS-5 pair) -------------------------------
+
+    def held_transport(self, open_transport: Callable[[], Any]) -> Any:
+        """The one transport pair this target holds, shared by every job on it.
+
+        Plan 55 LS-15.1, from the LS-5 review: the pair is per *target*, not per
+        job. The first job on this target opens it, and every later job — a later
+        job, or one running beside an earlier job — is given the same pair, so
+        neither opens a pair of its own and neither waits for the other to open
+        one. ComfyUI restarting drops that pair through its own generation latch;
+        this session only decides that there is exactly one.
+        """
+        with self._lock:
+            if self._transport is None:
+                self._transport = open_transport()
+            return self._transport
 
     # -- the two lanes ----------------------------------------------------
 

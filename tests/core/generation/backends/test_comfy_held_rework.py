@@ -32,7 +32,7 @@ async def terminal(runtime, prompt):
 
 def peer_closed_http(owner):
     """Wait for the real peer's short keep-alive expiry, without consuming EOF."""
-    sock = owner.pool.connection.sock
+    sock = owner.pool.warm.connection.sock
     assert select.select([sock], [], [], 5)[0], "peer did not close its idle HTTP connection"
     assert sock.recv(1, socket.MSG_PEEK) == b""
 
