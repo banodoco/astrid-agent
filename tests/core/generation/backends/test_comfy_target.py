@@ -87,11 +87,16 @@ def comfy(network):
             return web.json_response({"prompt_id": "ours"})
         if request.path.startswith("/history/"):
             return web.json_response({"ours": {"outputs": {"1": {"images": [DESCRIPTOR]}}}})
-        if request.path in {"/queue", "/interrupt"}:
+        if request.path == "/queue":
             if request.method == "POST":
                 state["controls"].append((request.path, await request.json()))
                 return web.json_response({})
             return web.json_response({"queue_running": [[0, state["running"]]], "queue_pending": []})
+        if comfy_target.JOB_CANCEL_ROUTE.fullmatch(request.path) is not None:
+            # This engine is the pinned ComfyUI: it has the targeted per-job
+            # cancellation, whose handler interrupts only the named job.
+            state["controls"].append((request.path, await request.json()))
+            return web.json_response({})
         return None
 
     network["handler"] = handler
@@ -166,6 +171,27 @@ def test_attached_client_denies_server_lifecycle_and_unscoped_controls(path, pay
     assert network["upstream"] == []
 
 
+def test_attached_running_cancel_is_refused_when_the_engine_has_no_per_job_route(comfy, network, monkeypatch):
+    """An older ComfyUI has no targeted cancel: refuse, never interrupt globally."""
+    client = attached(network)
+    client.submit_prompt(PROMPT)
+    comfy["running"] = "ours"
+    original = client._json_response
+
+    def missing_route(path, payload=None, **kwargs):
+        if comfy_target.JOB_CANCEL_ROUTE.fullmatch(path) is not None:
+            return 404, b""
+        return original(path, payload, **kwargs)
+
+    monkeypatch.setattr(client, "_json_response", missing_route)
+    with pytest.raises(comfy_target.ComfyCancellationRefused) as refused:
+        client.cancel_prompt("ours")
+    assert refused.value.code == "running_cancellation_unsupported"
+    assert refused.value.prompt_id == "ours"
+    assert comfy["controls"] == [("/queue", {"delete": ["ours"]})]
+    assert not any(path == "/interrupt" for _, path, _ in network["upstream"])
+
+
 @pytest.mark.parametrize("kind", ["attached", "pod"])
 @pytest.mark.parametrize("mode", ["lost-reply", "bad-acceptance"])
 def test_uncertain_prompt_acceptance_is_not_replayed(kind, mode, comfy, endpoint, local_tls, network, tmp_path):
@@ -183,14 +209,15 @@ def test_uncertain_prompt_acceptance_is_not_replayed(kind, mode, comfy, endpoint
     assert not any(path == "/interrupt" for _, path, _ in network["upstream"])
 
 
-def test_attached_interrupt_is_scoped_to_its_witnessed_running_prompt(comfy, network):
+def test_attached_running_cancel_uses_the_engines_own_per_job_route(comfy, network):
     client = attached(network)
     client.submit_prompt(PROMPT)
     comfy["running"] = "ours"
     client.cancel_prompt("ours")
     assert comfy["controls"] == [
-        ("/queue", {"delete": ["ours"]}), ("/interrupt", {"prompt_id": "ours"}),
+        ("/queue", {"delete": ["ours"]}), ("/api/jobs/ours/cancel", {}),
     ]
+    assert not any(path == "/interrupt" for _, path, _ in network["upstream"])
 
 
 @pytest.mark.parametrize("queue", [{}, {"queue_running": {}}, {"queue_running": [[0, None]]}])

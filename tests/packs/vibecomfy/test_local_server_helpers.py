@@ -195,7 +195,7 @@ def _journal(destination: Path, name: str, acceptance: dict[str, object]) -> Non
     path.write_text(json.dumps({"queue_acceptance": acceptance}), encoding="utf-8")
 
 
-def test_cleanup_deletes_only_journaled_prompt_and_interrupts_only_if_it_is_running(
+def test_cleanup_deletes_only_journaled_prompt_and_cancels_only_that_running_job(
     comfy: _ComfyFixture, tmp_path: Path
 ) -> None:
     _journal(tmp_path, "ours", {"status": "accepted", "prompt_id": "ours"})
@@ -206,10 +206,12 @@ def test_cleanup_deletes_only_journaled_prompt_and_interrupts_only_if_it_is_runn
     cleanup_prompts(comfy.url, tmp_path)
 
     assert ("/queue", {"delete": ["ours"]}) in comfy.calls
-    assert ("/interrupt", {"prompt_id": "ours"}) in comfy.calls
+    # A running job is cancelled through the engine's own per-job route, never
+    # through the global interrupt.
+    assert ("/api/jobs/ours/cancel", {}) in comfy.calls
+    assert all(path != "/interrupt" for path, _ in comfy.calls)
     assert all(path not in {"/api/free", "/queue/clear"} for path, _ in comfy.calls)
     assert all(payload != {"delete": ["foreign"]} for _, payload in comfy.calls)
-    assert all(payload != {"prompt_id": "foreign"} for _, payload in comfy.calls)
 
 
 def test_cleanup_does_not_interrupt_when_our_prompt_is_not_running(
@@ -221,6 +223,7 @@ def test_cleanup_does_not_interrupt_when_our_prompt_is_not_running(
     cleanup_prompts(comfy.url, tmp_path)
 
     assert ("/queue", {"delete": ["ours"]}) in comfy.calls
+    assert not any(path.startswith("/api/jobs/") for path, _ in comfy.calls)
     assert not any(path == "/interrupt" for path, _ in comfy.calls)
     assert not any(path == "/api/free" for path, _ in comfy.calls)
 
@@ -237,7 +240,8 @@ def test_managed_adapter_release_cleans_up_after_crash(comfy: _ComfyFixture, tmp
 
     assert released["released"] is True
     assert ("/queue", {"delete": ["ours"]}) in comfy.calls
-    assert ("/interrupt", {"prompt_id": "ours"}) in comfy.calls
+    assert ("/api/jobs/ours/cancel", {}) in comfy.calls
+    assert not any(path == "/interrupt" for path, _ in comfy.calls)
     assert not any(path == "/api/free" for path, _ in comfy.calls)
 
 
