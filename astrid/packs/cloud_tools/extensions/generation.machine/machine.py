@@ -68,14 +68,14 @@ DEPLOYMENT = MappingProxyType({
     "app": "astrid-cloud-tools",
     "environment": "main",
     "function": "run_job",
-    "image_id": None,
+    "image_id": "im-VxXdTYRhYI4ybzrvzqyLlQ",
     "cache_volume": "astrid-r18-h3av-weights",
     "gpu": "L40S",
     "max_run_seconds": 600,
-    "usd_micros_per_second": None,
-    "setup_usd_micros": None,
-    "storage_usd_micros": None,
-    "transfer_usd_micros": None,
+    "usd_micros_per_second": 800,
+    "setup_usd_micros": 150000,
+    "storage_usd_micros": 20000,
+    "transfer_usd_micros": 10000,
 })
 
 RESULT_SCHEMA = "astrid.cloud_tools.result/v1"
