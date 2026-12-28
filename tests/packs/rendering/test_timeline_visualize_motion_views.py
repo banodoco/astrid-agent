@@ -645,6 +645,19 @@ from astrid.packs.rendering.actions.timeline_visualize.motion import element_mot
 V6_PUSHED = json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "v6_pushed_clips.json").read_text())
 
 
+@pytest.fixture
+def motion_pack_collection(monkeypatch):
+    """The element maths resolves `am-*` motion from the fixture pack collection."""
+    from astrid.core.element.registry import clear_default_registry_cache
+
+    monkeypatch.setenv("ASTRID_PACKS_PATH", str(Path(__file__).resolve().parents[2] / "fixtures" / "packs"))
+    clear_default_registry_cache()
+    try:
+        yield
+    finally:
+        clear_default_registry_cache()
+
+
 def _v6_elements():
     elements = [model.Element(c["id"], c["clipType"], c["track"], c["at"], c["at"] + c["hold"], c["params"], c)
                 for c in V6_PUSHED["clips"]]
@@ -661,7 +674,7 @@ def _own(maths, element):
 
 
 @pytest.mark.remotion
-def test_a_real_v6_push_comes_from_the_element():
+def test_a_real_v6_push_comes_from_the_element(motion_pack_collection):
     """c16 (48.53 s): plate and presenter push 1 -> 1.35 over 100 frames; c07: zoom 3 -> 1 from frame 98."""
     by_id, maths = _v6_elements()
     _own(maths, by_id["c16-00-am-snap-plate"])
@@ -685,7 +698,7 @@ def test_a_real_v6_push_comes_from_the_element():
 
 
 @pytest.mark.remotion
-def test_the_fallback_mirror_still_matches_the_element_on_v6_pushes():
+def test_the_fallback_mirror_still_matches_the_element_on_v6_pushes(motion_pack_collection):
     """If presenter-core.ts changes, this names the drift in motion/model.py (the fallback only)."""
     by_id, maths = _v6_elements()
     _own(maths, by_id["c07-00-am-snap-plate"])

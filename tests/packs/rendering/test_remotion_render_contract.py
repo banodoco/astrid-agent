@@ -520,7 +520,7 @@ if (process.env.ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES === '-1') {
   const repo = path.dirname(root);
   assert.equal(webpack.resolve.alias.keep, 'kept');
   for (const kind of ['effects','animations','transitions']) {
-    const alias = webpack.resolve.alias['@workspace-' + kind];
+    const alias = webpack.resolve.alias['@pack-rendering-elements-' + kind];
     assert.ok(alias && fs.existsSync(alias));
     assert.ok(alias.startsWith(repo + '/astrid/packs/rendering/'));
     assert.ok(!alias.includes('/@remotion/cli/dist/'));
