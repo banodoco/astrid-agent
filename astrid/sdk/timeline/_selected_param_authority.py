@@ -14,17 +14,25 @@ def _bound(record, expected):
     return equal(bindings[0], expected)
 
 
+# The custody keys `_association` re-proves; `commit.*` bindings are compiler
+# effects and say nothing about how these were recorded.
+_CUSTODY_KEYS = ('params.element', 'scalar.target', 'scalar.owner')
+
+
 def _association(record, select, source=None, boundary=None):
     from .commit import _document_pin
 
+    # A record is physical when any of its custody bindings stored a physical
+    # ref. A record with none (a batch accepted before enforcement, together
+    # with its compiler effects) keeps the logical shape it was recorded with.
+    # Once a record is physical, every custody key is re-proved against the
+    # reconstructed closure, so a binding stripped of its stored image is
+    # refused rather than read as native-only.
+    stored_physical = any('physical_ref' in binding and binding['key'] in _CUSTODY_KEYS
+                          for binding in record['bindings'])
+
     def bound(expected):
-        # Only a record that stored the physical binding for this key can be
-        # re-proved against the reconstructed closure. A native-only binding
-        # (a batch accepted before enforcement, together with its compiler
-        # effects) keeps the logical shape it was recorded with.
-        if source is not None and any(
-                binding['key'] == expected['key'] and 'physical_ref' in binding
-                for binding in record['bindings']):
+        if source is not None and stored_physical:
             from ._commit_patch import canonical_site
 
             physical, path = canonical_site(source, expected['ref'], [])
