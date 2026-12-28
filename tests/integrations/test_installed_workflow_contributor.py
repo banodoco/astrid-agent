@@ -122,12 +122,14 @@ def _job(world, tmp_path, *, branch: bool, hooks=None) -> dict:
 
 
 def test_listing_is_static_and_imports_no_hook(world):
+    # Hook modules already imported by earlier tests are expected; listing adds none.
+    imported = {name for name in sys.modules if name.startswith("_astrid_ext_")}
     listed = {row["id"] for row in entries.contributed_entries()}
     assert {DYNAMIC, TEMPLATE_ONLY} <= listed
     admitted = {row["id"] for row in workflows.workflow_entries(world.registry)}
     assert {DYNAMIC, TEMPLATE_ONLY} <= admitted
     # Listing projects lazy placeholders; the hook file is never imported.
-    assert not any(name.startswith("_astrid_ext_") for name in sys.modules)
+    assert {name for name in sys.modules if name.startswith("_astrid_ext_")} == imported
 
 
 def test_template_only_entry_declares_no_hooks(world):
