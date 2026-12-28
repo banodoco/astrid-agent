@@ -89,23 +89,24 @@ def _host_admission_module():
     return _ADMISSION_MODULE
 
 
-def _code_admission(fixture: dict) -> tuple[bool, str | None]:
+def _code_admission(fixture: dict) -> tuple[bool, dict | None]:
     """The host snapshot admission implementation: its decision and normalized snapshot.
 
-    It reads the snapshot's ``provider.schema.json`` and freezes the admitted
-    contribution; the returned snapshot is that contribution, normalized.
+    It reads the snapshot's ``provider.schema.json`` - the canonical bytes - and
+    freezes the admitted contribution; the returned snapshot is that contribution,
+    normalized. A refusal returns no snapshot at all.
     """
     contributions = _host_admission_module()
     schema = Path(contributions.__file__).resolve().parents[1] / SCHEMA_OVERLAY
-    assert schema.read_bytes() == GENERATED.read_bytes(), (
-        'the admission implementation is not reading the canonical provider schema')
+    assert schema.read_bytes() == CANONICAL.read_bytes(), (
+        'the host admission implementation is not reading the canonical provider schema')
     provider = contributions.ProviderContribution(
         PROVIDER_ID, 1, {'pack': 'fixture', 'version': '1', 'digest': 'a' * 12}, fixture)
     try:
         snapshot = contributions.assemble_snapshot(LIMITS, [provider])
     except ValueError:
         return False, None
-    return True, _canonical(snapshot.as_dict()['providers'][0]['fields'])
+    return True, snapshot.as_dict()['providers'][0]['fields']
 
 
 def _base_fields() -> dict:
@@ -208,6 +209,22 @@ def test_every_projected_blob_matches_the_recorded_base_and_overlays():
         assert path not in snapshot, f'{path}: recorded as absent but present in the host snapshot'
 
 
+def test_host_admission_code_is_the_recorded_base_blob():
+    """The host snapshot's admission code is the extraction donor's, not the canonical revision's.
+
+    EX-13 projected only ``extensions/points/provider.schema.json`` from the
+    canonical revision; ``providers/contributions.py`` stays at the base commit, so
+    the two repositories share the schema but not the admission code. Pinning the
+    code to the base manifest keeps that attribution exact.
+    """
+    source = _load(BASELINE)['source']
+    code = HOST / 'providers/contributions.py'
+    assert _git_blob(code.read_bytes()) == source['base']['blobs']['providers/contributions.py'], (
+        'the host admission implementation drifted from the recorded base commit')
+    assert 'providers/contributions.py' not in source['overlays'], (
+        'the host admission code is not projected from the canonical revision')
+
+
 def test_both_schemas_are_valid_draft_2020_12():
     jsonschema.Draft202012Validator.check_schema(_load(CANONICAL))
     jsonschema.Draft202012Validator.check_schema(_load(GENERATED))
@@ -215,7 +232,8 @@ def test_both_schemas_are_valid_draft_2020_12():
 
 @pytest.mark.parametrize('name,fixture', _admission_fixtures(), ids=lambda value: value if isinstance(value, str) else '')
 def test_identical_fixtures_are_admitted_identically(name, fixture):
-    canonical_ok, canonical_errors = _schema_admission(_load(CANONICAL), fixture)
+    canonical = _load(CANONICAL)
+    canonical_ok, canonical_errors = _schema_admission(canonical, fixture)
     generated_ok, generated_errors = _schema_admission(_load(GENERATED), fixture)
     assert canonical_ok == generated_ok, (
         f'{name}: the canonical and generated schemas disagree on admission: '
@@ -225,10 +243,18 @@ def test_identical_fixtures_are_admitted_identically(name, fixture):
     assert code_ok == canonical_ok, (
         f'{name}: the host snapshot admission disagrees with the canonical schema'
     )
+    # Decisions and normalized snapshots agree: a refusal yields no snapshot, an
+    # admission yields the declaration unchanged, in the pack's canonical form.
+    assert (code_snapshot is not None) == code_ok, (
+        f'{name}: the host snapshot admission returned a snapshot for a refusal or none for an admission'
+    )
     if canonical_ok:
-        # Both implementations admit the declaration unchanged, in the pack's canonical form.
-        assert code_snapshot == _canonical(fixture), (
+        assert _canonical(code_snapshot) == _canonical(fixture), (
             f'{name}: the admitted snapshot is not the declaration, normalized'
+        )
+        # The host admission's own output is admitted by the canonical schema.
+        assert _schema_admission(canonical, code_snapshot)[0], (
+            f'{name}: the host snapshot admission produced a declaration the canonical schema refuses'
         )
 
 
