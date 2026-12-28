@@ -214,14 +214,17 @@ def _staged_changes(manifest: Mapping[str, Any], root: Path,
 
     from astrid.core.pack.defaults import _default_pins
     _, commit, _, digests = _default_pins(manifest)
-    selected, declined = payload["selected"], payload["declined"]
-    if set(selected) & set(declined) or (set(selected) | set(declined)) - digests.keys():
+    selected, declined, restored = payload["selected"], payload["declined"], payload["restored"]
+    if (len({*selected, *declined, *restored}) != len(selected) + len(declined) + len(restored)
+            or {*selected, *declined, *restored} - digests.keys()):
         raise PackInstallError("invalid_request", "Choose distinct approved companions.")
     # An unpublished attempt follows exactly the confirmation's selection,
     # including omitted defaults and opt-outs. The callback always declines.
     choice = {"attempt_id": uuid4().hex, "revision": commit, "group_revision": payload["revision"],
               "confirmed": {key: digests[key] for key in selected},
               "declined": {key: digests[key] for key in declined}}
+    if restored:
+        choice["restored"] = {key: digests[key] for key in restored}
     try:
         install_release_manifest(manifest=manifest, packs_root=root, python_packages=packages,
                                  companions=choice, consent=capture)
@@ -247,7 +250,9 @@ def preview(payload: Mapping[str, Any], *, packs_root: str | Path | None = None,
     offered = plan.get("offered") or {}
     selected = set(payload["selected"])
     declined = set(payload["declined"])
-    unknown = sorted((selected | declined) - set(offered))
+    restored = set(payload["restored"])
+    restorable = plan.get("restorable") or {}
+    unknown = sorted(((selected | declined) - set(offered)) | (restored - set(restorable)))
     if unknown:
         raise PackInstallError("invalid_request",
                                "These ids are not offered companions of the selected release: "
@@ -266,7 +271,12 @@ def preview(payload: Mapping[str, Any], *, packs_root: str | Path | None = None,
         "review": _reviewed_changes(release, changes),
         "offered": sorted(offered),
         "identities": {pack_id: item["digest"] for pack_id, item in sorted(offered.items())},
-        "add": sorted(pack_id for pack_id in selected if pack_id not in installed),
+        # Tombstoned approved companions only an explicit restoration installs: never
+        # part of ``offered``, so the ordinary selection cannot choose them again.
+        "restorable": sorted(restorable),
+        "restorable_identities": {pack_id: item["digest"] for pack_id, item in sorted(restorable.items())},
+        "restored": sorted(restored),
+        "add": sorted(pack_id for pack_id in selected | restored if pack_id not in installed),
         "remove": sorted(pack_id for pack_id in declined if pack_id in installed),
         "kept": sorted(pack_id for pack_id in selected if pack_id in installed),
         "skipped": [list(row) for row in plan.get("skipped", ())],
@@ -282,16 +292,19 @@ def commit(payload: Mapping[str, Any], *, packs_root: str | Path | None = None,
     from astrid.core.pack.transaction import reviewed_attempt
 
     reviewed = payload["review"]
-    selected, declined = payload["selected"], payload["declined"]
+    selected, declined, restored = payload["selected"], payload["declined"], payload["restored"]
     identities = payload["identities"]
     overlap = sorted(set(selected) & set(declined))
     if overlap:
         raise PackInstallError("invalid_request",
                                "A companion cannot be both selected and declined: " + ", ".join(overlap) + ".")
-    if set(selected) | set(declined) != set(identities):
+    if set(restored) & (set(selected) | set(declined)):
+        raise PackInstallError("invalid_request",
+                               "A restored companion cannot also be selected or declined.")
+    if set(selected) | set(declined) | set(restored) != set(identities):
         raise PackInstallError(
             "invalid_request",
-            "Commit identities must cover exactly the selected and declined companions.")
+            "Commit identities must cover exactly the selected, declined and restored companions.")
     companions = {
         "attempt_id": payload["attempt_id"],
         "revision": reviewed["commit"],
@@ -300,6 +313,8 @@ def commit(payload: Mapping[str, Any], *, packs_root: str | Path | None = None,
         "confirmed": {pack_id: identities[pack_id] for pack_id in sorted(selected)},
         "declined": {pack_id: identities[pack_id] for pack_id in sorted(declined)},
     }
+    if restored:
+        companions["restored"] = {pack_id: identities[pack_id] for pack_id in sorted(restored)}
     recorded = reviewed_attempt(root, reviewed["source"], companions)
     if recorded is not None:
         return {"version": PACK_MANAGEMENT_VERSION, "receipt": {
