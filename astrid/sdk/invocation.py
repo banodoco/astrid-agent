@@ -1402,13 +1402,109 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
     return None
 
 
+#: The declared managed copy one settled copy is returned with. The App refuses
+#: a response without it (`parseResult`, `src/tools/video-editor/lib/clipCopyClient.ts`),
+#: so its invariants are enforced here, where the verified receipt is at hand.
+_CLIP_COPY_CONTRACT = "astrid.clip-copy.v1"
+_CLIP_COPY_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_CLIP_COPY_IDENTITY = re.compile(r"[0-9a-f]{64}")
+
+
+def _clip_copy_declaration_problem(declared: Mapping[str, Any]) -> str | None:
+    """Why a declaration cannot stand as this copy's approved copy; None when it can.
+
+    The same invariants the App applies: one content digest named by the
+    archive member, ``media_id`` and the binding, a binding that names its
+    identity, saved revision, clip, bytes, task and settled attempt, and a
+    declared media type.
+    """
+    managed = declared.get("managedCopy")
+    binding = declared.get("copyBinding")
+    digest = managed.get("digest") if isinstance(managed, Mapping) else None
+    if not isinstance(digest, str) or not _CLIP_COPY_DIGEST.fullmatch(digest):
+        return "clip copy declares no content digest"
+    if managed.get("entry") != "media/" + digest.removeprefix("sha256:") or declared.get("media_id") != digest:
+        return "clip copy archive member or media_id differs from its declared digest"
+    if not isinstance(binding, Mapping) or binding.get("contract") != _CLIP_COPY_CONTRACT:
+        return f"clip copy is carried without an {_CLIP_COPY_CONTRACT} binding"
+    identity = binding.get("identity")
+    if not isinstance(identity, str) or not _CLIP_COPY_IDENTITY.fullmatch(identity):
+        return "clip copy binding declares no clip render identity"
+    if any(not isinstance(binding.get(field), str) or not binding[field]
+           for field in ("timeline", "revision", "clip", "copy", "task_id")):
+        return "clip copy binding names no saved revision, clip, bytes or task"
+    if binding["copy"] != digest:
+        return "clip copy binding is declared for other copy bytes"
+    attempt = binding.get("attempt_id")
+    if attempt is not None and (not isinstance(attempt, str) or not attempt):
+        return "clip copy binding declares no settled attempt"
+    for field in ("type", "media_type"):
+        if not isinstance(declared.get(field), str) or not declared[field].strip():
+            return f"clip copy declares no {field.replace('_', ' ')}"
+    return None
+
+
+def _declared_clip_copy(copy: Mapping[str, Any]) -> dict[str, Any]:
+    """Declare the settled copy's managed bytes with the facts that bound it.
+
+    Every field comes from the settled receipt ``_verified_clip_outputs``
+    already checked against this task and attempt: the verified ``clip_copy``
+    digest and media type, the identity the copy was rendered and verified
+    under, and the copy task's own saved-revision authority. The assembled
+    declaration is then held to those facts, so a copy whose binding does not
+    name them is refused rather than returned in a shape the App would reject.
+    """
+    spec = task_executable_spec(copy["task"])
+    values = spec.get("inputs") if isinstance(spec, Mapping) else None
+    authority = values.get("timeline_authority") if isinstance(values, Mapping) else None
+    row = copy["outputs"]["clip_copy"][0]
+    digest = str(row.get("digest") or row.get("object_id") or "")
+    media_type = row.get("media_type")
+    declared = {
+        "media_id": digest,
+        "type": str(media_type).split("/", 1)[0] if isinstance(media_type, str) else "",
+        "media_type": media_type,
+        "managedCopy": {"digest": digest, "entry": "media/" + digest.removeprefix("sha256:")},
+        "copyBinding": {
+            "contract": _CLIP_COPY_CONTRACT,
+            "identity": copy["render_identity"],
+            "timeline": authority.get("timeline_id") if isinstance(authority, Mapping) else None,
+            "revision": authority.get("parent_revision_id") if isinstance(authority, Mapping) else None,
+            "clip": values.get("clip") if isinstance(values, Mapping) else None,
+            "copy": digest,
+            "task_id": str(copy["task"].get("task_id") or copy["task"].get("id") or ""),
+            "attempt_id": copy["task"].get("attempt_id"),
+        },
+    }
+    problem = _clip_copy_declaration_problem(declared)
+    if problem is not None:
+        raise CapabilityInvocationError(problem)
+    return declared
+
+
+def _clip_copy_status(declared: Mapping[str, Any], *, checked_identity: str) -> str:
+    """The declared copy's status for the requested saved revision.
+
+    ``checked_identity`` is the identity the requested saved revision derives
+    to here. A copy bound to it is the render this request checked
+    (``current``); a copy bound to another identity was rendered for another
+    revision, snapshot, renderer or checked source and stays visible but never
+    final-ready (``stale``). The App consumes this status rather than deriving
+    it, so a late older copy is never reported as the current render.
+    """
+    return "current" if declared["copyBinding"]["identity"] == checked_identity else "stale"
+
+
 def _clip_copy_result(client: Any, project: str, copy: Mapping[str, Any], *, reused: bool,
-                      materialize: bool = True) -> InvocationResult:
+                      checked_identity: str, materialize: bool = True) -> InvocationResult:
     from astrid.sdk.media_handles import _view_root, save_media
     from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY, CLIP_OUTPUTS
 
     task = copy["task"]
-    outputs = {"current": copy["current"], "render_identity": copy["render_identity"], "reused": reused}
+    declared = _declared_clip_copy(copy)
+    outputs = {"current": copy["current"], "render_identity": copy["render_identity"], "reused": reused,
+               "managed_copy": declared,
+               "copy_status": _clip_copy_status(declared, checked_identity=checked_identity)}
     rows = []
     for port, (row, _) in copy["outputs"].items():
         digest = str(row.get("digest") or row["object_id"])
@@ -1467,7 +1563,8 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
                   clip_id=frozen["clip"], render_identity=identity, quality=frozen["quality"])
     copy = lookup_clip_copy(client, **lookup)
     if copy is not None and (copy["current"] or _lookup_only):
-        return _clip_copy_result(client, project, copy, reused=True, materialize=_materialize)
+        return _clip_copy_result(client, project, copy, reused=True, checked_identity=identity,
+                                 materialize=_materialize)
     if _lookup_only:
         return check
     rendered = invoke_stage(
@@ -1480,7 +1577,8 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
     copy = lookup_clip_copy(client, **lookup)
     if copy is None or not copy["current"]:
         raise CapabilityInvocationError("clip completion is no longer current or its copy is missing")
-    return _clip_copy_result(client, project, copy, reused=False, materialize=_materialize)
+    return _clip_copy_result(client, project, copy, reused=False, checked_identity=identity,
+                             materialize=_materialize)
 
 
 #: Automatic element previews render only this quality; full-quality copies stay
@@ -1517,6 +1615,7 @@ def _host_clip_step(client: Any, *, snapshot: Mapping[str, Any], authority: Mapp
     outputs = result.outputs.get("managed_outputs")
     copy = ({"task_id": result.kernel_task_id, "attempt_id": result.kernel_attempt_id,
              "current": result.outputs["current"], "render_identity": result.outputs["render_identity"],
+             "copy_status": result.outputs["copy_status"], "managed_copy": result.outputs["managed_copy"],
              "outputs": {row["output_port"]: dict(row) for row in outputs}} if outputs else None)
     complete = copy is not None or (lookup_only and task["state"] in {"completed", "succeeded"})
     return {"project_id": authority["project_id"], "timeline_id": authority["timeline_id"],
@@ -1535,6 +1634,9 @@ def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
     Runtime supplies the snapshot and the authenticated task-admission callback.
     No stage waits while its SQLite writer is held. Repeating the request uses
     the same durable check/copy tasks, including after a disconnect or restart.
+    A settled copy is returned as one declared managed copy (``managed_copy``,
+    carrying its ``astrid.clip-copy.v1`` binding) beside the status that binding
+    has for the requested saved revision (``copy_status``: current or stale).
     """
     return _host_clip_step(
         client, snapshot=snapshot, authority=authority, clip=clip, quality=quality,
