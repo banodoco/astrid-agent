@@ -68,6 +68,8 @@ def test_direct_windows_failure_snapshot_prints_recursive_logs_and_matching_proc
 
 
 def test_task_reports_sdk_error_code_before_empty_task_refs(tmp_path, monkeypatch):
+    # The journey switches the process to installed. Restore the caller's profile at teardown.
+    monkeypatch.setenv("ASTRID_HOST_EXECUTION_PROFILE", "source")
     evidence = tmp_path / "release1-working-task"
     evidence.mkdir()
     monkeypatch.setattr(journey, "install_journey_packs", lambda run_cli, **kwargs: None)
@@ -120,6 +122,8 @@ def test_console_routes_packs_reads_the_installed_source():
 
 
 def test_submit_task_installs_packs_through_installed_launcher_entry(tmp_path, monkeypatch):
+    # The journey switches the process to installed. Restore the caller's profile at teardown.
+    monkeypatch.setenv("ASTRID_HOST_EXECUTION_PROFILE", "source")
     calls = []
 
     def fake_installed_cli(version, argv, evidence, name, **kwargs):

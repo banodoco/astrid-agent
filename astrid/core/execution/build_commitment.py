@@ -13,6 +13,23 @@ from typing import Any, Mapping, Sequence
 
 from .host_errors import HostError
 
+#: The fields every proposal must carry, and the optional facts a machine may bind.
+_REQUIRED_FIELDS = frozenset({"version", "namespace", "digest", "output_roles"})
+#: ``object_info_sha256`` is the Plan 133 M9 sealed projection; Plan 146 DP-1 adds the
+#: deployment's own manifest digest, the pinned image and the image build identity.
+_OPTIONAL_FIELDS = frozenset({"object_info_sha256", "baked_manifest_sha256", "image_id", "build_identity"})
+_SEAL = re.compile(r"^sha256:[0-9a-f]{64}$")
+_BUILD_IDENTITY_FIELDS = frozenset({"base_engine_revision", "recipe", "overlay_code_digest", "gpu"})
+
+
+def _validate_build_identity(value: Any) -> dict[str, str]:
+    if (not isinstance(value, Mapping) or set(value) != _BUILD_IDENTITY_FIELDS
+            or any(not isinstance(value[name], str) or not value[name].strip()
+                   for name in _BUILD_IDENTITY_FIELDS)
+            or _SEAL.fullmatch(value["overlay_code_digest"]) is None):
+        raise HostError("invalid build commitment build identity")
+    return {name: value[name] for name in ("base_engine_revision", "recipe", "overlay_code_digest", "gpu")}
+
 
 @dataclass(frozen=True)
 class BuildExecutionContext:
@@ -32,16 +49,20 @@ class BuildExecutionContext:
 def validate_proposal(value: Any) -> dict[str, Any]:
     """Validate an opt-in proposal without assigning host execution identity."""
     if (not isinstance(value, Mapping)
-            or set(value) - {"object_info_sha256"} != {"version", "namespace", "digest", "output_roles"}
+            or set(value) - _OPTIONAL_FIELDS != _REQUIRED_FIELDS
             or type(value.get("version")) is not int or value["version"] != 1
             or not isinstance(value.get("namespace"), str) or not value["namespace"].strip()
             or not isinstance(value.get("digest"), str)
-            or re.fullmatch(r"sha256:[0-9a-f]{64}", value["digest"]) is None):
+            or _SEAL.fullmatch(value["digest"]) is None):
         raise HostError("invalid build commitment proposal")
-    seal = value.get("object_info_sha256")
-    if seal is not None and (not isinstance(seal, str)
-                             or re.fullmatch(r"sha256:[0-9a-f]{64}", seal) is None):
-        raise HostError("invalid build commitment object_info seal")
+    for name in ("object_info_sha256", "baked_manifest_sha256"):
+        seal = value.get(name)
+        if seal is not None and (not isinstance(seal, str) or _SEAL.fullmatch(seal) is None):
+            raise HostError(f"invalid build commitment {name}")
+    image_id = value.get("image_id")
+    if image_id is not None and (not isinstance(image_id, str) or not image_id.strip()):
+        raise HostError("invalid build commitment image_id")
+    identity = value.get("build_identity")
     roles = value.get("output_roles")
     if (not isinstance(roles, list) or not roles
             or any(not isinstance(role, str) or not role.strip() for role in roles)
@@ -49,8 +70,14 @@ def validate_proposal(value: Any) -> dict[str, Any]:
         raise HostError("build commitment output roles must be unique nonempty strings")
     validated = {"version": 1, "namespace": value["namespace"], "digest": value["digest"],
                  "output_roles": list(roles)}
-    if seal is not None:
-        validated["object_info_sha256"] = seal
+    if value.get("object_info_sha256") is not None:
+        validated["object_info_sha256"] = value["object_info_sha256"]
+    if value.get("baked_manifest_sha256") is not None:
+        validated["baked_manifest_sha256"] = value["baked_manifest_sha256"]
+    if image_id is not None:
+        validated["image_id"] = image_id
+    if identity is not None:
+        validated["build_identity"] = _validate_build_identity(identity)
     return validated
 
 
