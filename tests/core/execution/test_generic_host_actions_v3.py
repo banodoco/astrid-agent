@@ -182,10 +182,14 @@ def test_real_generic_host_worker_uses_utf8_mode_with_default_off_control(tmp_pa
 
 def test_python_action_receives_original_host_bridge_before_import(tmp_path):
     """Exercise the host's real FD/argv boundary, without fixture installation."""
-    code = """from astrid.sdk import _child_bridge
+    # Only the frozen public SDK surface is importable from pack code
+    # (astrid/pack_imports.py::_classify), so read the bridge through its
+    # exported accessor rather than the private module.
+    code = """from astrid.sdk import inherited_child_bridge
 import os
-assert _child_bridge._bridge is not None
-assert not os.get_inheritable(_child_bridge._bridge._channel.fileno())
+bridge = inherited_child_bridge()
+assert bridge is not None
+assert not os.get_inheritable(bridge._channel.fileno())
 def run(value):
     return value
 """
