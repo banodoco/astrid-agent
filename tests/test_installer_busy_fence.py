@@ -51,7 +51,11 @@ def realm_fixture(tmp_path, monkeypatch, *, system='linux', blocker='running'):
     profile = oldroot / 'profile.json'
     write_json(profile, {'profile': 'astrid', 'runtime_checkout': str(tmp_path), 'source_checkout': str(tmp_path)})
     write_json(paths.source_profiles_dir / 'astrid.json', json.loads(profile.read_text(encoding='utf-8')))
-    old = Version(oldroot, Path(sys.executable), profile, {})
+    # The realm, its selection and its install marker below are a current (R1)
+    # installation, so its version metadata names a release: a release-less
+    # Version is the R0 boundary, which astrid/installer/core.py::Installer.run
+    # refuses before any busy preflight.
+    old = Version(oldroot, Path(sys.executable), profile, {}, 1)
     write_json(oldroot / 'version.json', old.document())
     switch(root, old)
     (root / 'run').write_bytes(b'unchanged existing launcher')
@@ -266,7 +270,10 @@ def test_cli_busy_preflight_precedes_marker_and_selection_writes(tmp_path, monke
     monkeypatch.setattr(cli, 'installer_lock_path', lambda *_: tmp_path / 'installer.lock')
     monkeypatch.setattr('runtime_protocol.platform.log_dir', lambda: tmp_path / 'logs')
     before = snapshot([backend.root / 'install.json', backend.service.selection, backend.root / 'current', realm / 'realm.sqlite3'])
-    assert cli.main(['--root', str(backend.root), '--update']) == 1
+    # A refusal that changed nothing is the receipt's "not-updated" outcome, exit 3
+    # (astrid/installer/outcome.py::EXIT_CODES), as tests/test_installer_receipt_warnings.py
+    # pins for the busy reason.
+    assert cli.main(['--root', str(backend.root), '--update']) == 3
     assert 'Astrid is busy (1 tasks running). Try again when they finish.' in capsys.readouterr().out
     assert snapshot([Path(p) for p in before]) == before
     preflight.assert_called_once_with(data)

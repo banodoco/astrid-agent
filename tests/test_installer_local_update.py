@@ -419,8 +419,13 @@ def test_local_recovery_refuses_foreign_active_journal_before_backend_setup(tmp_
 
 
 def test_recovery_routing_refuses_local_journal_in_ordinary_paths(tmp_path):
-    pending = {"step": "stopping", "transaction_kind": "migration",
-               "transaction_context": {"owner": "local-update"}}
+    # A real journal names the version it was updating from. Without it the R0
+    # boundary guard (astrid/installer/r0_stop.py::refuse_legacy_r0_recovery)
+    # reads the journal as an interrupted legacy R0 migration and refuses first.
+    old = Version(tmp_path / "versions" / "old", Path(sys.executable),
+                  tmp_path / "profile.json", {}, 13)
+    pending = {"step": "stopping", "transaction_kind": "migration", "old": old.document(),
+               "candidate": None, "transaction_context": {"owner": "local-update"}}
     transaction = tmp_path / "update-transaction.json"
     write_json(transaction, pending)
     installer = core.Installer(tmp_path, tmp_path / "data", SimpleNamespace())

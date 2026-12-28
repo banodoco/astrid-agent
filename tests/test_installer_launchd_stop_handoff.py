@@ -319,6 +319,11 @@ def test_downstream_update_failure_runs_real_c1_rollback_and_keeps_old_selected(
     _loaded, observations, bootouts, target, _crash = _launchd_harness(
         backend, data, old, boundary, events,
     )
+    # The fixture's realm is current, so core.schema_unchanged would skip the
+    # backup and the migration this test needs to fail downstream. Force the
+    # migration case, as tests/test_installer_startup_stop.py does.
+    monkeypatch.setattr(core, "inspect_schema",
+                        lambda *_args, **_kwargs: {"identity": {"version": 29}, "target": 33})
 
     with pytest.raises((RuntimeError, core.VerificationError), match="update failed downstream"):
         core.Installer(backend.root, data, backend, say=lambda _line: None).run("update", {})

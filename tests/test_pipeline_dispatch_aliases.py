@@ -14,7 +14,7 @@ class PipelineDispatchAliasTest(unittest.TestCase):
             self.assertEqual(gateway.main(["--help"]), 0)
 
         help_text = stdout.getvalue()
-        self.assertIn("Astrid command gateway", help_text)
+        self.assertIn("Astrid: make and edit video timelines with a human. The Runtime on this", help_text)
         self.assertIn("python3 -m astrid is the package entry point", help_text)
         self.assertIn("doctor emits", help_text)
         self.assertIn("backup emits its runtime result object", help_text)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,14 @@ class _Backend:
         realm = self.data / "runtime" / "realms" / "realm-1"
         realm.mkdir(parents=True, exist_ok=True)
         return {"realm_id": "realm-1", "realm_root": str(realm)}
+
+    def run(self, argv, **_kwargs):
+        # The online workspace read (astrid/installer/core.py::inspect_schema) runs
+        # the version's own interpreter; this double answers it for the realm
+        # ``workspace`` names, as tests/test_installer_lifecycle.py::LifecycleBackend
+        # does. The realm is current, so the candidate serves it unchanged.
+        assert "inspect_canonical_schema" in argv[5]
+        return json.dumps({"identity": {"version": 33}, "target": 33})
 
     def stage(self, _manifest, root, _data):
         folder = root / "versions" / "candidate"
