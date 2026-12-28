@@ -323,12 +323,16 @@ def test_only_owned_preview_events_reach_attempt_consumers(no_poll_clock):
         async def run():
             one = (await first._post_prompt({}))["prompt_id"]
             two = (await second._post_prompt({}))["prompt_id"]
-            peer.binary_preview(b"unowned Comfy preview")
+            # ComfyUI's PREVIEW_IMAGE frame: a four-byte event type, a
+            # four-byte image format, then the encoded image. The engine
+            # sends no prompt identity with it, so it belongs to no attempt.
+            peer.binary_preview(b"\x00\x00\x00\x01\x00\x00\x00\x02unowned Comfy preview")
             peer.event(one, "preview", image="owned-preview")
             assert await asyncio.to_thread(received.wait, 5)
             assert first_events == [{"type": "preview", "data": {"prompt_id": one, "image": "owned-preview"}}]
             assert second_events == []
-            assert owner.transport.unattributed_preview == b"unowned Comfy preview"
+            assert owner.transport.unattributed_preview == {
+                "type": "preview", "data": {"image": b"unowned Comfy preview", "image_type": "image/png"}}
             peer.complete(one)
             peer.complete(two)
             await asyncio.gather(terminal(first, one), terminal(second, two))
