@@ -481,6 +481,13 @@ def test_consecutive_jobs_record_phase_seconds_and_supervisor_reuse(tmp_path, mo
     assert warm["engine_reused"] is True
     assert cold["phases"]["engine_start_or_reuse"] == 2.0
     assert warm["phases"]["engine_start_or_reuse"] == 0.125
+    # SP-21: the local budget, enforced by the standing suite. A managed job's
+    # whole remote-operation bill is the three VRAM probes around it — one at
+    # admission, one when custody is acquired and one at collect; nothing else on
+    # the local path is a remote operation (no process start, no poll, no hash
+    # pass). A fourth probe is the cold path creeping back in and fails here.
+    assert cold["timing"]["counts"] == {"remote_operations": 3}
+    assert warm["timing"]["counts"] == {"remote_operations": 3}
 
 
 @pytest.mark.parametrize("failure", ["prepare", "execute"])

@@ -335,6 +335,41 @@ def test_a_warm_second_job_reports_one_meter_and_a_complete_clock(machine_case):
     assert [row["phase"] for row in pod["phases"]] == [row["phase"] for row in block["pod_phases"]]
 
 
+#: What one warm job is allowed to cost, in the job's one meter (SP-21).
+#: A second job on a claimed machine is one detached start and the one return
+#: archive the pod built: no per-file request, no readiness re-list, and one
+#: hash pass per file the pod kept. These are budgets, not observations — the
+#: standing suite fails here when a warm job adds a start, a poll or a hash pass.
+WARM_JOB_BUDGET = {"remote_operations": 11, "polls": 3, "hash_passes": 3}
+
+
+def test_a_warm_second_job_meets_its_operation_budget(machine_case):
+    """SP-21: the warm job's counters are a budget the standing suite enforces."""
+    from astrid.core.execution import phase_timing
+
+    c = machine_case
+    _claim_machine(c)
+    first = c.job(1)
+    run_on_machine(c.machine, first, destination=first.scratch / "outputs",
+                   cancelled=lambda: False, sleep=lambda s: None)
+
+    timing = phase_timing.PhaseTiming()
+    second = c.job(2, timing=timing)
+    run_on_machine(c.machine, second, destination=second.scratch / "outputs",
+                   cancelled=lambda: False, sleep=lambda s: None)
+    machine: dict = {}
+    phase_timing.attach(machine, timing)
+    counts = machine["timing"]["counts"]
+
+    # A warm job starts no process of its own: the cold path cannot creep back.
+    assert counts.get("process_starts", 0) == 0, counts
+    for category, budget in WARM_JOB_BUDGET.items():
+        assert counts.get(category, 0) <= budget, (
+            f"a warm job went over its {category} budget: "
+            f"{counts.get(category, 0)} > {budget} ({counts})")
+    assert set(counts) <= set(WARM_JOB_BUDGET), counts
+
+
 def test_one_job_is_three_remote_operations_before_its_result(machine_case, monkeypatch):
     """SP-4: one archive in, one detached start, one archive out — nothing per file.
 
