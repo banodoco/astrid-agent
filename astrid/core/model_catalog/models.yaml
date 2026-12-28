@@ -213,7 +213,7 @@ models:
           local:
             param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, count: count, size: size, guidance_scale: guidance, steps: steps}
             template: image/qwen_image_2512
-            template_hash: "sha256:e2c120af630fc1fbf4a7130ea4aefa9043d566cf40cedcb3136f33012c311139"
+            template_hash: "sha256:903fccdbe0538c2559a4f5f3eb676fe0306ea4b70af474207844e31dcd0f81ff"
           cloud:
             param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, count: num_images, size: image_size, guidance_scale: guidance_scale, steps: num_inference_steps}
             endpoint: fal-ai/qwen-image
@@ -257,7 +257,7 @@ models:
         backends:
           local:
             template: edit/qwen_image_edit
-            template_hash: "sha256:8e7690a35d580bef3da5de0d3fa62ddb13dcf7a10fd9f0f0c56bf61713bb3e6b"
+            template_hash: "sha256:a59a2430aa7e84a66432ba7ef81218db22d86b448c24e2ff691fc31dfaf10a2e"
             param_map: {prompt: prompt, seed: seed, image_ref: image}
           cloud:
             param_map: {prompt: prompt, seed: seed, image_ref: image_url, count: num_images}
@@ -788,7 +788,7 @@ models:
           local:
             param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, resolution: resolution, frames: frames, fps: fps}
             template: video/ltx2_3_t2v
-            template_hash: "sha256:7d5201f83c21a5e3d0287099871c1e5305cc91fbf6931efcf5e11677acc8c342"
+            template_hash: "sha256:31417a052f210d6e43f96a0127f73b582af9ec91e9066c117071edba38708ed7"
           cloud:
             param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, frames: num_frames, fps: fps, resolution: aspect_ratio, guidance_scale: guidance_scale, steps: num_inference_steps, shift: shift, loras: loras, enable_safety_checker: enable_safety_checker}
             endpoint: fal-ai/ltx-2.3/text-to-video/fast
@@ -813,7 +813,7 @@ models:
           local:
             param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, image_ref: image, resolution: resolution, frames: frames, fps: fps}
             template: video/ltx2_3_i2v
-            template_hash: "sha256:b4c03b1e3bd14ed3399eb8426af756c18057ea2dfae91ba1e1c7655b29a47560"
+            template_hash: "sha256:9c0c3615c5f2ec8c1383cfd8e50f4d7dfb459303c386beed2aa18825c244bd28"
           cloud:
             param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, image_ref: image_url, resolution: aspect_ratio, frames: num_frames, fps: fps, guidance_scale: guidance_scale, steps: num_inference_steps, shift: shift, loras: loras, enable_safety_checker: enable_safety_checker}
             endpoint: fal-ai/ltx-2.3/image-to-video/fast
@@ -840,7 +840,7 @@ models:
           local:
             param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, image_ref: start_image, image_end_ref: end_image, resolution: resolution, frames: frames, fps: fps}
             template: video/ltx2_3_runexx_first_last_frame
-            template_hash: "sha256:74019142182b684558178d0d1e8849df0f3d1887d2e03e1cc8dff5702682f1f4"
+            template_hash: "sha256:bed84a35ba32366fc4432875fd10470f743aa75cc37a4f3f6477baede142ff1d"
   # =========================================================================
   # ltx-2.3-pro — LTX-2.3 pro endpoints (cloud-only t2v + i2v)
   # =========================================================================
