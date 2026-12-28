@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Current inventory of top-level files and directories directly under astrid/. This is a documentation artifact, not a runtime input.",
-  "updated_at": "2026-10-19",
+  "updated_at": "2026-12-28",
   "source_root": "astrid/",
   "classification_categories": {
     "public_facade": "Part of the public SDK contract.",
@@ -12,7 +12,9 @@
     "skills": "Agent skill discovery and harnesses.",
     "service_composition": "Product service declarations for the Runtime supervisor.",
     "chat_service": "Bundled agent chat service and its authored sources.",
-    "installer": "Product installation, service setup, and upgrade tooling."
+    "installer": "Product installation, service setup, and upgrade tooling.",
+    "pack_author_api": "Stable pack-author API and the pack build/validation tooling.",
+    "packaged_data": "Packaged product data read at runtime."
   },
   "top_level_files": [
     {
@@ -26,9 +28,44 @@
       "notes": "Executable package gateway; delegates to astrid.core.gateway.main()."
     },
     {
+      "name": "console.py",
+      "classification": "cli_entrypoint",
+      "notes": "The `astrid` console script entry point (pyproject: astrid.console:main)."
+    },
+    {
       "name": "mcp_server.py",
       "classification": "cli_entrypoint",
       "notes": "MCP stdio server exposing Astrid's product commands as tools (python -m astrid.mcp_server)."
+    },
+    {
+      "name": "pack_api.py",
+      "classification": "pack_author_api",
+      "notes": "Stable, versioned core API for pack authors; exports are loaded on access."
+    },
+    {
+      "name": "pack_build.py",
+      "classification": "pack_author_api",
+      "notes": "Install-time browser pack builder; the installer owns staging and admission."
+    },
+    {
+      "name": "pack_builder.py",
+      "classification": "pack_author_api",
+      "notes": "Pinned Node build program packaged with the Python module."
+    },
+    {
+      "name": "pack_imports.py",
+      "classification": "pack_author_api",
+      "notes": "Static, read-only import policy checks for packs."
+    },
+    {
+      "name": "pack_validation.py",
+      "classification": "pack_author_api",
+      "notes": "Metadata-only compatibility checks for pack and extension snapshots."
+    },
+    {
+      "name": "personal_packs_root.py",
+      "classification": "pack_author_api",
+      "notes": "Stdlib-only resolution of the personal packs collection root."
     },
     {
       "name": "services.py",
@@ -58,6 +95,11 @@
       "notes": "Pack data only. Top-level Python modules are rejected except __init__.py."
     },
     {
+      "name": "resources",
+      "classification": "packaged_data",
+      "notes": "Packaged product data: the beta capability census, motion projections, moved-element records, and the Runtime lock."
+    },
+    {
       "name": "sdk",
       "classification": "sdk_package",
       "notes": "Public SDK package."
@@ -72,6 +114,14 @@
     "TOP_LEVEL_ASTRID_FILES": [
       "__init__.py",
       "__main__.py",
+      "console.py",
+      "mcp_server.py",
+      "pack_api.py",
+      "pack_build.py",
+      "pack_builder.py",
+      "pack_imports.py",
+      "pack_validation.py",
+      "personal_packs_root.py",
       "services.py"
     ],
     "TOP_LEVEL_ASTRID_DIRS": [
@@ -79,10 +129,11 @@
       "core",
       "installer",
       "packs",
+      "resources",
       "sdk",
       "skills"
     ],
-    "rule": "Top-level files are the public SDK facade, package CLI entrypoint, and Runtime service composition. Implementation belongs under astrid/core/, astrid/chat/, astrid/installer/, astrid/sdk/, or astrid/skills/ according to its declared purpose; astrid/packs/ holds pack content. Package-local docs and compatibility shims are rejected. Repository documentation belongs under root docs/."
+    "rule": "Top-level files are the public SDK facade, package CLI entrypoint, the console script entry point, the MCP server, the pack-author API and pack tooling, and Runtime service composition. Implementation belongs under astrid/core/, astrid/chat/, astrid/installer/, astrid/sdk/, or astrid/skills/ according to its declared purpose; astrid/packs/ holds pack content and astrid/resources/ holds packaged product data. Package-local docs and compatibility shims are rejected. Repository documentation belongs under root docs/."
   },
   "pack_layout": {
     "canonical_home": "astrid/core/pack/",

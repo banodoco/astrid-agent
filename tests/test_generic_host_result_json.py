@@ -384,6 +384,8 @@ def test_request_digest_does_not_depend_on_attempt_or_materialized_paths(host_ca
 
     monkeypatch.setattr(case.host, "_materialize_inputs", materialize_with_local_path)
     envelope = case.task["task"]["spec"]
+    # A delegated child must carry the source digest its parent bridge admitted.
+    envelope["spec"]["admitted_source_digest"] = case.host.admit("executor", "test.echo")[1]["source_digest"]
     envelope["delegated_parent"] = {"materialized_root": str(case.root / "parent-inputs")}
     _success_boundary(case, monkeypatch)
     case.host.run_task(case.task, lease_token="lease-result")

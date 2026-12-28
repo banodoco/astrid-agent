@@ -32,16 +32,31 @@ INTERNAL_PACK_DIRS = {"__pycache__", "schemas"}
 TOP_LEVEL_ASTRID_FILES = {
     "__init__.py",
     "__main__.py",
+    # The `astrid` console script entry point (pyproject: astrid.console:main).
+    "console.py",
     # Product composition consumed by Runtime's service supervisor.
     "services.py",
     # `python -m astrid.mcp_server`: the product commands for any MCP client.
     "mcp_server.py",
+    # The stable, versioned pack-author API (`astrid.pack_api.__all__`).
+    "pack_api.py",
+    # Install-time browser pack builder, pinned Node build program, the static
+    # import policy checker, and metadata-only compatibility checks.
+    "pack_build.py",
+    "pack_builder.py",
+    "pack_imports.py",
+    "pack_validation.py",
+    # Stdlib-only personal-packs root resolution, importable without astrid.core.
+    "personal_packs_root.py",
 }
 TOP_LEVEL_ASTRID_DIRS = {
     "chat",
     "core",
     "installer",
     "packs",
+    # Packaged data (the beta capability census, motion projections, the
+    # Runtime lock) that the product reads at runtime.
+    "resources",
     "sdk",
     "skills",
 }

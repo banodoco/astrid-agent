@@ -360,6 +360,15 @@ def _runtime_instance_for_diagnostic(value: object) -> str:
     return value
 
 
+class _DoorRefusal(ValueError):
+    """A definitive local-verification refusal.
+
+    The door answered and it is not this Runtime, release, or workspace. The
+    message is product-authored, so it is safe to report; unlike a not-yet-ready
+    door, it explains why verification never succeeded.
+    """
+
+
 def _runtime_error_for_diagnostic(value: object) -> str:
     """Summarize known startup errors without exposing raw logs or paths."""
     message = str(value or "").casefold()
@@ -1928,6 +1937,7 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         last_endpoint = "<no discovery>"
         last_discovery_instance = None
         last_runtime_error = None
+        last_refusal = None
         while time.monotonic() < deadline:
             try:
                 try:
@@ -1948,7 +1958,7 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
                 endpoint = discovery.get("door_endpoint", "")
                 if hosted and endpoint != f"http://127.0.0.1:{port}":
                     expected_endpoint = f"http://127.0.0.1:{port}"
-                    raise ValueError(
+                    raise _DoorRefusal(
                         "Astrid's recorded door is not on the configured loopback port "
                         f"(expected endpoint: {_door_endpoint_for_diagnostic(expected_endpoint)}; "
                         f"observed endpoint: {_door_endpoint_for_diagnostic(endpoint)})."
@@ -1973,7 +1983,7 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
                         instance_id=str(discovery.get("runtime_instance_id") or ""),
                     )
                     if not isinstance(health, dict):
-                        raise ValueError("The local Runtime owner health is unavailable.")
+                        raise _DoorRefusal("The local Runtime owner health is unavailable.")
                 realm = get("/api/runtime/v1/realm") if hosted else {"realm_id": discovery.get("active_realm")}
                 services = health.get("services", [])
                 managed_identity = None
@@ -1994,9 +2004,14 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
                             (not matches_managed_identity(health.get("identity"))
                              or not matches_managed_identity(discovery.get("identity"))))
                         or status.get("support", {}).get("pid_alive") is not True):
-                    raise ValueError("The browser door belongs to a different Runtime, release, or workspace.")
+                    raise _DoorRefusal("The browser door belongs to a different Runtime, release, or workspace.")
                 identity_ok = True
                 break
+            except _DoorRefusal as refusal:
+                # The door answered and it is not this Runtime: keep waiting for
+                # the right one, but remember why verification is failing.
+                last_refusal = str(refusal)
+                time.sleep(0.25)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 time.sleep(0.25)
         if not identity_ok:
@@ -2017,7 +2032,8 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
                 f"observed endpoint: {last_endpoint}; "
                 f"discovery runtime_instance_id: {_runtime_instance_for_diagnostic(last_discovery_instance)}; "
                 f"pre-update runtime_instance_id: {_runtime_instance_for_diagnostic(pre_update_instance_id)}; "
-                f"last Runtime status/startup error: {last_runtime_error or '<none observed>'}.",
+                f"last Runtime status/startup error: {last_runtime_error or '<none observed>'}"
+                + (f"; last verification refusal: {last_refusal}" if last_refusal else "") + ".",
                 safe_message="Astrid didn't become reachable from the browser in time; diagnostic details were redacted.",
             )
 

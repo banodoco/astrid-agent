@@ -30,31 +30,31 @@ def test_selected_declarations_drive_views_and_mcp(tmp_path):
     zero = skills._sync_descriptors_for_harness(descriptors, current, "claude", deep=False)
     assert [d.pack_id for d in zero] == ["_core"]
     one = skills._sync_descriptors_for_harness(
-        descriptors, current, "claude", deep=False, selected_pack_ids=("pixel",),
+        descriptors, current, "claude", deep=False, selected_pack_ids=("generation",),
     )
-    pixel = next(d for d in one if d.pack_id == "pixel")
-    manifest = skills.discovery.load_pack_manifest(pixel.skill_dir.parent / "pack.yaml")
-    assert "sprites" in manifest.actions
-    assert pixel.skill_md == manifest.root / manifest.documentation["path"]
-    for selected, expected in ((zero, set()), (one, {"pixel"})):
+    generation = next(d for d in one if d.pack_id == "generation")
+    manifest = skills.discovery.load_pack_manifest(generation.skill_dir.parent / "pack.yaml")
+    assert "generate_audio" in manifest.actions
+    assert generation.skill_md == manifest.root / manifest.documentation["path"]
+    for selected, expected in ((zero, set()), (one, {"generation"})):
         root = tmp_path / ("one" if expected else "zero")
         packs = [d for d in selected if d.pack_id != "_core"]
         _, _, view_packs = compose_view(root, core, packs)
         registry.regenerate(skill_md_path=root / "creative-work/references/packs.md", descriptors=view_packs, view_root=root)
         index = (root / "references/capabilities.md").read_text()
         directory = (root / "creative-work/references/packs.md").read_text()
-        assert ("pixel.sprites" in index) is bool(expected)
-        assert ("packs/pixel/SKILL.md" in directory) is bool(expected)
+        assert ("generation.generate_audio" in index) is bool(expected)
+        assert ("packs/generation/SKILL.md" in directory) is bool(expected)
         assert "vibecomfy.run" not in index
         prompts = mcp_server.build_prompts(selected_pack_ids=expected)
-        assert ("pixel" in prompts) is bool(expected)
-        assert ("pixel.sprites" in prompts["astrid"]["text"]) is bool(expected)
+        assert ("generation" in prompts) is bool(expected)
+        assert ("generation.generate_audio" in prompts["astrid"]["text"]) is bool(expected)
         assert "vibecomfy" not in prompts
         reply = mcp_server.handle({"id": 1, "method": "prompts/list"}, {"prompts": prompts})
-        assert ("pixel" in {row["name"] for row in reply["result"]["prompts"]}) is bool(expected)
+        assert ("generation" in {row["name"] for row in reply["result"]["prompts"]}) is bool(expected)
     compose_view(tmp_path / "one", core, [])
-    assert not (tmp_path / "one/packs/pixel").exists()
-    assert "pixel.sprites" not in (tmp_path / "one/references/capabilities.md").read_text()
+    assert not (tmp_path / "one/packs/generation").exists()
+    assert "generation.generate_audio" not in (tmp_path / "one/references/capabilities.md").read_text()
 
 
 def test_missing_capability_refuses_before_process_or_acquisition(monkeypatch, tmp_path):

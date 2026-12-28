@@ -335,11 +335,18 @@ def test_windows_staged_version_folder_is_a_protected_record_parent(tmp_path, mo
     class Staged(Exception):
         pass
 
+    observed: dict[str, object] = {}
+
     def source(name, _sha, destination, **_kwargs):
         # 297056f writes manifest.json after the Agent fetch (it validates the
         # explicit pin against the staged Agent first), so stop at the Runtime.
         if name == "agent":
             return destination
+        # stage() removes the candidate it created when staging fails, so
+        # inspect the staged folder while the Runtime fetch is in flight.
+        folder = Path(destination).parent
+        observed["protected"] = windows_dacls.key(folder) in windows_dacls.protected
+        observed["manifest"] = _runtime_private_read(folder / "manifest.json")
         raise Staged
 
     monkeypatch.setattr(backend_module, "source", source)
@@ -348,9 +355,8 @@ def test_windows_staged_version_folder_is_a_protected_record_parent(tmp_path, mo
     with pytest.raises(Staged):
         backend.stage(manifest, root, tmp_path / "workspace")
 
-    (folder,) = (root / "versions").iterdir()
-    assert windows_dacls.key(folder) in windows_dacls.protected
-    assert _runtime_private_read(folder / "manifest.json")
+    assert observed["protected"] is True
+    assert observed["manifest"]
 
 
 def _legacy_selection(local, record):
