@@ -1,0 +1,69 @@
+{
+  "schema": "astrid.installed-stock-baseline/v1",
+  "digest_rule": "pack-tree-v1",
+  "group_tree": "e22172328990c17255025510acce0c9be94180df",
+  "packs": {
+    "steerable_motion": {
+      "digest": "c7ba194b980654123244442120446f54a580890198496e65941a8c19f694cf90",
+      "tree": "7e0ec79a147cf062f1d7b160725962a419d21ed1",
+      "files": 86
+    },
+    "nkd": {
+      "digest": "6762afcf0864eacce30c68268d5703d1e2d0626cc5cf0d75940bcc8122e57d32",
+      "tree": "b7e1c143a65e9e20b87cf18dbdb2d0f8bc3e9b88",
+      "files": 9
+    },
+    "dials": {
+      "digest": "6b68d1a6d93638e36651d2d2532c2f47030cb866c8fcac2f00ad840d25f7910c",
+      "tree": "da60c24d1a26aee50894c1fcf523c252ed60d89a",
+      "files": 6
+    }
+  },
+  "source": {
+    "repository": "banodoco/Steerable-Motion",
+    "branch": "release/18/main",
+    "commit": "eb478967fc9dc7b07663528009fccac3b03641da",
+    "host": "repository root without subpacks/ and tests/",
+    "children": {
+      "nkd": "subpacks/nkd",
+      "dials": "subpacks/dials"
+    },
+    "children_conformance": "fixtures/stock_bundle/source.json"
+  },
+  "installed_by": "install_release_manifest over one git commit holding all three packs; tests/packs/h3_av/test_provider_snapshot_integration.py",
+  "consumers": {
+    "plan-140/SM-10a": {
+      "packs": [
+        "steerable_motion",
+        "nkd",
+        "dials"
+      ]
+    },
+    "plan-140/SM-17": {
+      "packs": [
+        "steerable_motion",
+        "nkd",
+        "dials"
+      ]
+    },
+    "plan-142/PK-4a": {
+      "packs": [
+        "steerable_motion",
+        "nkd",
+        "dials"
+      ]
+    },
+    "plan-143/RT-3a": {
+      "packs": [
+        "steerable_motion",
+        "nkd",
+        "dials"
+      ]
+    }
+  },
+  "excluded": [
+    "ramp",
+    "context_smashing",
+    "tessera"
+  ]
+}
