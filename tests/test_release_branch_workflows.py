@@ -35,7 +35,12 @@ def test_pull_requests_into_release_mains_run_only_the_cheap_ci_subset():
     # 1/8 shard carried, on four runners; a push runs all thirty-two.
     assert "'[1,2,3,4]'" in group and "pull_request" in group
     assert "'[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]'" in group
-    assert "--splits 32" in yaml.safe_dump(wf)
+    # The shard command is a script invocation, not the old inline pytest line, so read the
+    # parsed run value: yaml.safe_dump folds the longer line and would split "--splits 32".
+    unit_runs = "\n".join(
+        step["run"] for step in wf["jobs"]["unit-shard"]["steps"] if "run" in step
+    )
+    assert "--splits 32" in unit_runs
     assert "github.event.pull_request.number" in wf["concurrency"]["group"]
 
 
