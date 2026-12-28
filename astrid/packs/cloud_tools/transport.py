@@ -45,6 +45,7 @@ over the pinned Modal SDK (Plan 133).
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Mapping, Protocol, runtime_checkable
@@ -186,7 +187,14 @@ DEPLOYMENT_FIELDS = frozenset({
     "app", "environment", "function", "image_id", "cache_volume", "gpu",
     "max_run_seconds", "usd_micros_per_second", "setup_usd_micros",
     "storage_usd_micros", "transfer_usd_micros",
+    # Plan 146 DP-1: the sealed facts a call is bound to. ``build_identity`` carries
+    # ``gpu`` too, so a build that only changes the GPU is a different pin.
+    "baked_manifest_sha256", "object_info_sha256", "build_identity",
 })
+#: One pinned digest: ``sha256:<64 lower hex>``.
+_SEAL = re.compile(r"^sha256:[0-9a-f]{64}$")
+#: The four image fields a ``build_identity`` names.
+_BUILD_IDENTITY_FIELDS = ("base_engine_revision", "recipe", "overlay_code_digest", "gpu")
 SKILL = "astrid/packs/cloud_tools/docs/SKILL.md"
 
 
@@ -274,6 +282,23 @@ def check_deployment(deployment: Mapping[str, Any]) -> None:
             or not isinstance(deployment["max_run_seconds"], (int, float))
             or deployment["max_run_seconds"] <= 0):
         raise ValueError("the modal deployment pin needs a positive max_run_seconds")
+    # The sealed facts are absent on the shipped unpinned record; a recorded pin states
+    # them, and the worker attests them before any GPU work (Plan 146 DP-1).
+    for name in ("baked_manifest_sha256", "object_info_sha256"):
+        value = deployment[name]
+        if value is not None and (not isinstance(value, str) or _SEAL.match(value) is None):
+            raise ValueError(f"the modal deployment pin's {name} must be 'sha256:<64 hex>' or null")
+    identity = deployment["build_identity"]
+    if identity is None:
+        return
+    if (not isinstance(identity, Mapping) or set(identity) != set(_BUILD_IDENTITY_FIELDS)
+            or any(not isinstance(identity[name], str) or not identity[name].strip()
+                   for name in _BUILD_IDENTITY_FIELDS)
+            or _SEAL.match(identity["overlay_code_digest"]) is None):
+        raise ValueError("the modal deployment pin's build_identity must name "
+                         + ", ".join(_BUILD_IDENTITY_FIELDS))
+    if identity["gpu"] != deployment["gpu"]:
+        raise ValueError("the modal deployment pin's build_identity.gpu must equal its pinned gpu")
 
 
 class ModalTransport:

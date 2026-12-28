@@ -137,8 +137,9 @@ def _price_card_remediation(exc: BaseException) -> list[dict[str, Any]]:
         return []
     return [{'scope': 'read_only',
              'details': {'who': 'human',
-                         'action': ('Operator must pin the approved deployment image_id and price card in '
-                                    'astrid/packs/cloud_tools/extensions/generation.machine/machine.py '
+                         'action': ('Operator must pin the approved deployment image_id and price card with '
+                                    '`astrid cloud_tools pin --profile <name>` and the approved build facts, '
+                                    'then select the profile with ASTRID_MODAL_DEPLOYMENT_PROFILE=<name> '
                                     f'(see {_PAID_APPROVAL_DOC}) before quoting or running paid Modal calls.'),
                          'operator_doc': _PAID_APPROVAL_DOC,
                          'then_argv': ['astrid', 'cloud_tools', 'status', '--json']}}]
@@ -2807,7 +2808,7 @@ class GenerationFacade:
         code_approvals = authorize_nodes(node_manifest['extra']['nodes'],
             placement_class=placement.kind, consent=code_consent,
             entry=candidate if source == 'workflow' else None,
-            retry_argv=retry, persist=not dry_run)
+            retry_argv=retry, persist=not dry_run, workflow=workflow)
         target_record = getattr(target_client, 'generation_target', None)
         from astrid.core.generation.targets import TargetRecord
         if target_record is None:
@@ -3006,6 +3007,16 @@ class GenerationFacade:
                         bound_inputs=dict(sent_inputs))
                     if type(sent_seed) is int and 'seed' not in inputs:
                         readiness["fixes"] = [_seed_pin_fix(sent_seed, retry), *readiness["fixes"]]
+                    if not readiness["fixes"]:
+                        machine = admitted.registry.entry(admitted.contribution, source_digest=admitted.digest)
+                        try:
+                            review = machine.quote_review()
+                        except (OSError, ValueError) as exc:
+                            raise GenerationInputError(
+                                "The selected deployment or reference price changed or is unavailable. "
+                                "Have the operator verify the pin and re-quote before approval.") from exc
+                        if review is not None:
+                            readiness["fixes"] = [review]
                     return readiness
 
                 controls["idempotency_key"] = _paid_machine_key(

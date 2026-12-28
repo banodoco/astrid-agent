@@ -22,7 +22,8 @@ from modal_proto import api_pb2 as pb
 from astrid.core._shared.result_manifest import build_manifest, write_manifest
 from astrid.core.execution.machine_attempts import _verified_files
 from astrid.core.execution.machine_run import MachineJob, MachineRunError
-from astrid.packs.cloud_tools import modal_worker
+from astrid.core.generation.placement import price_card_ceiling
+from astrid.packs.cloud_tools import modal_worker, reference_pricing
 from astrid.core.generation import baked_object_info
 from astrid.core.generation.baked_object_info import (
     BakedManifestError,
@@ -439,7 +440,7 @@ def test_a_node_absent_from_the_sealed_projection_is_a_structured_cpu_import_ref
     assert report["refusals"] == [{
         "reason": "cpu_import_failed", "node": "NopeLoader", "pack": modal_worker.APP_NAME,
         "error_class": "ImportError",
-        "fixes": [{"kind": "human", "then_argv": ["astrid", "packs", "install", "NopeLoader"]}]}]
+        "fixes": [{"kind": "human", "then_argv": ["astrid", "cloud_tools", "status", "--json"]}]}]
 
 
 # -- the pin and the deployed GPU ------------------------------------------------------------------------
@@ -467,15 +468,22 @@ def test_deployment_pricing_stays_unpriced_while_no_price_card_is_pinned():
         "conservative_ceiling_usd": None, "max_run_seconds": 600}
 
 
-def test_deployment_pricing_exposes_the_one_authoritative_ceiling_when_priced():
-    """A complete price card yields the conservative ceiling exactly as ``conservative_ceiling`` does."""
-    module = sys.modules[type(load_machine()._entry).__module__]
-    deployment = {**module.DEPLOYMENT, "usd_micros_per_second": 1000, "setup_usd_micros": 20000,
-                  "storage_usd_micros": 30000, "transfer_usd_micros": 10000}
+def test_deployment_pricing_is_the_pack_s_own_reference_for_the_pinned_gpu():
+    """The reference is pack source: the pin's card is the other operand, never the reference (F9).
 
-    assert module.deployment_pricing(deployment) == {
-        "priced": True, "conservative_ceiling_usd_micros": 600 * 1000 + 60000,
-        "conservative_ceiling_usd": 0.66, "max_run_seconds": 600}
+    Editing the pinned card — an agent can, it is under the runtime data root — changes nothing here.
+    """
+    module = sys.modules[type(load_machine()._entry).__module__]
+    pinned = {**module.DEPLOYMENT, "image_id": "im-pinned", **dict.fromkeys(PRICE_KEYS, 0)}
+    ceiling = price_card_ceiling(reference_pricing.PRICE_CARDS["L40S"], reference_pricing.MAX_RUN_SECONDS)
+
+    assert module.deployment_pricing(pinned) == {
+        "priced": True, "conservative_ceiling_usd_micros": ceiling,
+        "conservative_ceiling_usd": round(ceiling / 1_000_000, 6),
+        "max_run_seconds": reference_pricing.MAX_RUN_SECONDS}
+    # A GPU this pack deploys no worker for, or no recorded deployment at all, stays unknown, never zero.
+    assert module.deployment_pricing({**pinned, "gpu": "T4"})["priced"] is False
+    assert module.deployment_pricing(module.DEPLOYMENT)["priced"] is False
 
 
 def test_a_deployment_without_the_pinned_gpu_is_refused_before_any_spawn(setup, stub):  # noqa: F811 - fixture imported above

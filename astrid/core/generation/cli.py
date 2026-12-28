@@ -931,7 +931,7 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None, parser=None, d
             'workflow', str(path), '--as-entry', parsed.as_entry,
             '--placement', parsed.placement or 'auto', *(['--no-run'] if parsed.no_run else [])))]
         saved_code_approvals = authorize_nodes(source_nodes, placement_class=resolved.kind,
-            consent=parsed.consent, entry=previous, retry_argv=retry)
+            consent=parsed.consent, entry=previous, retry_argv=retry, workflow=source_workflow)
     from astrid.core.generation.placement import is_runpod_placement
     if is_runpod_placement(placement_kind) and not parsed.dry_run and not parsed.no_run:
         # Same order as entries: the local dry run (with its preflight) before a claimed machine
@@ -1614,7 +1614,7 @@ def _import_command(parsed, *, output) -> int:
         print(message, file=sys.stderr)
         return 1
     payload = _redacted_paths(payload, ("bundle_dir", "workflow_path", "then_argv",
-                                        "template_argv", "next_step"))
+                                        "template_argv", "next_step", "fixes"))
     if parsed.json:
         print(json.dumps(payload, indent=2, sort_keys=True), file=output)
     else:

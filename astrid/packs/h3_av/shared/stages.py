@@ -521,6 +521,34 @@ def _load_compilation(preparation: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("H3 compilation manifest is missing or malformed") from exc
 
 
+def _selected_deployment_pin() -> dict[str, Any] | None:
+    """The pinned identity of the deployment this host submits to, or ``None`` when none is selected.
+
+    The modal machine resolves its deployment from the runtime-data-root registry
+    (:mod:`astrid.packs.cloud_tools.deployment_registry`), so reading that same one source is
+    what binds an approval to the image and manifest a call will actually ship. A host
+    without that pack, with no profile selected, or whose profile is not a valid pin pins
+    nothing here: the machine still refuses a missing or changed pin at submission, so this
+    read neither grants nor withholds spend authority.
+    """
+    try:
+        from astrid.packs.cloud_tools.deployment_registry import active
+    except ImportError:
+        return None
+    try:
+        record = active()
+    except (ValueError, OSError):  # no profile document, or an unreadable one
+        return None
+    image_id = record.get("image_id")
+    baked_manifest_sha256 = record.get("baked_manifest_sha256")
+    identity = record.get("build_identity")
+    if not (isinstance(image_id, str) and image_id.strip()
+            and isinstance(baked_manifest_sha256, str) and isinstance(identity, Mapping)):
+        return None
+    return {"image_id": image_id, "baked_manifest_sha256": baked_manifest_sha256,
+            "build_identity": dict(identity)}
+
+
 def build_commitment_proposal(state: Mapping[str, Any], *,
                               compilation: Mapping[str, Any] | None = None,
                               object_info_sha256: str | None = None) -> dict[str, Any]:
@@ -536,6 +564,12 @@ def build_commitment_proposal(state: Mapping[str, Any], *,
     :data:`~astrid.core.generation.baked_object_info.BAKED_DIR` read (inside a
     baked image it is the deployment's own). A genuinely local job with neither
     binds no seal and keeps prior behaviour.
+
+    The proposal also names the pinned deployment identity the selected profile records
+    (``image_id``, ``baked_manifest_sha256``, ``build_identity``), from the same one source
+    the machine reads (:func:`_selected_deployment_pin`). The paid request commits to the
+    whole proposal, so re-pinning the image, manifest or build identity under one profile
+    changes ``paid_request_sha256`` and the stale human approval is refused.
     """
     from .custody_payload import build_payload, payload_digest
     from astrid.core.generation.baked_object_info import bind_object_info, sealed_object_info_sha256
@@ -545,7 +579,10 @@ def build_commitment_proposal(state: Mapping[str, Any], *,
                 "digest": payload_digest(build_payload(state, manifest)),
                 "output_roles": ["vibecomfy_run:0"]}
     seal = object_info_sha256 if object_info_sha256 is not None else sealed_object_info_sha256()
-    return bind_object_info(proposal, object_info_sha256=seal) if seal is not None else proposal
+    if seal is not None:
+        proposal = bind_object_info(proposal, object_info_sha256=seal)
+    pin = _selected_deployment_pin()
+    return {**proposal, **pin} if pin is not None else proposal
 
 
 def verify_build_execution_context(state: Mapping[str, Any], context: Mapping[str, Any], *,
