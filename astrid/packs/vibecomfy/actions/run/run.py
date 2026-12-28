@@ -42,6 +42,7 @@ from astrid.packs.vibecomfy.asset_manifest import (  # noqa: E402
     require_asset_placement,
     resolve_inputs,
 )
+from astrid.packs.vibecomfy.job_state import pin_environment  # noqa: E402
 from astrid.packs.vibecomfy.shared.bundle_inputs import (  # noqa: E402
     staged_workflow_path,
 )
@@ -1128,17 +1129,13 @@ def _run_and_settle(
                 run, marker = synthetic
                 production_kwargs["profile_id"] = "t9_cpu_stub"
                 keys = ("ASTRID_T9_MODEL_SUBSTITUTE_MARKER", "ASTRID_T9_MODEL_SUBSTITUTE_CALLS")
-                previous = {key: os.environ.get(key) for key in keys}
+                job_environment = pin_environment({keys[0]: marker["activation_marker_path"],
+                                                   keys[1]: marker["calls_path"]})
                 try:
-                    os.environ[keys[0]] = marker["activation_marker_path"]
-                    os.environ[keys[1]] = marker["calls_path"]
+                    job_environment.apply()
                     production_result = run(workflow_path, output_root, **production_kwargs)
                 finally:
-                    for key, value in previous.items():
-                        if value is None:
-                            os.environ.pop(key, None)
-                        else:
-                            os.environ[key] = value
+                    job_environment.restore()
     except BaseException as error:
         from astrid.core.generation.job_evidence import mark_job_collect
         mark_job_collect()

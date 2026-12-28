@@ -20,6 +20,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from astrid.packs.vibecomfy.job_state import pin_environment
+
 
 class InvocationPreflightError(ValueError):
     """The concrete task-bound workflow or media input is not safe to run."""
@@ -610,8 +612,8 @@ def verify_admitted_invocation_receipt(
     # schema/engine import bootstrap the live ComfyUI process during this gate.
     import os
 
-    previous_headless = os.environ.get("VIBECOMFY_HEADLESS")
-    os.environ["VIBECOMFY_HEADLESS"] = "1"
+    job_environment = pin_environment({"VIBECOMFY_HEADLESS": "1"})
+    job_environment.apply()
     try:
         # Same canonical staging/loader as generic_host._prepare_vibecomfy_execution_identity.
         with staged_workflow_path(
@@ -694,7 +696,4 @@ def verify_admitted_invocation_receipt(
             "bytes_unrecomputable", admitted="<unrecomputable>", receipt="<provided>",
         ) from exc
     finally:
-        if previous_headless is None:
-            os.environ.pop("VIBECOMFY_HEADLESS", None)
-        else:
-            os.environ["VIBECOMFY_HEADLESS"] = previous_headless
+        job_environment.restore()

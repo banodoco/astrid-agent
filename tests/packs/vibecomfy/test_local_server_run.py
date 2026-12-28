@@ -990,3 +990,31 @@ def test_explicit_trust_preserves_unrelated_target_schema_refusals(comfy, tmp_pa
             canonical.python_path, tmp_path / 'trust-schema-attempt/outputs', task_identity='schema-task',
             attempt_identity='schema-attempt', comfy_url=comfy.url, profile_id='local_server')
     assert not comfy.prompts
+
+
+def test_local_session_environment_is_per_job_and_restored_after_failure(comfy, tmp_path, monkeypatch):
+    """Plan 55 LS-15: the pins belong to the job, and the job that fails restores them."""
+    import os
+
+    runtime = importlib.import_module("vibecomfy.runtime.run")
+    monkeypatch.setenv("VIBECOMFY_COMFY_CONFIGURATION", '{"server_url":"the-user-configured-value"}')
+    pinned = []
+
+    def run(record, bundle, **kwargs):
+        pinned.append((os.environ["VIBECOMFY_WARM"], os.environ["VIBECOMFY_COMFY_CONFIGURATION"],
+                       os.environ["VIBECOMFY_SCHEMA_WARN_ONLY"]))
+        raise RuntimeError("engine died mid-job")
+
+    monkeypatch.setattr(runtime, "run_sync", run)
+    for tag in ("first-job", "second-job"):
+        monkeypatch.setenv("VIBECOMFY_WARM", tag)
+        with pytest.raises(RuntimeError, match="engine died mid-job"):
+            production_engine.run_workflow_result_path(
+                comfy.workflow, tmp_path / tag / "outputs", task_identity="task-1",
+                attempt_identity="attempt-1", comfy_url=comfy.url, comfy_output_dir=str(comfy.output),
+                profile_id="local_server",
+            )
+        assert os.environ["VIBECOMFY_WARM"] == tag
+        assert os.environ["VIBECOMFY_COMFY_CONFIGURATION"] == '{"server_url":"the-user-configured-value"}'
+        assert "VIBECOMFY_SCHEMA_WARN_ONLY" not in os.environ
+    assert pinned == [("never", "{}", "0"), ("never", "{}", "0")]

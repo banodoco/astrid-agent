@@ -8,6 +8,7 @@ from types import FrameType
 from typing import Any, Mapping, NotRequired, TypedDict
 
 from astrid.core.generation.local_job import JobFileError, JobInputError
+from astrid.packs.vibecomfy.job_state import install_stop_handlers
 from astrid.sdk.execution_receipt import SETTLED
 
 
@@ -89,7 +90,6 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
     """Prepare under owned custody, then execute once against its HTTP endpoint."""
     import hashlib
     import shutil
-    import signal
     import tempfile
     import threading
     import time
@@ -135,7 +135,8 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
             state["phase"] = "drain"
             raise SystemExit(128 + signum)
 
-    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+    stop_handlers = install_stop_handlers(stop)
+    stop_handlers.install()
     stop_token = POD_STOP.set(stop)
     preparation = None
     evidence = None
@@ -315,8 +316,7 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
                 closed = True
         finally:
             POD_STOP.reset(stop_token)
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
+            stop_handlers.restore()
             if closed:
                 shutil.rmtree(scratch, ignore_errors=True)
 
