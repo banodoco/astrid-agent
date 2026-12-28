@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -365,6 +366,24 @@ class ComfyTarget:
         object.__setattr__(self, "facts", MappingProxyType(dict(self.facts)))
 
 
+class ComfyRequestNotStarted(TransportError):
+    """The selected generation refused a request before writing any bytes.
+
+    A prompt caller may prepare a fresh client after this result. It must not
+    reuse this client's target facts, witnesses or one-submit attempt latch.
+    """
+
+    code = "comfy_request_not_started"
+    request_started = False
+    acceptance_known = True
+    prompt_id = None
+    prompt_not_started = False
+
+    def __init__(self, message: str, *, prompt_not_started: bool = False):
+        super().__init__(message)
+        self.prompt_not_started = prompt_not_started
+
+
 class ComfyTargetClient:
     """Bounded HTTP and custody for one attempt, with no lifecycle ownership.
 
@@ -373,7 +392,7 @@ class ComfyTargetClient:
     """
 
     def __init__(self, target: ComfyTarget, *, endpoint_transport=None, opener=None,
-                 event_transport=None):
+                 event_transport=None, generation=None, held_session=None):
         if not isinstance(target, ComfyTarget):
             raise TypeError("ComfyTargetClient requires a ComfyTarget")
         if target.kind == "pod":
@@ -399,6 +418,40 @@ class ComfyTargetClient:
         # Workflow-scoped schema answers for this engine, keyed by the engine
         # and the requirement answered. One attempt reuses its own answer.
         self._scoped_object_info: dict[tuple[str, str], dict[str, Any]] = {}
+        # One held transport generation, shared by every client of one session.
+        # ``None`` keeps today's per-attempt transport, which owns no latch.
+        self.generation = generation
+        self.held_session = held_session
+
+    @contextmanager
+    def _generation_guard(self, *, request_not_started=False):
+        """Fence one operation against the retirement of its held generation."""
+        if self.generation is None:
+            yield
+            return
+        with self.generation.lock:
+            if self.generation.retired:
+                with self._prompt_lock:
+                    if not self._prompt_attempted:
+                        raise ComfyRequestNotStarted(
+                            "Comfy target generation retired before prompt; prepare a fresh target client",
+                            prompt_not_started=True)
+            with self.generation.guard(request_not_started=request_not_started):
+                yield
+
+    def _open(self, request, *, timeout):
+        try:
+            return self._opener(request, timeout=timeout)
+        except ComfyRequestNotStarted as exc:
+            # Preparation can restart only before this client reserves a POST.
+            # A POST's own pre-wire refusal is classified by its submit path.
+            with self._prompt_lock:
+                exc.prompt_not_started = not self._prompt_attempted
+            raise
+
+    def _current(self, value):
+        with self._generation_guard():
+            return value
 
     @property
     def http_origin(self) -> str:
@@ -411,6 +464,12 @@ class ComfyTargetClient:
     def witness_prompt(self, prompt_id: str) -> None:
         """Import acceptance witnessed in this attempt's private journal only."""
         self._witnessed_prompts.add(self._prompt_id(prompt_id))
+
+    def owns_prompt(self, prompt_id: str) -> bool:
+        """Check this attempt's prompt witness without sharing its set."""
+        prompt_id = self._prompt_id(prompt_id)
+        with self._prompt_lock:
+            return prompt_id in self._witnessed_prompts
 
     def open_event_stream(self, *, client_id: str | None = None,
                           timeout: float = EVENT_STREAM_TIMEOUT_SECONDS,
@@ -452,6 +511,8 @@ class ComfyTargetClient:
 
     def _json(self, path, payload=None, *, timeout=10.0, response_limit=64 * 1024,
               acknowledge_empty=True):
+        with self._generation_guard(request_not_started=True):
+            pass
         timeout = float(timeout)
         if not math.isfinite(timeout) or not 0 < timeout <= LOCAL_HTTP_SECONDS:
             raise ValueError("Comfy request timeout must be finite and at most 30 seconds")
@@ -466,11 +527,13 @@ class ComfyTargetClient:
             method="GET" if body is None else "POST",
         )
         deadline = time.monotonic() + timeout
-        with self._opener(request, timeout=timeout) as response:
+        with self._open(request, timeout=timeout) as response:
             status = getattr(response, "status", 200)
+            # A bounded error body must also be consumed before reusing a
+            # held connection (for example an optional endpoint's 404).
+            raw = self._read_bounded(response, response_limit, deadline)
             if not 200 <= status < 300:
                 raise ValueError(f"comfy target {path} returned a non-2xx status")
-            raw = self._read_bounded(response, response_limit, deadline)
         if not raw and acknowledge_empty:
             return {"acknowledged": True}
         try:
@@ -517,20 +580,23 @@ class ComfyTargetClient:
             if not (scoped_delete or scoped_interrupt):
                 raise ValueError("attached Comfy target refuses unowned control operations")
         try:
-            return self._json(path, payload, timeout=timeout, response_limit=response_limit,
-                              acknowledge_empty=payload is not None)
+            return self._current(self._json(path, payload, timeout=timeout, response_limit=response_limit,
+                                           acknowledge_empty=payload is not None))
         except (OSError, urllib_error.URLError) as exc:
             raise ValueError(f"comfy target {path} request failed") from exc
 
     def folder_paths(self) -> Any:
         """The server's model folder paths, read at most once per client (one attempt); None if unavailable."""
+        self._current(None)
         if not self._folder_paths_read:
             self._folder_paths_read = True
             try:
                 self._folder_paths = self.request_json("/internal/folder_paths", timeout=5, response_limit=64 * 1024)
+            except ComfyRequestNotStarted:
+                raise
             except (ValueError, OSError, TransportError):
                 self._folder_paths = None
-        return self._folder_paths
+        return self._current(self._folder_paths)
 
     def object_info(self) -> dict[str, Any]:
         """The whole index, through this target's existing attested transport.
@@ -599,7 +665,7 @@ class ComfyTargetClient:
                     provenance._system_stats_source = self
                 except (ValueError, OSError):
                     provenance.system_stats({})
-        return payload
+        return self._current(payload)
 
     def system_stats(self, *, timeout: float = 5.0) -> dict[str, Any]:
         payload = self.request_json("/system_stats", timeout=timeout, response_limit=64 * 1024)
@@ -607,7 +673,14 @@ class ComfyTargetClient:
             raise ValueError("Comfy system_stats response is not an object")
         return payload
 
-    def submit_prompt(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def _begin_prompt(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Freeze and bound one prompt, marking this attempt before any wire write.
+
+        A held session posts through its own transport, so it needs the same
+        one-attempt latch and frozen body the direct ``submit_prompt`` path
+        builds; both go through here so a caller cannot post twice.
+        """
+        self._current(None)
         if not isinstance(payload, Mapping):
             raise ValueError("Comfy prompt payload must be an object")
         # Freeze and bound before marking the attempt; there is no retry after
@@ -619,12 +692,19 @@ class ComfyTargetClient:
             if self._prompt_attempted:
                 raise TransportError("prompt already attempted; do not resubmit; reconcile the original attempt")
             self._prompt_attempted = True
+        return body
+
+    def submit_prompt(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        body = self._begin_prompt(payload)
         try:
             result = self._json("/prompt", body, timeout=HTTP_TRANSFER_SECONDS, acknowledge_empty=False)
             if not isinstance(result, dict):
                 raise ValueError("Comfy prompt acceptance is not an object")
             self.witness_prompt(result.get("prompt_id"))
             return result
+        except ComfyRequestNotStarted as exc:
+            exc.prompt_not_started = True
+            raise
         except urllib_error.HTTPError as exc:
             if exc.code in {400, 401, 403, 404, 422}:
                 raise
@@ -645,9 +725,10 @@ class ComfyTargetClient:
                             response_limit=MAX_JSON_BYTES, acknowledge_empty=False)
         if not isinstance(result, dict):
             raise ValueError("Comfy history response is not an object")
-        return result
+        return self._current(result)
 
     def cancel_prompt(self, prompt_id: str) -> None:
+        self._current(None)
         prompt_id = self._prompt_id(prompt_id)
         if prompt_id not in self._witnessed_prompts:
             raise ValueError("Comfy cancellation requires witnessed prompt acceptance")
@@ -663,6 +744,7 @@ class ComfyTargetClient:
 
     def upload_media(self, source: Path, *, task_id: str, kind: str = "image",
                      expected_sha256: str | None = None) -> str:
+        self._current(None)
         if kind not in _MANAGED_KIND_RULES:
             raise ValueError(f"unsupported local_server managed asset kind: {kind}")
         rule = _MANAGED_KIND_RULES[kind]
@@ -695,7 +777,7 @@ class ComfyTargetClient:
                 frozen = Path(staging) / filename
                 frozen.write_bytes(data)
                 self.endpoint_transport.put(frozen, str(root / subfolder / filename))
-            return f"{subfolder}/{filename}"
+            return self._current(f"{subfolder}/{filename}")
         # Refuse an oversized request before any HTTP call, including the probe
         # below that decides whether this input needs to cross the wire at all.
         self._multipart_parts(data, media_type, subfolder, filename)
@@ -706,16 +788,16 @@ class ComfyTargetClient:
             if held == len(data):
                 # The engine already holds these exact bytes under the name this
                 # content deserves: send nothing and never touch the shared file.
-                return f"astrid/{content_name}"
+                return self._current(f"astrid/{content_name}")
             if held == -1:
                 stored = self._upload_http(data, media_type, "astrid", content_name)
                 if stored == content_name:
-                    return f"astrid/{content_name}"
+                    return self._current(f"astrid/{content_name}")
                 if self._input_size(stored) == len(data):
                     # The engine renamed the file but kept the bytes; that name
                     # is still content-stable, so reuse it rather than re-upload.
-                    return f"astrid/{stored}"
-        return f"{subfolder}/{self._upload_http(data, media_type, subfolder, filename)}"
+                    return self._current(f"astrid/{stored}")
+        return self._current(f"{subfolder}/{self._upload_http(data, media_type, subfolder, filename)}")
 
     def _input_size(self, filename: str) -> int | None:
         """How many bytes the engine holds under one shared input name.
@@ -725,11 +807,12 @@ class ComfyTargetClient:
         engine that refuses the read). Only a decided answer may change where an
         upload lands; an undecided probe keeps the per-task name.
         """
+        self._current(None)
         query = urllib_parse.urlencode({"filename": filename, "subfolder": "astrid", "type": "input"})
         request = urllib_request.Request(self.http_origin + "/view?" + query,
                                          headers={"Accept-Encoding": "identity"}, method="HEAD")
         try:
-            with self._opener(request, timeout=HTTP_TRANSFER_SECONDS) as response:
+            with self._open(request, timeout=HTTP_TRANSFER_SECONDS) as response:
                 if not 200 <= getattr(response, "status", 200) < 300:
                     return None
                 value = response.headers.get("Content-Length", "")
@@ -759,7 +842,7 @@ class ComfyTargetClient:
                                         headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
                                                  "Accept-Encoding": "identity"})
         deadline = time.monotonic() + HTTP_TRANSFER_SECONDS
-        with self._opener(request, timeout=HTTP_TRANSFER_SECONDS) as response:
+        with self._open(request, timeout=HTTP_TRANSFER_SECONDS) as response:
             if not 200 <= getattr(response, "status", 200) < 300:
                 raise ValueError("Comfy upload returned a non-2xx status")
             result = json.loads(self._read_bounded(response, 64 * 1024, deadline))
@@ -768,7 +851,7 @@ class ComfyTargetClient:
                 or name in {"", ".", ".."} or "\\" in name
                 or result.get("subfolder") != subfolder or result.get("type") != "input"):
             raise ValueError("ComfyUI returned an unsafe uploaded image reference")
-        return name
+        return self._current(name)
 
     def _pod_directory(self, name: str) -> Path:
         from runpod_lifecycle.pod_agent import observation_path
@@ -779,6 +862,7 @@ class ComfyTargetClient:
 
     def download_output(self, descriptor: object, destination: Path, *,
                         expected_sha256: str | None = None) -> Path:
+        self._current(None)
         filename, subfolder, output_type = validate_output_descriptor(descriptor)
         expected = None if expected_sha256 is None else _digest_hex(expected_sha256)
         destination = Path(destination)
@@ -811,7 +895,7 @@ class ComfyTargetClient:
                 request = urllib_request.Request(self.http_origin + "/view?" + query,
                                                  headers={"Accept-Encoding": "identity"}, method="GET")
                 deadline = time.monotonic() + LOCAL_HTTP_SECONDS
-                with self._opener(request, timeout=LOCAL_HTTP_SECONDS) as response, temporary_path.open("wb") as temporary:
+                with self._open(request, timeout=LOCAL_HTTP_SECONDS) as response, temporary_path.open("wb") as temporary:
                     if getattr(response, "status", 200) != 200:
                         raise ValueError("comfy target /view returned a non-200 status")
                     headers = getattr(response, "headers", {})
@@ -842,9 +926,10 @@ class ComfyTargetClient:
                     os.fsync(temporary.fileno())
             if expected is not None and digest.hexdigest() != expected:
                 raise ValueError(f"comfy target downloaded output {filename!r} changed during custody")
-            os.replace(temporary_path, destination)
-            temporary_path = None
-            return destination
+            with self._generation_guard():
+                os.replace(temporary_path, destination)
+                temporary_path = None
+                return destination
         except (OSError, urllib_error.URLError) as exc:
             raise ValueError(f"comfy target could not download output {filename!r}") from exc
         finally:
