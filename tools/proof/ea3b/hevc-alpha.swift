@@ -400,7 +400,7 @@ guard let proResFirst = proResDecoded.records.first, let proResLast = proResDeco
 }
 emit(describe(proResFirst))
 emit(describe(proResLast))
-let proResCodec = (proResTrack.formatDescriptions.first as? CMFormatDescription).map { fourcc(CMFormatDescriptionGetMediaSubType($0)) } ?? "unknown"
+let proResCodec = proResTrack.formatDescriptions.first.map { fourcc(CMFormatDescriptionGetMediaSubType($0 as! CMFormatDescription)) } ?? "unknown"
 emit("EA3B prores codec=\(proResCodec) bytes=\(fileSize(proResURL))")
 guard carriesAlpha(proResDecoded) else {
   fail("the ProRes 4444 intermediate lost alpha before the HEVC step: \(describe(proResFirst))")
@@ -408,7 +408,8 @@ guard carriesAlpha(proResDecoded) else {
 
 let hevcAsset = AVURLAsset(url: hevcURL)
 guard let hevcTrack = hevcAsset.tracks(withMediaType: .video).first else { fail("the HEVC output has no video track") }
-if let format = hevcTrack.formatDescriptions.first as? CMFormatDescription {
+if let firstFormat = hevcTrack.formatDescriptions.first {
+  let format = firstFormat as! CMFormatDescription
   emit("EA3B hevc track media-sub-type=\(fourcc(CMFormatDescriptionGetMediaSubType(format))) natural-size=\(hevcTrack.naturalSize) nominal-fps=\(hevcTrack.nominalFrameRate)")
 } else {
   emit("EA3B hevc track has no format description")
