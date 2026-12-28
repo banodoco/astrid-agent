@@ -16,6 +16,7 @@ real: a mocked transport that returns a canned view fails it.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,8 +25,14 @@ import pytest
 
 from astrid.core.extensions import registry as reg
 from astrid.core.extensions.registry import ExtensionRegistry
-from astrid.core.pack import cli_inspect, pack_management
-from astrid.core.pack.relationships import SHARED_CALLER_FIXTURE, build_relationship_view
+from astrid.core.pack import capabilities, cli_inspect, pack_management
+from astrid.core.pack import relationships
+from astrid.core.pack.relationships import (
+    SHARED_CALLER_FIXTURE,
+    build_relationship_view,
+    read_receipts,
+    record_receipt,
+)
 from astrid.core.pack.install import PackInstallError
 from astrid.core.pack.transaction import install_group, read_group
 from tests.helpers.steerable_motion import host_packages
@@ -395,3 +402,208 @@ def test_a_mocked_transport_alone_fails_the_join(world, capsys):
     assert cli["revision"] != canned["revision"]
     assert {row["pack_id"] for row in canned["packs"] if row["installed"]} == {HOST, "nkd"}
     assert _installed(_app_view(world)) == {HOST}
+
+
+
+# --- PK-1b: declared calls, the reverse edge and receipts --------------------------------
+
+SECOND_HOST = "second_host"
+#: The caller's frozen operation on both hosts; the summary is display intent only.
+CALL_SUMMARY = "Reference strength"
+#: Captured before any test patches it, so a second staging never wraps a patched projection.
+_REAL_ROWS = capabilities._workflow_entries
+
+
+def _declared_rows(monkeypatch: pytest.MonkeyPatch, extra=()) -> None:
+    """Stage declared ``operations``/``calls`` on the real admitted entries.
+
+    The bundled ``vibecomfy.workflows`` point schema is closed, so a fixture manifest
+    cannot declare ``operations`` or ``calls`` without the registry refusing it. The
+    projection is extended instead: call the original (the real admitted rows, which
+    already exclude disabled, shadowed and quarantined contributions) and add the
+    declared fields to the host's entry, so the derivation reads admitted rows only.
+    """
+    operations = [{"operation": "reference.strength", "version": 1, "summary": CALL_SUMMARY}]
+
+    def projected(registry=None):
+        rows = [dict(row) for row in _REAL_ROWS(registry)]
+        for row in rows:
+            if str(row.get("contribution", "")).startswith(f"{HOST}."):
+                row["operations"] = operations
+        rows.extend(dict(row) for row in extra)
+        return rows
+
+    monkeypatch.setattr(capabilities, "_workflow_entries", projected)
+
+
+def _stand_in_row(pack_id: str, world: SimpleNamespace, entry: str, **fields) -> dict:
+    """A workflow entry row owned by one installed stand-in, as the real projection shapes it."""
+    return {"id": entry, "contribution": f"{pack_id}.{entry}", "pack_root": str(world.root / pack_id),
+            "needs": [], "binds": {}, "defaults": {}, **fields}
+
+
+def _rows(view: dict) -> dict[str, dict]:
+    return {row["pack_id"]: row for row in view["packs"]}
+
+
+def _declared_call(host: str, entry: str, summary: str = CALL_SUMMARY) -> dict:
+    return {"host": host, "entry": entry, "operation": "reference.strength", "version": 1,
+            "summary": summary}
+
+
+def _install_caller_and_two_hosts(world: SimpleNamespace) -> None:
+    """The host, a second host stand-in and the caller, installed in one group transaction."""
+    _write_pack(world.source.work, SECOND_HOST, requires=(), entrypoints=(f"{SECOND_HOST}.remote",))
+    world.source.publish()
+    world.manifest = _manifest(world.source)
+    install_group(source=world.source.bare, revision=world.source.commit,
+                  packs={HOST: HOST, SECOND_HOST: SECOND_HOST, "retake": "retake"},
+                  approved_pins=world.manifest["packs"], packs_root=world.root,
+                  python_packages=PACKAGES, origin="user")
+    # The host's approved companions may join the group; the three named packs must be in it.
+    assert {HOST, SECOND_HOST, "retake"} <= set(read_group(world.root).paths)
+
+
+def test_declared_calls_join_both_ends_and_only_a_receipt_is_use(world, capsys, monkeypatch):
+    """A declared call is read from admitted rows, listed from both ends, and never use."""
+    _install_caller_and_two_hosts(world)
+    second_call = _declared_call(SECOND_HOST, "remote", "Second host strength")
+    _declared_rows(monkeypatch, extra=[
+        _stand_in_row(SECOND_HOST, world, "remote", operations=[
+            {"operation": "reference.strength", "version": 1, "summary": "Second host strength"}]),
+        _stand_in_row("retake", world, "run", calls=[_declared_call(HOST, "h3"), second_call]),
+    ])
+
+    rows = _rows(_app_view(world))
+    assert rows["retake"]["calls"] == [_declared_call(HOST, "h3"), second_call]
+    assert rows[HOST]["called_by"] == [{"pack_id": "retake", **_declared_call(HOST, "h3")}]
+    assert rows[SECOND_HOST]["called_by"] == [{"pack_id": "retake", **second_call}]
+    assert rows["retake"]["called_by"] == []
+    # No receipt yet: a declaration alone is never use, at either end.
+    assert rows[HOST]["used_by"] == [] and rows[SECOND_HOST]["used_by"] == []
+    # Each entrypoint resolves to exactly one admitted entry of its own installed pack.
+    assert rows[HOST]["public_entries"] == [{"id": "generate video --entry h3", "active": True,
+                                            "status": "admitted"}]
+    assert rows[SECOND_HOST]["public_entries"] == [{"id": f"{SECOND_HOST}.remote", "active": True,
+                                                    "status": "admitted"}]
+    assert rows["retake"]["public_entries"] == [{"id": "retake.run", "active": True,
+                                                 "status": "admitted"}]
+    for pack_id in (HOST, SECOND_HOST, "retake"):
+        _join(world, pack_id, capsys)
+
+    # One receipt for one declared call: that host alone records use.
+    receipt = {"caller": "retake", **_declared_call(HOST, "h3"), "receipt": {"job": "j1"}}
+    record_receipt(world.root, receipt)
+    # A receipt with no declared call is kept in the store but never becomes use.
+    record_receipt(world.root, {**receipt, "operation": "reference.unknown"})
+    assert [item["operation"] for item in read_receipts(world.root)] == [
+        "reference.strength", "reference.unknown"]
+
+    used = [{"pack_id": "retake", "host": HOST, "entry": "h3", "operation": "reference.strength",
+             "version": 1, "receipt": {"job": "j1"}}]
+    rows = _rows(_app_view(world))
+    assert rows[HOST]["used_by"] == used
+    assert rows[SECOND_HOST]["used_by"] == [] and rows["retake"]["used_by"] == []
+    assert rows["retake"]["calls"] == [_declared_call(HOST, "h3"), second_call]
+    view, cli = _join(world, HOST, capsys)
+    assert cli["pack"]["used_by"] == used
+    assert _cli_inspection(SECOND_HOST, capsys)["pack"]["used_by"] == []
+    assert _cli_inspection("retake", capsys)["pack"] == rows["retake"]
+
+    # The durable store is read leniently: an unreadable line is skipped, never raised.
+    store = world.root.parent / relationships.RECEIPTS_FILENAME
+    store.write_text(store.read_text(encoding="utf-8") + "not json\n", encoding="utf-8")
+    assert len(read_receipts(world.root)) == 2
+    assert _rows(_app_view(world))[HOST]["used_by"] == used
+    assert _cli_inspection(HOST, capsys)["revision"] == view["revision"]
+
+    # The CLI renders the reverse edge beside "works with", and why an entry is active.
+    assert cli_inspect._inspect_relationships(pack_id=HOST, json_output=False) == 0
+    text = capsys.readouterr().out
+    assert "called by (declared calls):" in text and "retake -> h3 reference.strength v1" in text
+    assert "works with (declared calls):" in text
+    assert "public entries: generate video --entry h3 (active; admitted)" in text
+
+
+def test_a_contribution_under_another_packs_point_declares_a_call(world, capsys, monkeypatch):
+    """An admitted provider contribution that declares ``operations`` is a declared call too."""
+    _install_caller_and_two_hosts(world)
+    install_group(source=world.source.bare, revision=world.source.commit, packs={"ramp": "ramp"},
+                  approved_pins=world.manifest["packs"], packs_root=world.root,
+                  python_packages=PACKAGES, origin="user")
+    assert "ramp" in read_group(world.root).paths
+    _declared_rows(monkeypatch)
+    original = ExtensionRegistry.contributions
+
+    def contributions(self, point, *, include_experimental=False):
+        # The provider point's schema is closed too: declare the operation on the admitted
+        # contribution the fixture installed, without a manifest the registry would refuse.
+        out = original(self, point, include_experimental=include_experimental)
+        return [dataclasses.replace(item, fields={**item.fields, "operations": [
+                    {"operation": "reference.strength", "version": 1, "summary": "Ramp strength"}]})
+                if item.id == "ramp.strength" else item for item in out]
+
+    monkeypatch.setattr(ExtensionRegistry, "contributions", contributions)
+
+    call = _declared_call(HOST, "h3", "Ramp strength")
+    rows = _rows(_app_view(world))
+    assert rows["ramp"]["calls"] == [call]
+    assert rows[HOST]["called_by"] == [{"pack_id": "ramp", **call}]
+    assert rows[HOST]["used_by"] == [] and rows["ramp"]["used_by"] == []
+    _join(world, "ramp", capsys)
+    _join(world, HOST, capsys)
+
+
+def test_only_one_admitted_entry_of_the_installed_pack_is_active(world, capsys, monkeypatch):
+    """Installed is not enough: the entrypoint must resolve to exactly one admitted entry."""
+    _install_caller_and_two_hosts(world)
+
+    # No row carries ``retake.run``: installed, but not admitted.
+    _declared_rows(monkeypatch)
+    rows = _rows(_app_view(world))
+    assert rows["retake"]["installed"] is True
+    assert rows["retake"]["public_entries"] == [{"id": "retake.run", "active": False,
+                                                 "status": "not_admitted"}]
+    assert rows["retake"]["calls"] == [] and rows[HOST]["called_by"] == []
+    _join(world, "retake", capsys)
+
+    # Two packs publish the same public id: every entrypoint that resolves to it is ambiguous.
+    _declared_rows(monkeypatch, extra=[
+        _stand_in_row("retake", world, "run", calls=[_declared_call(HOST, "h3")]),
+        _stand_in_row(SECOND_HOST, world, "run"),
+        _stand_in_row(SECOND_HOST, world, "h3"),
+    ])
+    rows = _rows(_app_view(world))
+    assert rows["retake"]["public_entries"] == [{"id": "retake.run", "active": False,
+                                                 "status": "ambiguous"}]
+    assert rows[HOST]["public_entries"] == [{"id": "generate video --entry h3", "active": False,
+                                             "status": "ambiguous"}]
+    # The caller's row is still an admitted declaration, so its call is still derived; only
+    # the shared names are ambiguous.
+    assert rows["retake"]["calls"] == [_declared_call(HOST, "h3")]
+    _join(world, HOST, capsys)
+
+    # Two rows of one pack match the same entrypoint: ambiguous as well.
+    _declared_rows(monkeypatch, extra=[
+        _stand_in_row("retake", world, "retake.run"),
+        {"id": "other", "contribution": "retake.run", "pack_root": str(world.root / "retake")},
+    ])
+    rows = _rows(_app_view(world))
+    assert rows["retake"]["public_entries"] == [{"id": "retake.run", "active": False,
+                                                 "status": "ambiguous"}]
+    assert rows[HOST]["public_entries"] == [{"id": "generate video --entry h3", "active": True,
+                                             "status": "admitted"}]
+    _join(world, "retake", capsys)
+
+    # A disabled contribution never reaches the rows: its entry is inactive and its calls vanish.
+    monkeypatch.setattr(reg, "disabled_ids", lambda: frozenset({"steerable_motion.h3"}))
+    _declared_rows(monkeypatch, extra=[
+        _stand_in_row("retake", world, "run", calls=[_declared_call(HOST, "h3")]),
+    ])
+    rows = _rows(_app_view(world))
+    assert rows[HOST]["public_entries"] == [{"id": "generate video --entry h3", "active": False,
+                                             "status": "not_admitted"}]
+    assert rows["retake"]["public_entries"] == [{"id": "retake.run", "active": True,
+                                                 "status": "admitted"}]
+    assert rows["retake"]["calls"] == [] and rows[HOST]["called_by"] == []
+    _join(world, HOST, capsys)

@@ -13,19 +13,30 @@ The plan keeps four questions apart (``plans/142-pack-relationships/plan.md``):
 * ``extends``    — a contribution under a host's versioned point. Ownership is
   derived from the point, never from the contributor.
 * ``calls``      — a declared public call ``(host, entry, operation, version)``.
-  The display summary is never part of the identity.
+  The display summary is never part of the identity. Declared calls are read
+  from admitted declarations only: an entry row's ``calls`` list, and an
+  admitted contribution's ``operations`` under another pack's point.
+* ``called_by``  — the reverse of ``calls``: the declared calls whose host is
+  this pack.
 * ``used_by``    — actual use with a receipt. A declared dependency or a
-  declared call alone never becomes use.
+  declared call alone never becomes use, and a receipt only counts when it
+  matches a declared call.
 
 Every edge is listed in both directions (``extends``/``extended_by``,
-``requires``/``required_by``, ``recommends``/``recommended_by``) so a caller can
-follow a relationship from either end.
+``requires``/``required_by``, ``recommends``/``recommended_by``,
+``calls``/``called_by``) so a caller can follow a relationship from either end.
+
+A ``normal_entrypoint`` is ``active`` only when its pack is installed and the
+entrypoint string resolves to exactly one admitted public workflow entry of
+that pack. Execution receipts are appended to one durable JSON-lines store
+beside the collection (``record_receipt`` / ``read_receipts``).
 """
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,8 +52,11 @@ REQUIRES = "requires"
 RECOMMENDS = "recommends"
 EXTENDS = "extends"
 CALLS = "calls"
+CALLED_BY = "called_by"
 USED_BY = "used_by"
 DIRECTIONS = (REQUIRES, RECOMMENDS, EXTENDS, CALLS, USED_BY)
+#: The durable receipt store, a sibling of the packs collection directory.
+RECEIPTS_FILENAME = ".astrid-relationship-receipts.jsonl"
 
 # Only these bundled owners are exempt from the direct-dependency rule, and only
 # at their bundled roots (mirrors ``astrid.pack_validation.parse_staged_candidate``).
@@ -310,6 +324,199 @@ def _receipt(value: Mapping[str, Any]) -> dict[str, Any]:
             "operation": call.operation, "version": call.version, "receipt": dict(receipt)}
 
 
+def _receipts_path(packs_root: str | Path | None) -> Path:
+    return Path(packs_root).parent / RECEIPTS_FILENAME
+
+
+def record_receipt(packs_root: str | Path | None, value: Mapping[str, Any]) -> dict[str, Any]:
+    """Append one validated execution receipt to the durable store beside the collection.
+
+    The value is the receipt record (``caller``, ``host``, ``entry``, ``operation``,
+    ``version`` and a non-empty ``receipt`` mapping); an invalid one raises
+    ``ValueError`` and writes nothing. Returns the projected receipt row.
+    """
+    record = _receipt(value)
+    path = _receipts_path(packs_root)
+    payload = {"caller": record["pack_id"], **{key: record[key] for key in
+               ("host", "entry", "operation", "version", "receipt")}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\n")
+    return record
+
+
+def read_receipts(packs_root: str | Path | None) -> list[dict[str, Any]]:
+    """Every valid receipt in the durable store; unreadable or invalid lines are skipped."""
+    try:
+        text = _receipts_path(packs_root).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return []
+    out: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            value = json.loads(line)
+            out.append(_receipt(value))
+        except ValueError:
+            continue
+    return out
+
+
+def _admitted_entries(registry: Any, pack_ids: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
+    """The admitted public workflow entry rows of every pack, by owner.
+
+    The rows come from ``capabilities._workflow_entries`` (which already excludes
+    disabled, shadowed and quarantined contributions) and their owner from
+    ``capabilities._entries_for``; the helper is imported here so this module
+    keeps no import edge into ``astrid.core.extensions``.
+    """
+    from astrid.core.pack import capabilities
+
+    rows = capabilities._workflow_entries(registry)
+    roots = capabilities._pack_roots(registry)
+    return {pack_id: capabilities._entries_for(rows, pack_id, roots) for pack_id in pack_ids}
+
+
+def _entry_matches(entrypoint: str, pack_id: str, row: Mapping[str, Any]) -> bool:
+    """One entrypoint string resolves to one entry row by id, contribution or qualified id."""
+    identifier = str(row.get("id") or "")
+    if not identifier:
+        return False
+    return (entrypoint == identifier or entrypoint == str(row.get("contribution") or "")
+            or entrypoint == f"{pack_id}.{identifier}"
+            or entrypoint.endswith(f"--entry {identifier}"))
+
+
+def _shared_entry_ids(entries: Mapping[str, Sequence[Mapping[str, Any]]],
+                      installed: set[str] | None) -> frozenset[str]:
+    """Public entry ids that two packs publish, which no entrypoint resolves safely.
+
+    With a known group only the installed packs count: a bundled pack that is not
+    in the collection (for example a bundled generator sharing the stock host's entry
+    id) must not make an installed host's entry ambiguous.
+    """
+    rows = {pack_id: pack_rows for pack_id, pack_rows in entries.items()
+            if installed is None or pack_id in installed}
+    return frozenset(
+        identifier for identifier in {str(row.get("id") or "")
+                                      for pack_rows in rows.values() for row in pack_rows}
+        if sum(1 for pack_rows in rows.values() for row in pack_rows
+               if str(row.get("id") or "") == identifier) > 1
+    )
+
+
+def _public_entry_rows(pack_id: str, entrypoints: Sequence[str], installed: set[str],
+                       entries: Sequence[Mapping[str, Any]],
+                       shared_ids: frozenset[str]) -> list[dict[str, Any]]:
+    """Project ``normal_entrypoints`` as active only when each resolves to exactly one admitted entry."""
+    rows: list[dict[str, Any]] = []
+    for entrypoint in entrypoints:
+        if pack_id not in installed:
+            rows.append({"id": entrypoint, "active": False, "status": "not_installed"})
+            continue
+        matches = [row for row in entries if _entry_matches(entrypoint, pack_id, row)]
+        status = "admitted"
+        if not matches:
+            status = "not_admitted"
+        elif len(matches) > 1 or any(str(row.get("id") or "") in shared_ids for row in matches):
+            status = "ambiguous"
+        rows.append({"id": entrypoint, "active": status == "admitted", "status": status})
+    return rows
+
+
+def _row_operations(row: Mapping[str, Any], where: str) -> frozenset[tuple[str, int]] | None:
+    """The ``(operation, version)`` pairs one entry row declares, or ``None`` when invalid."""
+    from astrid.core.pack.capabilities import operation_contracts
+
+    try:
+        return frozenset((contract.operation, contract.version)
+                         for contract in operation_contracts(row.get("operations"), where=where))
+    except ValueError:
+        return None
+
+
+def _row_calls(row: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    value = row.get("calls")
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        return []
+    return [item for item in value if isinstance(item, Mapping)]
+
+
+def _declared_calls(registry: Any, entries: Mapping[str, Sequence[Mapping[str, Any]]],
+                    installed: set[str] | None) -> list[PublicCall]:
+    """Every declared call read from admitted declarations, deduplicated by ``(caller, identity)``.
+
+    Two sources, both data only: an admitted entry row's ``calls`` list, and an
+    admitted contribution's ``operations`` under another pack's point. A call is
+    admitted only when the host entry declares that ``(operation, version)``;
+    a declaration the registry refused is never read. When the group is known,
+    both ends must be installed.
+    """
+    operations = {pack_id: [(row, _row_operations(row, f"{pack_id}.{row.get('id')}"))
+                            for row in rows]
+                  for pack_id, rows in entries.items()}
+    declared: list[PublicCall] = []
+    seen: set[tuple[str, tuple[str, str, str, int]]] = set()
+
+    def add(record: PublicCall) -> None:
+        if installed is not None and not {record.caller, record.host} <= installed:
+            return
+        key = (record.caller, record.identity)
+        if key in seen:
+            return
+        seen.add(key)
+        declared.append(record)
+
+    for pack_id, rows in entries.items():
+        for row in rows:
+            for item in _row_calls(row):
+                host = item.get("host")
+                if not isinstance(host, str) or not host:
+                    continue
+                for host_row, host_operations in operations.get(host, ()):
+                    if host_row.get("id") != item.get("entry") or host_operations is None:
+                        continue
+                    if (item.get("operation"), item.get("version")) not in host_operations:
+                        continue
+                    try:
+                        add(public_call({**item, "caller": pack_id}))
+                    except ValueError:
+                        continue
+
+    for point in registry.points():
+        host = point.owner
+        for contribution in registry.contributions(point.id, include_experimental=True):
+            caller = contribution.pack
+            if caller == host:
+                continue
+            fields = contribution.fields if isinstance(contribution.fields, Mapping) else {}
+            if "operations" not in fields:
+                continue
+            contracts = _contribution_operations(fields, str(contribution.id))
+            if not contracts:
+                continue
+            for host_row, host_operations in operations.get(host, ()):
+                if host_operations is None:
+                    continue
+                for contract in contracts:
+                    if (contract.operation, contract.version) not in host_operations:
+                        continue
+                    add(PublicCall(caller, host, str(host_row["id"]), contract.operation,
+                                   contract.version, contract.summary))
+    return declared
+
+
+def _contribution_operations(fields: Mapping[str, Any], where: str) -> tuple[Any, ...]:
+    from astrid.core.pack.capabilities import operation_contracts
+
+    try:
+        return operation_contracts(fields.get("operations"), where=where)
+    except ValueError:
+        return ()
+
+
 def build_relationship_view(
     *,
     registry: Any,
@@ -324,8 +531,10 @@ def build_relationship_view(
     ``registry`` is required: the caller loads it (``ExtensionRegistry().load()``)
     so this package keeps no import edge into ``astrid.core.extensions``.
     ``group``/``packs_root`` supply the admitted collection and ``index``
-    defaults to the live agent index. ``calls`` are declared public calls and
-    ``receipts`` are execution receipts; neither is inferred from the other.
+    defaults to the live agent index. Declared calls are derived from the
+    admitted declarations; explicit ``calls`` are merged in unfiltered. Receipts
+    are read from the durable store beside ``packs_root`` and any explicit
+    ``receipts``; a receipt counts as use only when it matches a declared call.
     """
     if group is None and packs_root is not None:
         group = read_group(packs_root)
@@ -334,7 +543,9 @@ def build_relationship_view(
     index_packs = {str(row["pack_id"]): row for row in index.get("packs", ())
                    if isinstance(row, Mapping) and "pack_id" in row}
 
-    installed = dict(group.paths) if group is not None else {}
+    installed = set(group.paths) if group is not None else set()
+    # With no known group, declared calls are not filtered by installation.
+    admitted: set[str] | None = set(group.paths) if group is not None else None
     pins = dict(group.pins) if group is not None else {}
     edges = _extension_edges(registry)
     roots = _pack_roots(registry, edges)
@@ -347,13 +558,35 @@ def build_relationship_view(
     }
     declared = {pack_id: tuple(row["requires"]) for pack_id, row in facts.items()}
 
-    calls_by_caller: dict[str, list[PublicCall]] = {}
+    # Explicit ``calls`` are merged in unfiltered; the derived ones come from admitted
+    # declarations only and honour the installed group.
+    all_calls: list[PublicCall] = []
     for value in calls:
         record = value if isinstance(value, PublicCall) else public_call(value)
+        all_calls.append(record)
+    try:
+        entries = _admitted_entries(registry, sorted(facts))
+    except Exception:  # noqa: BLE001 - descriptive only; the registry reports the bad manifest
+        entries = {}
+    shared_ids = _shared_entry_ids(entries, admitted)
+    seen_calls = {(record.caller, record.identity) for record in all_calls}
+    for record in _declared_calls(registry, entries, admitted):
+        if (record.caller, record.identity) not in seen_calls:
+            seen_calls.add((record.caller, record.identity))
+            all_calls.append(record)
+    calls_by_caller: dict[str, list[PublicCall]] = {}
+    for record in all_calls:
         calls_by_caller.setdefault(record.caller, []).append(record)
+
+    # The durable store is read leniently; explicit receipts stay strict.
+    stored = read_receipts(packs_root) if packs_root is not None else []
+    stored.extend(_receipt(value) for value in receipts)
+    declared_use = {(record.caller, *record.identity) for record in all_calls}
     used_by: dict[str, list[dict[str, Any]]] = {}
-    for value in receipts:
-        record = _receipt(value)
+    for record in stored:
+        if (record["pack_id"], record["host"], record["entry"],
+                record["operation"], record["version"]) not in declared_use:
+            continue
         used_by.setdefault(record["host"], []).append(record)
 
     rows: list[dict[str, Any]] = []
@@ -367,8 +600,8 @@ def build_relationship_view(
             "source": pin.get("source"),
             "commit": pin.get("commit"),
             "digest": pin.get("digest"),
-            "public_entries": [{"id": entry, "active": pack_id in installed}
-                               for entry in row["public_entries"]],
+            "public_entries": _public_entry_rows(
+                pack_id, row["public_entries"], installed, entries.get(pack_id, ()), shared_ids),
             "requires": list(row["requires"]),
             "required_by": sorted(other for other, deps in declared.items() if pack_id in deps),
             "recommends": list(row["recommends"]),
@@ -377,6 +610,11 @@ def build_relationship_view(
             "extends": [_edge_row(edge) for edge in edges if edge["pack_id"] == pack_id],
             "extended_by": [_edge_row(edge) for edge in edges if edge["owner"] == pack_id],
             "calls": [_call_row(record) for record in calls_by_caller.get(pack_id, ())],
+            "called_by": sorted(
+                ({"pack_id": record.caller, **_call_row(record)}
+                 for record in all_calls if record.host == pack_id),
+                key=lambda item: (item["pack_id"], item["entry"],
+                                  item["operation"], item["version"])),
             "used_by": sorted(used_by.get(pack_id, ()),
                               key=lambda item: (item["pack_id"], item["entry"],
                                                 item["operation"], item["version"])),
@@ -398,16 +636,20 @@ def build_relationship_view(
 
 
 __all__ = [
+    "CALLED_BY",
     "CALLS",
     "DIRECTIONS",
     "EXTENDS",
     "PublicCall",
     "RECOMMENDS",
     "RELATIONSHIP_VIEW_VERSION",
+    "RECEIPTS_FILENAME",
     "REQUIRES",
     "SHARED_CALLER_FIXTURE",
     "SHARED_CALLER_SCHEMA",
     "USED_BY",
     "build_relationship_view",
     "public_call",
+    "read_receipts",
+    "record_receipt",
 ]

@@ -149,8 +149,10 @@ def _print_relationship_row(row: Mapping[str, Any]) -> None:
     print(f"commit: {row.get('commit') or ''}")
     print(f"digest: {row.get('digest') or ''}")
     entries = row.get("public_entries") or ()
-    print("public entries: " + (", ".join(f"{entry['id']} ({'active' if entry['active'] else 'inactive'})"
-                                          for entry in entries) or "none"))
+    print("public entries: " + (", ".join(
+        f"{entry['id']} ({'active' if entry['active'] else 'inactive'}"
+        f"{'; ' + entry['status'] if entry.get('status') else ''})"
+        for entry in entries) or "none"))
     for label, key in (("requires", "requires"), ("required by", "required_by"),
                        ("recommends", "recommends"), ("recommended by", "recommended_by")):
         values = row.get(key) or ()
@@ -170,6 +172,11 @@ def _print_relationship_row(row: Mapping[str, Any]) -> None:
         print(f"  {call['host']} {call['entry']} {call['operation']} v{call['version']}")
     if not row.get("calls"):
         print("  none")
+    print("called by (declared calls):")
+    for call in row.get("called_by") or ():
+        print(f"  {call['pack_id']} -> {call['entry']} {call['operation']} v{call['version']}")
+    if not row.get("called_by"):
+        print("  none")
     print("used by (receipts):")
     for receipt in row.get("used_by") or ():
         print(f"  {receipt['pack_id']} -> {receipt['host']} {receipt['entry']} "
@@ -186,7 +193,7 @@ def _inspect_relationships(*, pack_id: str, json_output: bool) -> int:
 
     root = _personal_collection_root()
     group = read_group(root) if root is not None else None
-    view = build_relationship_view(registry=ExtensionRegistry().load(), group=group)
+    view = build_relationship_view(registry=ExtensionRegistry().load(), group=group, packs_root=root)
     row = next((item for item in view["packs"] if item["pack_id"] == pack_id), None)
     problems = [item for item in view["problems"] if _names_pack(item, pack_id)]
     if row is None and not problems:
