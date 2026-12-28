@@ -1,7 +1,7 @@
-"""Client-side encrypted personal cloud workspace transport (Plan 148a, PC-3a).
+"""Client-side encrypted personal cloud workspace transport (Plan 148a, PC-3).
 
-The envelope is the frozen ``148a.draft.v1`` shape of PC-1; no Python CAS store, cross-host lease,
-heartbeat, fencing or sync daemon, and the external key never travels beside the ciphertext.
+The envelope is the frozen ``148a.draft.v1`` shape of PC-1; there is no Python CAS store, no cross-host
+lease, heartbeat, fencing or sync daemon, and the external key never travels beside the ciphertext.
 """
 from __future__ import annotations
 
@@ -23,7 +23,9 @@ from astrid.sdk.timeline_import import import_timeline
 ENVELOPE_VERSION = "148a.draft.v1"
 ARCHIVE_VERSION = "astrid.archive.transport.v1"
 TIMELINE_VERSION = "open-timeline.v1"
-DOOR_URL = "http://127.0.0.1:17341"
+DOOR_PREFIX = "http://127.0.0.1:"
+DOOR_PORTS = range(17340, 17350)  # the loopback range the hosted page looks on
+DOOR_URL = DOOR_PREFIX + "17341"
 ENVELOPE_SUFFIX = ".envelope.json"
 KEY_BYTES = 32
 _NONCE_BYTES = 12
@@ -55,12 +57,23 @@ class ObjectStore(Protocol):
     def get(self, key: str) -> tuple[bytes, Mapping[str, Any]]: ...
     def exists(self, key: str) -> bool: ...
 
+@runtime_checkable
+class HostService(Protocol):
+    """Astrid's consumer side of the host-service boundary (its provider is Otto's, banodoco/otto#646)."""
+
+    def open_tunnel(self, port: int) -> str: ...
+    def terminate(self, host_id: str, *, authorization: Mapping[str, Any]) -> Mapping[str, Any]: ...
 
 def require_sse_kms(metadata: Mapping[str, Any]) -> None:
     """Each stored object must declare SSE-KMS (``aws:kms`` or another truthy value)."""
     if not metadata.get("sse_kms"):
         raise CloudWorkspaceError("object store requires SSE-KMS metadata", code="missing_sse_kms")
 
+def validate_door_url(url: Any, port: Any) -> str:
+    """The loopback door URL a host service must return for ``port``; anything else fails closed."""
+    if not (isinstance(port, int) and not isinstance(port, bool) and port in DOOR_PORTS) or url != DOOR_PREFIX + str(port):
+        raise CloudWorkspaceError("host service must return the loopback door URL on 17340-17349", code="invalid_door_url")
+    return str(url)
 
 def _canonical(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -97,9 +110,7 @@ def decrypt_blob(ciphertext: bytes, key: bytes, aad: bytes = b"") -> bytes:
 
 
 def envelope_refusals(envelope: Mapping[str, Any], *, media: Sequence[str] | None = None) -> list[str]:
-    """Ordered refusal codes for one envelope; an empty list means accepted; ``media`` names the hex
-    digests present in an ``.astrid`` archive, else ``archive.objects`` answers (PC-1 ``refusals``).
-    """
+    """Ordered refusal codes for one envelope; an empty list means accepted; ``media`` names the hex digests present."""
     root = dict(envelope) if isinstance(envelope, Mapping) else {}
     encryption = root.get("encryption") if isinstance(root.get("encryption"), Mapping) else {}
     coverage = root.get("digest_coverage") if isinstance(root.get("digest_coverage"), Mapping) else {}
@@ -128,11 +139,9 @@ def build_envelope(archive: Mapping[str, Any], *, source_project_id: str, source
     closure = dict(archive)
     coverage = {"archive_sha256": archive_sha256 or digest_of(closure), "snapshot_head": snapshot_head, "live_head": live_head,
                 "timeline_sha256": timeline_sha256 or digest_of((closure.get("timelines") or [{}])[0]), "media_digests": dict(media_digests) if media_digests is not None else {r["object_id"]: r["sha256"] for r in closure.get("objects") or []}}
-    encryption = {"trust_boundary": trust_boundary, "sse_kms_required": True, "key_custody": "external_non_colocated",
-                  "client_side_encryption_required": bool(client_side_encryption_required)}
+    encryption = {"trust_boundary": trust_boundary, "sse_kms_required": True, "key_custody": "external_non_colocated", "client_side_encryption_required": bool(client_side_encryption_required)}
     return {"envelope_version": ENVELOPE_VERSION, "archive_version": ARCHIVE_VERSION, "timeline_version": TIMELINE_VERSION, "parent_revision": parent_revision,
-            "source_project_id": source_project_id, "source_timeline_id": source_timeline_id, "fork_id": fork_id,
-            "digest_coverage": coverage, "encryption": encryption, "archive": closure}
+            "source_project_id": source_project_id, "source_timeline_id": source_timeline_id, "fork_id": fork_id, "digest_coverage": coverage, "encryption": encryption, "archive": closure}
 
 
 def archive_from_astrid(path: str | Path, *, project_id: str, timeline_id: str, project_name: str, actor_state: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str], set[str]]:
@@ -144,23 +153,25 @@ def archive_from_astrid(path: str | Path, *, project_id: str, timeline_id: str, 
     for row in [r for r in manifest.get("media") or [] if isinstance(r, Mapping)]:
         digest = str(row.get("sha256") or "")
         declared["obj_" + digest.removeprefix("sha256:")] = digest if digest.startswith("sha256:") else "sha256:" + digest
-    objects = [{"object_id": "obj_" + d, "sha256": "sha256:" + d, "size": int(sizes[d]), "media_type": "application/octet-stream", "relation": "managed"} for d in sorted(sizes)]
-    objects = objects or [{"object_id": "obj_none", "sha256": "sha256:" + "0" * 64, "size": 0, "media_type": "application/octet-stream", "relation": "managed"}]
+    objects = [{"object_id": "obj_" + d, "sha256": "sha256:" + d, "size": int(sizes[d]), "media_type": "application/octet-stream", "relation": "managed"} for d in sorted(sizes)] \
+        or [{"object_id": "obj_none", "sha256": "sha256:" + "0" * 64, "size": 0, "media_type": "application/octet-stream", "relation": "managed"}]
     effects = [{"effect_id": str(e.get("id") or "unknown"), "pack": "project_pack" if str(e.get("packId") or "").startswith("project_") else "core",
                 "portable": not str(e.get("packId") or "").startswith("project_")} for e in manifest.get("elements") or [] if isinstance(e, Mapping)]
     closure = {"projects": [{"project_id": project_id, "name": project_name, "timelines": [timeline_id], "objects": [r["object_id"] for r in objects]}],
-               "timelines": [{"timeline_id": timeline_id, "project_id": project_id, "head_revision": "rev-001", "revisions": ["rev-001"], "nested_edits": [], "selected_take": {"take_id": "take_1", "generation_id": "gen_1", "variant_id": "var_1", "object_id": objects[0]["object_id"], "selected": True}, "unselected_takes": []}],
-               "objects": objects, "effects": effects, "actor_state": dict(actor_state)}
+               "timelines": [{"timeline_id": timeline_id, "project_id": project_id, "head_revision": "rev-001", "revisions": ["rev-001"], "nested_edits": [], "selected_take": {"take_id": "take_1", "generation_id": "gen_1", "variant_id": "var_1", "object_id": objects[0]["object_id"], "selected": True}, "unselected_takes": []}], "objects": objects, "effects": effects, "actor_state": dict(actor_state)}
     return closure, declared, set(sizes)
 
 
 def pack_directory(source: str | Path, destination: str | Path) -> Path:
-    """Store a verified Runtime backup directory as one ZIP_STORED transport blob."""
+    """Store a verified Runtime backup directory as one ZIP_STORED transport blob, empty directories included."""
     root = Path(source)
     with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
         for path in sorted(root.rglob("*")):
-            if path.is_file():
-                archive.write(path, path.relative_to(root).as_posix())
+            relative = path.relative_to(root).as_posix()
+            if path.is_dir():
+                archive.writestr(zipfile.ZipInfo(relative + "/"), b"")
+            elif path.is_file():
+                archive.write(path, relative)
     return Path(destination)
 
 
@@ -194,7 +205,7 @@ def _create_project(client: Any, project_id: str, name: str, idempotency_key: st
     create = getattr(getattr(client, "projects", None), "create", None)
     if not callable(create):
         raise CloudWorkspaceError("client cannot create projects", code="unsupported_client")
-    result = create({"slug": project_id, "name": name}, idempotency_key=idempotency_key)
+    result = create(slug=project_id, name=name, idempotency_key=idempotency_key)
     if getattr(result, "ok", True) is False:
         raise CloudWorkspaceError("project creation was refused", code="project_create_failed")
     found = getattr(result, "data", result) or {}
@@ -230,13 +241,14 @@ def restore_workspace_backup(*, store: ObjectStore, key: bytes | None, object_ke
         archive.extractall(staging)
     restore_fn(staging, recovery_root, key=key)
     source_actor = str((envelope["archive"].get("actor_state") or {}).get("actor_id") or "")
-    return {"recovery_root": str(recovery_root), "source_actor_id": source_actor, "bearer_tokens_copied": False, "envelope_refusals": [],
+    return {"recovery_root": str(recovery_root), "source_actor_id": source_actor, "bearer_tokens_copied": False, "envelope_refusals": [], "staging": str(staging),
             "archive_sha256": envelope["digest_coverage"]["archive_sha256"], "snapshot_head": envelope["digest_coverage"]["snapshot_head"],
             "actor": dict(provision_actor_fn(recovery_root, source_actor)) if provision_actor_fn else {}, "excluded_state_classes": ["device", "machine", "secrets"], "inventory": dict(inventory_fn(recovery_root)) if inventory_fn else {}}
 
 
-def cloud_open(*, store: ObjectStore, key: bytes | None, client: Any, remote_client: Any, source_project_id: str, source_timeline_id: str, remote_project_id: str, fork_id: str, parent_revision: str, actor_state: Mapping[str, Any], object_key: str = "workspaces/148a/a0.astrid.enc", archive_path: str | Path | None = None, selection: Any = None, workdir: str | Path | None = None, project_name: str = "Film A", trust_boundary: str = "cloud_operators_outside", client_side_encryption_required: bool = True) -> dict[str, Any]:
+def cloud_open(*, store: ObjectStore, key: bytes | None, client: Any, remote_client: Any, source_project_id: str, source_timeline_id: str, remote_project_id: str, fork_id: str, parent_revision: str, actor_state: Mapping[str, Any], object_key: str = "workspaces/148a/a0.astrid.enc", archive_path: str | Path | None = None, selection: Any = None, workdir: str | Path | None = None, project_name: str = "Film A", trust_boundary: str = "cloud_operators_outside", client_side_encryption_required: bool = True, host_service: HostService | None = None, door_port: int = 17341) -> dict[str, Any]:
     """Export film ``A0`` only, publish it encrypted, then fork it into remote project ``A1``."""
+    door_url = validate_door_url(host_service.open_tunnel(door_port) if host_service is not None else DOOR_PREFIX + str(door_port), door_port)
     path = Path(archive_path) if archive_path is not None else Path(workdir or tempfile.mkdtemp()) / "a0.astrid"
     if archive_path is None:
         export_timeline(client, source_project_id, source_timeline_id, path, selection=selection)
@@ -244,7 +256,7 @@ def cloud_open(*, store: ObjectStore, key: bytes | None, client: Any, remote_cli
     receipt = backup(store=store, key=key, object_key=object_key, archive=closure, source_project_id=source_project_id, source_timeline_id=source_timeline_id, fork_id=fork_id, parent_revision=parent_revision, snapshot_head=parent_revision, live_head=parent_revision, payload_path=path, media=present, media_digests=media_digests, trust_boundary=trust_boundary, client_side_encryption_required=client_side_encryption_required)
     remote_id = _create_project(remote_client, remote_project_id, project_name, f"open-{fork_id}")
     imported = dict(import_timeline(remote_client, path, remote_id) or {})
-    return {"fork_id": fork_id, "source_project_id": source_project_id, "remote_project_id": remote_id, "object_key": object_key, "door_url": DOOR_URL,
+    return {"fork_id": fork_id, "source_project_id": source_project_id, "remote_project_id": remote_id, "object_key": object_key, "door_url": door_url,
             "source_timeline_id": source_timeline_id, "parent_revision": parent_revision, "archive_sha256": receipt["archive_sha256"],
             "remote_timeline_id": str(imported.get("timeline_id") or source_timeline_id)}
 

@@ -1,17 +1,26 @@
-"""Focused proof for Plan 148a PC-3a: the personal cloud workspace transition.
+"""Focused proof for Plan 148a PC-3a and PC-3: the personal cloud workspace transition.
 
-The module under test is ``astrid/sdk/cloud_workspace.py``. Every case runs against an in-memory
-SSE-KMS object store and a synthetic Astrid Runtime client; the whole-workspace case additionally
-builds a real SQLite realm through ``runtime_protocol``. Nothing here touches the network.
+The module under test is ``astrid/sdk/cloud_workspace.py``. Most cases run against an in-memory
+SSE-KMS object store and a synthetic Astrid Runtime client; two run against real Runtime processes
+from the checkout PC-3 names (``ASTRID_RUNTIME_CHECKOUT``), so the hardened browser door and the
+external-key adopt are exercised as they ship.
 """
 from __future__ import annotations
 
 import ast
+import base64
 import copy
 import hashlib
+import http.client
 import io
 import json
+import os
+import secrets
+import shutil
 import sqlite3
+import subprocess
+import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +30,7 @@ import pytest
 
 from astrid.sdk import cloud_workspace as cw
 from astrid.sdk.cloud_workspace import CloudWorkspaceError
+from tests.lanes import unavailable
 
 MODULE = Path(cw.__file__)
 EVIDENCE = Path("/home/ec2-user/astrid/astrid-dev/plans/148-personal-cloud-workspaces/evidence")
@@ -207,8 +217,8 @@ class FakeRuntimeClient:
     def _show(self, ref):
         return SimpleNamespace(ok=True, data={"project_id": str(ref), "id": str(ref), "slug": str(ref)})
 
-    def _create(self, body, idempotency_key=None):
-        identifier = str(body["slug"])
+    def _create(self, *, slug, name=None, metadata=None, idempotency_key=None):
+        identifier = str(slug)
         self.projects_created.append(identifier)
         return SimpleNamespace(ok=True, data={"project_id": identifier})
 
