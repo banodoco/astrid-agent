@@ -52,7 +52,15 @@ def urlopen(request: Request, *, timeout: float):
 
 
 class PodWatchdogError(RuntimeError):
-    """A pod must be released rather than retained without its watchdog."""
+    """A pod must be released rather than retained without its watchdog.
+
+    ``reason`` names the check that refused a self-termination; the message
+    stays the fixed vocabulary the host reads and acts on.
+    """
+
+    def __init__(self, message: str, *, reason: str | None = None) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 class PodWatchdogTransportError(PodWatchdogError):
@@ -119,6 +127,64 @@ def _request(pod: str, key: str, *, method: str = POD_TERMINATE_METHOD,
         response.read(1)
 
 
+class PodDeleteCredential:
+    """The delete credential of exactly one pod, checked before it is used.
+
+    Plan 54 SP-34 leaves *where* a pod-scoped delete credential is placed on
+    the pod to the Owner. Whatever that placement is, it names the one pod the
+    credential may delete: the request target is rendered from that one scope,
+    so this credential can never be aimed at another pod, and a credential with
+    no scope or no secret is refused before any request exists.
+    """
+
+    def __init__(self, pod_id: Any, secret: Any) -> None:
+        if not isinstance(pod_id, str) or not pod_id.strip():
+            raise PodWatchdogError("termination_denied", reason="no_pod_id")
+        if not isinstance(secret, str) or not secret.strip():
+            raise PodWatchdogError("termination_denied", reason="no_delete_secret")
+        self.pod_id, self._secret = pod_id, secret
+
+    def delete(self) -> None:
+        """Delete exactly this credential's pod; a refused credential is final."""
+        try:
+            _request(self.pod_id, self._secret)
+        except HTTPError as exc:
+            if exc.code in (401, 403):
+                raise PodWatchdogError("termination_denied", reason="provider_refused") from None
+            raise
+
+
+def scoped_delete_credential(pod_id: str, secret: str) -> PodDeleteCredential:
+    """Place the pod's own delete credential where the pod reads identity.
+
+    The Owner decides what places it there (Plan 54 SP-34); until then the two
+    values the identity report read from the pod's own environment are used.
+    """
+    return PodDeleteCredential(pod_id, secret)
+
+
+class TerminationAuthority:
+    """The pod's own termination: one checked credential, one pod, or refusal.
+
+    Anything naming ``pod_id`` and exposing ``delete()`` is a scoped pod-delete
+    credential. Constructing an authority is the positive check: the credential
+    must name the pod this authority protects, so a pod that cannot stop itself
+    never arms a watchdog that claims it can. ``terminate`` then deletes
+    exactly that pod through that credential.
+    """
+
+    def __init__(self, credential: Any, *, pod_id: str) -> None:
+        if not isinstance(pod_id, str) or not pod_id.strip():
+            raise PodWatchdogError("termination_denied", reason="no_pod_id")
+        if getattr(credential, "pod_id", None) != pod_id:
+            raise PodWatchdogError("termination_denied", reason="credential_scope_mismatch")
+        self.pod_id, self.credential = pod_id, credential
+
+    def terminate(self) -> None:
+        """Delete exactly this pod through the credential scoped to it."""
+        self.credential.delete()
+
+
 def _report_identity() -> str:
     """Log fixed vocabulary only; never provider response bodies or identity values."""
     names = [name for name in ("RUNPOD_POD_ID", "RUNPOD_API_KEY")
@@ -167,6 +233,11 @@ def _atomic_write(path: Path, value: Mapping[str, Any]) -> None:
         os.fsync(directory)
     finally:
         os.close(directory)
+
+
+def _record_cause(path: Path, cause: str) -> None:
+    """Record, for the host, why this pod cannot keep a watchdog."""
+    _atomic_write(path.with_suffix(".ready"), {"pid": os.getpid(), "cause": cause})
 
 
 def _alive(path: Path) -> bool:
@@ -248,15 +319,22 @@ def publish(path: Path, deadline: float, generation: int) -> None:
 
 
 def run(path: Path, default_deadline: float) -> None:
-    pod, key = _identity()
+    pod, secret = _identity()
     with path.with_suffix(".process-lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            # Checked positively, before the pod is armed: only the pod's own
+            # scoped credential may delete it, and a refusal is final.
+            authority = TerminationAuthority(scoped_delete_credential(pod, secret), pod_id=pod)
+        except PodWatchdogError as exc:
+            _record_cause(path, str(exc))
+            raise
         access = _report_identity()
         if access != "reachable":
             cause = "termination_denied" if access == "denied" else "termination_unknown"
-            _atomic_write(path.with_suffix(".ready"), {"cause": cause})
+            _record_cause(path, cause)
             raise PodWatchdogError(cause)
-        watch = Watchdog(path, default_deadline, terminate=lambda: _request(pod, key))
+        watch = Watchdog(path, default_deadline, terminate=authority.terminate)
         _atomic_write(path.with_suffix(".ready"), {"pid": os.getpid()})
         with IDENTITY_LOG_PATH.open("a", encoding="utf-8") as log:
             log.write("pod_watchdog: watchdog=armed delete_permission=unproven_until_used\n")
@@ -269,6 +347,11 @@ def run(path: Path, default_deadline: float) -> None:
                 # offset validation or a monotonic bound against clock steps.
                 if watch.tick(time.time()):
                     return
+            except PodWatchdogError as exc:
+                # The pod cannot stop itself with the credential it has; report
+                # that once instead of retrying a call that cannot authorise.
+                _record_cause(path, str(exc))
+                raise
             except (OSError, URLError):
                 # Retry until accepted or the pod disappears; never stop first.
                 time.sleep(retry_seconds)

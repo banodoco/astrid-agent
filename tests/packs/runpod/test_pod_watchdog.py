@@ -6,6 +6,7 @@ import base64
 import importlib
 import io
 import json
+import os
 import shlex
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -631,3 +632,274 @@ def test_active_restart_retires_jobs_on_exact_absence_even_with_lost_ack(
     assert saved["lease"]["preparation"]["job"]["state"] == "cancelled"
     assert saved["lease"]["ended"] == ("self_stop" if acknowledged else "provider_terminated")
     assert c.creates == 1 and not c.deletes
+
+
+class FakeScopedPodDelete:
+    """An in-memory stand-in for the pod-scoped credential the Owner will place."""
+
+    def __init__(self, pod_id):
+        self.pod_id, self.deleted = pod_id, []
+
+    def delete(self):
+        self.deleted.append(self.pod_id)
+
+
+def test_scoped_delete_credential_deletes_only_its_own_pod(monkeypatch):
+    module = watchdog_module()
+    requests = []
+    monkeypatch.setattr(module, "urlopen",
+                        lambda request, *, timeout: requests.append(request) or provider_response(b""))
+    authority = module.TerminationAuthority(module.PodDeleteCredential("pod-1", "fake-only"), pod_id="pod-1")
+    authority.terminate()
+    assert [(request.get_method(), request.full_url, request.data) for request in requests] == [
+        ("DELETE", "https://api.runpod.io/v2/pods/pod-1", None)]
+
+
+def test_termination_authority_uses_any_scoped_credential_interface():
+    module = watchdog_module()
+    credential = FakeScopedPodDelete("pod-1")
+    module.TerminationAuthority(credential, pod_id="pod-1").terminate()
+    assert credential.deleted == ["pod-1"]
+
+
+@pytest.mark.parametrize("scope", [
+    pytest.param("pod-2", id="other_pod"),
+    pytest.param("", id="no_scope"),
+    pytest.param("pod-1/../pod-2", id="not_a_pod_id"),
+])
+def test_termination_authority_refuses_a_credential_for_another_pod(monkeypatch, scope):
+    module = watchdog_module()
+    credential = FakeScopedPodDelete(scope)
+    monkeypatch.setattr(module, "urlopen",
+                        lambda *args, **kwargs: pytest.fail("a refused credential must not reach the provider"))
+    with pytest.raises(module.PodWatchdogError, match="termination_denied") as refused:
+        module.TerminationAuthority(credential, pod_id="pod-1")
+    assert refused.value.reason == "credential_scope_mismatch"
+    assert credential.deleted == []
+
+
+@pytest.mark.parametrize(("pod_id", "secret", "reason"), [
+    pytest.param("", "fake-only", "no_pod_id", id="blank_pod_id"),
+    pytest.param("   ", "fake-only", "no_pod_id", id="whitespace_pod_id"),
+    pytest.param("pod-1", "", "no_delete_secret", id="blank_secret"),
+    pytest.param("pod-1", "   ", "no_delete_secret", id="whitespace_secret"),
+])
+def test_pod_delete_credential_refuses_an_absent_scope_or_secret(pod_id, secret, reason):
+    module = watchdog_module()
+    with pytest.raises(module.PodWatchdogError, match="termination_denied") as refused:
+        module.PodDeleteCredential(pod_id, secret)
+    assert refused.value.reason == reason
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_scoped_delete_credential_fails_closed_when_the_provider_refuses(monkeypatch, status):
+    module = watchdog_module()
+
+    def refuse(request, *, timeout):
+        raise HTTPError(request.full_url, status, "fake-only", {}, None)
+
+    monkeypatch.setattr(module, "urlopen", refuse)
+    authority = module.TerminationAuthority(module.PodDeleteCredential("pod-1", "fake-only"), pod_id="pod-1")
+    with pytest.raises(module.PodWatchdogError, match="termination_denied") as refused:
+        authority.terminate()
+    assert refused.value.reason == "provider_refused"
+
+
+def test_run_refuses_a_credential_scoped_to_another_pod(tmp_path, monkeypatch):
+    module = watchdog_module()
+    monkeypatch.setenv("RUNPOD_POD_ID", "pod-1")
+    monkeypatch.setenv("RUNPOD_API_KEY", "fake-only")
+    monkeypatch.setattr(module, "IDENTITY_LOG_PATH", tmp_path / "engine.log")
+    monkeypatch.setattr(module, "scoped_delete_credential",
+                        lambda pod_id, secret: FakeScopedPodDelete("pod-2"))
+    monkeypatch.setattr(module, "urlopen",
+                        lambda *args, **kwargs: pytest.fail("a refused credential must not reach the provider"))
+    path = tmp_path / "deadline"
+    with pytest.raises(module.PodWatchdogError, match="termination_denied") as refused:
+        module.run(path, 100)
+    assert refused.value.reason == "credential_scope_mismatch"
+    assert json.loads(path.with_suffix(".ready").read_text()) == {
+        "pid": os.getpid(), "cause": "termination_denied"}
+
+
+def test_run_fails_closed_when_the_provider_refuses_its_own_delete(tmp_path, monkeypatch):
+    module = watchdog_module()
+    monkeypatch.setenv("RUNPOD_POD_ID", "pod-1")
+    monkeypatch.setenv("RUNPOD_API_KEY", "fake-only")
+    monkeypatch.setattr(module, "IDENTITY_LOG_PATH", tmp_path / "engine.log")
+    methods = []
+
+    def provider(request, *, timeout):
+        methods.append(request.get_method())
+        if request.get_method() == "GET":
+            return provider_response(b'{"actions":["terminate"]}')
+        raise HTTPError(request.full_url, 403, "fake-only", {}, None)
+
+    monkeypatch.setattr(module, "urlopen", provider)
+    path = tmp_path / "deadline"
+    with pytest.raises(module.PodWatchdogError, match="termination_denied") as refused:
+        module.run(path, 0.001)  # any finite bound is already in the past
+    assert refused.value.reason == "provider_refused"
+    assert methods == ["GET", "DELETE"]
+    assert json.loads(path.with_suffix(".ready").read_text()) == {
+        "pid": os.getpid(), "cause": "termination_denied"}
+    assert json.loads(path.with_suffix(".terminating").read_text())["deadline"] == 0.001
+
+
+def test_pod_deletes_exactly_its_own_pod_with_the_host_timer_disabled(request, tmp_path, monkeypatch):
+    """Plan 54 SP-34, CPU half: no host timer, and the pod still ends itself."""
+    import threading
+
+    module = watchdog_module()
+    c = request.getfixturevalue("retained")
+    pod_id = "pod-1"
+    path, log = tmp_path / "deadline", tmp_path / "engine.log"
+    monkeypatch.setattr(module, "DEADLINE_PATH", path)
+    monkeypatch.setattr(module, "IDENTITY_LOG_PATH", log)
+    monkeypatch.setenv("RUNPOD_POD_ID", pod_id)
+    monkeypatch.setenv("RUNPOD_API_KEY", "fake-only")
+    deleted = []
+
+    class PodScopedDeleteCredential:
+        """In memory only: no live credential is placed anywhere (Owner pending)."""
+
+        def __init__(self):
+            self.pod_id = pod_id
+
+        def delete(self):
+            deleted.append(self.pod_id)
+
+    monkeypatch.setattr(module, "scoped_delete_credential", lambda pod_id, secret: PodScopedDeleteCredential())
+    methods = []
+
+    def provider(request, *, timeout):
+        methods.append(request.get_method())
+        assert request.get_method() == "GET", "only the arming probe may reach the provider"
+        return provider_response(b'{"actions":["terminate"]}')
+
+    monkeypatch.setattr(module, "urlopen", provider)
+
+    class PodClock:
+        """The pod's own wall clock: parked until the test reaches the deadline."""
+
+        def __init__(self, now):
+            self.now, self.pod_thread = now, None
+            self.parked, self.reached = threading.Event(), threading.Event()
+
+        def time(self):
+            return self.now
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            if threading.current_thread() is self.pod_thread:
+                self.parked.set()
+                self.reached.wait(5)
+
+    clock = PodClock(c.clock())
+    monkeypatch.setattr(module, "time", clock)
+    threads, errors = [], []
+
+    class Child:
+        def __init__(self, command):
+            self.thread = threading.Thread(target=self._run, args=(float(command[-1]),), daemon=True)
+            clock.pod_thread = self.thread  # set before start: the pod's sleeps park
+            threads.append(self.thread)
+            self.thread.start()
+
+        def _run(self, deadline):
+            try:
+                module.run(path, deadline)
+            except BaseException as exc:  # noqa: BLE001 - surface, never hide, a child failure
+                errors.append(exc)
+
+        def poll(self):
+            return None if self.thread.is_alive() else 1
+
+        def wait(self, timeout=None):
+            self.thread.join(timeout)
+            return 1
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(module.subprocess, "Popen", lambda command, *args, **kwargs: Child(command))
+    original_exec = c.pod.exec
+
+    def execute(command, timeout=600):
+        if command.startswith("python3 -c "):
+            saved = c.read()["self_stop"]
+            output = io.StringIO()
+            with redirect_stdout(output):
+                try:
+                    module.main(["publish", saved["deadline"], saved["generation"]])
+                except SystemExit as exc:
+                    return exc.code, output.getvalue(), ""
+            return 0, output.getvalue(), ""
+        return original_exec(command, timeout)
+
+    monkeypatch.setattr(c.pod, "exec", execute)
+    # The host's own deadline timer is off: nothing but the pod can end it.
+    c.host.timer = lambda seconds, callback: None
+    c.host.acquire(c.grant, requested_idle_seconds=10)
+    assert c.host.deadline_timer is None
+    assert c.read()["pod_id"] == pod_id and c.read()["state"] == "claimed"
+    assert c.read()["self_stop"]["acknowledged"] is True
+    assert clock.parked.wait(5)  # the pod's watchdog is running, short of its deadline
+    assert deleted == [] and c.deletes == [] and methods == ["GET"]
+    clock.now = c.read()["self_stop"]["deadline"]
+    clock.reached.set()
+    threads[0].join(5)
+    assert not threads[0].is_alive() and errors == []
+    assert deleted == [pod_id]  # the pod deleted exactly itself, and only once
+    assert c.deletes == []  # the host deleted nothing
+    assert json.loads(path.with_suffix(".terminating").read_text())["deadline"] == clock.now
+    assert "watchdog=armed delete_permission=unproven_until_used" in log.read_text()
+
+
+def test_claim_releases_a_pod_whose_scoped_credential_is_refused(request, tmp_path, monkeypatch, capsys):
+    module = watchdog_module()
+    c = request.getfixturevalue("retained")
+    monkeypatch.setattr(module, "DEADLINE_PATH", tmp_path / "deadline")
+    monkeypatch.setattr(module, "IDENTITY_LOG_PATH", tmp_path / "engine.log")
+    monkeypatch.setenv("RUNPOD_POD_ID", "pod-1")
+    monkeypatch.setenv("RUNPOD_API_KEY", "fake-only")
+    monkeypatch.setattr(module, "scoped_delete_credential",
+                        lambda pod_id, secret: module.PodDeleteCredential("pod-2", "fake-only"))
+    monkeypatch.setattr(module, "urlopen",
+                        lambda *args, **kwargs: pytest.fail("a refused credential must not reach the provider"))
+    original_popen = module.subprocess.Popen
+    path = tmp_path / "deadline"
+
+    def spawn(command, *args, **kwargs):
+        if command[:2] != [module.sys.executable, str(module.PROGRAM_PATH)]:
+            return original_popen(command, *args, **kwargs)
+        deadline = c.read()["self_stop"]["deadline"]
+        try:
+            module.run(path, deadline)
+        except module.PodWatchdogError:
+            pass  # the child exits after writing its fixed cause
+        return SimpleNamespace(poll=lambda: 1, wait=lambda **kw: 1, kill=lambda: None)
+
+    original_exec = c.pod.exec
+
+    def execute(command, timeout=600):
+        if command.startswith("python3 -c "):
+            saved = c.read()["self_stop"]
+            output = io.StringIO()
+            with redirect_stdout(output):
+                try:
+                    module.main(["publish", saved["deadline"], saved["generation"]])
+                except SystemExit as exc:
+                    return exc.code, output.getvalue(), ""
+            return 0, output.getvalue(), ""
+        return original_exec(command, timeout)
+
+    monkeypatch.setattr(module.subprocess, "Popen", spawn)
+    monkeypatch.setattr(c.pod, "exec", execute)
+    with pytest.raises(module.PodWatchdogError, match="not acknowledged"):
+        c.host.acquire(c.grant, requested_idle_seconds=10)
+    assert c.read()["self_stop"]["acknowledged"] is False
+    assert c.read()["state"] == "cleanup_complete" and c.deletes == ["pod-1"]
+    assert "can't stop itself" in capsys.readouterr().err
