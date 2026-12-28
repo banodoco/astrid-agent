@@ -17,14 +17,17 @@ def _bound(record, expected):
 def _association(record, select, source=None, boundary=None):
     from .commit import _document_pin
 
+    # A batch accepted before enforcement recorded its selected-PARAM
+    # semantic bindings logically, with none of them physical (its compiler
+    # effects still are). Such a record keeps the shape it was recorded with.
+    # Once any semantic binding stored its physical image the record is
+    # enforced, so every semantic binding, one stripped of its image
+    # included, is re-proved against the reconstructed closure and refused.
+    enforced = any('physical_ref' in binding for binding in record['bindings']
+                   if binding['key'] in ('scalar.target', 'scalar.owner', 'params.element'))
+
     def bound(expected):
-        # Only a record that stored the physical binding for this key can be
-        # re-proved against the reconstructed closure. A native-only binding
-        # (a batch accepted before enforcement, together with its compiler
-        # effects) keeps the logical shape it was recorded with.
-        if source is not None and any(
-                binding['key'] == expected['key'] and 'physical_ref' in binding
-                for binding in record['bindings']):
+        if source is not None and enforced:
             from ._commit_patch import canonical_site
 
             physical, path = canonical_site(source, expected['ref'], [])
