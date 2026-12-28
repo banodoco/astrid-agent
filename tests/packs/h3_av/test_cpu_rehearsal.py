@@ -30,10 +30,13 @@ FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "h3_cpu"
 
 
 def _request() -> object:
+    # Continuation is derived from placement and video ownership; the retired
+    # ``continuation`` request switch is refused (request_v2.py:865). Wire times
+    # are exact rationals on the 24 fps native clock, so 5/3 s is 40 frames.
     return normalize_request({
-        "version": 2, "duration": 8 / 3, "prompt": "continue", "continuation": True,
+        "version": 2, "duration": "8/3", "prompt": "continue",
         "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
-                   "at": {"frame": 0}, "range": [0, 5 / 3]}],
+                   "at": {"frame": 0}, "range": [0, "5/3"]}],
         "settings": {},
     })
 
@@ -121,8 +124,9 @@ def fake_comfy(tmp_path):
     source = tmp_path / "source.mp4"
     subprocess.run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24:d=1.6666666667", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.6666666667",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(source),
+        "-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24:d=1.6666666667",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.6666666667",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "48000", "-shortest", str(source),
     ], check=True, capture_output=True, timeout=60)
     graph, compilation = _generate_graph(tmp_path, source)
     root = tmp_path / "comfy"
