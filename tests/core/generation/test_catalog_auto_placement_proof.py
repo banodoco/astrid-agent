@@ -132,7 +132,7 @@ def test_cli_auto_dispatches_each_catalog_mode_by_declared_execution(
     }
     assignments = [value for name, item in inputs.items()
                    if (value := f"{name}={json.dumps(item)}")]
-    monkeypatch.setattr("astrid.sdk.generation._resolve_invoke_destination",
+    monkeypatch.setattr("astrid.sdk.generation._resolve_invoke_project",
                         lambda **kw: (kw.get("out"), "proof-project"))
     prompt = ([] if selection == "--entry" or "prompt" in inputs or entry.modality != "image"
               else ["placement proof"])
@@ -295,7 +295,7 @@ def test_provider_audio_without_mode_resolves_same_default_path_for_none_and_aut
     monkeypatch.setattr(GenerationFacade, "_invoke", invoke)
     monkeypatch.setattr(GenerationFacade, "_generate_on_target_impl",
                         lambda *a, **k: pytest.fail("provider audio entered Comfy target path"))
-    monkeypatch.setattr("astrid.sdk.generation._resolve_invoke_destination",
+    monkeypatch.setattr("astrid.sdk.generation._resolve_invoke_project",
                         lambda **kw: (kw.get("out"), "proof-project"))
     request = {name: _input_value(name) for name in spec.requires}
 

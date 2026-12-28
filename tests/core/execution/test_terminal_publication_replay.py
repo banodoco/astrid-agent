@@ -5,6 +5,7 @@ import json
 import pytest
 
 from astrid.core.execution import generic_host
+from astrid.core.execution import terminal_publication
 from astrid.core.execution.generic_host import RuntimeProtocolClient
 from astrid_runtime_client import WorkspaceClient
 from astrid_runtime_client.generated import ApiError
@@ -52,6 +53,47 @@ def _join(case):
     if owner is not None:
         owner.join(timeout=3)
         assert not owner.is_alive()
+
+
+def test_runtime_refusal_ends_publication_loop_with_the_runtime_reason(settlement_case, monkeypatch):
+    """A Runtime RPC refusal is a verdict: the handshake fails closed, never spins."""
+    case = settlement_case
+    case.mode = "replay"
+    monkeypatch.setattr(terminal_publication, "TERMINAL_RECONCILE_MAX_REFUSALS", 2)
+    refusals = []
+
+    def transport(method, path, headers, body):
+        payload = json.loads(body)
+        if path.endswith("/settle"):
+            refusals.append(path)
+            raise ApiError(503, "runtime_unavailable", "terminal publication is unavailable")
+        assert path.endswith("/fail")
+        with case.service.store._mutex:
+            response = case.service.fail_attempt(case.attempt["attempt_id"], payload,
+                                                 idempotency_key=headers["Idempotency-Key"])
+        return 200, {}, json.dumps(response).encode()
+
+    wire = WorkspaceClient("http://offline.invalid", transport=transport)
+    generated = case.host.client.generated
+    monkeypatch.setattr(generated, "settle_attempt", wire.settle_attempt)
+
+    def fail(attempt_id, **request):
+        return RuntimeProtocolClient._terminal_evidence_request(wire, "fail_attempt", attempt_id, request)
+
+    monkeypatch.setattr(generated, "fail_attempt", fail)
+    with pytest.raises(ApiError):
+        _run(case)
+    owner = case.host._reconciliation_owners[case.attempt["attempt_id"]]
+    owner.join(timeout=5)
+    assert not owner.is_alive()
+    assert len(refusals) >= 2
+    stored = case.service.task(case.task_id)["task"]
+    assert stored["status"] == "failed"
+    assert "runtime_unavailable" in json.dumps(stored)
+    _assert_resolved(case, "failed")
+    receipt = json.loads((case.root / "result.json").read_text())
+    assert receipt["status"] in {"failed", "partial"}
+    assert "runtime_unavailable" in json.dumps(receipt)
 
 
 def _fail_after_outputs(case, monkeypatch):

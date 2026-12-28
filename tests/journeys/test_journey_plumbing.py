@@ -12,6 +12,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -404,6 +405,38 @@ def test_runtime_access_comes_from_discovery_and_the_astrid_credential(tmp_path:
     assert journey.read_runtime_access(tmp_path) == ("http://127.0.0.1:9", "t0k")
     with pytest.raises(JourneyFailure, match="no running Runtime"):
         journey.read_runtime_access(tmp_path / "other")
+
+
+@pytest.mark.parametrize("changed", [None, "actor_id", "runtime_session_id", "realm_id", "runtime_instance_id", "schema_digest"])
+def test_quick_lists_only_with_the_verified_adopted_authority(runtime_server, changed) -> None:
+    common = {"protocol": journey.PROTOCOL, "schema_digest": journey.SCHEMA_DIGEST}
+    health = {**common, "status": "ok", "identity": None, "runtime_instance_id": "instance", "runtime_session_id": "boot"}
+    handshake = {**common, "session_id": "handshake-session", "actor_id": "client", "realm_id": "realm",
+                 "scopes": ["handshake", "projects:read"]}
+    if changed:
+        (health if changed in health else handshake)[changed] = "" if changed in {"actor_id", "runtime_session_id"} else "stale"
+    project = {"project_id": "p", "realm_id": "realm", "slug": reference_realm.PROJECT_SLUG, "name": "Quick",
+               "version": 1, "created_at": "2026-01-01", "updated_at": "2026-01-01"}
+    timeline = {"timeline_id": reference_realm.TIMELINE_ID, "head_revision_id": "r"}
+    server = runtime_server({
+        ("GET", "/v1/health"): lambda p, b: (200, health),
+        ("POST", "/v1/handshake"): lambda p, b: (200, handshake),
+        ("GET", "/v1/projects"): lambda p, b: (200, {"items": [project], "next_cursor": None}),
+        ("GET", "/v1/projects/p/timelines"): lambda p, b: (200, {"items": [timeline], "next_cursor": None}),
+    })
+    if changed:
+        with pytest.raises(JourneyFailure, match="adopted workspace"):
+            journey._quick_workspace_refs(server.endpoint, "tok", realm_id="realm", instance_id="instance")
+        assert [req["path"] for req in server.requests] == ["/v1/health", "/v1/handshake"]
+        return
+    selected, head = journey._quick_workspace_refs(server.endpoint, "tok", realm_id="realm", instance_id="instance")
+    assert selected["project_id"] == "p" and head == timeline
+    assert len(server.requests) == 4
+    for request in server.requests[2:]:
+        assert request["headers"]["Authorization"] == "Bearer tok"
+        expected, = parse_qs(urlsplit(request["path"]).query)["expected_authority"]
+        assert json.loads(expected) == {"actor_id": "client", "realm_id": "realm", "runtime_instance_id": "instance",
+                                        "runtime_session_id": "boot"}
 
 
 def test_task_events_follow_the_cursor(runtime_server) -> None:
@@ -909,3 +942,12 @@ def test_disk_sample_counts_the_journeys_tree_not_the_volumes_free_space(tmp_pat
     monkeypatch.setattr(journey, "DISK_BUDGET", 1000)
     with pytest.raises(JourneyFailure, match="disk_budget"):
         runner.sample()
+
+
+def test_quick_lists_refuse_a_non_local_runtime_before_transport(monkeypatch) -> None:
+    def no_transport(*args, **kwargs):
+        pytest.fail("the adopted endpoint must be validated before the first request")
+
+    monkeypatch.setattr(journey.WorkspaceClient, "health", no_transport)
+    with pytest.raises(journey.WorkspaceClientError, match="loopback"):
+        journey._quick_workspace_refs("https://example.invalid", "tok", realm_id="realm", instance_id="instance")
