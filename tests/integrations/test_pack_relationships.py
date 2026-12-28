@@ -607,3 +607,51 @@ def test_only_one_admitted_entry_of_the_installed_pack_is_active(world, capsys, 
                                                  "status": "admitted"}]
     assert rows["retake"]["calls"] == [] and rows[HOST]["called_by"] == []
     _join(world, HOST, capsys)
+
+
+def test_a_saved_workflow_collision_and_a_rejected_entry_leave_no_phantom_active_entry(
+        world, capsys, monkeypatch, tmp_path):
+    """A saved workflow sharing a public id, or a manifest the registry rejects, is never active."""
+    _install_caller_and_two_hosts(world)
+    _declared_rows(monkeypatch, extra=[
+        _stand_in_row(SECOND_HOST, world, "remote", operations=[
+            {"operation": "reference.strength", "version": 1, "summary": CALL_SUMMARY}]),
+        _stand_in_row("retake", world, "run", calls=[_declared_call(HOST, "h3")]),
+    ])
+    receipt = {"caller": "retake", **_declared_call(HOST, "h3"), "receipt": {"job": "j1"}}
+    entry = {"id": "generate video --entry h3", "active": True, "status": "admitted"}
+    used = [{"pack_id": "retake", "host": HOST, "entry": "h3", "operation": "reference.strength",
+             "version": 1, "receipt": {"job": "j1"}}]
+
+    rows = _rows(_app_view(world))
+    assert rows[HOST]["public_entries"] == [entry] and rows[HOST]["used_by"] == []
+    record_receipt(world.root, receipt)
+    rows = _rows(_app_view(world))
+    assert rows[HOST]["used_by"] == used
+    _join(world, HOST, capsys)
+
+    # A saved workflow entry answers to the same id: the entrypoint no longer names one entry.
+    saved = tmp_path / "saved-entries"
+    (saved / "h3").mkdir(parents=True)
+    (saved / "h3" / "entry.json").write_text(json.dumps({
+        "id": "h3", "kind": "video", "modes": [], "bundle": "workflow.py",
+        "needs": [], "binds": {}, "defaults": {}}), encoding="utf-8")
+    monkeypatch.setenv("VIBECOMFY_ENTRIES_DIR", str(saved))
+    rows = _rows(_app_view(world))
+    assert rows[HOST]["public_entries"] == [{**entry, "active": False, "status": "ambiguous"}]
+    assert rows["retake"]["public_entries"] == [{"id": "retake.run", "active": True,
+                                                 "status": "admitted"}]
+    _join(world, HOST, capsys)
+    monkeypatch.delenv("VIBECOMFY_ENTRIES_DIR")
+    assert _rows(_app_view(world))[HOST]["public_entries"] == [entry]
+
+    # A host manifest the registry rejects publishes no entry: no active entry, no declared
+    # call to it, and the stored receipt is kept but is no longer use of anything.
+    manifest = next((world.root / HOST / "extensions" / "vibecomfy.workflows").glob("*.y*ml"))
+    manifest.write_text("ready_root: [unterminated\n", encoding="utf-8")
+    rows = _rows(_app_view(world))
+    assert rows[HOST]["public_entries"] == [{**entry, "active": False, "status": "not_admitted"}]
+    assert rows["retake"]["calls"] == [] and rows[HOST]["called_by"] == []
+    assert rows[HOST]["used_by"] == [] and rows[SECOND_HOST]["used_by"] == []
+    assert read_receipts(world.root) == used
+    _join(world, HOST, capsys)

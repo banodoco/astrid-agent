@@ -389,13 +389,30 @@ def _entry_matches(entrypoint: str, pack_id: str, row: Mapping[str, Any]) -> boo
             or entrypoint.endswith(f"--entry {identifier}"))
 
 
+def _saved_entry_ids() -> frozenset[str]:
+    """Ids of the person's saved workflow entries (``VIBECOMFY_ENTRIES_DIR``).
+
+    Read from the same discovery the generation selection uses, so a saved entry that
+    shares an id with a pack's public entry is the collision selection refuses. Absent
+    VibeComfy, or an unreadable saved entry, there is no saved id to collide with.
+    """
+    try:
+        from vibecomfy.entries import discover_entries
+
+        return frozenset(str(row["id"]) for row in discover_entries())
+    except Exception:  # noqa: BLE001 - descriptive only; the saved entry's own reader reports it
+        return frozenset()
+
+
 def _shared_entry_ids(entries: Mapping[str, Sequence[Mapping[str, Any]]],
-                      installed: set[str] | None) -> frozenset[str]:
-    """Public entry ids that two packs publish, which no entrypoint resolves safely.
+                      installed: set[str] | None,
+                      saved: frozenset[str] = frozenset()) -> frozenset[str]:
+    """Public entry ids that two owners publish, which no entrypoint resolves safely.
 
     With a known group only the installed packs count: a bundled pack that is not
     in the collection (for example a bundled generator sharing the stock host's entry
-    id) must not make an installed host's entry ambiguous.
+    id) must not make an installed host's entry ambiguous. A saved workflow entry is an
+    owner too: it shares the id namespace, so an id it also publishes is ambiguous.
     """
     rows = {pack_id: pack_rows for pack_id, pack_rows in entries.items()
             if installed is None or pack_id in installed}
@@ -403,7 +420,7 @@ def _shared_entry_ids(entries: Mapping[str, Sequence[Mapping[str, Any]]],
         identifier for identifier in {str(row.get("id") or "")
                                       for pack_rows in rows.values() for row in pack_rows}
         if sum(1 for pack_rows in rows.values() for row in pack_rows
-               if str(row.get("id") or "") == identifier) > 1
+               if str(row.get("id") or "") == identifier) + (identifier in saved) > 1
     )
 
 
@@ -568,7 +585,7 @@ def build_relationship_view(
         entries = _admitted_entries(registry, sorted(facts))
     except Exception:  # noqa: BLE001 - descriptive only; the registry reports the bad manifest
         entries = {}
-    shared_ids = _shared_entry_ids(entries, admitted)
+    shared_ids = _shared_entry_ids(entries, admitted, _saved_entry_ids())
     seen_calls = {(record.caller, record.identity) for record in all_calls}
     for record in _declared_calls(registry, entries, admitted):
         if (record.caller, record.identity) not in seen_calls:
