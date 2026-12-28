@@ -1,8 +1,19 @@
-"""RunPod machine observations, based on recorded provider responses."""
+"""RunPod machine observations, based on recorded provider responses.
 
+Also the home of the per-claim provider-fact cache (Plan 54 SP-7): a claim's
+provider facts are recorded once, at the read that attests them, and a later
+job of the same claim reads them instead of the provider — while the one read
+it does make still reports the same machine identity.
+"""
+
+import hashlib
+import json
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
@@ -99,6 +110,100 @@ def parse_rest_pod(record: Mapping[str, Any], *, strict: bool = False) -> Machin
 
 def parse_rest_list_item(record: Mapping[str, Any], *, strict: bool = False) -> MachineRecord:
     return _parse(record, _REST_KEYS, strict=strict, sdk=False)
+
+
+#: The identity fields one provider read attests for cached provider facts. A
+#: changed machine identity — another physical machine, image, volume, mount or
+#: GPU count — voids that claim's facts (Plan 54 SP-7).
+MACHINE_IDENTITY_FIELDS = (
+    "id", "machineId", "imageName", "networkVolumeId", "volumeMountPath",
+    "dataCenterId", "gpuCount",
+)
+
+
+def _identity_value(value: Any) -> Any:
+    """One provider field as a witness compares it: scalars only, absent stays absent."""
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    return None
+
+
+def machine_identity(record: Mapping[str, Any]) -> str:
+    """The machine identity one provider read attests (Plan 54 SP-7).
+
+    Cached provider facts belong to exactly one machine identity. The witness
+    covers the identity fields the read reports, so a pod that moved to another
+    machine, image, volume, mount or GPU count — or a read that reports
+    different facts — no longer matches, and the facts are observed again.
+    """
+    witness = {key: _identity_value(record.get(key)) for key in MACHINE_IDENTITY_FIELDS}
+    machine = record.get("machine")
+    witness["gpuDisplayName"] = (_identity_value(machine.get("gpuDisplayName"))
+                                 if isinstance(machine, Mapping) else None)
+    return hashlib.sha256(json.dumps(witness, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class ClaimProviderFacts:
+    """The provider facts one attested claim recorded (Plan 54 SP-7).
+
+    ``observation`` is the preparation layer's own record shape
+    (``RunPodTargetObservation.to_dict()``), kept a plain mapping here so the
+    provider layer does not import the preparation layer.
+    """
+
+    claim_ref: tuple[str, str, str]
+    machine_identity: str
+    observation: Mapping[str, Any]
+    volume: Mapping[str, Any] | None
+    gpu_type: str
+    datacenter_id: str | None
+    gpu_count: int
+    hourly_usd: float
+
+
+class ProviderFactCache:
+    """Provider facts per attested claim; a warm job makes one provider call.
+
+    Plan 54 SP-7. Facts are attested where a claim is observed and are reused
+    by the claim's later jobs while the job's single liveness read still
+    reports the machine identity they were recorded for. Nothing here decides
+    custody: a claim with no attestation, or a changed identity, misses and the
+    caller observes the provider again.
+    """
+
+    def __init__(self, *, max_claims: int = 8) -> None:
+        self._lock = threading.Lock()
+        self._facts: "OrderedDict[tuple[str, str, str], ClaimProviderFacts]" = OrderedDict()
+        self._max_claims = max(1, int(max_claims))
+
+    def attest(self, facts: ClaimProviderFacts) -> ClaimProviderFacts:
+        """Record one claim's facts; the oldest claim is forgotten past the bound."""
+        with self._lock:
+            self._facts[facts.claim_ref] = facts
+            self._facts.move_to_end(facts.claim_ref)
+            while len(self._facts) > self._max_claims:
+                self._facts.popitem(last=False)
+        return facts
+
+    def reuse(self, claim_ref: tuple[str, str, str], machine_identity: str) -> ClaimProviderFacts | None:
+        """The claim's facts, unless this read reports another machine identity."""
+        with self._lock:
+            facts = self._facts.get(claim_ref)
+            if facts is None:
+                return None
+            if facts.machine_identity != machine_identity:
+                del self._facts[claim_ref]
+                return None
+            return facts
+
+    def clear(self) -> None:
+        with self._lock:
+            self._facts.clear()
+
+
+#: This process's provider-fact cache: one entry per attested claim.
+PROVIDER_FACTS = ProviderFactCache()
 
 
 class ProviderRefused(PlacementRefused):

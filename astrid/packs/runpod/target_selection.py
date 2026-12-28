@@ -37,6 +37,7 @@ from .provider import account_gate, parse_rest_pod, provider_budget
 from .worker_preparation import (
     AcquisitionUnresolvedError,
     CapacityExhaustedError,
+    ClaimProviderFacts,
     RunPodTargetContract,
     TargetObservationError,
     _validate_completed_release,
@@ -606,6 +607,28 @@ class RunPodSelectionOwner:
         except (OSError, ValueError):
             pass
 
+    def _refuse_unconfirmed(self, record: Mapping[str, Any], acquired: Mapping[str, Any],
+                            exc: BaseException) -> PaidSelectionError:
+        """Name the failed gate, keep the journal for cleanup, and return the refusal.
+
+        The job's own exact read and the gates that follow it refuse through
+        this one place, so a read that fails before the gates does not invent a
+        second custody outcome.
+        """
+        # Every gate names itself; a failure outside any gate is reported as such.
+        gate = getattr(exc, "runpod_gate", None) or "unclassified"
+        logging.getLogger(__name__).exception(
+            "RunPod provider contract failed; gate=%s (%s)", gate, type(exc).__name__, exc_info=False)
+        replace_target_record(
+            self.path, {**acquired, "state": "cleanup_pending", "reconciliation_required": True,
+                        "failed_gate": gate},
+            operation_id=record["operation_id"])
+        # Our own gate messages are fixed, secret-free text; other exceptions are named by type only.
+        detail = (str(exc) if isinstance(exc, TargetObservationError)
+                  else f"unexpected {type(exc).__name__}")
+        return PaidSelectionError(
+            f"unconfirmed {gate} gate: {detail}; exact claim requires cleanup", gate=gate, custody="exact")
+
     async def _select(self, consent: PaidRunConsent | ClaimedJob, *, dry_run: bool = False,
                       lease: Mapping[str, Any] | None = None, lock_held: bool = False,
                       cancelled: Callable[[], bool] | None = None) -> Mapping[str, Any]:
@@ -885,9 +908,31 @@ class RunPodSelectionOwner:
                     write_token_file(token_path, config.https_token)
                 config = config.merge(https_token=read_token_file(token_path))
                 token_reference = {"https_token_file": str(token_path)}
+            claim_ref: tuple[str, str, str] | None = None
+            facts: ClaimProviderFacts | None = None
+            liveness: tuple[int, dict[str, Any] | None] | None = None
+            if record is not None and record.get("state") == "claimed" and record.get("target_identity_verified") is True:
+                # Plan 54 SP-7: this job's one provider call is the exact pod
+                # GET. It proves the pod is live and attests the machine
+                # identity the claim's facts — inventory, volume, machine and
+                # rate — were recorded for; only a changed identity asks the
+                # provider for them again.
+                claim_ref = worker_preparation.provider_claim_ref(
+                    p.provider_account_ref, operation_id=record["operation_id"], pod_id=record["pod_id"])
+                try:
+                    liveness = await asyncio.to_thread(read_exact_pod, config.api_key, str(record["pod_id"]))
+                except Exception as exc:
+                    raise self._refuse_unconfirmed(record, record, exc) from None
+                if liveness[1] is not None:
+                    liveness = (liveness[0], normalize_pod(liveness[1]))
+                if liveness[0] == 200 and liveness[1] is not None:
+                    facts = worker_preparation.reuse_attested_provider_facts(claim_ref, liveness[1])
             try:
-                observed_volume = (await resolve_existing_volume(config.api_key, p.volume_id)
-                                   if p.volume_id is not None else None)
+                if facts is None:
+                    observed_volume = (await resolve_existing_volume(config.api_key, p.volume_id)
+                                       if p.volume_id is not None else None)
+                else:
+                    observed_volume = dict(facts.volume) if facts.volume is not None else None
                 inspect_volume_records(RunPodTargetContract(
                     "unclaimed", offer.gpu_type, p.image, p.volume_id, p.volume_name,
                     p.volume_size_gb, datacenter_id=datacenter,
@@ -1002,17 +1047,23 @@ class RunPodSelectionOwner:
                              if consent.policy_digest is not None else {})}
             if record["state"] == "claimed":
                 _require_allocation_bound(record)
-                try:
-                    observation = await observe_exact_target(config.api_key, RunPodTargetContract(
-                        str(record["pod_id"]), offer.gpu_type_id or offer.gpu_type, p.image, p.volume_id, p.volume_name,
-                        p.volume_size_gb, record["request_name"], datacenter, defer_machine=True,
-                    ))
-                except Exception as exc:
-                    logging.getLogger(__name__).exception(
-                        "RunPod claimed pod observation failed (%s)", type(exc).__name__, exc_info=False)
-                    error = AcquisitionUnresolvedError("exact journal-owned pod observation is unresolved")
-                    error.cause = "machine"
-                    raise error from None
+                # Plan 54 SP-7: a claim whose facts still hold skips the
+                # inventory read; a claim with no attestation, or a machine
+                # identity this job's read no longer attests, observes again.
+                if facts is None:
+                    try:
+                        observation = await observe_exact_target(config.api_key, RunPodTargetContract(
+                            str(record["pod_id"]), offer.gpu_type_id or offer.gpu_type, p.image, p.volume_id, p.volume_name,
+                            p.volume_size_gb, record["request_name"], datacenter, defer_machine=True,
+                        ))
+                    except Exception as exc:
+                        logging.getLogger(__name__).exception(
+                            "RunPod claimed pod observation failed (%s)", type(exc).__name__, exc_info=False)
+                        error = AcquisitionUnresolvedError("exact journal-owned pod observation is unresolved")
+                        error.cause = "machine"
+                        raise error from None
+                else:
+                    observation = worker_preparation.attested_target_observation(facts)
                 acquired_record = dict(record)
             else:
                 if isinstance(consent, ClaimedJob):
@@ -1099,35 +1150,43 @@ class RunPodSelectionOwner:
                 limits = dict(acquired_record["paid_limits"])
                 expires = _utc(limits["expires_at"])
             try:
-                status, exact = await asyncio.to_thread(read_exact_pod, config.api_key, observation.pod_id)
-                if exact is not None:
-                    exact = normalize_pod(exact)
+                if liveness is None:
+                    liveness = await asyncio.to_thread(read_exact_pod, config.api_key, observation.pod_id)
+                    if liveness[1] is not None:
+                        liveness = (liveness[0], normalize_pod(liveness[1]))
+                status, exact = liveness
                 if (status != 200 or exact is None
                         or (p.volume_id is not None and exact.get("volumeMountPath") != p.mount_path)
                         or _exact_volume_id(exact) != p.volume_id):
                     raise PaidSelectionError("provider did not confirm the exact volume mount", gate="volume")
-                # GPU and datacenter come from GraphQL pod.machine and the provider gpuTypes
-                # catalog (REST reports machine {} and no gpuTypeId/dataCenterId on a correct
-                # fresh pod). Unreported or unequal fails closed; no REST fallback.
-                gpu_display, observed_datacenter = await asyncio.to_thread(
-                    worker_preparation.confirm_acquired_machine, config.api_key,
-                    RunPodTargetContract(
-                        observation.pod_id, offer.gpu_type_id or offer.gpu_type, p.image, p.volume_id,
-                        p.volume_name, p.volume_size_gb, record["request_name"], datacenter,
-                    ),
-                    timeout_seconds=max(1, min(_READINESS_TIMEOUT_SECONDS, int((expires - self.clock()).total_seconds()))),
-                )
-                observation = replace(observation, gpu_type=gpu_display, datacenter_id=observed_datacenter)
-                try:
-                    gpu_count = await asyncio.to_thread(
-                        worker_preparation.read_acquired_gpu_count, config.api_key, observation.pod_id)
-                    observed_rate = self.observed_hourly_usd(observation.pod_id)
-                except TargetObservationError as exc:
-                    raise PaidSelectionError(str(exc), gate="rate") from None
-                except Exception as exc:
-                    logging.getLogger(__name__).exception(
-                        "RunPod claimed pod rate observation failed (%s)", type(exc).__name__, exc_info=False)
-                    raise PaidSelectionError("actual hourly USD rate could not be read", gate="rate") from None
+                if facts is None:
+                    # GPU and datacenter come from GraphQL pod.machine and the provider gpuTypes
+                    # catalog (REST reports machine {} and no gpuTypeId/dataCenterId on a correct
+                    # fresh pod). Unreported or unequal fails closed; no REST fallback.
+                    gpu_display, observed_datacenter = await asyncio.to_thread(
+                        worker_preparation.confirm_acquired_machine, config.api_key,
+                        RunPodTargetContract(
+                            observation.pod_id, offer.gpu_type_id or offer.gpu_type, p.image, p.volume_id,
+                            p.volume_name, p.volume_size_gb, record["request_name"], datacenter,
+                        ),
+                        timeout_seconds=max(1, min(_READINESS_TIMEOUT_SECONDS, int((expires - self.clock()).total_seconds()))),
+                    )
+                    observation = replace(observation, gpu_type=gpu_display, datacenter_id=observed_datacenter)
+                    try:
+                        gpu_count = await asyncio.to_thread(
+                            worker_preparation.read_acquired_gpu_count, config.api_key, observation.pod_id)
+                        observed_rate = self.observed_hourly_usd(observation.pod_id)
+                    except TargetObservationError as exc:
+                        raise PaidSelectionError(str(exc), gate="rate") from None
+                    except Exception as exc:
+                        logging.getLogger(__name__).exception(
+                            "RunPod claimed pod rate observation failed (%s)", type(exc).__name__, exc_info=False)
+                        raise PaidSelectionError("actual hourly USD rate could not be read", gate="rate") from None
+                else:
+                    # Plan 54 SP-7: this job already made its one provider call,
+                    # and the claim's facts were recorded for that identity.
+                    observation = replace(observation, gpu_type=facts.gpu_type, datacenter_id=facts.datacenter_id)
+                    gpu_count, observed_rate = facts.gpu_count, facts.hourly_usd
                 if not pod_rate_within_offer(observed_rate, offer.hourly_usd, gpu_count):
                     raise PaidSelectionError(
                         "actual pod rate exceeds the offer rate times GPU count; fresh consent is required before work",
@@ -1136,17 +1195,16 @@ class RunPodSelectionOwner:
                     raise PaidSelectionError("claim preparation consumed its paid lifetime", gate="lifetime")
             except Exception as exc:
                 # Every gate names itself; a failure outside any gate is reported as such.
-                gate = getattr(exc, "runpod_gate", None) or "unclassified"
-                logging.getLogger(__name__).exception(
-                    "RunPod provider contract failed; gate=%s (%s)", gate, type(exc).__name__, exc_info=False)
-                pending = {**acquired_record, "state": "cleanup_pending", "reconciliation_required": True,
-                           "failed_gate": gate}
-                replace_target_record(self.path, pending, operation_id=record["operation_id"])
-                # Our own gate messages are fixed, secret-free text; other exceptions are named by type only.
-                detail = (str(exc) if isinstance(exc, TargetObservationError)
-                          else f"unexpected {type(exc).__name__}")
-                raise PaidSelectionError(
-                    f"unconfirmed {gate} gate: {detail}; exact claim requires cleanup", gate=gate, custody="exact") from None
+                raise self._refuse_unconfirmed(record, acquired_record, exc) from None
+            if facts is None:
+                # Attest what this claim observed, for its later jobs (Plan 54 SP-7).
+                worker_preparation.attest_provider_facts(
+                    worker_preparation.provider_claim_ref(
+                        p.provider_account_ref, operation_id=acquired_record["operation_id"],
+                        pod_id=observation.pod_id),
+                    exact, observation=observation, volume=observed_volume,
+                    gpu_type=observation.gpu_type, datacenter_id=observation.datacenter_id,
+                    gpu_count=gpu_count, hourly_usd=observed_rate)
             claimed = {
                 **acquired_record, "schema_version": "astrid.runpod.claim.v1", "state": "claimed",
                 "pod_id": observation.pod_id, "name": observation.pod_name,
