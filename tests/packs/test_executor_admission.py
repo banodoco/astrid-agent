@@ -32,20 +32,26 @@ def _pack(description: str) -> Path:
     base = Path(tempfile.mkdtemp(prefix="test-executor-admission-"))
     root = base / "test_pack"
     root.mkdir()
+    # schema_version 3 (the only admitted manifest schema): a v2 manifest is
+    # quarantined before its executors are scanned, so the bad executor below
+    # would never reach the folder loader this test pins. ``pack_api`` is
+    # required of every external pack root.
     _write(
         root / "pack.yaml",
-        """schema_version: 2
+        """schema_version: 3
 id: test_pack
 name: Test Pack
 version: 0.1.0
+pack_api: "2.0"
 description: A test pack.
-content:
-  executors: executors
 agent:
   purpose: Testing
+documentation:
+  kind: skill
+  path: docs/SKILL.md
 """,
     )
-    _write(root / "skill" / "SKILL.md", "# Test Pack\n\nAgent guide.")
+    _write(root / "docs" / "SKILL.md", "# Test Pack\n\nAgent guide.")
     comp = root / "executors" / "long"
     _write(
         comp / "executor.yaml",
