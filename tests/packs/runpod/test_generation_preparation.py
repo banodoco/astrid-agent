@@ -591,6 +591,11 @@ def test_retained_actual_gpu_id_mismatch_never_starts_preparation(retained, monk
     c = retained
     _claim(c)
     c.actual_gpu_id = "wrong-provider-gpu"
+    # Plan 54 SP-7: the job reuses the provider facts its claim attested only while the job's own
+    # read still reports the machine identity they were recorded for. This pod reports another
+    # machine, so the claim's facts are void and the job asks the provider again — where the
+    # catalog confirmation compares the GPU this machine reports with the accepted one and refuses.
+    c.pods[0]["machineId"] = "another-machine"
 
     confirmations = []
     def provider_confirmation(api_key, contract, *, timeout_seconds):
@@ -600,6 +605,8 @@ def test_retained_actual_gpu_id_mismatch_never_starts_preparation(retained, monk
     request, consent = _request_for_job(c)
     with pytest.raises(Exception, match="exact release or reconciliation required"):
         c.adapter.prepare(request, consent)
+    # The re-observation asks the provider for the machine facts once, and its refusal is never
+    # masked by a second attempt (the SP-7 reuse path is the one path that skips this call).
     assert len(confirmations) == 1
     assert c.creates == 1 and not c.pod.job_log
     assert c.read()["state"] == "cleanup_pending"

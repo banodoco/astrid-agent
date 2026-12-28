@@ -33,12 +33,15 @@ from astrid.core.util.time import utc_now_iso
 
 from .pod_fields import InvalidPodField, pod_field
 from .provider import (
+    PROVIDER_FACTS,
+    ClaimProviderFacts,
     ProviderNotStarted,
     ProviderRefused,
     _check_provider_cancelled,
     account_gate,
     async_provider_call,
     async_provider_operation,
+    machine_identity,
     provider_budget,
     provider_call,
 )
@@ -101,6 +104,50 @@ class CapacityExhaustedError(TargetObservationError):
             provider_status_code if type(provider_status_code) is int else None)
         self.provider_message = provider_message if provider_message else None
         super().__init__(message, gate=gate, **kwargs)
+
+
+def provider_claim_ref(account_ref: str, *, operation_id: Any, pod_id: Any) -> tuple[str, str, str]:
+    """The claim a provider-fact cache entry belongs to: account, operation, pod."""
+    return (str(account_ref), str(operation_id or ""), str(pod_id or ""))
+
+
+def attest_provider_facts(
+    claim_ref: tuple[str, str, str],
+    record: Mapping[str, Any],
+    *,
+    observation: RunPodTargetObservation,
+    volume: Mapping[str, Any] | None,
+    gpu_type: str,
+    datacenter_id: str | None,
+    gpu_count: int,
+    hourly_usd: float,
+) -> ClaimProviderFacts:
+    """Record one claim's provider facts, keyed by the identity ``record`` attests.
+
+    ``record`` is the claim's own exact pod read; Plan 54 SP-7 reuses these
+    facts only while a later read reports the same machine identity.
+    """
+    return PROVIDER_FACTS.attest(ClaimProviderFacts(
+        claim_ref=claim_ref, machine_identity=machine_identity(record),
+        observation=observation.to_dict(), volume=dict(volume) if volume is not None else None,
+        gpu_type=gpu_type, datacenter_id=datacenter_id, gpu_count=gpu_count, hourly_usd=hourly_usd,
+    ))
+
+
+def reuse_attested_provider_facts(
+    claim_ref: tuple[str, str, str], record: Mapping[str, Any],
+) -> ClaimProviderFacts | None:
+    """The claim's cached provider facts, or ``None`` when they no longer hold.
+
+    A changed machine identity drops them, so the caller observes the provider
+    again rather than running a job on facts no read still attests.
+    """
+    return PROVIDER_FACTS.reuse(claim_ref, machine_identity(record))
+
+
+def attested_target_observation(facts: ClaimProviderFacts) -> RunPodTargetObservation:
+    """The observation record one attested claim recorded, for the job path."""
+    return RunPodTargetObservation(**dict(facts.observation))
 
 
 def _provider_capacity_reason(cause: BaseException | None) -> tuple[int | None, str | None]:
