@@ -10,7 +10,9 @@ import stat
 import tempfile
 import unicodedata
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -39,11 +41,24 @@ def _entry_path(relative: str) -> bytes:
         raise ValueError(f"pack path is not valid UTF-8: {relative!r}") from exc
 
 
-def pack_digest(root: str | os.PathLike[str]) -> str:
-    """Return the pack-tree-v1 digest for a source tree.
+@dataclass(frozen=True)
+class _PackSourceSnapshot:
+    """One pack tree's content identity plus the bytes that produced it."""
+
+    digest: str
+    sources: Mapping[str, bytes]
+
+
+def _read_pack_tree(root: str | os.PathLike[str], *, retain_sources: bool = False) -> _PackSourceSnapshot:
+    """Read one pack tree once, optionally retaining its admitted Python bytes.
 
     Links and special files are refused before exclusions are applied. Excluded
     real directories are pruned without visiting their children.
+
+    With *retain_sources* the snapshot also carries the exact ``.py`` bytes
+    read while producing the digest, keyed by their POSIX path relative to the
+    root. An import that executes those bytes cannot run a file changed after
+    the content check that admitted it.
     """
     root_path = Path(root)
     root_stat = root_path.lstat()
@@ -52,6 +67,7 @@ def pack_digest(root: str | os.PathLike[str]) -> str:
 
     files: list[tuple[bytes, Path]] = []
     folded: set[str] = set()
+    sources: dict[str, bytes] = {}
 
     def walk(directory: Path, prefix: str = "") -> None:
         try:
@@ -97,7 +113,14 @@ def pack_digest(root: str | os.PathLike[str]) -> str:
         digest_input.extend(b"\0")
         digest_input.extend(file_hash)
         digest_input.extend(b"\n")
-    return hashlib.sha256(digest_input).hexdigest()
+        if retain_sources and relative_bytes.endswith(b".py"):
+            sources[relative_bytes.decode("utf-8")] = content
+    return _PackSourceSnapshot(hashlib.sha256(digest_input).hexdigest(), MappingProxyType(sources))
+
+
+def pack_digest(root: str | os.PathLike[str]) -> str:
+    """Return the pack-tree-v1 digest for a source tree."""
+    return _read_pack_tree(root).digest
 
 
 def _validate_pin(pin: Mapping[str, Any]) -> dict[str, Any]:

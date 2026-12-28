@@ -63,6 +63,7 @@ def test_pack_command_rejects_digest_excluded_script_directory(tmp_path: Path, e
 
 
 def test_selected_source_finder_rejects_digest_excluded_module(tmp_path: Path) -> None:
+    from astrid.core.pack.identity import _read_pack_tree
     from astrid.core.pack.imports import _PackSourceFinder, pack_module_path
 
     root = tmp_path / "hivemind"
@@ -70,7 +71,8 @@ def test_selected_source_finder_rejects_digest_excluded_module(tmp_path: Path) -
     source.parent.mkdir(parents=True)
     source.write_text("pass\n", encoding="utf-8")
     module_path, aliases = pack_module_path(Path(".generated/secret.py"))
-    finder = _PackSourceFinder({"hivemind": {"root": str(root)}}, {"hivemind": aliases})
+    finder = _PackSourceFinder({"hivemind": {"root": str(root)}}, {"hivemind": aliases},
+                               {str(root): _read_pack_tree(root)})
 
     with pytest.raises(ValueError, match="digest-excluded"):
         finder.find_spec(f"astrid.packs.hivemind.{module_path}")
