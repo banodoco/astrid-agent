@@ -59,6 +59,9 @@ _QUERY_FIELDS = ("host", "entry", "operation", "version", "shot_occurrence",
                  "input_id", "component", "expected_revision")
 _CONTRACT_FIELDS = ("operation", "version", "components", "summary", "schema")
 _VERDICT_FIELDS = ("applicable", "components", "limits", "reason", "fix")
+# What a selection may carry beyond the query: the provider it chose and what it pinned.
+_SELECTION_FIELDS = ("provider", "digest", "selection_revision", "owner", "point",
+                     "host_contribution", "host_digest")
 
 
 @dataclass(frozen=True)
@@ -321,7 +324,7 @@ def describe_public_entries(
     if index is None:
         index = build_agent_index()
     if entries is None:
-        entries = _workflow_entries()
+        entries = _workflow_entries(registry)
     index_packs = {str(row["pack_id"]): row for row in (index or {}).get("packs", ())
                    if isinstance(row, Mapping) and "pack_id" in row}
     roots = _pack_roots(registry)
@@ -420,11 +423,16 @@ def _problem_reason_fix(problem: Any) -> tuple[str, str]:
             getattr(problem, "fix", "") or f"fix {identifier} before selecting it")
 
 
-def _workflow_entries() -> list[dict[str, Any]]:
-    """EX-9's static workflow-entry projection, imported lazily."""
+def _workflow_entries(registry: Any = None) -> list[dict[str, Any]]:
+    """EX-9's static workflow-entry projection, imported lazily.
+
+    Given a registry, it is that registry's own admitted contributions: the entries a
+    caller previews and the entries it submits against are one inventory, not the process
+    default's.
+    """
     from astrid.core.generation.entries import contributed_entries
 
-    return list(contributed_entries())
+    return list(contributed_entries(registry=registry))
 
 
 # ------------------------------------------------------------------ preflight
@@ -449,7 +457,7 @@ def preflight(
     if index is None:
         index = build_agent_index()
     if entries is None:
-        entries = _workflow_entries()
+        entries = _workflow_entries(registry)
     index_packs = {str(row["pack_id"]): row for row in (index or {}).get("packs", ())
                    if isinstance(row, Mapping) and "pack_id" in row}
     roots = _pack_roots(registry)
@@ -470,6 +478,7 @@ def preflight(
         "remedies": [],
         "schema": None,
         "selection_revision": "",
+        "host_entry": None,
         "shot": dict(shot) if shot is not None else None,
     }
 
@@ -539,6 +548,7 @@ def preflight(
                            verdict.get("reason") or f"{parsed.host}.{parsed.entry} refuses this request",
                            verdict.get("fix") or "adjust the shot or ask the host for its supported inputs")
 
+    answer["host_entry"] = _host_entry_identity(parsed, entry, registry)
     choices, limitations = _provider_rows(parsed, points, registry, index_packs, roots)
     answer["choices"] = choices
     answer["limitations"].extend(limitations)
@@ -548,8 +558,20 @@ def preflight(
             f"no admitted provider implements {parsed.operation} v{parsed.version}",
             "generate without the effect: stock generation stays usable, and a provider can be "
             "installed and selected later"))
-    answer["selection_revision"] = _selection_revision(parsed, choices, group)
+    answer["selection_revision"] = _selection_revision(parsed, choices, group, answer["host_entry"])
     return answer
+
+
+def _host_entry_identity(parsed: CapabilityQuery, entry: Mapping[str, Any], registry: Any) -> dict[str, str]:
+    """The exact admitted host entry a preview was made against: contribution, point and digest."""
+    contribution = _entry_contribution(entry, registry)
+    return {
+        "host": parsed.host,
+        "entry": parsed.entry,
+        "contribution": str(entry.get("contribution", "")),
+        "point": "" if contribution is None else contribution.point,
+        "digest": "" if contribution is None else contribution.digest,
+    }
 
 
 def _shot_problem(parsed: CapabilityQuery, shot: Mapping[str, Any] | None) -> tuple[str, str, str] | None:
@@ -689,6 +711,19 @@ def _provider_rows(parsed: CapabilityQuery, points: Sequence[Any], registry: Any
                     f"{contribution.id} implements {parsed.operation} at {declared}, not v{parsed.version}",
                     f"ask for a version {contribution.id} declares, or update {contribution.id}"))
                 continue
+            # A declaration that names components applies only to them; none named = anywhere.
+            covering = [item for item in compatible
+                        if not parsed.component or not item.components
+                        or parsed.component in item.components]
+            if not covering:
+                covered = ", ".join(sorted({component for item in compatible
+                                            for component in item.components}))
+                limitations.append(_remedy(
+                    f"{contribution.id} implements {parsed.operation} v{parsed.version} only for "
+                    f"{covered}, not {parsed.component!r}",
+                    f"ask for a component {contribution.id} covers, or update {contribution.id}"))
+                continue
+            compatible = covering
             choices.append({
                 "provider": contribution.id,
                 "owner": point.owner,
@@ -713,12 +748,19 @@ def _provider_rows(parsed: CapabilityQuery, points: Sequence[Any], registry: Any
 
 
 def _selection_revision(parsed: CapabilityQuery, choices: Sequence[Mapping[str, Any]],
-                        group: Any) -> str:
-    """A content-derived revision for one preview; a later inventory yields another."""
+                        group: Any, host_entry: Mapping[str, Any] | None = None) -> str:
+    """A content-derived revision for one preview; a later inventory yields another.
+
+    It covers the exact host entry (contribution, point, digest) and, for every choice,
+    its owner, point and contribution, so a moved host or provider point changes it even
+    when the provider's own bytes do not.
+    """
     payload = {
         "contract_version": CAPABILITY_CONTRACT_VERSION,
         "query": parsed.to_dict(),
-        "choices": [{"provider": row["provider"], "api": row["api"], "digest": row["digest"]}
+        "host_entry": dict(host_entry) if host_entry is not None else None,
+        "choices": [{"provider": row["provider"], "owner": row["owner"], "point": row["point"],
+                     "pack": row["pack"], "api": row["api"], "digest": row["digest"]}
                     for row in choices],
         "revision": group.revision if group is not None else 0,
     }
@@ -746,49 +788,70 @@ def recheck_selection(
 ) -> dict[str, Any]:
     """Revalidate one preview or saved selection at submit time.
 
-    Rechecks the host, the entry, the selected owner, the contribution and the
-    revision. A selection that no longer matches is refused with a remedy and
-    its intent preserved: it is never silently changed, dropped or substituted.
+    Rechecks the host entry, the selected owner and point, the contribution and the
+    revision. A selection that no longer matches is refused with a remedy and its
+    intent preserved: it is never silently changed, dropped or substituted, and only a
+    new preview, a restore of what was pinned, or a reset of the effect moves it on.
+    The ``binding`` of an accepted selection names the exact host entry, owner, point,
+    provider and revision, and is itself a valid selection to recheck later.
     """
     if not isinstance(selection, Mapping):
         raise ValueError("a selection must be a mapping")
-    extra = sorted(set(selection) - set(_QUERY_FIELDS) - {"provider", "digest", "selection_revision"})
+    extra = sorted(set(selection) - set(_QUERY_FIELDS) - set(_SELECTION_FIELDS))
     if extra:
         raise ValueError(f"a selection has unknown field {extra[0]!r}")
     parsed = parse_query({name: selection[name] for name in _QUERY_FIELDS if name in selection})
     provider = selection.get("provider")
     if not isinstance(provider, str) or not provider:
         raise ValueError("a selection needs the provider it selected")
-    digest = selection.get("digest", "")
-    if not isinstance(digest, str):
-        raise ValueError("a selection digest must be text")
-    revision = selection.get("selection_revision", "")
-    if not isinstance(revision, str):
-        raise ValueError("a selection revision must be text")
+    pins: dict[str, str] = {}
+    for name in _SELECTION_FIELDS:
+        raw = selection.get(name, "")
+        if not isinstance(raw, str):
+            raise ValueError(f"a selection {name} must be text")
+        pins[name] = raw
+    digest, revision = pins["digest"], pins["selection_revision"]
 
     answer = preflight(parsed, registry=registry, index=index, entries=entries, group=group, shot=shot)
     intent = {"operation": parsed.operation, "version": parsed.version,
               "provider": provider, "digest": digest}
     current = answer["selection_revision"]
+    again = ("preview the operation again, restore the pinned host and provider, "
+             "or reset the effect")
     choice = next((row for row in answer["choices"] if row["provider"] == provider), None)
     if choice is None:
+        # A refused host (withdrawn entry, other component) explains why before the provider does.
+        remedies = [_remedy(
+            f"{provider} is not an admitted compatible provider for "
+            f"{parsed.operation} v{parsed.version}",
+            "restore the pinned provider, re-select a compatible one with a new preview, "
+            "or reset the effect")]
+        if answer["status"] not in (OK, CHOOSE, NONE):
+            remedies.extend(answer["remedies"])
         return {"status": UNAVAILABLE, "intent": intent, "revision": current,
-                "limitations": answer["limitations"], "remedies": [_remedy(
-                    f"{provider} is not an admitted compatible provider for "
-                    f"{parsed.operation} v{parsed.version}",
-                    "restore the pinned provider, re-select a compatible one with a new preview, "
-                    "or reset the effect")]}
+                "limitations": answer["limitations"], "remedies": remedies}
+    host = answer["host_entry"] or {}
+    moved = [name for name, found in (
+        ("owner", choice["owner"]), ("point", choice["point"]),
+        ("host_contribution", host.get("contribution", "")),
+        ("host_digest", host.get("digest", ""))) if pins[name] and pins[name] != found]
+    if moved:
+        return {"status": CONFLICT, "intent": intent, "revision": current, "remedies": [_remedy(
+            f"the pinned {moved[0].replace('_', ' ')} of {provider} changed since the preview", again)]}
     if revision != current:
         return {"status": CONFLICT, "intent": intent, "revision": current, "remedies": [_remedy(
-            "the selection was previewed against an older inventory",
-            "preview the operation again before submitting")]}
+            "the selection was previewed against an older inventory", again)]}
     if digest and choice["digest"] != digest:
         return {"status": CONFLICT, "intent": intent, "revision": current, "remedies": [_remedy(
-            f"{provider} changed since the preview",
-            "preview the operation again before submitting")]}
+            f"{provider} changed since the preview", again)]}
     return {"status": OK, "intent": intent, "revision": current, "choices": answer["choices"],
-            "binding": {"operation": parsed.operation, "version": parsed.version,
-                        "provider": provider, "digest": choice["digest"]}}
+            "binding": {"host": parsed.host, "entry": parsed.entry,
+                        "operation": parsed.operation, "version": parsed.version,
+                        "host_contribution": host.get("contribution", ""),
+                        "host_digest": host.get("digest", ""),
+                        "owner": choice["owner"], "point": choice["point"],
+                        "provider": provider, "digest": choice["digest"],
+                        "selection_revision": current}}
 
 
 __all__ = [
