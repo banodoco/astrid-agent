@@ -1,0 +1,161 @@
+<!doctype html>
+<!-- EA-3b: the page the Safari witness serves. It composites the VideoToolbox
+     HEVC-with-alpha copy over a solid magenta underlay on a canvas, so the
+     WebDriver script can read the real decoded pixels: the underlay must show
+     through the transparent region, and the artwork must move with the clock.
+     window.ea3b.* is the only API the script uses. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EA-3b Safari alpha witness</title>
+<style>
+  html, body { margin: 0; background: #101010; color: #eee; font: 12px ui-monospace, Menlo, monospace }
+  #stage { position: relative; width: 320px; height: 180px; background: rgb(255,0,255) }
+  #composite { position: absolute; left: 0; top: 0; width: 320px; height: 180px }
+  #video, #still { position: absolute; left: -10000px; top: 0; width: 320px; height: 180px }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="composite" width="320" height="180"></canvas></div>
+<p id="status">booting</p>
+<video id="video" muted playsinline preload="auto" src="/media/clip-copy-alpha-hevc.mov"></video>
+<img id="still" src="/media/clip-copy-alpha-still.png" alt="">
+<script>
+'use strict';
+const WIDTH = 320, HEIGHT = 180, UNDERLAY = [255, 0, 255];
+const video = document.getElementById('video');
+const still = document.getElementById('still');
+const composite = document.getElementById('composite');
+const status = document.getElementById('status');
+const ctx = composite.getContext('2d', { willReadFrequently: true });
+const raw = document.createElement('canvas');
+raw.width = WIDTH; raw.height = HEIGHT;
+const rawCtx = raw.getContext('2d', { willReadFrequently: true });
+let mode = 'video';
+let ready = false;
+let videoError = null;
+let playError = null;
+let seekedCount = 0;
+
+function describeMediaError() {
+  const error = video.error;
+  return error ? `code=${error.code} message=${error.message}` : 'no media error';
+}
+
+function draw() {
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.clearRect(0, 0, WIDTH, HEIGHT);
+  ctx.fillStyle = `rgb(${UNDERLAY.join(',')})`;
+  ctx.fillRect(0, 0, WIDTH, HEIGHT);
+  rawCtx.clearRect(0, 0, WIDTH, HEIGHT);
+  if (mode === 'still') {
+    if (still.naturalWidth > 0) {
+      ctx.drawImage(still, 0, 0, WIDTH, HEIGHT);
+      rawCtx.drawImage(still, 0, 0, WIDTH, HEIGHT);
+    }
+    return;
+  }
+  if (video.videoWidth > 0 && video.readyState >= 2) {
+    ctx.drawImage(video, 0, 0, WIDTH, HEIGHT);
+    rawCtx.drawImage(video, 0, 0, WIDTH, HEIGHT);
+  }
+}
+
+function pixelAt(context, x, y) {
+  const data = context.getImageData(Math.max(0, Math.min(WIDTH - 1, x)), Math.max(0, Math.min(HEIGHT - 1, y)), 1, 1).data;
+  return [data[0], data[1], data[2], data[3]];
+}
+
+function analyse() {
+  draw();
+  const drawn = ctx.getImageData(0, 0, WIDTH, HEIGHT).data;
+  let redSum = 0, redCount = 0, greenSum = 0, greenCount = 0, underlayPixels = 0;
+  for (let y = 0; y < HEIGHT; y++) {
+    for (let x = 0; x < WIDTH; x++) {
+      const i = (y * WIDTH + x) * 4;
+      const r = drawn[i], g = drawn[i + 1], b = drawn[i + 2];
+      if (r >= 150 && g <= 120 && b <= 120) { redSum += x; redCount++; }
+      else if (g >= 150 && r <= 120 && b <= 150) { greenSum += x; greenCount++; }
+      else if (Math.abs(r - UNDERLAY[0]) <= 8 && Math.abs(g - UNDERLAY[1]) <= 8 && Math.abs(b - UNDERLAY[2]) <= 8) underlayPixels++;
+    }
+  }
+  const decoded = rawCtx.getImageData(0, 0, WIDTH, HEIGHT).data;
+  let minAlpha = 255, maxAlpha = 0, transparentPixels = 0, opaquePixels = 0;
+  for (let i = 3; i < decoded.length; i += 4) {
+    const a = decoded[i];
+    if (a < minAlpha) minAlpha = a;
+    if (a > maxAlpha) maxAlpha = a;
+    if (a <= 8) transparentPixels++;
+    if (a >= 247) opaquePixels++;
+  }
+  const redCentroidX = redCount ? redSum / redCount : -1;
+  const insideX = Math.round(redCentroidX < 0 ? 0 : redCentroidX);
+  return {
+    mode, t: video.currentTime, ready,
+    videoWidth: video.videoWidth, videoHeight: video.videoHeight, duration: video.duration,
+    redCentroidX, redPixels: redCount, greenCentroidX: greenCount ? greenSum / greenCount : -1, greenPixels: greenCount,
+    underlayPixels,
+    rawAlpha: {
+      min: minAlpha, max: maxAlpha, transparentPixels, opaquePixels,
+      outside: pixelAt(rawCtx, 6, 6)[3],
+      inside: pixelAt(rawCtx, insideX, 90)[3],
+    },
+    composite: { transparent: pixelAt(ctx, 6, 6), inside: pixelAt(ctx, insideX, 90) },
+    videoError, playError, readyState: video.readyState,
+  };
+}
+
+function boot() {
+  if (video.readyState >= 2 && still.complete && still.naturalWidth > 0) {
+    if (!ready) { ready = true; status.textContent = 'ready'; video.currentTime = 0.1; }
+    draw();
+  }
+}
+
+video.addEventListener('loadeddata', boot);
+video.addEventListener('canplay', boot);
+video.addEventListener('seeked', () => { seekedCount++; draw(); });
+video.addEventListener('error', () => { videoError = describeMediaError(); });
+still.addEventListener('load', boot);
+still.addEventListener('error', () => { status.textContent = 'the still fallback failed to load'; });
+video.play().then(() => { playError = null; }).catch(error => { playError = String(error); });
+setTimeout(boot, 1000);
+setTimeout(boot, 3000);
+
+window.ea3b = {
+  get ready() { return ready; },
+  meta() {
+    return {
+      ready, userAgent: navigator.userAgent, duration: video.duration,
+      videoWidth: video.videoWidth, videoHeight: video.videoHeight,
+      seekedCount, stillWidth: still.naturalWidth, stillHeight: still.naturalHeight,
+    };
+  },
+  state() {
+    return {
+      ready, mode, videoError, playError, readyState: video.readyState, networkState: video.networkState,
+      currentTime: video.currentTime, currentSrc: video.currentSrc, stillComplete: still.complete,
+    };
+  },
+  seek(t) { mode = 'video'; video.currentTime = t; },
+  pause() { video.pause(); },
+  useFallback(on) { mode = on ? 'still' : 'video'; draw(); return mode; },
+  sample() { return analyse(); },
+  sampleAt(t) {
+    mode = 'video';
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        try { resolve(analyse()); } catch (error) { reject(error); }
+      };
+      video.addEventListener('seeked', finish, { once: true });
+      video.currentTime = t;
+      setTimeout(finish, 5000);
+    });
+  },
+};
+</script>
+</body>
+</html>
