@@ -531,9 +531,9 @@ class ComfyTargetClient:
             status = getattr(response, "status", 200)
             # A bounded error body must also be consumed before reusing a
             # held connection (for example an optional endpoint's 404).
+            raw = self._read_bounded(response, response_limit, deadline)
             if not 200 <= status < 300:
                 raise ValueError(f"comfy target {path} returned a non-2xx status")
-            raw = self._read_bounded(response, response_limit, deadline)
         if not raw and acknowledge_empty:
             return {"acknowledged": True}
         try:
@@ -673,7 +673,13 @@ class ComfyTargetClient:
             raise ValueError("Comfy system_stats response is not an object")
         return payload
 
-    def submit_prompt(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def _begin_prompt(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Freeze and bound one prompt, marking this attempt before any wire write.
+
+        A held session posts through its own transport, so it needs the same
+        one-attempt latch and frozen body the direct ``submit_prompt`` path
+        builds; both go through here so a caller cannot post twice.
+        """
         self._current(None)
         if not isinstance(payload, Mapping):
             raise ValueError("Comfy prompt payload must be an object")
@@ -686,6 +692,10 @@ class ComfyTargetClient:
             if self._prompt_attempted:
                 raise TransportError("prompt already attempted; do not resubmit; reconcile the original attempt")
             self._prompt_attempted = True
+        return body
+
+    def submit_prompt(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        body = self._begin_prompt(payload)
         try:
             result = self._json("/prompt", body, timeout=HTTP_TRANSFER_SECONDS, acknowledge_empty=False)
             if not isinstance(result, dict):

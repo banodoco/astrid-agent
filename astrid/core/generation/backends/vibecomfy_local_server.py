@@ -228,6 +228,13 @@ class TargetRuntimeClient:
 
     def _subscribe_before_submit(self) -> None:
         """Open the event socket, or leave this attempt on the history poll."""
+        if self.evidence.get("mode") == "bounded-poll-incompatible":
+            # The held session already refused this route's websocket before
+            # any prompt was written, so completion is the bounded history
+            # poll: re-opening the route that was just refused would only
+            # spend a second socket on a known-incompatible engine.
+            self.events = None
+            return
         try:
             self.events = self.client.open_event_stream(on_event=self.on_event)
         except Exception:  # noqa: BLE001 -- a route with no socket keeps the history poll
