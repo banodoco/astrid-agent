@@ -107,7 +107,7 @@ func writeSource() {
     AVVideoWidthKey: width,
     AVVideoHeightKey: height,
   ]
-  let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings, sourcePixelBufferAttributes: sourcePixelBufferAttributes)
+  let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
   input.expectsMediaDataInRealTime = false
   guard writer.canAdd(input) else { fail("the ProRes 4444 AVAssetWriter refuses a video input") }
   writer.add(input)
@@ -185,7 +185,7 @@ func transcodeToHEVCWithAlpha() {
     AVVideoHeightKey: height,
     AVVideoCompressionPropertiesKey: [kVTCompressionPropertyKey_TargetQualityForAlpha as String: 0.75] as [String: Any],
   ]
-  let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings, sourcePixelBufferAttributes: nil)
+  let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
   input.expectsMediaDataInRealTime = false
   guard writer.canAdd(input) else {
     fail("the AVAssetWriter refuses AVVideoCodecType.hevcWithAlpha on this machine: status=\(probe)")
