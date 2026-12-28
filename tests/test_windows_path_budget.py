@@ -21,7 +21,7 @@ from runtime_protocol.util import new_id
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_PIN = "769d61f0cf296fd92161e559f4310da05005617a"
-VIBECOMFY_PIN = "96b8280c44cb3252517326ee9dedd07c6b1a9be4"
+VIBECOMFY_PIN = "a1d1ed6956e9e6e77152dd0f460266ecfd65c517"
 RUNTIME_LONGEST_FILE = "diagnostics/readiness-auth/readiness-native21-66e943bd/authenticated-state.json"
 RUNTIME_LONGEST_DIRECTORY = "diagnostics/readiness-auth/readiness-native21-66e943bd"
 VIBECOMFY_LONGEST_INCLUDED_FILE = (
