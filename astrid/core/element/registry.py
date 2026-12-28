@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Iterable
 
+from astrid.core.env_vars import ASTRID_PACKS_PATH
 from astrid.core.foundation.paths import REPO_ROOT
 from astrid.core.pack import (
     ELEMENT_KIND_REGISTRY,
@@ -239,7 +240,7 @@ def _pack_roots(project_root, extra_pack_roots):
              Path(project_root) / "astrid" / "packs"]
     roots.extend(source.pack_root for source in active_sources(verify=False))
     roots.extend(extra_pack_roots)
-    roots.extend(filter(None, os.environ.get("ASTRID_PACKS_PATH", "").split(os.pathsep)))
+    roots.extend(filter(None, os.environ.get(ASTRID_PACKS_PATH, "").split(os.pathsep)))
     paths = []
     for raw in roots:
         path = Path(raw).expanduser()

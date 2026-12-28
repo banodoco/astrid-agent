@@ -77,7 +77,7 @@ def snapshot_verified_render_outputs(output_root: Path, attempt_output_root: Pat
     return snapshot
 
 
-def _sha256(path: Path) -> tuple[str, int]:
+def _file_digest(path: Path) -> tuple[str, int]:
     digest, size = hashlib.sha256(), 0
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1 << 20), b""):
@@ -177,7 +177,7 @@ def _approved_objects(plan: Any, inputs: Mapping[str, Any]) -> tuple[dict[str, P
         if found is None:
             raise HostError(f"rented render object {row['media_id']!r} has no host materialization")
         path = source(found, row["media_id"])
-        if _sha256(path)[0] != digest:
+        if _file_digest(path)[0] != digest:
             raise HostError(f"rented render object {row['media_id']!r} differs from its approved digest")
         name = f"{digest}.media"
         files[name] = path
@@ -230,7 +230,7 @@ def _stage_worker_tree(host_root: Path, plan: Any, inputs: Mapping[str, Any], at
     version = plan.pins["config_version"]
     rows = {}
     for path in sorted(objects_dir.iterdir()):
-        digest, size = _sha256(path)
+        digest, size = _file_digest(path)
         rows[path.name] = {"sha256": digest, "bytes": size}
     _write_json(objects_dir / "timeline-reference.json", {
         "timeline_ref": inputs["timeline_ref"],
@@ -297,7 +297,7 @@ def _reusable_result(attempt: Path, identity: Mapping[str, Any], plan: Any, name
             fetched = staged / "fetched"
             validate_result_manifest(json.loads((fetched / "manifest.json").read_text(encoding="utf-8")),
                                      staging_root=fetched)
-            digest = "sha256:" + _sha256(fetched / name)[0]
+            digest = "sha256:" + _file_digest(fetched / name)[0]
         except (OSError, ValueError, AstridError):
             continue
         if ((saved.get("task_id"), saved.get("attempt_id"), saved.get("plan_digest"), saved.get("output_name"))
@@ -330,7 +330,7 @@ def _verify_worker_result(fetched: Path, identity: Mapping[str, Any], plan: Any,
     if len(validated.outputs) != 1 or validated.outputs[0].path != name or not validated.outputs[0].is_primary:
         raise HostError("rented render result must be exactly the one declared video")
     video = fetched / name
-    digest, size = _sha256(video)
+    digest, size = _file_digest(video)
     if validated.outputs[0].content_hash != f"sha256:{digest}" or validated.outputs[0].bytes != size:
         raise HostError("rented render video differs from its declared digest or byte count")
     from astrid.sdk.project_render import playable_video_problem

@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from astrid.core.env_vars import ASTRID_INTERNAL_INVOCATION
 from astrid.core.foundation.pack_resources import checkout_root
 from astrid.core.audit import PARENT_IDS_ENV, AuditContext
 from astrid.core.contracts.errors import AstridError, render_astrid_error
@@ -101,7 +102,7 @@ def run_step(step: Step, cmd: list[str], args: argparse.Namespace) -> int:
             # Tests and direct callers may need the isolated-session path;
             # the marker we set below is for the callback worker's import
             # guard and is not, by itself, evidence of an inherited session.
-            internal_worker = os.environ.get("ASTRID_INTERNAL_INVOCATION") == "1"
+            internal_worker = os.environ.get(ASTRID_INTERNAL_INVOCATION) == "1"
             env = os.environ.copy()
             env["ASTRID_INTERNAL_INVOCATION"] = "1"
             package_parent = str(checkout_root())

@@ -15,6 +15,8 @@ from pathlib import Path
 from types import MappingProxyType, ModuleType
 from typing import Any, Callable, Mapping
 
+from astrid.core.env_vars import ASTRID_PACKS_PATH
+
 PLATFORM = "linux-x86_64-cu130"
 
 # build_entry binds its registry only for the synchronous engine preparation call.
@@ -101,7 +103,7 @@ def _facts_cache_key(registry: Any) -> Any:
     """A key naming the registry's inputs, or None when they cannot be named cheaply."""
     try:
         from astrid.core.extensions.scopes import find_project
-        packs_path = os.environ.get("ASTRID_PACKS_PATH", "")
+        packs_path = os.environ.get(ASTRID_PACKS_PATH, "")
         from astrid.core.pack.personal import resolve_personal_packs_root
         disabled, problems = registry._disabled_now()
         parts: list[Any] = [str(registry._sdk_root),

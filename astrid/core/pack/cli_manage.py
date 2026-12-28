@@ -22,6 +22,7 @@ from typing import Any, Mapping
 
 import yaml
 
+from astrid.core.env_vars import ASTRID_PACKS_PATH
 from astrid.core.pack.canonical import validate_canonical_pack
 from astrid.core.pack.defaults import _exact_pin
 from astrid.core.pack.identity import pack_digest, read_pin
@@ -509,7 +510,7 @@ def _selected_root(override: str | None) -> Path:
 
 def _composition_roots(target_root: Path, *, include_default: bool) -> tuple[Path, ...]:
     """Freeze the host's explicitly selected external roots at CLI entry."""
-    configured = os.environ.get("ASTRID_PACKS_PATH")
+    configured = os.environ.get(ASTRID_PACKS_PATH)
     values = ([Path.home() / "Astrid" / "packs"] if include_default else [])
     if configured is not None:
         values.extend(Path(item).expanduser() for item in configured.split(os.pathsep) if item)
