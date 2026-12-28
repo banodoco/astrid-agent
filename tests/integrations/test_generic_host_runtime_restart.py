@@ -16,15 +16,18 @@ from astrid.core.execution import generic_host
 from astrid.core.execution.generic_host import GenericPackHost, RuntimeProtocolClient
 from astrid.sdk.host_bootstrap import PACK_HOST_ACTOR
 from astrid_runtime_client import WorkspaceClient
+from tests.helpers.runtime import vendored_runtime_commit
 
 pytestmark = pytest.mark.integration  # needs the Runtime from a second checkout (real_runtime fixture)
 
-_PINNED_RUNTIME = "df3d4ddac7bf73cd858106cc51a802521a4d3552"
+# The Runtime commit the vendored workspace client was produced from (runtime.lock.json), so the
+# daemon's schema digest and the client's agree; a hand-pinned historical commit drifts apart from it.
+_PINNED_RUNTIME = vendored_runtime_commit()
 
 
 @pytest.fixture
 def short_lease_runtime_source(monkeypatch):
-    """Load the pinned Runtime before the daemon fixture imports its service modules."""
+    """Load the vendored Runtime before the daemon fixture imports its service modules."""
     from tests.helpers.runtime import use_runtime
 
     root = use_runtime(_PINNED_RUNTIME).resolve()
