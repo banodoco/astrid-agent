@@ -1,39 +1,111 @@
-"""The Agent host snapshot's provider schema is generated from one canonical source.
+"""The Agent host snapshot's provider schema is projected from one canonical source.
 
 The canonical provider schema lives in ``banodoco/Steerable-Motion`` at
 ``extensions/points/provider.schema.json`` (Release 18 base ``release/18/main``).
-Plan 141 extracted the pack, so the Agent's host snapshot carries the generated
-copy at
-``tests/fixtures/steerable_motion/steerable_motion/extensions/points/provider.schema.json``
-so that a single admission implementation backs both repositories. These tests pin
-the copy to the canonical source (byte-for-byte, at a recorded revision) and prove
-that identical admission fixtures are admitted identically through both schemas,
-so the two can never silently re-diverge.
+Plan 141 extracted the pack, so the Agent's host snapshot carries a copy at
+``tests/fixtures/steerable_motion/steerable_motion``. That snapshot is the
+extraction donor's host tree (``installed-baseline.json`` ``source.base``) with
+one declared overlay: EX-13 projects exactly
+``extensions/points/provider.schema.json`` from the canonical revision, so a
+single admission implementation backs both repositories. These tests pin the
+overlay to the canonical source (byte-for-byte, at a recorded revision), verify
+every other blob against the base commit, and run identical admission fixtures
+through both admission implementations - the canonical schema and the host
+snapshot's own ``providers/contributions.py`` - comparing decisions and
+normalized snapshots, not just jsonschema errors, so the two can never silently
+re-diverge.
 """
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import jsonschema
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-GENERATED = ROOT / 'tests/fixtures/steerable_motion/steerable_motion/extensions/points/provider.schema.json'
+HOST = ROOT / 'tests/fixtures/steerable_motion/steerable_motion'
+GENERATED = HOST / 'extensions/points/provider.schema.json'
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 CANONICAL = FIXTURES / 'canonical_provider.schema.json'
 PROVENANCE = FIXTURES / 'canonical_provider.provenance.json'
+BASELINE = FIXTURES / 'installed-baseline.json'
+SCHEMA_OVERLAY = 'extensions/points/provider.schema.json'
+PROVIDER_ID = 'fixture.palette'
+#: One ``compiles`` row is enough for admission; a row per advertised capability is not required.
+LIMITS = {'prompt': {'status': 'compiles', 'node_requirements': [],
+                     'footprint': {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0}}}
 
 
 def _load(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
-def _errors(schema: dict, instance: object) -> list[tuple[list[object], str]]:
-    """Every validation error as a (path, message) pair, order-independent."""
+def _canonical(value: object) -> str:
+    """The pack's own canonical encoding, so equal data compares equal."""
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def _git_blob(data: bytes) -> str:
+    """The git object id of a blob: ``sha1('blob <len>\\0' + data)``."""
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
+
+
+def _snapshot_files() -> dict[str, bytes]:
+    return {path.relative_to(HOST).as_posix(): path.read_bytes()
+            for path in sorted(HOST.rglob('*'))
+            if path.is_file() and '__pycache__' not in path.parts}
+
+
+def _schema_admission(schema: dict, instance: object) -> tuple[bool, tuple]:
+    """The schema admission implementation: its decision and its normalized errors."""
     validator = jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker())
-    return sorted((list(error.path), error.message) for error in validator.iter_errors(instance))
+    errors = tuple(sorted((list(error.path), error.message) for error in validator.iter_errors(instance)))
+    return (not errors), errors
+
+
+_ADMISSION_MODULE = None
+
+
+def _host_admission_module():
+    """The host snapshot's own admission implementation (``providers/contributions.py``).
+
+    It is loaded straight from the snapshot file - never through ``sys.path`` - so
+    it cannot make the pack's ``providers``/``h3``/``generation`` modules importable
+    on the host and trip pack admission elsewhere in the suite. Its dataclasses need
+    the module registered under its private name while it executes.
+    """
+    global _ADMISSION_MODULE
+    if _ADMISSION_MODULE is None:
+        path = HOST / 'providers/contributions.py'
+        spec = importlib.util.spec_from_file_location('_steerable_motion_provider_admission', path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _ADMISSION_MODULE = module
+    return _ADMISSION_MODULE
+
+
+def _code_admission(fixture: dict) -> tuple[bool, str | None]:
+    """The host snapshot admission implementation: its decision and normalized snapshot.
+
+    It reads the snapshot's ``provider.schema.json`` and freezes the admitted
+    contribution; the returned snapshot is that contribution, normalized.
+    """
+    contributions = _host_admission_module()
+    schema = Path(contributions.__file__).resolve().parents[1] / SCHEMA_OVERLAY
+    assert schema.read_bytes() == GENERATED.read_bytes(), (
+        'the admission implementation is not reading the canonical provider schema')
+    provider = contributions.ProviderContribution(
+        PROVIDER_ID, 1, {'pack': 'fixture', 'version': '1', 'digest': 'a' * 12}, fixture)
+    try:
+        snapshot = contributions.assemble_snapshot(LIMITS, [provider])
+    except ValueError:
+        return False, None
+    return True, _canonical(snapshot.as_dict()['providers'][0]['fields'])
 
 
 def _base_fields() -> dict:
@@ -108,6 +180,32 @@ def test_generated_copy_matches_canonical_source():
         'regenerate it from '
         f"{provenance['repository']}@{provenance['revision']}:{provenance['path']}"
     )
+    # The baseline records the same overlay, so the projection has one authority.
+    overlay = _load(BASELINE)['source']['overlays'][SCHEMA_OVERLAY]
+    assert (overlay['revision'], overlay['sha256']) == (provenance['revision'], provenance['sha256']), (
+        'installed-baseline.json and canonical_provider.provenance.json disagree on the schema overlay'
+    )
+
+
+def test_every_projected_blob_matches_the_recorded_base_and_overlays():
+    """The host snapshot is the base commit's host tree plus only the declared overlays."""
+    source = _load(BASELINE)['source']
+    base, overlays = source['base'], source['overlays']
+    snapshot = _snapshot_files()
+    assert set(snapshot) == set(base['blobs']) | set(overlays), (
+        'the host snapshot is not the base commit host tree plus the declared overlays'
+    )
+    for path, data in snapshot.items():
+        if path in overlays:
+            assert hashlib.sha256(data).hexdigest() == overlays[path]['sha256'], (
+                f'{path}: overlay bytes drifted from the recorded sha256'
+            )
+        else:
+            assert _git_blob(data) == base['blobs'][path], (
+                f'{path}: blob drifted from {source["repository"]}@{base["commit"]}'
+            )
+    for path in source['absent']:
+        assert path not in snapshot, f'{path}: recorded as absent but present in the host snapshot'
 
 
 def test_both_schemas_are_valid_draft_2020_12():
@@ -117,16 +215,26 @@ def test_both_schemas_are_valid_draft_2020_12():
 
 @pytest.mark.parametrize('name,fixture', _admission_fixtures(), ids=lambda value: value if isinstance(value, str) else '')
 def test_identical_fixtures_are_admitted_identically(name, fixture):
-    canonical = _load(CANONICAL)
-    generated = _load(GENERATED)
-    assert _errors(generated, fixture) == _errors(canonical, fixture), (
-        f'{name}: the generated schema and the canonical source disagree on admission'
+    canonical_ok, canonical_errors = _schema_admission(_load(CANONICAL), fixture)
+    generated_ok, generated_errors = _schema_admission(_load(GENERATED), fixture)
+    assert canonical_ok == generated_ok, (
+        f'{name}: the canonical and generated schemas disagree on admission: '
+        f'{canonical_errors} != {generated_errors}'
     )
+    code_ok, code_snapshot = _code_admission(fixture)
+    assert code_ok == canonical_ok, (
+        f'{name}: the host snapshot admission disagrees with the canonical schema'
+    )
+    if canonical_ok:
+        # Both implementations admit the declaration unchanged, in the pack's canonical form.
+        assert code_snapshot == _canonical(fixture), (
+            f'{name}: the admitted snapshot is not the declaration, normalized'
+        )
 
 
 def test_canonical_admits_valid_and_refuses_invalid():
     """Guard the fixtures themselves: the valid ones pass and the invalid ones fail."""
     canonical = _load(CANONICAL)
     for name, fixture in _admission_fixtures():
-        errors = _errors(canonical, fixture)
+        errors = _schema_admission(canonical, fixture)[1]
         assert (not errors) == name.startswith('valid_'), f'{name}: fixture expectation is wrong; got {errors}'
