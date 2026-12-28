@@ -17,10 +17,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from runtime_protocol import platform
-
 from astrid.core.generation.producer_result import public_alignment_evidence
 from astrid.core.generation.vibecomfy_runtime_root import vibecomfy_runtime_root
+from astrid.packs.vibecomfy.job_state import install_stop_handlers, pin_environment
 from astrid.packs.vibecomfy.production_engine import (
     ProductionEngineError,
     ProductionRunResult,
@@ -582,15 +581,16 @@ def run_local_server(
 
     pins = {"VIBECOMFY_COMFY_CONFIGURATION": "{}", "VIBECOMFY_WARM": "never",
             "VIBECOMFY_SCHEMA_WARN_ONLY": "0"}
-    previous = {key: os.environ.get(key) for key in pins}
-    restore = platform.install_stop_handlers(stop)
+    job_environment = pin_environment(pins)
+    stop_handlers = install_stop_handlers(stop)
     # D9: an attested engine submits first and, when ComfyUI refuses the prompt
     # outright, re-asks the engine and submits exactly once more — a refusal is
     # positive evidence that nothing was queued (SP-42). Every other outcome is
     # final, and a partly valid graph is stopped rather than resubmitted.
     retries_left = 1 if attested else 0
     try:
-        os.environ.update(pins)
+        job_environment.apply()
+        stop_handlers.install()
         from astrid.core.generation.progress import write_event
         while True:
             client = ComfyTargetClient(ComfyTarget(url, "attached"))
@@ -735,12 +735,8 @@ def run_local_server(
                     raise ProductionEngineError(str(exc).replace("vibecomfy schema refresh", fix)) from exc
                 raise
     finally:
-        restore()
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+        stop_handlers.restore()
+        job_environment.restore()
 
 
 def _expose_engine_diagnostic(exc: BaseException) -> None:
