@@ -50,6 +50,11 @@ SCOPED_CLASS_SEGMENT = re.compile(r"[A-Za-z0-9_-]+\Z")
 # and never through ``request_json``.
 EVENT_STREAM_PATH = "/ws"
 EVENT_STREAM_ROUTES = frozenset({EVENT_STREAM_PATH})
+# ComfyUI's targeted per-job cancellation, added with its job API: the handler
+# interrupts only the named job, under the queue's own lock. An engine whose
+# version predates it answers 404/405, which reads as "no per-job cancel here"
+# and never as licence to interrupt whatever is executing.
+JOB_CANCEL_ROUTE = re.compile(r"/api/jobs/(?P<prompt_id>[A-Za-z0-9._:-]+)/cancel\Z")
 EVENT_STREAM_TIMEOUT_SECONDS = 10.0
 _MAX_EVENT_BYTES = 1024 * 1024
 _TERMINAL_EVENT_TYPES = frozenset({"execution_success", "execution_error", "execution_interrupted"})
@@ -366,6 +371,27 @@ class ComfyTarget:
         object.__setattr__(self, "facts", MappingProxyType(dict(self.facts)))
 
 
+class ComfyCancellationRefused(ValueError):
+    """A running job cannot be cancelled here without reaching someone else's work.
+
+    ComfyUI's ``/interrupt`` checks the queue and then interrupts whatever is
+    executing, so another client's prompt can start between the two steps and be
+    stopped instead. Astrid cancels a running job only through the engine's own
+    per-job route; an engine that does not have it leaves the job running and
+    reads this refusal, which keeps ``ValueError`` compatibility for callers that
+    already treat an unusable cancellation as a refusal.
+    """
+
+    code = "running_cancellation_unsupported"
+
+    def __init__(self, prompt_id: str) -> None:
+        self.prompt_id = prompt_id
+        super().__init__(
+            "Comfy running-job cancellation is unsupported here; refusing the global interrupt; "
+            "leave the job running and wait for its terminal result"
+        )
+
+
 class ComfyRequestNotStarted(TransportError):
     """The selected generation refused a request before writing any bytes.
 
@@ -511,6 +537,26 @@ class ComfyTargetClient:
 
     def _json(self, path, payload=None, *, timeout=10.0, response_limit=64 * 1024,
               acknowledge_empty=True):
+        status, raw = self._json_response(path, payload, timeout=timeout, response_limit=response_limit)
+        if not 200 <= status < 300:
+            raise ValueError(f"comfy target {path} returned a non-2xx status")
+        if not raw and acknowledge_empty:
+            return {"acknowledged": True}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if acknowledge_empty:
+                return {"acknowledged": True}
+            raise ValueError("Comfy response is not JSON") from None
+
+    def _json_response(self, path, payload=None, *, timeout=10.0, response_limit=64 * 1024):
+        """One JSON operation's raw status and body, for a caller that reads the status.
+
+        Every other operation treats a non-2xx answer as one refusal; a caller
+        that must tell "the engine has no such route" from "the engine refused
+        this request" needs the status itself, so this is the single place the
+        request is written and the response read.
+        """
         with self._generation_guard(request_not_started=True):
             pass
         timeout = float(timeout)
@@ -532,16 +578,7 @@ class ComfyTargetClient:
             # A bounded error body must also be consumed before reusing a
             # held connection (for example an optional endpoint's 404).
             raw = self._read_bounded(response, response_limit, deadline)
-            if not 200 <= status < 300:
-                raise ValueError(f"comfy target {path} returned a non-2xx status")
-        if not raw and acknowledge_empty:
-            return {"acknowledged": True}
-        try:
-            return json.loads(raw.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            if acknowledge_empty:
-                return {"acknowledged": True}
-            raise ValueError("Comfy response is not JSON") from None
+        return status, raw
 
     def request_json(self, path: str, payload: Any = None, *, timeout: float = 10.0,
                      response_limit: int = 64 * 1024) -> Any:
@@ -562,7 +599,9 @@ class ComfyTargetClient:
                 self._prompt_id(path.removeprefix("/history/"))
                 allowed = True
         else:
-            allowed = path in {"/queue", "/interrupt", "/api/free"}
+            cancel = JOB_CANCEL_ROUTE.fullmatch(path)
+            allowed = path in {"/queue", "/api/free"} or (
+                cancel is not None and cancel.group("prompt_id") in self._witnessed_prompts)
         if not allowed:
             raise ValueError("unsupported Comfy HTTP operation")
         if timeout > HTTP_TRANSFER_SECONDS and path != "/object_info" and not scoped_object_info:
@@ -573,11 +612,7 @@ class ComfyTargetClient:
                              and bool(payload["delete"])
                              and all(isinstance(item, str) and item in self._witnessed_prompts
                                      for item in payload["delete"]))
-            scoped_interrupt = (path == "/interrupt" and isinstance(payload, dict)
-                                and set(payload) == {"prompt_id"}
-                                and isinstance(payload["prompt_id"], str)
-                                and payload["prompt_id"] in self._witnessed_prompts)
-            if not (scoped_delete or scoped_interrupt):
+            if not (scoped_delete or cancel is not None):
                 raise ValueError("attached Comfy target refuses unowned control operations")
         try:
             return self._current(self._json(path, payload, timeout=timeout, response_limit=response_limit,
@@ -728,6 +763,15 @@ class ComfyTargetClient:
         return self._current(result)
 
     def cancel_prompt(self, prompt_id: str) -> None:
+        """Cancel exactly this attempt's prompt, by identity, and nothing else.
+
+        A prompt still queued is removed by its own id, an operation that cannot
+        reach another job. A prompt already running is cancelled through the
+        engine's own per-job route where this version has it; where it does not,
+        the caller is refused (:class:`ComfyCancellationRefused`) rather than
+        Astrid posting the global interrupt, which can stop work it never
+        submitted.
+        """
         self._current(None)
         prompt_id = self._prompt_id(prompt_id)
         if prompt_id not in self._witnessed_prompts:
@@ -740,7 +784,34 @@ class ComfyTargetClient:
                 for item in running)):
             raise ValueError("Comfy queue response has invalid running prompt identities")
         if any(item[1] == prompt_id for item in running):
-            self.request_json("/interrupt", {"prompt_id": prompt_id})
+            self.cancel_running(prompt_id)
+
+    def cancel_running(self, prompt_id: str) -> None:
+        """Interrupt one running prompt through the engine's own per-job route.
+
+        This is the only cancellation ComfyUI offers that names its job: the
+        route's handler interrupts that job under the queue's lock, so nothing
+        else can be stopped. An engine whose version has no such route answers it
+        with a missing-route status, and the caller is then refused rather than
+        the prompt being interrupted globally.
+        """
+        prompt_id = self._prompt_id(prompt_id)
+        if prompt_id not in self._witnessed_prompts:
+            raise ValueError("Comfy cancellation requires witnessed prompt acceptance")
+        path = f"/api/jobs/{prompt_id}/cancel"
+        try:
+            status, _body = self._json_response(path, {}, timeout=HTTP_TRANSFER_SECONDS)
+        except urllib_error.HTTPError as exc:
+            # The direct opener raises for a non-2xx answer while a held transport
+            # returns it; the status is what tells this engine's per-job route
+            # apart from a refusal, and the body answers nothing on either path.
+            status = exc.code
+            exc.close()
+        self._current(None)
+        if status in {404, 405}:
+            raise ComfyCancellationRefused(prompt_id)
+        if not 200 <= status < 300:
+            raise ValueError(f"comfy target {path} returned a non-2xx status")
 
     def upload_media(self, source: Path, *, task_id: str, kind: str = "image",
                      expected_sha256: str | None = None) -> str:

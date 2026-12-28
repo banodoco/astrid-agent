@@ -18,7 +18,10 @@ _PROFILE_CONFIGS = {
         "name": "local_server",
         "session_kind": "external_server",
         "warm_policy": "never",
-        "cancellation": "delete-owned-prompt-and-interrupt-if-running",
+        # Plan 55 LS-9: a queued prompt leaves the queue by its own id and a
+        # running one goes through ComfyUI's per-job cancel; an engine without
+        # that route is refused rather than interrupted globally.
+        "cancellation": "delete-owned-prompt-or-targeted-per-job-cancel",
     },
 }
 
