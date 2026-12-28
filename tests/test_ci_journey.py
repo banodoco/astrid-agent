@@ -68,6 +68,8 @@ def test_direct_windows_failure_snapshot_prints_recursive_logs_and_matching_proc
 
 
 def test_task_reports_sdk_error_code_before_empty_task_refs(tmp_path, monkeypatch):
+    # The journey switches the process to installed. Restore the caller's profile at teardown.
+    monkeypatch.setenv("ASTRID_HOST_EXECUTION_PROFILE", "source")
     evidence = tmp_path / "release1-working-task"
     evidence.mkdir()
     monkeypatch.setattr(journey, "install_journey_packs", lambda run_cli, **kwargs: None)
@@ -120,6 +122,8 @@ def test_console_routes_packs_reads_the_installed_source():
 
 
 def test_submit_task_installs_packs_through_installed_launcher_entry(tmp_path, monkeypatch):
+    # The journey switches the process to installed. Restore the caller's profile at teardown.
+    monkeypatch.setenv("ASTRID_HOST_EXECUTION_PROFILE", "source")
     calls = []
 
     def fake_installed_cli(version, argv, evidence, name, **kwargs):
@@ -2273,3 +2277,27 @@ def test_macos_listing_is_captured_and_staged_with_the_logs_only_on_darwin(tmp_p
     assert "macos-file-listing.txt" in journey.JOURNEY_EVIDENCE_NAMES
     workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/journey.yml").read_text()
     assert "'macos-file-listing.txt'" in workflow
+
+
+@pytest.mark.parametrize("version,passes", [
+    ("systemd 249 (249.11-0ubuntu3.16)", True),   # Ubuntu 22.04 (UR-15)
+    ("systemd 252 (252.39-1~deb12u1)", True),     # Debian 12
+    ("systemd 255 (255.4-1ubuntu8)", True),
+    ("systemd 248 (248.3)", False),
+])
+def test_release1_linux_manager_prerequisite_floor_is_systemd_249(tmp_path, monkeypatch, version, passes):
+    monkeypatch.setattr(journey.sys, "platform", "linux")
+    probes = []
+
+    def probe(argv, *, label):
+        probes.append(argv)
+        return version if argv[-1] == "--version" else "PATH=/usr/bin"
+
+    monkeypatch.setattr(journey, "_manager_probe", probe)
+    args = argparse.Namespace(job_id="direct-linux", mode="direct", leg="r0-handoff-then-update")
+    if passes:
+        result = journey.release1_manager_prerequisite(args, tmp_path)
+        assert result["manager"] == "systemd-user" and result["version"] == version
+    else:
+        with pytest.raises(RuntimeError, match="version 249 or newer"):
+            journey.release1_manager_prerequisite(args, tmp_path)

@@ -37,6 +37,7 @@ from astrid.core.execution.warm_hold import (
     idle_seconds,
 )
 
+from .control_plane import publish_deadline
 from .pod_watchdog import PodWatchdogError, sync_deadline
 from .provider import account_gate, async_provider_call, provider_budget
 from .worker_preparation import (
@@ -256,11 +257,9 @@ class RunPodLeaseOwner:
         return value
 
     def _sync_deadline(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        lease = record["lease"]
-        deadline = (min(lease["idle_expires_at"], lease["paid_expires_at"])
-                    if lease["state"] == "idle" else lease["paid_expires_at"])
         try:
-            return sync_deadline(record, self.selection.path, deadline)
+            # The control plane owns the deadline and its publication.
+            return publish_deadline(record, self.selection.path)
         except PodWatchdogError:
             self.release(reason="watchdog_unavailable", _expected_operation=record["operation_id"],
                          expected_machine_id=record["pod_id"])

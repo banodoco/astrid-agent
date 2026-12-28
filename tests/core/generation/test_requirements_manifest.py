@@ -54,3 +54,25 @@ def test_the_engine_validates_its_own_extra():
     engine = entries.engine_table()["comfyui"]
     with pytest.raises(ValueError):
         engine.validate_extra({"nodes": [{"repo": "x"}]})
+
+
+
+def test_wan2gp_manifest_is_read_from_its_linux_recipe_and_model_lock():
+    manifest = entries.engine_table()["wan2gp"].requirements({"engine": "wan2gp"}, {})
+    assert set(manifest) == MANIFEST_KEYS
+    assert manifest["engine"] == "wan2gp"
+    # base is the recipe's pinned upstream source revision.
+    assert manifest["base"] == "f3f204e50f6eeb73ce40d1dafc93bc97bfaa61e4"
+    assert manifest["extra"] == {"platform": "linux-x86_64-cu130"}
+    assert manifest["models"] == []  # the shipped Linux lock declares no model rows yet
+
+
+def test_wan2gp_align_checks_the_manifest_without_touching_disk():
+    engine = entries.engine_table()["wan2gp"]
+    manifest = engine.requirements({"engine": "wan2gp"}, {})
+    assert engine.align(manifest, "check")["status"] == "ready"
+    assert engine.align(manifest, "trust")["verified"] is False
+    with pytest.raises(ValueError):
+        engine.align(manifest, "nope")
+    with pytest.raises(ValueError):
+        engine.validate_extra({"nodes": []})

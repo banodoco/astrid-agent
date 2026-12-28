@@ -245,6 +245,8 @@ def test_bootstrap_receipt_and_cleanup_failures_do_not_mask_lifecycle_error(tmp_
 
 @pytest.fixture
 def stub_installed_profile_binding(monkeypatch):
+    # The journey switches the process to installed. Restore the caller's profile at teardown.
+    monkeypatch.setenv("ASTRID_HOST_EXECUTION_PROFILE", "source")
     monkeypatch.setattr(journey, "assert_installed_profile_binding", lambda: None)
     monkeypatch.setattr(journey, "install_journey_packs", lambda: None)
 

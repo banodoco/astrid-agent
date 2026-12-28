@@ -2,7 +2,8 @@
 
 Use this when you work on the Runtime, the agent or the editor from git
 checkouts instead of the installed program. It was tested on Linux and macOS
-with `astrid-runtime`, `astrid-agent` and `astrid-app` on `release/16/main`.
+with `astrid-runtime`, `astrid-agent` and `astrid-app` on `release/18/main`
+(in development; `release/17/main` is the last finished release).
 Use absolute paths below. Keep the three checkouts side by side.
 
 Prerequisites: Git, Python 3.11 or newer, FFmpeg on `PATH`, Node.js **20.19.4**

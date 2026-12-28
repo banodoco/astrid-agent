@@ -81,12 +81,14 @@ def test_windows_environment_passes_only_required_system_variables(tmp_path: Pat
         "WINDIR": r"C:\Windows",
         "COMSPEC": r"C:\Windows\System32\cmd.exe",
         "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+        "HTTPS_PROXY": "http://proxy.example.test:8080",
         "GIT_ASKPASS": askpass,
         "GIT_SSH_COMMAND": f"ssh -F {os.devnull} -oBatchMode=yes",
         **ISOLATION_KEYS,
     }
     assert "GIT_EXEC_PATH" not in env
-    assert "HTTPS_PROXY" not in env
+    # Transport settings are passed through; see test_transport_variables_*.
+    assert env["HTTPS_PROXY"] == "http://proxy.example.test:8080"
     assert "APPDATA" not in env
 
 
@@ -381,3 +383,58 @@ def test_missing_git_message_names_git_for_windows_only_on_windows() -> None:
     assert install._git_missing_reason("fetch", True) == (
         "Git source operation failed (fetch; git not found). Install Git for Windows, then try again.")
     assert install._git_missing_reason("fetch", False) == "Git source operation failed (fetch; git not found)."
+
+
+def test_transport_variables_reach_git_but_code_selecting_ones_do_not(tmp_path: Path) -> None:
+    source = {**POSIX_SOURCE, "https_proxy": "http://p:3128", "HTTPS_PROXY": "http://p:3128",
+              "NO_PROXY": "localhost", "GIT_SSL_CAINFO": "/ca.pem", "SSL_CERT_FILE": "/ca2.pem",
+              "GIT_EXEC_PATH": "/evil", "GIT_PROXY_COMMAND": "evil", "GIT_ASKPASS": "evil",
+              "http_proxy": ""}
+    env = _git_environment(tmp_path, "askpass", windows=False, source=source)
+
+    assert env["https_proxy"] == env["HTTPS_PROXY"] == "http://p:3128"
+    assert env["NO_PROXY"] == "localhost"
+    assert env["GIT_SSL_CAINFO"] == "/ca.pem" and env["SSL_CERT_FILE"] == "/ca2.pem"
+    assert "http_proxy" not in env  # empty values are dropped
+    for forbidden in ("GIT_EXEC_PATH", "GIT_PROXY_COMMAND"):
+        assert forbidden not in env
+    assert env["GIT_ASKPASS"] == "askpass"
+    assert env["GIT_SSH_COMMAND"].startswith("ssh -F")
+
+
+def test_git_url_without_revision_explains_itself(tmp_path: Path) -> None:
+    with pytest.raises(PackInstallError) as raised:
+        install.install_pack(source="https://example.test/org/repo.git", pack_id="demo_pack",
+                             packs_root=tmp_path / "packs")
+    assert raised.value.code == "revision_required"
+    assert "--revision" in str(raised.value)
+
+
+def test_missing_subpath_at_revision_is_named(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "init", "-q", "-b", "main"], cwd=repo, check=True)
+    (repo / "other.txt").write_text("x")
+    subprocess.run([*git, "add", "."], cwd=repo, check=True)
+    subprocess.run([*git, "commit", "-qm", "one"], cwd=repo, check=True)
+    with pytest.raises(PackInstallError) as raised:
+        install.install_pack(source=repo, pack_id="demo_pack", revision="main", subpath="resources/video",
+                             packs_root=tmp_path / "packs")
+    assert raised.value.code == "missing_subpath"
+    assert "resources/video" in str(raised.value)
+
+
+def test_existing_subpath_at_revision_is_fetched(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "resources" / "video").mkdir(parents=True)
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "init", "-q", "-b", "main"], cwd=repo, check=True)
+    (repo / "resources" / "video" / "pack.txt").write_text("x")
+    subprocess.run([*git, "add", "."], cwd=repo, check=True)
+    subprocess.run([*git, "commit", "-qm", "one"], cwd=repo, check=True)
+    work, stage = tmp_path / "work", tmp_path / "stage"
+    work.mkdir()
+    stage.mkdir()
+    commit = install._fetch_tree(work, repo.as_uri(), "main", "resources/video", stage)
+    assert (stage / "pack.txt").read_text() == "x" and len(commit) == 40

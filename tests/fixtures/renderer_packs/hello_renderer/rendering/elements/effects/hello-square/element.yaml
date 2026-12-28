@@ -1,0 +1,33 @@
+schema_version: 1
+id: hello-square
+kind: effect
+pack_id: hello_renderer
+short_description: A moving square drawn by a Python renderer.
+description: A yellow square travels across a transparent canvas for the clip's duration.
+keywords: [renderer, example, square]
+outputs:
+  - name: clip
+    type: clip
+    artifact_type: clip/visual
+    description: Transparent moving square.
+metadata:
+  label: Hello square
+  description: Minimal pack renderer example.
+  geometry: {position: null, scale: null, full_frame: true}
+defaults:
+  color: '#f0d214'
+dependencies:
+  js_packages: []
+  python_requirements: [Pillow]
+runtime:
+  adapter: hello_renderer.square
+schema:
+  type: object
+  additionalProperties: false
+  properties:
+    color:
+      type: string
+      title: Square color
+      format: color
+      pattern: '^#[0-9a-fA-F]{6}$'
+      default: '#f0d214'

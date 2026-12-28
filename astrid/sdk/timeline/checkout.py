@@ -66,6 +66,10 @@ class Checkout(_LookupMixin, _EditMixin, _ReflowMixin, _CheckMixin, _PublishMixi
         self._scene_client: Any = None
         self._scene_project: str | None = None
         self._scene_timeline: str | None = None
+        # The window reference: a last window opened shorter than its last picture is a cut, and the film-length
+        # sync keeps it (save, publish and restructure never grow it back to the picture).
+        self._cut_at_open = self._window_cut_at_open()
+        self._mcache = None
 
     def _refresh(self) -> None:
         """Rebuild derived checkout state after an edit transaction restores its bundle."""
@@ -146,6 +150,8 @@ class Checkout(_LookupMixin, _EditMixin, _ReflowMixin, _CheckMixin, _PublishMixi
         tl = cls({}, path=path)
         tl.bundle = _absorb_draft(tl, raw)
         tl.fps = bundle_fps(tl.bundle) or 30.0
+        tl._cut_at_open = tl._window_cut_at_open()  # the reopened copy is the reference, as in __init__
+        tl._mcache = None
         tl._disk = text
         return tl
 

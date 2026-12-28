@@ -438,8 +438,8 @@ def restructure_runtime(tmp_path, monkeypatch):
 
     assert Path(runtime_protocol.__file__).resolve().parent.parent == runtime.resolve()
     monkeypatch.syspath_prepend(str(runtime / 'tests'))
+    from runtime_protocol.daemon import RuntimeDaemon
     from runtime_protocol.errors import NotFoundError
-    from runtime_protocol.timeline_commit_provider import load_timeline_commit_provider
     from test_generation_publish_v1_settlement import _effect, _fixture, _output, _settle
 
     from astrid.sdk.contracts import DomainResult, ErrorObject
@@ -462,9 +462,10 @@ def restructure_runtime(tmp_path, monkeypatch):
         'association_id': row['association_id'], 'object_id': row['object_id'],
         'version': row['lifecycle']['version']}, authorize=lambda: None)
         for row in service.managed_outputs(task['task']['id'])}
-    service.register_timeline_commit_provider(load_timeline_commit_provider('astrid'))
-    service.create_timeline(project, 't', idempotency_key='create')
-    service.list_timeline_commits(project, 't', authorize=lambda: None)
+    # Enumeration is authority-bound. Reopen this same seeded realm with its
+    # actual listener so reads use the receiver's actor, realm, instance and boot.
+    root = service.store.root
+    service.close()
 
     def document():
         head = service.get_project_timeline(project, 't')
@@ -480,34 +481,6 @@ def restructure_runtime(tmp_path, monkeypatch):
         replies.append(copy.deepcopy(result))
         return result
 
-    def list_timelines(p, cursor=None, limit=50):
-        page = service.list_timelines(p, cursor=cursor, limit=limit)
-        return page['items'], page.get('next_cursor')
-
-    generated = SimpleNamespace(
-        commit_timeline=send,
-        list_timelines=list_timelines,
-        inspect_timeline=lambda p, t, options=None: service.inspect_timeline(p, t, options),
-        list_timeline_commits=lambda p, t, cursor=None, limit=200:
-            service.list_timeline_commits(p, t, cursor=cursor, limit=limit, authorize=lambda: None),
-        get_project_parent_composition_revision=lambda p, t, revision:
-            service.get_project_parent_composition_revision(p, t, revision),
-        get_project_shot_revision=lambda p, shot, revision:
-            service.get_project_shot_revision(p, shot, revision),
-        get_project_timeline_revision=lambda p, timeline, revision:
-            service.get_project_timeline_revision(p, timeline, revision),
-    )
-    transport = WorkspaceClient.__new__(WorkspaceClient)
-    transport._generated = generated
-    transport._last_handshake = {'realm_id': service.realm['id'], 'actor_id': 'editor'}
-    client = SimpleNamespace(_remote=SimpleNamespace(_transport=transport), timelines=RemoteTimelines(transport))
-    client.timelines._resolve_timeline = RemoteTimelines._resolve_timeline.__get__(client.timelines)
-    client.timelines.open_composition = RemoteTimelines.open_composition.__get__(client.timelines)
-    client.timelines.open_bundle = RemoteTimelines.open_bundle.__get__(client.timelines)
-    client.projects = SimpleNamespace(show=lambda p: DomainResult.success({'project_id': project}))
-    client.media = SimpleNamespace(import_bytes=lambda **kw: DomainResult.success(service.ingest(
-        project, kw['data'], original_name=kw['filename'], media_type=kw['media_type'],
-        idempotency_key=kw['idempotency_key'])['data']))
     document_calls = []
     def show(identity, **kw):
         document_calls.append('show')
@@ -519,7 +492,6 @@ def restructure_runtime(tmp_path, monkeypatch):
         document_calls.append('create')
         return DomainResult.success(service.create_document(project, {
             key: kw[key] for key in ('document_id', 'kind', 'content')}))
-    client.documents = SimpleNamespace(show=show, create=create)
 
     def commit(commands, key):
         head = service.get_project_timeline(project, 't')
@@ -530,7 +502,28 @@ def restructure_runtime(tmp_path, monkeypatch):
                 'command_ordinals': list(range(len(commands))),
                 'patch': [change for call in commands if call['op'] == 'doc.patch' for change in call['args']['changes']]}]}
         return send(project, 't', body, idempotency_key=key)
-    try:
+
+    with RuntimeDaemon(root, support_root=tmp_path / 'support', authoring_profile='astrid') as daemon:
+        service = daemon.service
+        service.create_timeline(project, 't', idempotency_key='create')
+        service.list_timeline_commits(project, 't', authorize=lambda: None)
+
+        token, _ = daemon.credentials.provision('editor', ['handshake', 'projects:read'])
+        transport = WorkspaceClient(daemon.endpoint, token)
+        transport.health()
+        transport.handshake('astrid', 'test', ['projects:read'])
+        generated = transport._generated
+        generated.commit_timeline = send
+        client = SimpleNamespace(_remote=SimpleNamespace(_transport=transport), timelines=RemoteTimelines(transport))
+        client.timelines._resolve_timeline = RemoteTimelines._resolve_timeline.__get__(client.timelines)
+        client.timelines.open_composition = RemoteTimelines.open_composition.__get__(client.timelines)
+        client.timelines.open_bundle = RemoteTimelines.open_bundle.__get__(client.timelines)
+        client.projects = SimpleNamespace(show=lambda p: DomainResult.success({'project_id': project}))
+        client.media = SimpleNamespace(import_bytes=lambda **kw: DomainResult.success(service.ingest(
+            project, kw['data'], original_name=kw['filename'], media_type=kw['media_type'],
+            idempotency_key=kw['idempotency_key'])['data']))
+        client.documents = SimpleNamespace(show=show, create=create)
+
         from astrid.sdk.timeline.capture import capture_track_create
         from astrid.sdk.timeline.native_occurrence_create import capture_occurrence_create
         from astrid.sdk.timeline.native_occurrence_media_commands import (
@@ -566,8 +559,28 @@ def restructure_runtime(tmp_path, monkeypatch):
         replies.clear()
         yield SimpleNamespace(client=client, project=project, document=document, calls=calls,
             replies=replies, generated=generated, send=send, service=service, document_calls=document_calls)
-    finally:
-        service.close()
+
+
+def test_restructure_listing_requires_the_receiving_authority(restructure_runtime):
+    from astrid_runtime_client import ApiError
+
+    env = restructure_runtime
+    transport = env.client._remote._transport
+    authority = transport.expected_authority()
+    assert authority['actor_id'] == 'editor'
+    assert authority['realm_id'] == env.service.realm['id']
+    assert authority['runtime_session_id'] == env.service.runtime_session_id
+    with pytest.raises(ApiError) as missing:
+        env.generated.list_timelines(env.project)
+    assert missing.value.status == 400
+    for field in ('actor_id', 'realm_id', 'runtime_instance_id', 'runtime_session_id'):
+        with pytest.raises(ApiError) as stale:
+            env.generated.list_timelines(env.project, expected_authority={**authority, field: 'stale'})
+        assert stale.value.status == 409
+        assert stale.value.details['reason'] == 'generation_history_authority_mismatch'
+    rows, _ = transport.list_timelines(env.project)
+    assert [row['timeline_id'] for row in rows] == ['t']
+    assert not env.calls
 
 
 def test_cli_restructure_commits_the_complete_equivalent_bundle_and_followups(restructure_runtime):
@@ -607,21 +620,25 @@ def test_cli_restructure_commits_the_complete_equivalent_bundle_and_followups(re
 
 
 def test_restructure_retries_the_original_commit_after_lost_ack(restructure_runtime):
+    from astrid.sdk.timeline.sync import CommitOutcomeUnknown
     from astrid.sdk.workspace_client import WorkspaceClientError
 
     env = restructure_runtime
     original = Checkout.open(env.project, 't', client=env.client)
+    lost_ack = WorkspaceClientError(0, 'unavailable', 'lost ACK')
     lost = False
     def send(*args, **kwargs):
         nonlocal lost
         result = env.send(*args, **kwargs)
         if not lost:
             lost = True
-            raise WorkspaceClientError('lost ACK')
+            raise lost_ack
         return result
     env.generated.commit_timeline = send
-    with pytest.raises(WorkspaceClientError):
+    with pytest.raises(CommitOutcomeUnknown) as unknown:
         original.publish('Restructure', restructure=True, client=env.client, idempotency_key='retry-structure')
+    assert unknown.value.failure == {'code': lost_ack.code, 'message': str(lost_ack), 'details': {}}
+    assert 'key="retry-structure"' in unknown.value.fix
     reopened = Checkout.open(env.project, 't', client=env.client)
     result = reopened.publish('Restructure', restructure=True, client=env.client, idempotency_key='retry-structure')
     assert env.calls[0] == env.calls[1]
@@ -637,13 +654,14 @@ def test_restructure_reconciles_narration_without_republishing_the_cut(restructu
 
     env = restructure_runtime
     original = Checkout.open(env.project, 't', client=env.client)
+    lost_ack = WorkspaceClientError(0, 'unavailable', 'lost narration ACK')
     lost = False
     def send(*args, **kwargs):
         nonlocal lost
         result = env.send(*args, **kwargs)
         if len(env.calls) == 2 and not lost:
             lost = True
-            raise WorkspaceClientError('lost narration ACK')
+            raise lost_ack
         return result
     env.generated.commit_timeline = send
     first = original.publish('Restructure', restructure=True, client=env.client, idempotency_key='narration-retry')
@@ -1312,6 +1330,7 @@ def test_friendly_duplicate_retry_after_lost_ack_reuses_destination_and_copy(sav
     create_calls, sent = [], []
     create_empty = client.timelines.create_empty
     client.timelines.create_empty = lambda **kw: create_calls.append(copy.deepcopy(kw)) or create_empty(**kw)
+    lost_ack = WorkspaceClientError(0, 'unavailable', 'lost duplicate acknowledgement')
     lost = False
 
     def lose_ack(p, t, body, *, idempotency_key):
@@ -1320,7 +1339,7 @@ def test_friendly_duplicate_retry_after_lost_ack_reuses_destination_and_copy(sav
         result = send(p, t, body, idempotency_key=idempotency_key)
         if not lost:
             lost = True
-            raise WorkspaceClientError('lost duplicate acknowledgement')
+            raise lost_ack
         return result
 
     generated.commit_timeline = lose_ack

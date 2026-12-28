@@ -1,0 +1,17 @@
+api: 1
+summary: A ComfyUI text-to-video workflow that declares its own ports.
+example: astrid generate video --entry short_video_comfy --prompt "a paper boat"
+effects: none
+ready_root: ../../workflows
+entries:
+  - id: short_video_comfy
+    kind: video
+    modes: [t2v]
+    bundle: short_video/workflow.json
+    needs: []
+    inputs:
+      - {name: prompt, type: string, required: true, description: What to generate.}
+      - {name: seed, type: integer, required: false, description: Deterministic seed.}
+      - {name: frames, type: integer, required: false, description: Length of the clip in frames at 16 fps.}
+    binds: {}
+    defaults: {}

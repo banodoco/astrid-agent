@@ -25,9 +25,11 @@ This returns the saved head, clip/ref identity, current settings/timing, actual 
 A project draft pack is durable user data outside application checkouts, `.otto`, site-packages and build caches. It is not `/tmp` and has no automatic expiry while timelines depend on it. No pack is created during inspection. When custom code is needed, use the returned explicit lazy command:
 
 ```bash
-python3 -m astrid.core.element.cli project-pack init --realm <realm-id> --project <project-id>
-python3 -m astrid.core.element.cli project-pack inspect --realm <realm-id> --project <project-id>
+run-astrid project-pack init --realm <realm-id> --project <project-id>
+run-astrid project-pack inspect --realm <realm-id> --project <project-id>
 ```
+
+`astrid project-pack ...` is the same command on an installed stack; from a source checkout use `python3 -m astrid.core.element.cli project-pack ...` (or `python -m astrid project-pack ...`) instead.
 
 The current root is selected by `ASTRID_PROJECT_PACKS_ROOT` (default `~/.local/share/astrid/project-packs`). The source binding is selected by the project’s Runtime document: kind `astrid.project-pack`, payload schema `astrid.project-pack/v1`, stable default document ID. Its portable binding and admitted refs use normal document version/CAS; local paths and compiler argv stay in native configuration. There is no realm-wide JSON authority or appended preference prose. Additional collections use their stable pack ID as the document name. Do not guess hidden source folders, edit product packages, silently use the shared Personal pack, or hand-edit the generated selection artifact.
 
@@ -39,8 +41,10 @@ Edit these files with normal filesystem tools. For existing effects preserve the
 
 ```bash
 python3 -m astrid.core.pack.cli validate <pack-root> --json
-python3 -m astrid.core.element.cli project-pack admit --realm <realm-id> --project <project-id>
+run-astrid project-pack admit --realm <realm-id> --project <project-id>
 ```
+
+(`astrid project-pack admit ...` equivalently; source checkout: `python3 -m astrid.core.element.cli project-pack admit ...`.)
 
 Admission validates canonical ownership/resources, import closure and full content revision, verifies a bounded immutable source snapshot, compiles each element with the renderer's own pinned Node and Remotion esbuild, and CAS-selects the project pack document only after the compile succeeds. No toolchain setup is needed on an installed stack. If the renderer Node or Remotion esbuild is missing or mismatched, the admit error names the repair; then admit again.
 
@@ -73,6 +77,38 @@ receipt = tl.commit(edit, label="Place the admitted effect")
 ```
 
 Put every placement and its related parameter, text, or timing edits in that function. The commit function may be evaluated again after a conflict, so keep external side effects out of it. A successful receipt is the evidence that the edit was saved. Admission and the timeline commit are separate calls: admission makes the code available, and the commit changes the timeline.
+
+## Insert a new element clip directly
+
+When the admitted effect belongs on a new clip at an intended time, track, and duration, insert it directly in the same commit; do not create an unrelated built-in effect clip first just to retarget it:
+
+```python
+from astrid.sdk.timeline.api import Timeline
+
+element = {
+    "packId": "<pack-id>",
+    "id": "<element-id>",
+    "kind": "effect",
+    "revision": "<admitted-revision>",
+}
+
+tl = Timeline.open("<project-id>", "<timeline-id>")
+
+def edit(t):
+    clip = t.add_element(
+        element,
+        track="<track-id>",
+        at=12.5,          # timeline seconds (parent) or seconds inside the shot (shot=)
+        hold=2.0,         # duration in seconds
+        params={"<setting>": "<value>"},
+        id="<new-clip-id>",   # optional; generated when omitted
+    )
+    # shot-owned placement instead: t.add_element(element, shot="<shot-id>", ...)
+
+receipt = tl.commit(edit, label="Insert the admitted effect")
+```
+
+`add_element` stages the new clip and its exact admitted reference in one atomic edit: the initial `params` are validated against the admitted element's schema, and a missing, wrong, or foreign revision — or invalid params — refuses the whole edit with nothing saved. Use `Clip.set_element(element)` for a clip that already exists (including retargeting an existing built-in effect clip); use `add_element` only to create the new clip.
 
 ## Update the same placement and confirm
 

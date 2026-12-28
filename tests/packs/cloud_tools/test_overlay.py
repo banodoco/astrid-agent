@@ -293,14 +293,19 @@ def test_the_overlay_layers_onto_the_cached_engine_and_leaves_the_recipe_image_u
     recorded = []
     monkeypatch.setattr(modal.Image, "run_commands",
                         lambda self, *commands, **kwargs: recorded.append(list(commands)) or self)
+    recipe = modal_worker.image_recipe()
     profile = load_overlay("mozart-exp1")
     modal_worker.worker_image()
     base = list(recorded)
-    assert len(base) == 2  # the recipe's engine steps, then the baked seal
+    # The recipe's engine steps, the baked seal, then the sealed deployment manifest (Plan 146 DP-1).
+    assert len(base) == 3
+    assert base[1] == [modal_worker.baked_manifest_command(recipe), modal_worker.bake_command()]
+    assert base[2] == [modal_worker.deployment_manifest_command(recipe, None)]
     recorded.clear()
     modal_worker.worker_image(overlay=profile)
     assert recorded == [base[0], overlay_commands(profile), base[1],
-                        [modal_worker.overlay_marker_command(profile)]]
+                        [modal_worker.overlay_marker_command(profile)],
+                        [modal_worker.deployment_manifest_command(recipe, profile)]]
     marker = modal_worker.overlay_marker_command(profile)
     assert "\n" not in marker and modal_worker.BAKED_OVERLAY_PATH in marker
     assert overlay_code_digest(profile) in marker and overlay_full_digest(profile) in marker
@@ -323,13 +328,16 @@ def test_the_deployable_image_layers_the_overlay_the_operator_names(monkeypatch)
     assert modal_worker.OVERLAY_ENV == "ASTRID_MODAL_OVERLAY"
     modal_worker.deployable_image()
     base = list(recorded)
-    assert len(base) == 2
+    assert len(base) == 3
     for source in ("mozart-exp1", str(PROFILE)):
         recorded.clear()
         monkeypatch.setenv(modal_worker.OVERLAY_ENV, source)
         modal_worker.deployable_image()
         assert recorded[0] == base[0] and recorded[2] == base[1]
         assert recorded[1] == overlay_commands(load_overlay("mozart-exp1"))
+        # The deployment manifest is sealed last, so its identity names the overlay this image is.
+        assert recorded[4] == [modal_worker.deployment_manifest_command(
+            modal_worker.image_recipe(), load_overlay("mozart-exp1"))]
     monkeypatch.setenv(modal_worker.OVERLAY_ENV, "no-such-profile")
     with pytest.raises(OverlayRefusal, match="no overlay profile at"):
         modal_worker.deployable_image()
@@ -635,3 +643,54 @@ def test_a_refusal_leaves_the_container_as_the_versioned_envelope_the_host_reads
     envelope = json.loads(modal_worker.sync_models_entrypoint('{"schema": "not-an-overlay"}'))
     assert envelope["schema"] == modal_worker.REFUSAL_SCHEMA and envelope["code"] == "worker_refusal"
     assert "overlay schema must be" in envelope["message"]
+
+
+def test_the_audio_encoder_root_is_addressable_while_an_unknown_root_still_rejects():
+    """F15a: ``audio_encoders`` is an approved destination; a root outside the table is refused."""
+    assert "audio_encoders" in MODEL_ROOTS
+
+    accepted = validate_overlay(overlay_document(
+        models=[model(dest="audio_encoders/ace_music_flash.safetensors")]))
+    assert accepted["models"][0]["dest"] == "audio_encoders/ace_music_flash.safetensors"
+
+    with pytest.raises(OverlayRefusal, match="must be under one of"):
+        validate_overlay(overlay_document(models=[model(dest="hunyuan_foley/foley.safetensors")]))
+
+
+# -- F43: the upscale-model root is approved without loosening the record --------------------------
+
+
+def test_the_upscale_model_root_is_addressable_while_an_unknown_root_still_rejects():
+    """F43: ``upscale_models`` is an approved destination; a root outside the table is refused."""
+    assert "upscale_models" in MODEL_ROOTS
+
+    accepted = validate_overlay(overlay_document(
+        models=[model(dest="upscale_models/RealESRGAN_x2plus.pth",
+                      repo_id="ai-forever/Real-ESRGAN",
+                      filename="RealESRGAN_x2plus.pth")]))
+    assert accepted["models"][0]["dest"] == "upscale_models/RealESRGAN_x2plus.pth"
+
+    with pytest.raises(OverlayRefusal, match="must be under one of"):
+        validate_overlay(overlay_document(models=[model(dest="hunyuan_foley/foley.safetensors")]))
+
+
+def test_a_cpu_overlay_with_supplied_metadata_passes_under_the_upscale_root(tmp_path):
+    """F43: a fully recorded ``upscale_models`` model syncs cleanly on the CPU-only path."""
+    payload = b"a RealESRGAN upscaler"
+    digest = hashlib.sha256(payload).hexdigest()
+    overlay = overlay_document(models=[model(
+        dest="upscale_models/RealESRGAN_x2plus.pth",
+        repo_id="ai-forever/Real-ESRGAN",
+        filename="RealESRGAN_x2plus.pth",
+        sha256=digest)])
+
+    report = sync_models(overlay, root=tmp_path, fetch=Fetcher(payload))
+    assert report == {"schema": SYNC_SCHEMA, "models": [
+        {"dest": "upscale_models/RealESRGAN_x2plus.pth", "status": "downloaded",
+         "bytes": len(payload), "sha256": digest}]}
+    assert (tmp_path / "upscale_models" / "RealESRGAN_x2plus.pth").read_bytes() == payload
+
+    with pytest.raises(OverlayRefusal, match="repository id like owner/name"):
+        validate_overlay(overlay_document(models=[model(
+            dest="upscale_models/RealESRGAN_x2plus.pth", repo_id="",
+            filename="RealESRGAN_x2plus.pth")]))

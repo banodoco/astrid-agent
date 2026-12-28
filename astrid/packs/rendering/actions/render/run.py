@@ -26,8 +26,10 @@ from runtime_protocol.dirfd import filesystem as os
 
 from astrid.pack_api import save_registry
 from astrid.pack_api import build_manifest, write_manifest
+from astrid.core.rendering.contracts import AUDIO_ONLY_CODECS
 from astrid.core.rendering.contracts import SCHEMA_VERSION as RENDER_SCHEMA_VERSION
-from astrid.core.rendering.contracts import RenderRequest
+from astrid.core.rendering.contracts import RenderProfile, RenderRequest
+from astrid.core.rendering.profile import audio_only_container, resolve_audio_only_profile
 from astrid.core.rendering.delivery_audio import METADATA_KEY as DELIVERY_AUDIO_KEY
 from astrid.core.rendering.delivery_audio import DeliveryAudioTarget
 from astrid.core.rendering.errors import RendererException
@@ -295,16 +297,20 @@ def _write_render_manifest(output: Path, *, timeline_path: Path, selector: str, 
         # preserving the renderer's existing error boundary for malformed
         # service results and test doubles.
         return
-    outputs: list[dict[str, Any]] = [
-        {
-            "name": "video",
-            "path": output.name,
-            "type": "file",
-            "artifact_type": "clip/visual",
-            "role": "result",
-            "is_primary": True,
-        }
-    ]
+    # A bounce is audio: its receipt says so, though it travels on the render's
+    # one media port.
+    container = output.suffix.lower().lstrip(".")
+    primary: dict[str, Any] = {
+        "name": "video",
+        "path": output.name,
+        "type": "file",
+        "artifact_type": "clip/visual",
+        "role": "result",
+        "is_primary": True,
+    }
+    if container in AUDIO_ONLY_CODECS:
+        primary["media_type"] = f"audio/{container}"
+    outputs: list[dict[str, Any]] = [primary]
     provenance = Path(f"{output}.provenance.json")
     if provenance.is_file():
         outputs.append(
@@ -445,6 +451,33 @@ def _validate_media_dependency(assets_path: Path, dependency: Path | None) -> No
         os.close(fd)
 
 
+def _bounce_profile(
+    timeline_path: Path,
+    assets_path: Path,
+    output_name: str,
+    *,
+    profile: Mapping[str, Any] | None,
+    audio_only: bool,
+) -> Mapping[str, Any] | None:
+    """The request profile of an audio-only bounce, or the caller's own for a picture render.
+
+    ``audio_only`` bounces the mix, and so does an explicit profile naming a
+    lossless audio container (``wav`` or ``flac``). Either way the request
+    carries the canonical profile of that container, resolved against the
+    timeline; an explicit profile may only name what the bounce writes.
+    """
+
+    if not audio_only and not (
+        isinstance(profile, Mapping) and profile.get("container") in AUDIO_ONLY_CODECS
+    ):
+        return profile
+    requested = RenderProfile.from_dict(profile) if profile is not None else None
+    container = audio_only_container(requested, output_name)
+    return resolve_audio_only_profile(
+        timeline_path, assets_path, container=container, requested=requested
+    ).to_dict()
+
+
 def render(
     timeline_path: Path,
     assets_path: Path,
@@ -467,6 +500,7 @@ def render(
     media_dependency: Path | None = None,
     delivery_audio: Mapping[str, Any] | None = None,
     editor_pack_revisions: Mapping[str, str] | None = None,
+    audio_only: bool = False,
 ) -> Path:
     """Render through :class:`RenderService` and publish one locked pair.
 
@@ -485,6 +519,14 @@ def render(
     _report_progress("admit", 0)
     out_path = Path(out_path)
     validate_output_name(out_path.name)
+    profile = _bounce_profile(
+        timeline_path, assets_path, out_path.name, profile=profile, audio_only=audio_only
+    )
+    bounce = profile is not None and profile.get("container") in AUDIO_ONLY_CODECS
+    if bounce:
+        # A bounce is always FFmpeg's: whichever renderer a host selected by
+        # default, it launches no Remotion or Chromium.
+        selector = "rendering.ffmpeg"
     previous_outputs = (
         ()
         if keep_previous_renders
@@ -512,7 +554,7 @@ def render(
             overlaid = dict(existing)
             overlaid.update({k: v for k, v in value.items() if v is not None})
             config[str(key)] = overlaid
-    if selector == "rendering.ffmpeg":
+    if selector == "rendering.ffmpeg" and not bounce:
         config = _with_element_pass_config(config, Path(timeline_path))
     request = RenderRequest.from_dict(
         {
@@ -642,6 +684,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--delivery-audio", default=None, help='Opt-in audio master JSON, e.g. {"lufs": -14, "true_peak": -1}; omitted means no mastering.')
     parser.add_argument("--audio-target", type=float, default=None, help="Opt-in integrated loudness target in LUFS.")
     parser.add_argument("--true-peak", type=float, default=None, help="Opt-in true-peak ceiling in dBTP.")
+    parser.add_argument(
+        "--audio-only",
+        action="store_true",
+        help=(
+            "Bounce only the timeline's mixed audio as a lossless WAV (FLAC when "
+            "--profile names flac), with no picture and no Chromium/Remotion launch."
+        ),
+    )
     args = parser.parse_args(argv)
     try:
         if args.output_name is not None:
@@ -690,6 +740,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     media_dependency=args.media_dependency,
                     delivery_audio=delivery_audio,
                     editor_pack_revisions=editor_pack_revisions,
+                    audio_only=args.audio_only,
                 )
         else:
             output = render(
@@ -713,6 +764,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 media_dependency=args.media_dependency,
                 delivery_audio=delivery_audio,
                 editor_pack_revisions=editor_pack_revisions,
+                audio_only=args.audio_only,
             )
     except RendererException as exc:  # pragma: no cover - CLI path
         print(_renderer_cli_error(exc), file=sys.stderr)

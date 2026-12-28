@@ -186,6 +186,14 @@ def reap_orphans(path: Path | str) -> list[str]:
     return notes
 
 
+def spawn_for_host(argv: Sequence[str], **kwargs: Any) -> subprocess.Popen:
+    """Use the foreground launch gate only for a supervised Darwin task."""
+    if sys.platform == "darwin":
+        from astrid.sdk.host_bootstrap import spawn_foreground_scope
+        return spawn_foreground_scope(spawn, argv, **kwargs)
+    return spawn(argv, **kwargs)
+
+
 def spawn(argv: Sequence[str], **popen_kwargs: Any) -> subprocess.Popen:
     """Start ``argv`` as the leader of a new session and group."""
     process = platform.spawn_tree(list(argv), **{**popen_kwargs, "start_new_session": True})
@@ -198,6 +206,53 @@ def spawn(argv: Sequence[str], **popen_kwargs: Any) -> subprocess.Popen:
                  "task": str(popen_kwargs.get("cwd") or "")}
         _journal_edit(_journal, lambda entries: [*entries, entry])
     return process
+
+
+@dataclass
+class _ForegroundWait:
+    pid: int
+    guard: Any
+    code: int | None = None
+    settled: bool = False
+
+
+def retain_foreground_wait(process: subprocess.Popen) -> None:
+    """Reserve this gated child's original reaper before releasing exec."""
+    owner = _ForegroundWait(process.pid, platform.validate_child_reaper(process))
+    setattr(process, "_astrid_foreground_wait", owner)
+
+
+def poll(process: subprocess.Popen) -> int | None:
+    """Popen can translate ECHILD into success. Custody needs a consuming wait."""
+    owner = getattr(process, "_astrid_foreground_wait", None)
+    if not isinstance(owner, _ForegroundWait):
+        return process.poll()
+    with owner.guard:
+        if (platform.validate_child_reaper(process) is not owner.guard or process.pid != owner.pid
+                or getattr(process, "_runtime_retained_wait_ownership_lost", False)
+                or process.returncode != owner.code):
+            raise RuntimeError("foreground task wait ownership lost")
+        if owner.code is not None:
+            return owner.code
+        pid, status = os.waitpid(owner.pid, os.WNOHANG)
+        if not pid:
+            return None
+        if pid != owner.pid or not (os.WIFEXITED(status) or os.WIFSIGNALED(status)):
+            raise RuntimeError("foreground task wait did not consume the original child")
+        owner.code = process.returncode = os.waitstatus_to_exitcode(status)
+        return owner.code
+
+
+def wait(process: subprocess.Popen, timeout: float) -> int:
+    if not isinstance(getattr(process, "_astrid_foreground_wait", None), _ForegroundWait):
+        return process.wait(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while (code := poll(process)) is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(min(remaining, 0.02))
+    return code
 
 
 def _command_of(pid: int) -> str:
@@ -273,6 +328,11 @@ def _signal_denied_cause() -> str:
 def stop(process: subprocess.Popen, grace: float = 2.0, kill_wait: float = 3.0) -> ScopeReport:
     """TERM the group, wait ``grace``, KILL it, reap the leader, confirm absence."""
     report = _stop(process, grace, kill_wait)
+    owner = getattr(process, "_astrid_foreground_wait", None)
+    if isinstance(owner, _ForegroundWait):
+        owner.settled = report.status == "settled" and owner.code is not None
+        if report.status == "settled" and not owner.settled:
+            return ScopeReport("unresolved", process.pid, detail="missing foreground task wait")
     if _journal is not None and report.status == "settled":
         _journal_edit(_journal, lambda entries: [e for e in entries if e.get("pgid") != report.pgid])
     return report
@@ -300,7 +360,7 @@ def _stop(process: subprocess.Popen, grace: float, kill_wait: float) -> ScopeRep
     alive: dict[int, str] = dict(members)
     problem = ""
     while True:
-        leader_gone = process.poll() is not None  # a live leader may still fork in a TERM handler
+        leader_gone = poll(process) is not None  # a live leader may still fork in a TERM handler
         try:
             alive, problem = _alive(pgid, members), ""
         except Exception as exc:
@@ -315,11 +375,11 @@ def _stop(process: subprocess.Popen, grace: float, kill_wait: float) -> ScopeRep
         time.sleep(0.02)
     # Reap the leader last (it may already have been reaped by poll()).
     try:
-        process.wait(timeout=kill_wait)
+        wait(process, timeout=kill_wait)
     except subprocess.TimeoutExpired:
         try:
             platform.signal_tree(process, platform.KILL)
-            process.wait(timeout=kill_wait)
+            wait(process, timeout=kill_wait)
         except (ProcessLookupError, subprocess.TimeoutExpired):
             pass
         except PermissionError as exc:

@@ -9,6 +9,7 @@ import copy
 import hashlib
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -29,6 +30,16 @@ from tests.packs.runpod.test_warm_session import (  # noqa: F401
 from tests.test_generic_host_result_json import (
     _assert_artifact, _legacy_output, _read_result, host_case as host_case,  # noqa: F401
 )
+
+
+@pytest.fixture(autouse=True)
+def _arming_clock(machine_case, monkeypatch):
+    # M6 arming derives remaining lifetime from wall time, but the offline
+    # fixture's paid deadline is on its simulated clock. Point only the
+    # placement module's time view at that clock; global time is untouched.
+    simulated = SimpleNamespace(**vars(time))
+    simulated.time = machine_case.clock
+    monkeypatch.setattr(rp, "time", simulated)
 
 
 @pytest.fixture

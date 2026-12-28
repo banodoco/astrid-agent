@@ -1,6 +1,7 @@
 """Job-scoped engine evidence over the local managed execution path."""
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import threading
@@ -87,7 +88,14 @@ def job_harness(tmp_path, monkeypatch):
             stream.write(state['line'] + '\n')
         if state['fail']:
             raise ValueError('job failed')
-        return {'ok': True}
+        # The job's result manifest declares the outputs a local receipt may carry;
+        # each row's content_hash is re-checked against the bytes under output_root.
+        out = Path(args[1])
+        payload = b'job output\n'
+        (out / 'outputs').mkdir(parents=True, exist_ok=True)
+        (out / 'outputs' / 'result.txt').write_bytes(payload)
+        return {'outputs': [{'path': 'outputs/result.txt',
+                             'content_hash': hashlib.sha256(payload).hexdigest()}]}
 
     monkeypatch.setattr(action, '_run_and_settle', execute)
 
@@ -106,10 +114,10 @@ def test_consecutive_jobs_have_bounded_slices_and_run_record(tmp_path, job_harne
     state, run, evidence, log = job_harness
     with _FakeComfy() as fake:
         state.update(endpoint=fake.url, line='first job')
-        assert run(tmp_path / 'one') == {'ok': True}
+        assert run(tmp_path / 'one')['execution_receipt']['outcome'] == 'settled'
         fake.vram_free = 19_000_000_000
         state['line'] = 'second job'
-        assert run(tmp_path / 'two') == {'ok': True}
+        assert run(tmp_path / 'two')['execution_receipt']['outcome'] == 'settled'
         with log.open('a') as stream:
             stream.write('after both jobs\n')
         first, record = evidence(tmp_path / 'one')
@@ -129,7 +137,7 @@ def test_unavailable_stats_does_not_fail_job(tmp_path, job_harness):
     with _FakeComfy() as fake:
         fake.vram_free = None
         state.update(endpoint=fake.url, line='success')
-        assert run(tmp_path / 'out') == {'ok': True}
+        assert run(tmp_path / 'out')['execution_receipt']['outcome'] == 'settled'
         _, record = evidence(tmp_path / 'out')
     assert record['vram_free_before_bytes'] is None
     assert record['vram_free_after_bytes'] is None
@@ -212,7 +220,7 @@ def test_local_job_retains_engine_log_when_evidence_construction_fails(tmp_path,
     monkeypatch.setattr("astrid.core.generation.job_evidence.JobEvidence", unavailable)
     with _FakeComfy() as fake:
         state.update(endpoint=fake.url, line="this job")
-        assert run(tmp_path / "out") == {"ok": True}
+        assert run(tmp_path / "out")["execution_receipt"]["outcome"] == "settled"
     declarations = {decl.name: (decl, source) for decl, source in run_logs.read_declared(tmp_path / "out")}
     assert declarations["engine"][1] == log
     assert declarations["engine"][0].role == "engine"

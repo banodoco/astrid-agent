@@ -1,9 +1,11 @@
 """A baked launch env prepares the sealed image instead of installing a managed engine."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -110,13 +112,27 @@ def test_baked_launch_prepares_the_image_without_bypassing_alignment(tmp_path, m
 
     def execute(*args, **kwargs):
         seen["execution"] = (kwargs["align"], kwargs["comfy_url"], target_inventory.POD_ALIGN.get())
-        return {"status": "succeeded"}
+        out = Path(args[1])
+        (out / "artifacts").mkdir(parents=True, exist_ok=True)
+        (out / "artifacts" / "clip.mp4").write_bytes(b"baked-output")
+        return {
+            "schema_version": 2, "kind": "vibecomfy.run", "inputs": {"workflow": str(args[0])},
+            "outputs": [{"path": "artifacts/clip.mp4", "name": "vibecomfy_run", "ordinal": 0,
+                         "role": "result", "is_primary": True}],
+            "created": "2026-01-01T00:00:00+00:00", "warnings": [],
+        }
 
     monkeypatch.setattr(action, "_run_and_settle", execute)
     result = local_job.run_owned_action(workflow, tmp_path / "out", task_identity="task",
                                        attempt_identity="attempt", align="check")
-    assert result == {"status": "succeeded"}
-    assert seen["init"]["manifest_path"] == str(manifest)
+    receipt = result.pop("execution_receipt")
+    assert result["outputs"][0]["path"] == "artifacts/clip.mp4"
+    assert receipt["transport"] == "local" and receipt["outcome"] == "settled"
+    assert receipt["outputs"] == [{
+        "path": "artifacts/clip.mp4",
+        "content_digest": "sha256:" + hashlib.sha256(b"baked-output").hexdigest(),
+        "size_bytes": len(b"baked-output"),
+    }]
     assert seen["init"]["mode"] == "check"
     assert seen["prepared"][0].name == "workflow.py" and seen["prepared"][1] == "identity"
     assert set(seen["prepared"][2]) == {"python", "companion", "source"}

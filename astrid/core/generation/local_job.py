@@ -16,8 +16,8 @@ from typing import Any
 
 SCHEMA = "astrid.machine-job.v1"
 ALIGN_MODES = ("align", "check", "trust")
-#: Job inputs that name the shipped workflow of an entry-less (workflow-file) job.
-_WORKFLOW_INPUTS = ("source", "python")
+#: The ``kind`` of a job the common runner hands to the selected engine's ``execute``.
+MACHINE_JOB = "astrid.machine-job.v1/execute"
 
 
 class JobFileError(ValueError):
@@ -119,7 +119,8 @@ def _run_job(entry: str, job: dict[str, Any], out: str | Path, *, mode: str | No
              align: str | None = None) -> dict[str, Any]:
     """Run one job file locally. Only standalone v1 jobs accept overrides."""
     placement_class = "runpod"  # Legacy pod contract.
-    if _verify_worker_job(job):
+    trusted = _verify_worker_job(job)
+    if trusted:
         if (entry != (job["entry"] or "workflow") or mode is not None and mode != job["mode"]
                 or align is not None and align != job["align"]):
             raise JobInputError("worker command differs from the admitted entry, mode or align")
@@ -136,7 +137,6 @@ def _run_job(entry: str, job: dict[str, Any], out: str | Path, *, mode: str | No
 
     from astrid.core.generation import entries
     from astrid.core.generation.progress import write_progress
-    from astrid.packs.vibecomfy.local_job import run_named_entry, run_owned_action, run_prepared_job
 
     write_progress("prepare")
     if align is not None and align not in ALIGN_MODES:
@@ -152,6 +152,12 @@ def _run_job(entry: str, job: dict[str, Any], out: str | Path, *, mode: str | No
     attempt = job.get("attempt_identity") or "-"
     if job.get("entry") not in (None, entry) and entry != "workflow":
         raise JobFileError(f"job entry {job.get('entry')!r} differs from the requested {entry!r}")
+    described = None
+    if entry != "workflow" and execution is None:
+        described = discovery.find_entry(entry)
+        if described is None:
+            raise JobFileError(f"entry {entry!r} is not available on this machine")
+    name, engine = _selected_engine(job, described, trusted=trusted)
     local_admission = {}
     if entry != "workflow" and (execution is None or (
             execution.get("build_execution_context") is None
@@ -166,32 +172,48 @@ def _run_job(entry: str, job: dict[str, Any], out: str | Path, *, mode: str | No
                 attempt=f"local-attempt-{uuid4().hex}")
 
         local_admission = {"admit_build": admit_build}
+    bindings = None
     if execution is not None:
         bindings = job.get("bindings", json.loads(execution.get("workflow_inputs") or "{}"))
         if not isinstance(bindings, dict):
             raise JobFileError("job entry bindings must be an object")
-        return run_prepared_job(entry, inputs, execution, bindings, Path(out), task=task, attempt=attempt,
-                               mode=mode or job.get("mode"), align=align or job["align"], discovery=discovery,
-                               code_approvals=job["code_approvals"], placement_class=placement_class, **local_admission)
-    if entry == "workflow":
-        shipped = next((inputs.pop(name) for name in _WORKFLOW_INPUTS if name in inputs), None)
-        if shipped is None:
-            raise JobFileError("a workflow-file job must ship its workflow")
-        workflow, named = Path(str(shipped)), None
+    # Plan 12 E1: the one selected engine owns execution; this runner names no engine.
+    return engine.execute({
+        "kind": MACHINE_JOB, "engine": name, "entry": entry, "described": described, "inputs": inputs,
+        "execution": execution, "bindings": bindings, "out": Path(out), "task_identity": task,
+        "attempt_identity": attempt, "mode": mode or job.get("mode"), "align": align or job["align"],
+        "discovery": discovery, "code_approvals": job["code_approvals"],
+        "placement_class": placement_class, **local_admission})
+
+
+def _selected_engine(job: dict[str, Any], described: dict[str, Any] | None, *,
+                     trusted: bool) -> tuple[str, Any]:
+    """The one generation.engine for this job, from its admission, its document or its entry.
+
+    An engine absent from all three sources is not refused universally; the trust scope decides.
+    ``trusted=True`` (a controller-bound worker job) must carry its engine: an absent one is refused
+    before any execution rather than silently defaulting to ComfyUI, which is how a legacy worker
+    document that dropped ``policy["engine"]`` used to run the wrong engine. ``trusted=False`` (a
+    standalone v1 local job) is not refused: it retains the explicit ``"comfyui"`` compatibility
+    default, matching ``astrid/sdk/generation.py:2460``, where the SDK prepares only ComfyUI
+    workflows and defaults ``remote_engine`` the same way; such a document names no engine in any
+    source yet legitimately runs once on that default.
+    """
+    from astrid.core.generation import entries
+    from astrid.core.generation.targets import canonical_engine
+
+    admitted = (job.get("admission") or {}).get("engine_ref")
+    choices = [canonical_engine(value) for value in (admitted, job.get("engine"), (described or {}).get("engine"))
+               if value is not None]
+    if len(set(choices)) > 1:
+        raise JobInputError(f"job engine choices disagree: {', '.join(sorted(set(choices)))}")
+    if not choices:
+        if trusted:
+            raise JobInputError("worker job names no admitted generation.engine")
+        name = "comfyui"
     else:
-        described = discovery.find_entry(entry)
-        if described is None:
-            raise JobFileError(f"entry {entry!r} is not available on this machine")
-        workflow, named = entries.bundle_path(described), entry
-    # File inputs ride the job directory; they reach the run as its own file arguments.
-    files = {name: str(inputs.pop(name)) for name in ("managed_assets", "source_video") if name in inputs}
-    if named is None:
-        return run_owned_action(
-            workflow, Path(out), task_identity=task, attempt_identity=attempt,
-            workflow_inputs=json.dumps(inputs, sort_keys=True), entry=None,
-            align=align or job["align"], code_approvals=job["code_approvals"], placement_class=placement_class, **files)
-    if described is None:
-        raise JobFileError(f"entry {entry!r} is not available on this machine")
-    return run_named_entry(described, named, inputs, files, Path(out), task=task, attempt=attempt,
-                           mode=mode or job.get("mode"), align=align or job["align"], discovery=discovery,
-                           code_approvals=job["code_approvals"], placement_class=placement_class, **local_admission)
+        name = choices[0]
+    engine = entries.engine_table().get(name)
+    if engine is None or not callable(getattr(engine, "execute", None)):
+        raise JobInputError(f"no admitted generation.engine contribution implements {name!r}")
+    return name, engine

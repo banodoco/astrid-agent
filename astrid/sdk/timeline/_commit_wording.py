@@ -23,6 +23,29 @@ _REASONS = {
     "unreadable_result": ("Render and visualize could not open the timeline after this edit; nothing was committed", "Select clip media through a registry asset (clip.asset), then commit again."),
 }
 
+_STATUS_CLI_FIX = {
+    "invalid": "Fix the edit and re-run the same `astrid timelines` command; the timeline is unchanged.",
+    "conflict": "Read the current timeline with `astrid timelines show`, preview the edit again, then commit the reviewed list.",
+    "refused": "Read the detail, correct the request, then submit a new edit with `astrid timelines commit`.",
+}
+
+_REASONS_CLI_FIX = {
+    "stale_head": "Check out the current timeline again with `astrid timelines checkout`, and make the edit again.",
+    "head_busy": "Re-run the same `astrid timelines` command shortly; it sends a new request.",
+    "idempotency_mismatch": "Re-run the same `astrid timelines` command with a new --idempotency-key for the new edit.",
+    "not_pristine": "Show the existing timeline with `astrid timelines show`, then commit the content as an edit.",
+    "capture_mismatch": "Check out the current timeline again with `astrid timelines checkout`, and make the edit again.",
+    "previous_value_mismatch": "Read the timeline with `astrid timelines show` and write the edit again from the current value.",
+    "selection_changed": "Read the current timeline with `astrid timelines show`, preview again, review the new list, then commit it.",
+    "dependency_changed": "Read the current timeline with `astrid timelines show`, preview again, review the new list, then commit it.",
+    "atomic_scope_changed": "Read the current timeline with `astrid timelines show`, preview again, review the new list, then commit it.",
+    "binding_changed": "Read the current timeline with `astrid timelines show`, preview again, review the new list, then commit it.",
+    "unreadable_result": "Select clip media through a registry asset (clip.asset), then re-run the same `astrid timelines` command.",
+}
+
+_UNKNOWN_CLI_FIX = ("Re-run the same `astrid timelines` command that sent this edit, with the same "
+                    "--idempotency-key, to confirm the saved request; the edit is not re-run blindly.")
+
 _DETAILS = {
     "selection_changed": "The clips this edit selected have changed.",
     "dependency_changed": "Something this edit depends on has changed.",
@@ -36,8 +59,14 @@ _DETAILS = {
 }
 
 
-def present_failure(failure: dict, *, unknown: bool = False) -> dict:
-    """Add readable fields while preserving the original failure envelope."""
+def present_failure(failure: dict, *, unknown: bool = False, via: str = "python") -> dict:
+    """Add readable fields while preserving the original failure envelope.
+
+    ``via`` is the caller's surface, as recorded on the commit request:
+    ``"cli"`` callers get `astrid timelines` commands; every other caller
+    keeps the SDK wording.
+    """
+    cli = via == "cli"
     cause = copy.deepcopy(failure)
     details = cause.get("details") if isinstance(cause.get("details"), dict) else {}
     reason = details.get("reason")
@@ -46,9 +75,12 @@ def present_failure(failure: dict, *, unknown: bool = False) -> dict:
     if unknown:
         headline = "No reply could be verified; this edit may or may not have been committed"
         detail = "The exact request is saved. No new request will be sent until it is confirmed."
-        fix = "Call tl.commit() again with no arguments to confirm the saved request; the edit is not re-run blindly."
+        fix = (_UNKNOWN_CLI_FIX if cli else
+               "Call tl.commit() again with no arguments to confirm the saved request; the edit is not re-run blindly.")
     else:
         headline, fix = _REASONS.get(reason, _STATUS.get(status, _STATUS["invalid"]))
+        if cli:
+            fix = _REASONS_CLI_FIX.get(reason, _STATUS_CLI_FIX.get(status, _STATUS_CLI_FIX["invalid"]))
         message = cause.get("message")
         detail = _DETAILS.get(reason) or (
             message if isinstance(message, str) and message else f"Runtime reason: {reason or status or 'unknown'}."

@@ -6,13 +6,13 @@ description: >-
 ---
 # Timeline
 
-A timeline is the film's source of truth: what plays when, on which track, with which words and plan. Work it in a loop:
+A timeline records what plays when, on which track, with which words and plan.
 
 - **Show** reads it as structure and text: cuts, clips, words, assets, plans, history. Load `timeline-show`.
 - **Visualize** looks at it as pictures and sound, without rendering. Load `timeline-visualize`; for close study of a shot (frame by frame, words against picture, regions, masks, takes) load `timeline-visualize-advanced`.
 - **Edit** changes it through commits, one undo each. Load `timeline-editing`.
 
-Show to find, visualize to see, edit to change, then visualize to check. The quick start covers the common path.
+Visualize again after each edit.
 
 Commands use the launcher; paths by OS are in [astrid-setup: Launcher paths](../../setup/docs/SKILL.md#launcher-paths). Blocks show Linux.
 
@@ -23,6 +23,8 @@ with the same Python that runs Astrid.
 
 Tracks are named like `V1`, `V2`, `A1`, and `titles`. Clip times are timeline
 seconds; video and audio also have source-file seconds. One commit is one undo.
+
+To place a result during generation, see [Say where the result goes](../../generation/docs/SKILL.md#say-where-the-result-goes).
 
 ## Open and edit
 
@@ -56,9 +58,9 @@ from astrid.sdk.timeline.api import Timeline; tl = Timeline.open("<project>", "<
 clips = [("<clip-one>", 0), ("<clip-two>", 4)]; tl.commit(lambda t: [t.add(path, at=at, track="V1") for path, at in clips], label="Add clips", idempotency_key="opening-clips")'
 ```
 
-Add files in one commit so one undo removes them. `t.add(path)` imports or reuses media by digest; pre-importing is optional.
-Set the canvas at creation with `--canvas WxH` (default 1920x1080; vertical: `--canvas 1080x1920`); it cannot change after that yet.
-From a source checkout, run the CLI as a Python module instead of the launcher; see [running from source](https://github.com/banodoco/astrid-agent/blob/main/docs/setup/run-from-source.md).
+Add files in one commit so one undo removes them. `t.add(path, label="Opening")` imports or reuses media by digest and names the clip; pre-importing is optional.
+Set the canvas at creation with `--canvas WxH` (default 1920x1080; vertical: `--canvas 1080x1920`); it cannot change afterwards.
+From source, run CLI as a Python module instead of the launcher; see [running from source](https://github.com/banodoco/astrid-agent/blob/main/docs/setup/run-from-source.md).
 
 ## Look and report
 

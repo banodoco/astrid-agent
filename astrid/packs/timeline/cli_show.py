@@ -370,12 +370,12 @@ def print_cut_table(parsed: argparse.Namespace, bundle_opener: Any) -> int:
     visual += source_args
     if shown and (getattr(parsed, "range", None) or getattr(parsed, "shot", None) or info is not None):
         low, high = shown[0]["start"], shown[-1]["end"]
-        lines.append("see these cuts: " + shlex.join(visual + ["--view", "contact", "--range", f"{low:.2f}..{high:.2f}"]))
+        lines.append("see these cuts: " + shlex.join(visual + ["--preset", "overview", "--range", f"{low:.2f}..{high:.2f}"]))
     else:
-        lines.append("see the whole video: " + shlex.join(visual + ["--view", "contact"]))
+        lines.append("see the whole video: " + shlex.join(visual + ["--preset", "overview"]))
     lines.append("one moment: " + shlex.join(show_base) + " --at 1:02   ·   one chapter: --shot N --clips   ·   overview: --summary")
     lines.append("one moment on screen: " + shlex.join(visual) + " --at SECONDS   ·   every N frames: --range A..B --every-frames N")
-    lines.append("how one cut moves: " + shlex.join(visual + ["--view", "motion", "--cut", "N"])
+    lines.append("how one cut moves: " + shlex.join(visual + ["--cut", "N"])
                  + "   ·   lint: " + shlex.join(["python3", "-m", "astrid", "timelines", "lint", timeline, "--project", project]))
     lines.append("per-track layer rows: --layers · SDK envelope (complete): --json")
     if provenance_target is not None and getattr(provenance_target, "clip", None) is not None:

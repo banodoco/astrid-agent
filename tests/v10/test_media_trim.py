@@ -13,7 +13,16 @@ import pytest
 
 from astrid.core.cli.domain_product import run_product_family
 from astrid.core.media import ffprobe_metadata_strict
-from astrid.core.media_trim import parse_range, trim_media, trim_plan
+from astrid.core.media import MediaProbe, ffprobe_metadata_strict
+from astrid.core.media_trim import (
+    audio_encoder_args,
+    audio_output_suffix,
+    clip_args,
+    media_kind,
+    parse_range,
+    trim_media,
+    trim_plan,
+)
 from astrid.sdk.contracts import DomainResult, ErrorObject
 from tests.v10.test_media_crop import _FakeClient
 
@@ -163,3 +172,119 @@ def test_cli_trim_json_envelope_and_range_validation(tmp_path: Path, capsys) -> 
     with pytest.raises(SystemExit) as excinfo:
         run_product_family("media", ["trim", "--project", "P", "M-src"], client=client)
     assert excinfo.value.code == 2
+
+
+# --- audio-only media: the Chromium-free partial-range audio bounce ----------
+
+
+def _audio_source(path: Path, *, seconds: float = SECONDS) -> Path:
+    """Lossless 48 kHz mono FLAC: a trimmed bounce can be compared sample-exactly."""
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-y",
+        "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={SR}:duration={seconds}",
+        "-c:a", "flac", str(path),
+    ], check=True)
+    return path
+
+
+def _audio_row(path: Path, object_id: str = "O-aud") -> dict[str, Any]:
+    import hashlib
+    return {"object_id": object_id, "digest": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "filename": path.name, "media_type": "audio/flac"}
+
+
+
+@pytest.mark.parametrize(("media_type", "filename", "expected"), [
+    ("audio/flac", "sfx.flac", "audio"),
+    ("audio/x-wav", "bed.wav", "audio"),
+    ("", "room-to-sky.mp3", "audio"),
+    ("", "take.m4a", "audio"),
+    ("", "cue.ogg", "audio"),
+    ("", "sfx.aac", "audio"),
+    ("video/mp4", "film.mp4", "video"),
+    ("image/png", "still.png", "image"),
+    ("text/plain", "notes.txt", None),
+])
+def test_media_kind_names_video_audio_and_image_rows(media_type, filename, expected) -> None:
+    assert media_kind(media_type, filename) == expected
+
+
+def test_an_audio_only_trim_plan_is_exact_in_samples_and_has_no_frame_rate() -> None:
+    probe = MediaProbe(duration_seconds=8.0, audio_codec="flac", audio_sample_rate=48000)
+    plan = trim_plan(probe, 1.0, 3.5)
+    assert plan["fps"] is None
+    assert plan["bounds"] == {"start_sample": 48000, "end_sample": 168000, "samples": 120000,
+                              "sample_rate": 48000}
+    with pytest.raises(ValueError, match="past the audio duration"):
+        trim_plan(probe, 1.0, 9.0)
+    # A stream with neither a frame rate nor audio cannot be cut at all.
+    with pytest.raises(ValueError, match="neither a frame rate nor an audio stream"):
+        trim_plan(MediaProbe(duration_seconds=8.0), 0.0, 1.0)
+
+
+def test_audio_only_clip_args_cut_by_sample_without_any_picture_codec() -> None:
+    args = clip_args(Path("in.flac"), Path("out.flac"), start=1.0, end=3.5, fps=None,
+                     sample_rate=48000, has_audio=True)
+    assert args[0] == "ffmpeg" and "-vn" in args
+    assert "[0:a:0]atrim=start_sample=48000:end_sample=168000,asetpts=PTS-STARTPTS[a]" in args
+    assert "libx264" not in args and "-pix_fmt" not in args
+    assert args[-3:] == ["-c:a", "flac", "out.flac"]
+    with pytest.raises(ValueError, match="needs an audio stream"):
+        clip_args(Path("in.flac"), Path("out.flac"), start=0.0, end=1.0, fps=None,
+                  sample_rate=None, has_audio=False)
+
+
+def test_the_audio_container_is_kept_when_it_is_lossless_and_flac_otherwise() -> None:
+    assert audio_output_suffix("bed.wav") == ".wav"
+    assert audio_output_suffix("sfx.FLAC") == ".flac"
+    assert audio_output_suffix("odd.wma") == ".flac"
+    assert audio_encoder_args(Path("x.wav")) == ["-c:a", "pcm_s16le"]
+    assert audio_encoder_args(Path("x.mp3")) == ["-c:a", "libmp3lame", "-b:a", "192k"]
+
+
+@needs_ffmpeg
+def test_audio_only_trim_bounces_the_exact_requested_samples(tmp_path: Path) -> None:
+    src = _audio_source(tmp_path / "sfx.flac")
+    client = _FakeClient({"M-aud": (_audio_row(src), src.read_bytes())})
+
+    # A partial-range bounce of the 8 s source: 1.0 s..3.5 s is 48000..168000.
+    dry = trim_media(client, project="P", ref="M-aud", start=1.0, end=3.5, dry_run=True)
+    assert dry.ok, dry.error
+    assert dry.data["kind"] == "audio"
+    assert dry.data["bounds"] == {"start_sample": 48000, "end_sample": 168000, "samples": 120000,
+                                  "sample_rate": 48000}
+    assert "import_file" not in [verb for verb, _ in client.media.calls]
+
+    result = trim_media(client, project="P", ref="M-aud", start=1.0, end=3.5)
+    assert result.ok, result.error
+    assert result.data["kind"] == "audio"
+    (payload,) = client.media.imported.values()
+    out = tmp_path / "bounce.flac"
+    out.write_bytes(payload)
+    # FLAC is lossless, so the bounce is sample-for-sample the requested range.
+    assert _decode_audio_samples(out) == result.data["bounds"]["samples"] == 120000
+    assert client.media.rows["M-aud"][1] == src.read_bytes()
+    relate = [args for verb, args in client.media.calls if verb == "relate"][0]
+    assert relate["kind"] == "derived_from" and relate["metadata"]["kind"] == "audio"
+
+
+@needs_ffmpeg
+def test_audio_only_trim_still_refuses_media_it_cannot_cut(tmp_path: Path) -> None:
+    src = _audio_source(tmp_path / "sfx.flac")
+    client = _FakeClient({"M-txt": ({"object_id": "O-txt", "digest": "d", "filename": "notes.txt",
+                                     "media_type": "text/plain"}, src.read_bytes())})
+    result = trim_media(client, project="P", ref="M-txt", start=0.0, end=1.0)
+    assert not result.ok and result.error.code == "unsupported_operation"
+    assert "import_file" not in [verb for verb, _ in client.media.calls]
+
+
+@needs_ffmpeg
+def test_cli_trim_accepts_audio_only_media(tmp_path: Path, capsys) -> None:
+    src = _audio_source(tmp_path / "sfx.flac")
+    client = _FakeClient({"M-aud": (_audio_row(src), src.read_bytes())})
+    rc = run_product_family("media", ["trim", "--project", "P", "M-aud", "--range", "1,3.5",
+                                      "--dry-run", "--json"], client=client)
+    assert rc == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["ok"] is True
+    assert envelope["data"]["kind"] == "audio" and envelope["data"]["bounds"]["samples"] == 120000

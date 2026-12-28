@@ -92,7 +92,7 @@ def _registered(monkeypatch, url):
     original = engine_recipe.load_recipe
     if url and urlsplit(url).hostname == "127.0.0.1":
         recipe = original("comfyui", "linux-x86_64-cu130")
-        monkeypatch.setattr(engine_recipe, "load_recipe", lambda *args: replace(
+        monkeypatch.setattr(engine_recipe, "load_recipe", lambda *args, **kwargs: replace(
             recipe, start=replace(recipe.start, port=urlsplit(url).port)))
         def rpc(self, operation, payload, deadline, *, start):
             assert operation == "release" and payload == {} and start is False

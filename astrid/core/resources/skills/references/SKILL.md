@@ -63,6 +63,8 @@ Return to [creative work](../../../../packs/_core/docs/creative-work/SKILL.md) f
 
 `references.set_primary` only changes which associated media is canonical for
 this reusable reference. It does not promote a generation variant and does not
-change a timeline. Generation promotion uses the generation facade's explicit
-`variant_of` and `primary="promote"` publication controls; object provenance
-uses `client.media.relate(kind="variant_of")` and remains independent.
+change a timeline. Generation lineage, promotion and placement are one
+`destination` on the generate request, documented in the [generation
+skill](../../../../packs/generation/docs/SKILL.md#say-where-the-result-goes);
+object provenance uses `client.media.relate(kind="variant_of")` and remains
+independent.

@@ -6,7 +6,12 @@ import io
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from astrid.core.cli.task_progress import follow_task, task_observation
+from astrid.core.cli.task_progress import (
+    follow_task,
+    render_observation,
+    render_observation_line,
+    task_observation,
+)
 from astrid.sdk.contracts import DomainResult
 
 _RUNNING = {
@@ -31,6 +36,51 @@ def test_observation_reads_runtime_current_and_total() -> None:
     assert observation["progress_percent"] == 42
     assert observation["completed_units"] == 2175
     assert observation["total_units"] == 4977
+
+
+def test_follow_line_shows_current_total_frames_and_percent() -> None:
+    observation = task_observation(
+        {**_RUNNING, "progress": {"current": 25, "total": 100}},
+        kind="observed",
+        followed_for_seconds=0,
+        now=datetime(2026, 10, 9, 14, 5, tzinfo=timezone.utc),
+    )
+    line = render_observation_line(observation)
+    assert "25/100 frames" in line
+    assert "25%" in line
+    assert "25/100 frames" in render_observation(observation)
+    assert "25%" in render_observation(observation)
+
+
+def test_unknown_progress_keys_are_ignored() -> None:
+    now = datetime(2026, 10, 9, 14, 5, tzinfo=timezone.utc)
+    progress = {"rendered": 25, "total": 100}
+    observation = task_observation(
+        {**_RUNNING, "progress": progress},
+        kind="observed",
+        followed_for_seconds=0,
+        now=now,
+    )
+    assert observation["completed_units"] is None
+    line = render_observation_line(observation)
+    assert "frames" not in line
+    assert "%" not in line
+    raw_line = render_observation_line({**_RUNNING, "elapsed_seconds": 0, "progress": progress})
+    assert "frames" not in raw_line
+    assert "%" not in raw_line
+
+
+def test_follow_line_without_frames_still_prints_plainly() -> None:
+    observation = task_observation(
+        dict(_RUNNING),
+        kind="observed",
+        followed_for_seconds=0,
+        now=datetime(2026, 10, 9, 14, 5, tzinfo=timezone.utc),
+    )
+    line = render_observation_line(observation)
+    assert "running" in line
+    assert "frames" not in line
+    assert "%" not in line
 
 
 def test_follow_fills_progress_the_generated_task_model_drops() -> None:

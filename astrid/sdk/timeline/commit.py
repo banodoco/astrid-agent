@@ -791,7 +791,8 @@ def _check_reservations(port, plan, current, rejected, base, memo):
     def boundary(revision):
         return _load(port, context, revision, documents)
 
-    def restore_native_fork(state, record, write, accepted_base, requested_base, recorder_abi):
+    def restore_native_fork(state, record, write, accepted_base, requested_base, recorder_abi,
+                            record_bundle=None):
         """Retain the native fork proof while replaying an accepted birth."""
         command = record.get('command')
         if (not isinstance(command, Mapping)
@@ -824,6 +825,13 @@ def _check_reservations(port, plan, current, rejected, base, memo):
                  'fork source shot binding changed')
         source_internal = one(document['internal_timeline_revisions'], 'revision_id',
                               source_shot['internal_timeline_revision_id'])
+        # Bindings were captured against the parent as it stood at this
+        # command, after any earlier commands in the same commit. The
+        # predecessor boundary and evaluated head below stay with the
+        # original parent.
+        current_document = (document if record_bundle is None else
+                            document_from_bundle(copy.deepcopy(record_bundle)))
+        current_parent = current_document['parent_revision']
         from astrid.core.timeline.authoring_bundle import _CopiedShot, _copy_shot_for_placement
 
         copied_payload, _ = _copy_shot_for_placement(
@@ -888,9 +896,9 @@ def _check_reservations(port, plan, current, rejected, base, memo):
                  'fork binding proof is malformed')
         source_bindings = [item for item in bindings if item.get('key') == 'fork.source']
         owner_bindings = [item for item in bindings if item.get('key') == 'fork.owner']
-        source_shots = {row['revision_id']: row for row in document['shot_revisions']}
+        source_shots = {row['revision_id']: row for row in current_document['shot_revisions']}
         source_owners = ['occurrence:' + row['occurrence_id'] + '/shot'
-                         for row in parent['payload']['occurrences']
+                         for row in current_parent['payload']['occurrences']
                          if source_shots[row['shot_revision_id']]['internal_timeline_revision_id']
                          == source_internal['revision_id']]
         _require(len(source_bindings) == len(owner_bindings) == 1,
@@ -920,8 +928,8 @@ def _check_reservations(port, plan, current, rejected, base, memo):
                 expected = {**expected_binding,
                     'physical_ref': ('internal-revision:' + source_internal['revision_id']
                                      if binding is source_binding else 'parent'),
-                    'revision_id': (source_internal if binding is source_binding else parent)['revision_id'],
-                    'content_digest': (source_internal if binding is source_binding else parent)['content_digest'],
+                    'revision_id': (source_internal if binding is source_binding else current_parent)['revision_id'],
+                    'content_digest': (source_internal if binding is source_binding else current_parent)['content_digest'],
                     'path': [] if binding is source_binding else ['occurrences', 'occurrence_id:' + identity],
                     'boundary': binding.get('boundary')}
                 if binding is source_binding:
@@ -970,6 +978,10 @@ def _check_reservations(port, plan, current, rejected, base, memo):
                     or record['command'].get('created') != [item['ref'] for item in items]):
                 raise CommandError('created identity history is unavailable', kind='history_unavailable')
             check = ordinary and record['command']['op'] != 'timeline.inverse'
+            # A fork's bindings describe the bundle at its own command
+            # boundary, before this record's writes are replayed.
+            fork_bundle = (copy.deepcopy(state.bundle)
+                           if record['command'].get('op') == 'occurrence.fork' else None)
             claimed = set()
             for item in items:
                 ref = item['ref']
@@ -1003,7 +1015,7 @@ def _check_reservations(port, plan, current, rejected, base, memo):
                         value=write['after']['value'], restoring=True)
                     if root[0] == 'shot':
                         restore_native_fork(state, record, write, accepted_base, requested_base,
-                                            recorder_abi)
+                                            recorder_abi, fork_bundle)
                 else:
                     state.set(write['ref'], write['path'], write['after'])
                 if write['ref'] == 'timeline':
@@ -1128,7 +1140,10 @@ class RuntimeCommitService:
         ``normalize_appearance=False`` skips the Node placement package, which
         only resolves canvas geometry; the commit-time reader check uses it.
         """
-        from astrid.core.timeline.reader_projection import normalize_legacy_reader_fields
+        from astrid.core.timeline.reader_projection import (
+            normalize_legacy_reader_fields,
+            prune_unused_invalid_assets,
+        )
         from astrid.core.timeline.shot_composition_projection import (
             project_runtime_parent_composition,
         )
@@ -1241,6 +1256,11 @@ class RuntimeCommitService:
         normalize_legacy_reader_fields(
             projected.config, projected.registry, preserve_transition_ids=True,
         )
+        # The SDK capture prunes the same unused structurally-invalid
+        # entries before admission (banodoco/astrid-dev#1238); pruning here
+        # too keeps the certified snapshot registry equal to this projection.
+        projected_registry = prune_unused_invalid_assets(
+            projected.config, projected.registry)
         shot_rows = []
         for row in shots:
             payload = row["payload"]
@@ -1262,7 +1282,7 @@ class RuntimeCommitService:
                              outputs=list(projected.outputs), graph=projected.graph)
         else:
             expansion["working_copy"] = marker
-        result = {"config": projected.config, "registry": projected.registry, "expansion": expansion}
+        result = {"config": projected.config, "registry": projected_registry, "expansion": expansion}
         _json(result)
         return copy.deepcopy(result)
 
