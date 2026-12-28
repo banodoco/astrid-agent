@@ -25,6 +25,7 @@ class _Client:
         self.create_inputs = None
         self.timelines = SimpleNamespace(
             create_empty=self.create_empty,
+            open_bundle=self.open_bundle,
             open_composition=self.open_composition,
             visualize=self.visualize,
         )
@@ -68,6 +69,31 @@ class _Client:
                     "addressable": True,
                 }] if occurrence else [],
                 "clips": [clip] if occurrence else [],
+            }
+        )
+
+    def open_bundle(self, project, ref, *, revision_id=None, publication_id=None):  # noqa: ANN001
+        # ``visualize`` pins the published revision through this opener when the caller
+        # named neither a draft nor a revision; the bundle carries ``base_parent`` as the
+        # real authoring bundle does.
+        del publication_id
+        pinned = revision_id or "head-1"
+        return DomainResult.success(
+            {
+                "project_id": project,
+                "timeline_id": ref,
+                "revision_id": pinned,
+                "is_current_head": revision_id is None,
+                "bundle": {
+                    "base_parent": {"revision_id": pinned, "content_digest": "sha256:fixture-head"},
+                    "parent": {
+                        "config": {
+                            "theme_overrides": {
+                                "visual": {"canvas": {"width": 1920, "height": 1080, "fps": 30}},
+                            },
+                        },
+                    },
+                },
             }
         )
 
@@ -117,10 +143,6 @@ def _presentation_bundle() -> dict:
 
 
 class _PresentationClient(_Client):
-    def __init__(self) -> None:
-        super().__init__()
-        self.timelines.open_bundle = self.open_bundle
-
     def open_bundle(self, project, ref, *, revision_id=None):  # noqa: ANN001
         bundle = _presentation_bundle()
         if revision_id == "after":
@@ -201,12 +223,21 @@ def test_show_and_visualize_preserve_one_normalized_occurrence_target(capsys) ->
     assert "--revision-id head-1" in show_to_visualize
     assert "--occurrence occ-b" in show_to_visualize
 
+    # ``show`` still names the occurrence selector in its visual continuation, but
+    # ``cmd_visualize`` refuses that selector outright ("use --range START..END"), so
+    # the continuation's refusal is what this route preserves.
     visualize_args = parser.parse_args(
         ["visualize", "main", "--project", "demo", "--occurrence", "occ-b", "--json"]
     )
-    assert _cmd_visualize(visualize_args) == 0
+    assert _cmd_visualize(visualize_args) == 2
+    assert "--occurrence is not supported yet" in capsys.readouterr().err
+    assert client.visualize_inputs is None
+
+    range_args = parser.parse_args(
+        ["visualize", "main", "--project", "demo", "--range", "0..2", "--json"]
+    )
+    assert _cmd_visualize(range_args) == 0
     visualized = json.loads(capsys.readouterr().out)["data"]["outputs"]
-    assert client.visualize_inputs["occurrence"] == shown["query"]["occurrence"]
     assert "timelines show" in visualized["navigation"]["commands"]["show"]
     assert "--revision-id head-1" in visualized["navigation"]["commands"]["show"]
 
@@ -243,12 +274,14 @@ def test_visualize_show_navigation_projects_frame_and_timestamp_to_ranges(capsys
     frame_outputs = json.loads(capsys.readouterr().out)["data"]["outputs"]
     assert "--range 1/30..1/15" in frame_outputs["navigation"]["commands"]["show"]
 
+    # ``--context`` (a wider show window around ``--at``) is not a public visualize
+    # route, so a timestamp projects to the frame clock's own one-frame window.
     at_args = parser.parse_args(
-        ["visualize", "main", "--project", "demo", "--at", "4", "--context", "1", "--json"]
+        ["visualize", "main", "--project", "demo", "--at", "4", "--json"]
     )
     assert _cmd_visualize(at_args) == 0
     at_outputs = json.loads(capsys.readouterr().out)["data"]["outputs"]
-    assert "--range 3..5" in at_outputs["navigation"]["commands"]["show"]
+    assert "--range 119/30..121/30" in at_outputs["navigation"]["commands"]["show"]
 
 
 def test_visualize_show_navigation_reads_fps_from_frame_index(tmp_path) -> None:

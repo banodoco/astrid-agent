@@ -26,6 +26,29 @@ def _manifest(source: dict) -> dict:
     return {"format": "astrid.timeline/1", "name": "Fixture", "elements": inventory_elements(source)}
 
 
+@pytest.fixture(autouse=True)
+def _motion_pack_elements(monkeypatch):
+    """Install the real motion pack the shared editing fixture pins.
+
+    ``tests/editing_scenarios/fixtures/empty.json`` authors ``am-snap-plate``, so
+    ``inventory_elements`` reports it as a dependency of every manifest built from it.
+    ``tests/conftest.py`` installs this same collection for the SDK and
+    editing-conformance files that pin the fixture; without it the element is
+    inventoried with an empty pack id and reported missing.
+    """
+    from astrid.core.element.registry import clear_default_registry_cache, load_default_registry
+
+    collection = str(Path(__file__).parents[2] / "fixtures" / "packs")
+    monkeypatch.setenv("ASTRID_PACKS_PATH", collection)
+    clear_default_registry_cache()
+    try:
+        registry = load_default_registry()
+        assert "am-snap-plate" in {item.id for item in registry.list("effects")}
+        yield
+    finally:
+        clear_default_registry_cache()
+
+
 def test_manifest_json_and_file_fallback_are_exclusive_and_bounded(tmp_path):
     path = tmp_path / "manifest.json"
     path.write_text('{"format":"astrid.timeline/1"}', encoding="utf-8")
@@ -442,7 +465,10 @@ def test_real_pack_host_invokes_timeline_transfer_actions_read_only(tmp_path, re
     from astrid.sdk.pagination import paged_rows
 
     packs_root = Path(__file__).resolve().parents[3] / "astrid" / "packs"
-    daemon = real_runtime()
+    # Timeline writes need the daemon's authoring profile: a neutral daemon registers no
+    # commit provider, so ``create_timeline`` leaves a headless shell and the SDK's
+    # initialization commit is refused with ``history_unavailable``.
+    daemon = real_runtime(authoring_profile="astrid")
     host = GenericPackHost(
         pack_roots=[packs_root],
         client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),

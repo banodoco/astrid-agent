@@ -172,6 +172,7 @@ class RenderRemotionRegistryGenerationTest(unittest.TestCase):
             staged_asset_paths_seen: list[Path] = []
 
             real_load_default_registry = render_remotion.load_default_registry
+            real_run = subprocess.run
 
             def capturing_load_default_registry(**kwargs):
                 registry_project_roots.append(Path(kwargs["project_root"]).resolve())
@@ -181,6 +182,10 @@ class RenderRemotionRegistryGenerationTest(unittest.TestCase):
 
             def fake_run(cmd, **kwargs):
                 command = [str(part) for part in cmd]
+                # The public Composition registry probe runs Node directly; let
+                # it reach the real process instead of the render double.
+                if "--input-type=module" in command:
+                    return real_run(cmd, **kwargs)
                 # The registry generator subprocess runs first.  Write the
                 # actual generated registries into the (temp) composition src
                 # so the render-admission effect check sees the real EFFECT_IDS

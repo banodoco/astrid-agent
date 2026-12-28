@@ -1444,9 +1444,14 @@ class RemotionBackendRegistryGenerationTest(unittest.TestCase):
             ]
             expected_registry = render_remotion.load_default_registry(project_root=project_root)
             expected_effect = expected_registry.get("effects", "fixture-smoke-effect")
+            real_run = subprocess.run
 
             def fake_run(cmd, **kwargs):
                 command = [str(part) for part in cmd]
+                # The public Composition registry probe runs Node directly; let
+                # it reach the real process instead of the render double.
+                if "--input-type=module" in command:
+                    return real_run(cmd, **kwargs)
                 if _is_remotion_render_command(command):
                     _write_fake_remotion_output(command)
                 self._generate_fixture(project_dir)
@@ -1454,6 +1459,7 @@ class RemotionBackendRegistryGenerationTest(unittest.TestCase):
 
             with (
                 mock.patch.object(render_remotion, "REPO_ROOT", project_root),
+                mock.patch.object(render_remotion, "CHECKOUT_ROOT", project_root),
                 mock.patch.object(render_remotion.subprocess, "run", side_effect=fake_run),
             ):
                 result, provenance = _execute_direct(
