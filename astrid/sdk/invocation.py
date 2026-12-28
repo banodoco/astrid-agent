@@ -1483,17 +1483,13 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
     return _clip_copy_result(client, project, copy, reused=False, materialize=_materialize)
 
 
-def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
-                            authority: Mapping[str, Any], clip: str, submit: Any,
-                            idempotency_key: str, lookup_only: bool = False,
-                            project_root: str | Path | None = None,
-                            quality: str = "full") -> dict[str, Any]:
-    """Advance one browser request through the SDK's fenced clip orchestration.
+#: Automatic element previews render only this quality; full-quality copies stay
+#: a deliberate browser request.
+ELEMENT_PREVIEW_QUALITY = "preview"
 
-    Runtime supplies the snapshot and the authenticated task-admission callback.
-    No stage waits while its SQLite writer is held. Repeating the request uses
-    the same durable check/copy tasks, including after a disconnect or restart.
-    """
+
+def _host_clip_stage(submit: Any):
+    """Turn one host-owned task admission into a stage the shared path drives."""
     def invoke_stage(capability_id, *, inputs, idempotency_key, **_):
         task = submit(capability_id, inputs, idempotency_key)
         state = task["state"]
@@ -1504,11 +1500,17 @@ def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
             kernel_attempt_id=task.get("attempt_id"),
             error=task.get("result") if state in {"failed", "cancelled"} else None,
         )
+    return invoke_stage
 
+
+def _host_clip_step(client: Any, *, snapshot: Mapping[str, Any], authority: Mapping[str, Any],
+                    clip: str, quality: str, idempotency_key: str, submit: Any,
+                    project_root: str | Path | None = None, lookup_only: bool = False):
+    """Advance the shared frozen check/copy path one step and read its evidence."""
     result = _invoke_clip_render(
         client, inputs={"clip": clip, "quality": quality}, project=authority["project_id"], wait=False,
         timeout_seconds=1, poll_seconds=1, idempotency_key=idempotency_key,
-        project_root=project_root, _frozen=(snapshot, authority), _invoke=invoke_stage,
+        project_root=project_root, _frozen=(snapshot, authority), _invoke=_host_clip_stage(submit),
         _materialize=False, _check_wait=False, _lookup_only=lookup_only,
     )
     task = client.tasks.show(result.kernel_task_id)
@@ -1521,6 +1523,46 @@ def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
             "revision_id": authority["parent_revision_id"], "clip": clip,
             "phase": "complete" if complete else ("check" if result.capability_id == "rendering.clip_check" else "copy"),
             "task": task, "copy": copy}
+
+
+def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
+                            authority: Mapping[str, Any], clip: str, submit: Any,
+                            idempotency_key: str, lookup_only: bool = False,
+                            project_root: str | Path | None = None,
+                            quality: str = "full") -> dict[str, Any]:
+    """Advance one browser request through the SDK's fenced clip orchestration.
+
+    Runtime supplies the snapshot and the authenticated task-admission callback.
+    No stage waits while its SQLite writer is held. Repeating the request uses
+    the same durable check/copy tasks, including after a disconnect or restart.
+    """
+    return _host_clip_step(
+        client, snapshot=snapshot, authority=authority, clip=clip, quality=quality,
+        idempotency_key=idempotency_key, submit=submit, project_root=project_root,
+        lookup_only=lookup_only,
+    )
+
+
+def invoke_host_clip_preview(client: Any, *, snapshot: Mapping[str, Any],
+                             authority: Mapping[str, Any], clip: str, quality: str,
+                             admission_key: str, submit: Any) -> dict[str, Any]:
+    """Advance one automatic element preview Runtime scheduled after a commit.
+
+    This preview-only entry sits beside the browser entry on the same frozen
+    check/copy path: it admits the preview quality the edit asks for and can
+    never admit a full-quality copy, a film export or a paid or remote target
+    on its own. An already current preview copy of the same identity is reused
+    rather than rendered again, and the identity Runtime admitted under keeps a
+    repeated or restarted request on the same durable tasks.
+    """
+    if quality != ELEMENT_PREVIEW_QUALITY:
+        raise CapabilityValidationError("automatic element previews admit preview quality only")
+    if not isinstance(admission_key, str) or not admission_key.strip():
+        raise CapabilityValidationError("automatic element previews require their admission key")
+    return _host_clip_step(
+        client, snapshot=snapshot, authority=authority, clip=clip, quality=quality,
+        idempotency_key=admission_key, submit=submit,
+    )
 
 
 def _prepare_managed_render_inputs(
