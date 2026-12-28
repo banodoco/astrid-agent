@@ -2360,12 +2360,17 @@ def recheck_entry_effects(entry: Mapping[str, Any], effects: Sequence[Mapping[st
     owner = entry_owner(entry)
     bindings = []
     for selection in effects:
-        if selection.get('host') != owner or selection.get('entry') != entry.get('id'):
+        pinned = selection.get('host_contribution')
+        if (selection.get('host') != owner or selection.get('entry') != entry.get('id')
+                or (pinned and pinned != entry.get('contribution'))):
+            where = f"{selection.get('host')}.{selection.get('entry')}"
+            if pinned and pinned != entry.get('contribution'):
+                where = f"{where} ({pinned})"
             raise EffectSelectionRefused({
                 'status': 'unavailable',
                 'intent': {k: selection.get(k) for k in ('operation', 'version', 'provider', 'digest')},
-                'remedies': [{'reason': f"the selection is for {selection.get('host')}.{selection.get('entry')}, "
-                                        f"not {owner}.{entry.get('id')}",
+                'remedies': [{'reason': f"the selection is for {where}, "
+                                        f"not {owner}.{entry.get('id')} ({entry.get('contribution')})",
                               'fix': 'preview the operation again for this entry, or reset the effect'}]})
         result = recheck_selection(selection, registry=registry, group=group, shot=shot)
         if result['status'] != 'ok':

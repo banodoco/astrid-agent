@@ -762,6 +762,13 @@ def test_build_entry_refuses_a_stale_effect_selection_before_running_anything(tm
         recheck_entry_effects(entry, [{**binding, "entry": "swatch"}], registry=world.registry,
                              group=world.group, shot=world.shot)
     assert elsewhere.value.result["status"] == "unavailable"
+    # So is a binding pinned to another contribution of the same owner and entry id.
+    with pytest.raises(EffectSelectionRefused) as moved:
+        recheck_entry_effects(entry, [{**binding, "host_contribution": "steerable_motion.h3_old"}],
+                              registry=world.registry, group=world.group, shot=world.shot)
+    assert moved.value.result["status"] == "unavailable"
+    assert "steerable_motion.h3_old" in moved.value.result["remedies"][0]["reason"]
+    assert "preview the operation again" in moved.value.result["remedies"][0]["fix"]
     # So is the same binding once the installed host entry has changed underneath it.
     _write(world.packs / "steerable_motion/extensions/vibecomfy.workflows/h3.yaml",
            _contribution("The video host entry, revised.", preflight="hooks.py:preflight",
