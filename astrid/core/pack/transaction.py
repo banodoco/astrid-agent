@@ -1703,7 +1703,9 @@ def _install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: 
                                 release_pins[pack_id].get("commit") != pin["commit"]
                                 or release_pins[pack_id].get("digest") != pin["digest"]))):
                         raise PackInstallError("pin_mismatch", f"Conflicting approved pins for companion {pack_id}.")
-                    packs[pack_id] = pack_id
+                    # A bundle companion is staged and installed from its approved
+                    # subpath, never its bare ID; an ordinary companion keeps its ID.
+                    packs[pack_id] = bundle.subpath(pack_id) if bundle is not None else pack_id
                     expected_digests[pack_id] = pin["digest"]
                     release_pins[pack_id] = {"commit": pin["commit"], "digest": pin["digest"]}
                 if extra_ids and plan_companion_builds is not None:
