@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from collections import Counter
@@ -27,6 +28,11 @@ class ComfyPeer:
         self.block_path = None
         self.block_entered = threading.Event()
         self.block_release = threading.Event()
+        # A history body delivered in two halves: the second only when the test
+        # releases it, so a job can be held inside a download while another runs.
+        self.hold_path = None
+        self.hold_started = threading.Event()
+        self.hold_release = threading.Event()
         self.loop = asyncio.new_event_loop()
         self.ready = threading.Event()
         self.thread = threading.Thread(target=self._serve, name="ls5-comfy-peer", daemon=True)
@@ -127,7 +133,10 @@ class ComfyPeer:
                 return web.json_response(result)
             if request.path.startswith("/history/"):
                 prompt_id = request.path.rsplit("/", 1)[1]
-                return web.json_response({prompt_id: self.history[prompt_id]} if prompt_id in self.history else {})
+                payload = {prompt_id: self.history[prompt_id]} if prompt_id in self.history else {}
+                if self.hold_path is not None and request.path == self.hold_path:
+                    return await self._held_body(request, payload)
+                return web.json_response(payload)
             if request.path == "/object_info":
                 return web.json_response(self.comfy.object_info() if self.comfy is not None else {})
             if request.path == "/system_stats":
@@ -159,6 +168,24 @@ class ComfyPeer:
             return web.json_response({}, status=404)
         finally:
             self.observe(request.method, request.path, started)
+
+    async def _held_body(self, request, payload):
+        """Answer with a body whose second half waits for the test.
+
+        The reading job owns its connection until the body ends, which is exactly
+        what a second job must not have to wait for.
+        """
+        body = json.dumps(payload).encode()
+        response = web.StreamResponse(status=200, headers={"Content-Type": "application/json"})
+        response.content_length = len(body)
+        await response.prepare(request)
+        half = len(body) // 2
+        await response.write(body[:half])
+        self.hold_started.set()
+        await asyncio.to_thread(self.hold_release.wait, 30)
+        await response.write(body[half:])
+        await response.write_eof()
+        return response
 
     async def _event(self, prompt_id, kind, **fields):
         client_id = self.pending[prompt_id][0]
@@ -202,6 +229,7 @@ class ComfyPeer:
 
     def close(self):
         self.block_release.set()
+        self.hold_release.set()
         self.drop()
         self.call(self.runner.cleanup())
         self.loop.call_soon_threadsafe(self.loop.stop)

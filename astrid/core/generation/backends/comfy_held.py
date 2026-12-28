@@ -77,8 +77,10 @@ class TargetGeneration:
 
 
 class _HeldResponse:
-    def __init__(self, pool, response):
-        self.pool, self.response = pool, response
+    """One response read on one held connection; that connection is freed with it."""
+
+    def __init__(self, connection, response):
+        self.connection, self.response = connection, response
         self.status, self.headers = response.status, response.headers
         self.fp = response
         self.closed = False
@@ -90,7 +92,7 @@ class _HeldResponse:
         try:
             return self.response.read(size)
         except BaseException:
-            self.pool.generation.retire("HTTP response interrupted")
+            self.connection.generation.retire("HTTP response interrupted")
             raise
 
     def __exit__(self, *_args):
@@ -101,54 +103,80 @@ class _HeldResponse:
             if self.response.will_close or (
                 not self.response.isclosed() and self.response.length != 0
             ):
-                self.pool.generation.retire("HTTP connection closed or response incomplete")
+                self.connection.generation.retire("HTTP connection closed or response incomplete")
             self.response.close()
         finally:
-            self.pool.finish()
+            self.connection.finish()
 
 
-class _HeldHTTP:
-    """One serialized keep-alive connection, with no implicit reconnect/retry."""
+class _HeldConnection:
+    """One serialized keep-alive connection, with no implicit reconnect/retry.
 
-    def __init__(self, target, generation):
-        self.target, self.generation = target, generation
+    A request is written on this connection only when it is open, was last used
+    under thirty seconds ago and has nothing unread the engine never answered.
+    A request that finds it anything else retires the pair and reports a typed
+    not-started result, so the caller prepares a fresh target client rather than
+    posting on a socket ComfyUI has finished with, and nothing already written is
+    ever repeated.
+
+    ``connect`` is the one place that drops a reaped keep-alive instead of
+    refusing: it runs for the caller's reachability check and, in a resident
+    session, before a job writes anything, when a fresh connection costs no
+    request and no preparation.
+    """
+
+    def __init__(self, pool, target, generation):
+        self.pool, self.target, self.generation = pool, target, generation
         parsed = urlsplit(validate_attached_url(target.url))
-        self.connection = HTTPConnection(parsed.hostname, parsed.port, timeout=LOCAL_HTTP_SECONDS)
-        self.connection.auto_open = 0
+        self.host, self.port = parsed.hostname, parsed.port
+        self.connection = None
         self.connected = False
         self.last_used = None
         self.dispatch = threading.Lock()
         self.inflight = False
-        generation._on_retire.append(self.close_idle)
+
+    def close(self):
+        connection, self.connection = self.connection, None
+        self.connected = False
+        if connection is not None:
+            connection.close()
 
     def close_idle(self):
         with self.generation.lock:
             if not self.inflight:
-                self.connection.close()
+                self.close()
 
     def connect(self):
+        """Hold a connection this engine still answers on, opening one if needed."""
         with self.dispatch:
             with self.generation.guard(request_not_started=True):
-                if self.connected:
+                if self.connected and self._stale_reason() is None:
                     return
+            # ComfyUI has already reaped this keep-alive (or it outlived its
+            # window). Nothing has been written for the request being prepared,
+            # so it starts on a fresh connection instead of on a dead socket.
+            self.close()
             try:
-                self.connection.connect()
-                self.connected = True
-                self.last_used = time.monotonic()
-                with self.generation.guard(request_not_started=True):
-                    pass
+                connection = HTTPConnection(self.host, self.port, timeout=LOCAL_HTTP_SECONDS)
+                connection.auto_open = 0
+                connection.connect()
             except OSError as exc:
                 self.generation.retire("HTTP connect failed")
-                self.connection.close()
+                self.close()
                 raise _HTTPConnectFailed("comfy target /object_info request failed") from exc
             except BaseException:
                 self.generation.retire("HTTP connect failed")
-                self.connection.close()
+                self.close()
                 raise
+            self.connection = connection
+            self.connected = True
+            self.last_used = time.monotonic()
+            with self.generation.guard(request_not_started=True):
+                pass
 
     def _stale_reason(self):
         """Inspect an idle socket under dispatch ownership; never send a probe."""
-        sock = self.connection.sock
+        sock = None if self.connection is None else self.connection.sock
         if not self.connected or sock is None:
             return "idle HTTP connection is closed"
         if self.last_used is not None and time.monotonic() - self.last_used >= 30:
@@ -196,12 +224,84 @@ class _HeldHTTP:
             raise
 
     def finish(self):
+        """This connection served its response: keep it warm, or close it with its pair."""
         with self.generation.lock:
             self.inflight = False
             self.last_used = time.monotonic()
-            if self.generation.reason is not None:
-                self.connection.close()
+            retired = self.generation.reason is not None
+        if retired:
+            self.close()
+        else:
+            self.pool.free(self)
         self.dispatch.release()
+
+
+class _HeldHTTP:
+    """The target's held keep-alive connections: one per job running, never a queue.
+
+    The transport pair is held for the target, so a job takes a connection
+    instead of opening one, and a connection is kept warm between jobs. A
+    connection serves one response at a time, so two jobs running beside each
+    other each take their own: a job reading its history is never made to wait
+    for another job's download to finish, which is what one locked connection
+    did. No connection is written on twice at once, and none is opened for a
+    request that a free one can carry.
+    """
+
+    def __init__(self, target, generation):
+        self.target, self.generation = target, generation
+        self._lock = threading.Lock()
+        self._free: list[_HeldConnection] = []
+        self._connections: list[_HeldConnection] = []
+        generation._on_retire.append(self.close_idle)
+
+    @property
+    def warm(self):
+        """The connection kept warm for the next job, or ``None`` while all are in use."""
+        with self._lock:
+            return self._free[-1] if self._free else None
+
+    def connect(self):
+        """Hold a connection this engine still answers on.
+
+        The caller's reachability check, and in a resident session the job-start
+        refresh: a job that takes a client after a long idle finds a connection
+        ComfyUI has not reaped, so its own POST never meets a closed keep-alive.
+        """
+        connection = self._take()
+        try:
+            connection.connect()
+        finally:
+            self.free(connection)
+
+    def open(self, request, *, timeout):
+        connection = self._take()
+        try:
+            return connection.open(request, timeout=timeout)
+        except BaseException:
+            self.free(connection)
+            raise
+
+    def free(self, connection):
+        """A response is over: keep this connection for the next job."""
+        if connection.generation.reason is not None:
+            connection.close()
+            return
+        with self._lock:
+            self._free.append(connection)
+
+    def close_idle(self):
+        """The pair is retired: close every connection no job is reading."""
+        for connection in tuple(self._connections):
+            connection.close_idle()
+
+    def _take(self):
+        with self._lock:
+            if self._free:
+                return self._free.pop()
+            connection = _HeldConnection(self, self.target, self.generation)
+            self._connections.append(connection)
+            return connection
 
 
 class _VibeHTTP:
@@ -297,8 +397,11 @@ class _GuardedSocket:
 class ComfyTargetSession:
     """Keep VibeComfy's event loop and guarded pair alive across its attempts.
 
-    The current per-job pack owns this context. LS-15 can retain the same owner
-    in a resident pack; it must still allocate a new client for every attempt.
+    The current per-job pack owns this context. In a resident session (LS-15)
+    one owner serves every job on its target for as long as the target is
+    unchanged: a client is allocated per attempt, the pair behind it is not, and
+    a generation retired by ComfyUI restarting is replaced on the next job with
+    no fallback carried over from the one before it.
     """
 
     def __init__(self, target: ComfyTarget, *, opener=None):
@@ -386,6 +489,9 @@ class ComfyTargetSession:
                 return status, headers
 
         self.sequence += 1
+        # A new pair starts with no fallback of its own: ComfyUI coming back
+        # must be tried again, not written off for the life of the session.
+        self.fallback_reason = None
         generation = self.generation = TargetGeneration(self.sequence)
         pool = self.pool = _HeldHTTP(self.target, generation)
 
@@ -446,12 +552,17 @@ class ComfyTargetSession:
         if self._closed:
             raise TransportError("Comfy held session is closed")
         self._start_loop()
-        if self.generation is None or self.generation.retired and self.fallback_reason is None:
+        if self.generation is None or self.generation.retired:
             self.submit(self._connect()).result(timeout=HTTP_TRANSFER_SECONDS + 15)
         if self.fallback_reason is not None:
             client = ComfyTargetClient(self.target)
             client.transport_evidence = {"mode": "bounded-poll-incompatible", "reason": self.fallback_reason}
             return client
+        # Plan 55 LS-15.1: this job has written nothing yet, so a pair left warm
+        # by an earlier job takes a live connection now. Its POST then never
+        # meets a keep-alive ComfyUI has already closed, and no job is sent
+        # round the full path to recover from an idle socket.
+        self.pool.connect()
         return ComfyTargetClient(self.target, opener=self.pool.open,
                                  generation=self.generation, held_session=self)
 
