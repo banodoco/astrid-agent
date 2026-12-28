@@ -113,6 +113,14 @@ def _run_console(
 ) -> int:
     started_at = time.monotonic()
     rest = list(sys.argv[1:] if argv is None else argv)
+    # The command line is a client: send the request as asked and print what
+    # comes back. Importing the client loads no resolution machinery, and with
+    # no resident side published this returns at once and today's path runs.
+    from .core import thin_client
+
+    handoff = thin_client.handoff(rest)
+    if handoff is not None:
+        return handoff
     if argv is None and rest and rest[0] == "timelines":
         started_at = process_started_at(started_at)
     if rest and rest[0] == "generate":
