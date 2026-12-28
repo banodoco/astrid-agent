@@ -35,6 +35,26 @@ def pack_manifest(pack_id: str, *, deps=(), addons=()) -> str:
     return text
 
 
+def publish_bundle(source: Path, bare: Path) -> str:
+    """Commit a local bundle tree and publish it as a bare Git source.
+
+    The tree already holds its ``pack.yaml`` layout. Returns the commit the bare
+    source advertises, so a caller can resolve and install it by revision.
+    """
+    if not (source / ".git").exists():
+        git(source, "init", "-b", "main")
+        git(source, "config", "user.name", "Bundle Test")
+        git(source, "config", "user.email", "bundle@example.invalid")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "fixture")
+    commit = git(source, "rev-parse", "HEAD")
+    if bare.exists():
+        git(source, "push", str(bare), "HEAD:refs/heads/main")
+    else:
+        git(source, "clone", "--bare", str(source), str(bare))
+    return commit
+
+
 class Bundle:
     """A reviewed bundle checkout: the host pack at the root, children under subpacks/."""
 
@@ -47,9 +67,6 @@ class Bundle:
         (self.checkout / "generation.py").write_text("VALUE = 1\n", encoding="utf-8")
         for child in self.children:
             self.write_child(child, f"{child} payload\n")
-        git(self.checkout, "init", "-b", "main")
-        git(self.checkout, "config", "user.name", "Bundle Test")
-        git(self.checkout, "config", "user.email", "bundle@example.invalid")
         self.bare = root / "source.git"
         self.commit = self.publish()
 
@@ -63,13 +80,7 @@ class Bundle:
         (root / "payload.txt").write_text(payload, encoding="utf-8")
 
     def publish(self) -> str:
-        git(self.checkout, "add", "-A")
-        git(self.checkout, "commit", "-m", "fixture")
-        self.commit = git(self.checkout, "rev-parse", "HEAD")
-        if self.bare.exists():
-            git(self.checkout, "push", str(self.bare), "HEAD:refs/heads/main")
-        else:
-            git(self.checkout, "clone", "--bare", str(self.checkout), str(self.bare))
+        self.commit = publish_bundle(self.checkout, self.bare)
         return self.commit
 
 
@@ -174,6 +185,30 @@ def test_a_scaffolded_bundle_resolves_and_installs_like_an_authored_one(tmp_path
     assert set(read_group(packs_root).paths) == {HOST, "nkd"}
     # The scaffold's source collection is layout, never host payload.
     assert not (packs_root / HOST / "subpacks").exists()
+    assert pack_digest(packs_root / "nkd") == layout.digests["nkd"]
+
+
+def test_a_scaffolded_bundle_installs_its_recommended_child_through_companions(tmp_path, packs_root):
+    # The scaffold's host manifest declares the child as a recommended addon, so a
+    # host-only request offers it and an approved confirmation installs it from its
+    # own subpacks/<id> source path — never a bare top-level child folder.
+    source = tmp_path / "Steerable-Motion"
+    write_bundle_scaffold(source, host=HOST, children=("nkd",))
+    bare = tmp_path / "source.git"
+    commit = publish_bundle(source, bare)
+
+    layout = resolve_bundle(bare, revision=commit)
+    pin = {"repo": str(bare), "commit": commit,
+           "digest_rule": "pack-tree-v1", "digest": layout.digests["nkd"]}
+    install_bundle(source=bare, revision=commit, packs_root=packs_root, pack_ids=(),
+                   python_packages={}, approved_pins={"nkd": pin},
+                   companions={"attempt_id": "scaffold-companion-1", "revision": commit,
+                               "confirmed": {"nkd": pin["digest"]}, "declined": {}})
+
+    assert set(read_group(packs_root).paths) == {HOST, "nkd"}
+    assert not (packs_root / HOST / "subpacks").exists()
+    assert not (packs_root / "nkd" / "subpacks").exists()
+    assert read_pin(packs_root / "nkd" / "PIN")["source"].endswith("#subpacks/nkd")
     assert pack_digest(packs_root / "nkd") == layout.digests["nkd"]
 
 
