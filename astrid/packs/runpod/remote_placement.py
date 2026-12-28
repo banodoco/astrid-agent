@@ -60,6 +60,13 @@ ENGINE_ROOT = f"{ENGINE_BASE}/{ENGINE_ID}"
 BOOTSTRAP_ROOT = f"{POD_ROOT}/bootstrap"
 RUNS_ROOT = f"{POD_ROOT}/runs"
 POD_VENV = "/opt/astrid"
+# The pinned volume's own bootstrap-environment record (SP-20): the installed virtual
+# environment and its managed Python, keyed on the recipe and lock digests. A later pod on
+# the same volume restores them instead of installing them again, so a first job does not
+# repeat an environment the volume already carries.
+BOOTSTRAP_VOLUME_DIRNAME = "astrid/bootstrap"
+BOOTSTRAP_VOLUME_ARCHIVE = "env.tar"
+BOOTSTRAP_RESTORE_SECONDS = 600
 INSTALL_DEADLINE_SECONDS = 14400
 DEFAULT_MAX_SPEND_EUR = 10.0
 DEFAULT_DEADLINE_SECONDS = 6 * 3600
@@ -463,6 +470,48 @@ def pod_source_manifest(source_root: Path, pins: Mapping[str, tuple[str, str]] |
     lock = Path(source_root) / "src/astrid-agent" / "runtime.lock.json"
     manifest = {"heads": heads, "runtime_lock_sha256": sha256_file(lock)}
     return (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
+
+
+def bootstrap_reuse_key(engine: str, platform: str, source_root: Path | None = None) -> str:
+    """The recipe and lock digests one bootstrap environment is keyed on.
+
+    The virtual environment is installed from the packaged recipe and its requirement
+    locks, so those digests — and not a digest of the shipped sources — say whether the
+    environment a pod would build is the one the volume already carries. A pod that only
+    re-ships sources therefore reuses the environment instead of installing it again.
+    """
+    from astrid.core.generation import engine_recipe
+
+    recipe = engine_recipe.load_recipe(engine, platform)
+    lock = Path(source_root) / "src/astrid-agent/runtime.lock.json" if source_root is not None else None
+    inputs = {
+        "recipe_sha256": engine_recipe.recipe_digest(recipe),
+        "requirements_locks": {environment.name: (environment.requirements.packaged_lock.sha256
+                                                  if environment.requirements.packaged_lock else None)
+                               for environment in recipe.environments},
+        "runtime_lock_sha256": sha256_file(lock) if lock is not None and lock.is_file() else None,
+    }
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class BootstrapReuse:
+    """The pinned volume's own bootstrap-environment record for one recipe + lock digest."""
+
+    key: str
+    root: str
+
+    @property
+    def directory(self) -> str:
+        return f"{self.root}/{self.key}"
+
+    @property
+    def marker(self) -> str:
+        return f"{self.directory}/ok"
+
+    @property
+    def archive(self) -> str:
+        return f"{self.directory}/{BOOTSTRAP_VOLUME_ARCHIVE}"
 
 
 def _root_owned(info: tarfile.TarInfo) -> tarfile.TarInfo:
@@ -1134,6 +1183,34 @@ class RemotePlacement:
 
     # -- step 2 ------------------------------------------------------------
 
+    def _bootstrap_reuse(self, state: RemoteRun) -> BootstrapReuse | None:
+        """The pinned volume's record for this job's recipe and lock digests, or None.
+
+        None means "no pinned volume", and the bootstrap installs unconditionally, exactly
+        as it does today. A record whose digests differ is a different directory, so a
+        changed recipe or lock reads as no record at all.
+        """
+        volume = state.volume
+        mount = volume.get("mount_path") if isinstance(volume, Mapping) else None
+        if not isinstance(mount, str) or not mount.startswith("/"):
+            return None
+        installation = state.installation
+        engine = installation.engine if installation is not None else ENGINE_ID
+        platform = installation.platform if installation is not None else RunPodInstallation.platform
+        key = bootstrap_reuse_key(engine, platform, self.source_root)
+        return BootstrapReuse(key, f"{mount.rstrip('/')}/{BOOTSTRAP_VOLUME_DIRNAME}")
+
+    def _reuse_bootstrap_environment(self, state: RemoteRun, reuse: BootstrapReuse) -> bool:
+        """Restore the volume's environment onto the container disk, in one operation.
+
+        False (no record, or an unreadable archive) leaves today's install to run unchanged;
+        the caller still ships its sources and runs the bootstrap script, so a stale or
+        damaged record can only cost the restore, never the environment.
+        """
+        command = f"test -f {shlex.quote(reuse.marker)} && tar -xzf {shlex.quote(reuse.archive)} -C /"
+        code, _out, _err = self._exec(state, command, timeout=BOOTSTRAP_RESTORE_SECONDS)
+        return code == 0
+
     def _bootstrap(self, state: RemoteRun) -> None:
         if self.source_root is None:
             # No archives to ship: the pod must already be bootstrapped.
@@ -1155,6 +1232,8 @@ class RemotePlacement:
             return
         assert state.claim is not None
         work = f"{BOOTSTRAP_ROOT}/upload-{digest}"
+        reuse = self._bootstrap_reuse(state)
+        reused = reuse is not None and self._reuse_bootstrap_environment(state, reuse)
         archive = state.local_out / "bootstrap-sources.tar.gz"
         _build_source_archive(self.source_root, archive)
         script = state.local_out / "pod_bootstrap.sh"
@@ -1166,8 +1245,13 @@ class RemotePlacement:
         finally:
             archive.unlink(missing_ok=True)
             script.unlink(missing_ok=True)
+        # The script publishes this environment to the volume itself, so the record is
+        # written by the run that built it and never by a controller guessing at contents.
+        publish = "" if reuse is None else (
+            f"export ASTRID_BOOTSTRAP_VOLUME_ROOT={shlex.quote(reuse.root)} "
+            f"ASTRID_BOOTSTRAP_KEY={shlex.quote(reuse.key)}; ")
         command = (
-            f"set -eu; cd {shlex.quote(work)}; tar -xzf sources.tar.gz -C . ; "
+            f"set -eu; {publish}cd {shlex.quote(work)}; tar -xzf sources.tar.gz -C . ; "
             "bash pod_bootstrap.sh"
         )
         self._run_job(state, command, "bootstrap")
@@ -1177,7 +1261,8 @@ class RemotePlacement:
                 "bootstrap finished without its marker",
                 reason=Reason(stage="boot", step="bootstrap", gate="provider", code="provider_malformed"),
             )
-        state.note("bootstrap", "done", digest=digest)
+        state.note("bootstrap", "reused" if reused else "done", digest=digest,
+                   key=reuse.key if reuse is not None else None)
 
     # -- step 3 ------------------------------------------------------------
 

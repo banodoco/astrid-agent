@@ -283,4 +283,46 @@ setup_runtime
 mkdir -p "$marker_dir"
 date -u +%Y-%m-%dT%H:%M:%SZ > "$marker"
 echo "pod_bootstrap: ok ($marker)"
+
+# Keep the installed virtual environment on the pinned volume under the recipe and lock digests
+# (SP-20). A later pod on the same volume restores it and skips the uv install below, so a first
+# job on a used volume does not install the environment again. The marker is written last, so a
+# pod that dies mid-publish leaves a record no restore will read. Nothing here runs without the
+# caller's own volume root and key.
+publish_environment() {
+  local volume_dir part members root
+  [ -n "${ASTRID_BOOTSTRAP_VOLUME_ROOT:-}" ] || return 0
+  [ -n "${ASTRID_BOOTSTRAP_KEY:-}" ] || return 0
+  volume_dir="$ASTRID_BOOTSTRAP_VOLUME_ROOT/$ASTRID_BOOTSTRAP_KEY"
+  if [ -f "$volume_dir/ok" ]; then
+    echo "pod_bootstrap: environment already on the volume ($volume_dir)"
+    return 0
+  fi
+  # Absolute, space-free paths, kept in one word-split list: nothing here is a shell array,
+  # so an empty one cannot trip `set -u` on the bash 3.2 this payload also targets.
+  members=""
+  for root in "$VENV" "${UV_PYTHON_INSTALL_DIR:-}"; do
+    if [ -n "$root" ] && [ -e "$root" ]; then members="$members ${root#/}"; fi
+  done
+  if [ -z "$members" ]; then
+    echo "pod_bootstrap: no environment to publish" >&2
+    return 0
+  fi
+  if ! mkdir -p "$volume_dir" 2>/dev/null || [ ! -w "$volume_dir" ]; then
+    echo "pod_bootstrap: cannot publish the environment to $volume_dir" >&2
+    return 0
+  fi
+  part="$volume_dir/env.tar.part"
+  rm -f "$part" "$volume_dir/env.tar" "$volume_dir/ok"
+  # shellcheck disable=SC2086 # $members is the space-separated path list built above
+  if tar -czf "$part" -C / $members && mv "$part" "$volume_dir/env.tar"; then
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$volume_dir/ok"
+    echo "pod_bootstrap: environment published to the volume ($volume_dir)"
+  else
+    rm -f "$part"
+    echo "pod_bootstrap: environment publish failed" >&2
+  fi
+}
+
+publish_environment
 '''
