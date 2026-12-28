@@ -71,7 +71,7 @@ def _uploaded_media_targets(bundle: Any, run_inputs: Mapping[str, Any] | None) -
 
 def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str, destination: Path, *,
                     client: Any = None, target_custody: Any = None, prepared_models: Any = None,
-                    submit_first: bool = False) -> Any:
+                    submit_first: bool = False, lane: Any = None, key: Any = None) -> Any:
     """Read the live schema for this workflow, without preparing or installing dependencies.
 
     This is the workflow-scoped check: the server is asked only for this
@@ -115,7 +115,7 @@ def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str,
 
     scoped_read = WorkflowSchemaCapture(client, bundle.workflow)
 
-    def read_object_info():
+    def read_scoped_object_info():
         observed = scoped_read()
         if not isinstance(observed, Mapping):
             raise ProductionEngineError('ComfyUI object_info is not an object')
@@ -133,6 +133,14 @@ def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str,
             from astrid.core.generation.target_inventory import trust_declared_loader_choices
             return trust_declared_loader_choices(observed, bundle.workflow)
         return observed
+
+    def read_object_info():
+        # Plan 55 LS-15: a warm job on a key the retained session already holds
+        # reuses the node list the first job read; a per-job process has no lane
+        # and reads the schema afresh.
+        if lane is not None and key is not None:
+            return lane.surface_for(key, read_scoped_object_info)
+        return read_scoped_object_info()
 
     custody = {}
     if prepared_models is not None:
@@ -529,7 +537,11 @@ def run_local_server(
     """
     from astrid.core.generation.backends.comfy_held import ComfyTargetSession
     from astrid.core.generation.backends.comfy_target import ComfyRequestNotStarted, ComfyTarget
+    from astrid.packs.vibecomfy.fast_lane import resident_session
 
+    # Plan 55 LS-15: inside the retained generation session this target's facts
+    # outlive one job; a per-job process gets None and keeps today's full path.
+    lane = resident_session(comfy_url)
     with ComfyTargetSession(ComfyTarget(comfy_url, "attached")) as session:
         for preparation in range(2):
             try:
@@ -537,7 +549,7 @@ def run_local_server(
                     resolved, destination, comfy_url=comfy_url, comfy_output_dir=comfy_output_dir,
                     task_identity=task_identity, attempt_identity=attempt_identity, run_inputs=run_inputs,
                     workflow_conversion_object_info_sha256=workflow_conversion_object_info_sha256,
-                    session=session,
+                    session=session, lane=lane,
                 )
             except Exception as exc:
                 # Vibe preserves the typed transport result in its exception
@@ -559,7 +571,7 @@ def run_local_server(
 def _run_local_server(
     resolved: Any, destination: Path, *, comfy_url: str, comfy_output_dir: str,
     task_identity: str, attempt_identity: str | None, run_inputs: Mapping[str, Any] | None,
-    workflow_conversion_object_info_sha256: str | None = None, session,
+    workflow_conversion_object_info_sha256: str | None = None, session, lane: Any = None,
 ) -> ProductionRunResult:
     from vibecomfy.runtime.run import run_sync
     from vibecomfy.runtime.session import SessionConfig
@@ -581,6 +593,10 @@ def _run_local_server(
     if attempt_identity is not None:
         validate_identity(attempt_identity)
     bundle = _canonical_bundle_value(resolved)
+    # Plan 55 LS-15: the job's key names everything that can force a
+    # recomputation; the session holds the facts the first job with it verified.
+    key = lane.key(workflow=bundle.workflow_identity, inputs=run_inputs) if lane is not None else None
+    held_before = lane.lookup(key) if key is not None else None
     # The admitted workflow names every gap, whether the live preflight found it
     # or ComfyUI itself refused this attempt's derived prompt.
     admitted_workflow = bundle.workflow
@@ -640,7 +656,7 @@ def _run_local_server(
             runtime_client = TargetRuntimeClient(client, on_event=write_event)
             provider = _live_preflight(bundle, run_inputs, url, destination, client=client,
                                        target_custody=custody, prepared_models=prepared_models,
-                                       submit_first=attested)
+                                       submit_first=attested, lane=lane, key=key)
             # Unknown connected classes may not survive a canonical rewrite. Report
             # live dependency gaps before deriving the attempt's private save prefixes.
             attempt_bundle = local_server_bundle(
@@ -739,7 +755,18 @@ def _run_local_server(
                 from astrid.core.foundation.atomic_io import write_json_atomic
                 _custody_file(result_path, destination, "managed result")
                 write_json_atomic(result_path, payload)
-                return _result_from_runtime_result(result, tuple(Path(path) for path in result.outputs))
+                outputs = tuple(Path(path) for path in result.outputs)
+                if lane is not None and key is not None:
+                    from astrid.packs.vibecomfy.fast_lane import FAST_LANE, FULL_PATH, JobRecord
+                    # The fast lane is exactly "the session already held this
+                    # key's node list when the job started".
+                    reused = held_before is not None and held_before.object_info is not None
+                    lane.record_job(JobRecord(
+                        key=key, lane=FAST_LANE if reused else FULL_PATH,
+                        prepared_identity=bundle.workflow_identity, outputs=tuple(str(path) for path in outputs),
+                        reused=reused,
+                    ))
+                return _result_from_runtime_result(result, outputs)
             except BaseException as exc:
                 try:
                     cleanup_prompts(url, destination)

@@ -107,6 +107,11 @@ ASTRID_INTERNAL_INVOCATION = "ASTRID_INTERNAL_INVOCATION"
 """Set to ``1`` by the executor/orchestrator runner when it launches a step
 subprocess, so the child can distinguish a harness-driven run from a bare CLI."""
 
+ASTRID_GENERATION_SESSION = "ASTRID_GENERATION_SESSION"
+"""Set to ``1`` in the retained generation child (Plan 55 LS-8): the one
+interpreter that serves several jobs in-process. A pack reads it to know its
+per-target session may hold facts across jobs; a per-job process never has it."""
+
 ASTRID_STRICT_INSTRUCTION_SUBST = "ASTRID_STRICT_INSTRUCTION_SUBST"
 """Set to ``1`` to force strict substitution of ``${ASTRID_…}`` placeholders in
 task operator views; raises AssertionError for unknown tokens instead of
@@ -165,6 +170,7 @@ __all__ = [
     "ASTRID_HOME",
     "ASTRID_ENV_FILE",
     "ASTRID_INTERNAL_INVOCATION",
+    "ASTRID_GENERATION_SESSION",
     "ASTRID_LOG_MAX_BYTES",
     "ASTRID_PACKS_PATH",
     "ASTRID_PROJECT_RUN",

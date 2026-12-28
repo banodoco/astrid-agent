@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping
 from runtime_protocol import platform
 from runtime_protocol.dirfd import filesystem as filesystem
 
-from astrid.core.env_vars import ASTRID_INTERNAL_INVOCATION
+from astrid.core.env_vars import ASTRID_GENERATION_SESSION, ASTRID_INTERNAL_INVOCATION
 from astrid.core.execution.host_errors import HostError
 from astrid.core.execution.managed_tool_session import (
     AdmissionToken,
@@ -165,6 +165,10 @@ class _ManagedGenerationChildAdapter:
         # The worker keeps marking itself an internal invocation for every
         # retained job; the flag is fixed at start, as the cold worker's is.
         environment[ASTRID_INTERNAL_INVOCATION] = "1"
+        # Plan 55 LS-8/LS-15: this interpreter serves several jobs, so a pack's
+        # per-target session may hold facts across them. A per-job worker never
+        # sets it, so it keeps today's full path.
+        environment[ASTRID_GENERATION_SESSION] = "1"
         environment = engine_process_env(environment, str(owner_dir))
         self.process = _host().popen_owned_group(
             [self.spec["python"], "-X", "utf8", "-m", "astrid.core.execution.generic_host_worker", "--generation-session"],
