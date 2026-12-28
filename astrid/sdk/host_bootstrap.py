@@ -15,13 +15,16 @@ import math
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path
@@ -334,6 +337,362 @@ def _runtime_service_launch_id(*, foreground: bool) -> str | None:
     if not re.fullmatch(r"[0-9a-f]{32}", launch_id):
         raise PackHostBootstrapError("Runtime pack-host service launch identity is malformed")
     return launch_id
+
+
+_DARWIN_SERVICE_LAUNCH_FD = "ASTRID_RUNTIME_CUSTODY_SERVICE_LAUNCH_FD"
+_CUSTODY_EXCHANGE_TIMEOUT_SECONDS = 60.0
+_CUSTODY_MAX_FRAME_BYTES = 65536
+
+# The foreground pack host serves at most one Runtime custody exchange; the host
+# loop reports each helper it creates through this handle.
+_DARWIN_CUSTODY_PEER: "_DarwinCustodyPeer | None" = None
+
+
+def _darwin_pack_host_service() -> bool:
+    """Whether this process is the Runtime's Darwin pack-host service attempt."""
+    return (sys.platform == "darwin"
+            and os.environ.get("ASTRID_RUNTIME_SERVICE_NAME") == "pack-host"
+            and _DARWIN_SERVICE_LAUNCH_FD in os.environ)
+
+
+def _darwin_custody_channel() -> socket.socket:
+    """Adopt the Runtime's single-use custody channel, or name its absence.
+
+    The Runtime passes exactly one private stream descriptor for its foreground
+    pack-host service; nothing else may share it, and a non-socket or a
+    non-stream descriptor is refused before any exchange starts.
+    """
+    raw = os.environ.pop(_DARWIN_SERVICE_LAUNCH_FD, "")
+    if not re.fullmatch(r"[0-9]{1,10}", raw) or int(raw) <= 2:
+        raise PackHostBootstrapError(
+            "Runtime custody channel is missing or malformed; "
+            "a supervised pack host requires one owner handoff")
+    try:
+        channel = socket.socket(fileno=int(raw))
+    except OSError as exc:
+        raise PackHostBootstrapError("Runtime custody channel descriptor is not a socket") from exc
+    try:
+        if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_STREAM:
+            raise PackHostBootstrapError("Runtime custody channel is not a private stream channel")
+    except BaseException:
+        channel.close()
+        raise
+    return channel
+
+
+class _DarwinCustodyPeer:
+    """Serve the Runtime's Darwin foreground custody exchange.
+
+    The Runtime flips its pack-host service to ``running`` only when it reads
+    ``["bind", attempt, <registration sha256>]`` and gates readiness on that phase
+    (``runtime_protocol/services.py`` ``_DarwinHost.event``; the ``:1204`` gate), so
+    an Agent that never binds burns the whole ``readiness_timeout``. This peer binds
+    the attempt the Agent already published, then answers the freeze/settle/exit
+    machine so teardown reaps a bound child instead of failing.
+    """
+
+    def __init__(self, channel: socket.socket, *, attempt: str,
+                 registration: Path, digest: str) -> None:
+        self.channel = channel
+        self.attempt = attempt
+        self.registration = registration
+        self.digest = digest
+        self.pending = bytearray()
+        self.admissions: dict[int, list[int]] = {}
+        self._children: dict[int, subprocess.Popen] = {}
+        self._waited: set[int] = set()
+        self.nonce: str | None = None
+        self.phase = "starting"
+        # The channel is shared: the host loop drives bind/admit/freeze while the
+        # serve thread waits in receive().  Serialize every exchange so a parked
+        # serve-thread read can never consume a host-loop exchange's ack.
+        self._lock = threading.RLock()
+        self._drained = threading.Condition(self._lock)
+
+    def send(self, command: list[Any]) -> None:
+        with self._lock:
+            self.channel.sendall(json.dumps(command, separators=(",", ":")).encode() + b"\n")
+
+    def receive(self, *, deadline: float | None = None) -> Any:
+        """Read one framed message, serialized against every other exchange.
+
+        The channel is shared by the host loop (bind/admit/freeze) and the serve
+        thread.  Two rules keep them from stealing each other's frames: a
+        blocking ``recv`` must never hold the lock (a serve thread parked there
+        would deadlock the host loop's next admit), and exactly one frame is
+        consumed per call — reading a whole chunk could buffer a Runtime frame
+        that a serve thread parked in ``select`` would then never see.
+        """
+        while True:
+            with self._lock:
+                if b"\n" in self.pending:
+                    line, _, self.pending = self.pending.partition(b"\n")
+                    try:
+                        return json.loads(line)
+                    except ValueError as exc:
+                        raise PackHostBootstrapError("Runtime custody exchange is not JSON") from exc
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise PackHostBootstrapError("Runtime custody acknowledgement timed out")
+                if select.select([self.channel], [], [], 0)[0]:
+                    block = self.channel.recv(1)
+                    if not block or len(self.pending) + len(block) > _CUSTODY_MAX_FRAME_BYTES:
+                        raise PackHostBootstrapError("Runtime custody exchange lost or oversized")
+                    self.pending.extend(block)
+                    continue
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if not select.select([self.channel], [], [], remaining)[0]:
+                raise PackHostBootstrapError("Runtime custody acknowledgement timed out")
+
+    def _await_ack(self, kind: str) -> str | None:
+        deadline = time.monotonic() + _CUSTODY_EXCHANGE_TIMEOUT_SECONDS
+        try:
+            message = self.receive(deadline=deadline)
+            crossed = None
+            # Runtime may have sent freeze just as we reported a real wait.
+            # Consume only that one matching frame, then require the original
+            # wait ACK within the original deadline before answering freeze.
+            if (kind == "wait" and self.phase == "running" and isinstance(message, list)
+                    and len(message) == 4 and message[:2] == ["freeze", self.attempt]
+                    and isinstance(message[2], str) and re.fullmatch(r"[0-9a-f]{32}", message[2])
+                    and message[3] == self.digest):
+                crossed = message[2]
+                message = self.receive(deadline=deadline)
+            if message != ["ack", self.attempt, kind]:
+                raise PackHostBootstrapError(f"Runtime refused the custody {kind}")
+            return crossed
+        except (OSError, PackHostBootstrapError):
+            # A late acknowledgement has no request ID. Never reuse this
+            # exchange for another helper, even if local tracking continues.
+            self.phase = "failed"
+            raise
+
+    def bind(self) -> None:
+        """Bind this attempt to the published registration, then wait for its ack."""
+        with self._lock:
+            self.send(["bind", self.attempt, self.digest])
+            self._await_ack("bind")
+            self.phase = "running"
+
+    def admit(self, pid: int, parent_pid: int, start_sec: int, start_usec: int, *,
+              process: subprocess.Popen | None = None, scope: bool = False) -> list[int]:
+        """Bind the original child before allowing a gated task to execute."""
+        with self._lock:
+            if self.phase != "running":
+                raise PackHostBootstrapError("Runtime custody admission outside the running phase")
+            value = [int(pid), int(parent_pid), int(start_sec), int(start_usec)]
+            # pid and parent_pid are pinned below; only pid, parent_pid and
+            # start_sec must be positive — a legitimate start_usec may be zero.
+            if value[0] <= 1 or value[1] != os.getpid() or value[0] in self.admissions \
+                    or value[2] <= 0 or not 0 <= value[3] < 1_000_000:
+                raise PackHostBootstrapError("Runtime custody admission is not this process's own child")
+            if ((process is not None and process.pid != pid)
+                    or (scope and not getattr(process, "_astrid_task_scope", False))):
+                raise PackHostBootstrapError("Runtime custody admission has no matching scope owner")
+            kind = "admit_scope" if scope else "admit"
+            self.send([kind, self.attempt, value])
+            self._await_ack(kind)
+            self.admissions[value[0]] = value
+            if process is not None:
+                self._children[pid] = process
+            return value
+
+    def report_wait(self, process: subprocess.Popen) -> None:
+        """Report the original owner's consuming wait after tree cleanup."""
+        with self._drained:
+            pid = process.pid
+            if (self.phase not in ("running", "sealing") or self._children.get(pid) is not process
+                    or type(process.returncode) is not int):
+                raise PackHostBootstrapError("Runtime custody requires an original child wait")
+            if getattr(process, "_astrid_scope_gated", False):
+                owner = getattr(process, "_astrid_foreground_wait")
+                if not owner.settled or owner.pid != pid or owner.code != process.returncode:
+                    raise PackHostBootstrapError("Runtime custody requires a settled original task wait")
+            self.send(["wait", self.attempt, [*self.admissions[pid], process.returncode]])
+            crossed = self._await_ack("wait")
+            self._waited.add(pid)
+            del self._children[pid]
+            self._drained.notify_all()
+            if crossed is not None:
+                self._freeze(crossed, self.digest)
+
+    def _remove_registration(self) -> bool:
+        """Drop this attempt's registration so no stale marker survives the host."""
+        try:
+            os.unlink(self.registration)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    def _freeze(self, nonce: str, digest: object) -> None:
+        """Seal the running exchange, report every admitted helper, then settle."""
+        with self._lock:
+            if self.phase != "running":
+                raise PackHostBootstrapError("Runtime custody exchange is out of order")
+            if digest != self.digest:
+                raise PackHostBootstrapError("Runtime custody freeze names another registration")
+            self.nonce, self.phase = nonce, "sealing"
+            self.send(["sealed", self.attempt, nonce, "ack"])
+            self._await_ack("sealed")
+            # Runtime checks membership and closes stdin after sealed. Let
+            # the ordinary shutdown owner finish each task and report its
+            # real wait. Never manufacture an exit status for a live child.
+            if not self._drained.wait_for(lambda: self.admissions.keys() == self._waited,
+                                          _CUSTODY_EXCHANGE_TIMEOUT_SECONDS):
+                raise PackHostBootstrapError("Runtime custody has incomplete child waits")
+            self.send(["settled", self.attempt, self.nonce, self.digest, self._remove_registration()])
+            self.phase = "settled"
+
+    def serve(self) -> int:
+        """Answer freeze/settle/exit until the Runtime releases this process."""
+        while True:
+            message = self.receive()
+            if (isinstance(message, list) and len(message) == 4
+                    and message[:2] == ["freeze", self.attempt] and isinstance(message[2], str)):
+                self._freeze(message[2], message[3])
+                continue
+            if (isinstance(message, list) and self.phase == "settled" and self.nonce is not None
+                    and message == ["exit", self.attempt, self.nonce]):
+                with self._drained:
+                    self.phase = "released"
+                    self._drained.notify_all()
+                return 0
+            raise PackHostBootstrapError("Runtime custody exchange is out of order")
+
+    def finish_foreground_drain(self) -> None:
+        """Keep the main thread alive if stdin EOF raced the daemon peer."""
+        with self._drained:
+            if self.phase in ("sealing", "settled") and not self._drained.wait_for(
+                    lambda: self.phase == "released", _CUSTODY_EXCHANGE_TIMEOUT_SECONDS):
+                raise PackHostBootstrapError("Runtime custody did not release the foreground host")
+
+
+_SCOPE_GATE = """\
+import os, sys
+gate = int(sys.argv[1])
+if os.read(gate, 1) != b'G':
+    os._exit(125)
+os.close(gate)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
+
+
+def spawn_foreground_scope(launch, argv, **kwargs):
+    """Keep the original private task session, gating exec on Runtime's ACK."""
+    peer = _DARWIN_CUSTODY_PEER
+    if sys.platform != "darwin" or peer is None:
+        return launch(argv, **kwargs)
+    with peer._lock:
+        if peer.phase != "running":
+            raise PackHostBootstrapError("Runtime custody is closed to new task scopes")
+        reader, writer = os.pipe()
+        try:
+            kwargs["pass_fds"] = (*kwargs.get("pass_fds", ()), reader)
+            process = launch([sys.executable, "-I", "-S", "-c", _SCOPE_GATE, str(reader), *argv], **kwargs)
+            # The normal tracking and cleanup path owns this Popen even on a
+            # refusal. Closing the pipe then exits the gate without exec.
+            setattr(process, "_astrid_scope_gated", True)
+            try:
+                from astrid.core.execution.task_scope import retain_foreground_wait
+                retain_foreground_wait(process)
+                identity = _capture_native_host_launch_identity(process.pid)
+                peer.admit(process.pid, os.getpid(), identity["start_sec"], identity["start_usec"],
+                           process=process, scope=True)
+                setattr(process, "_astrid_darwin_peer", peer)
+                os.write(writer, b"G")
+            except Exception:
+                logging.getLogger(__name__).exception("Darwin task scope gate refused for pid %s", process.pid)
+            return process
+        finally:
+            os.close(writer)
+            os.close(reader)
+
+
+def untrack_owned_helper(process: subprocess.Popen, tracked: set[subprocess.Popen], lock) -> None:
+    """Keep local ownership until any required wait is acknowledged."""
+    peer = getattr(process, "_astrid_darwin_peer", None) if sys.platform == "darwin" else None
+    if peer is not None:
+        peer.report_wait(process)
+        delattr(process, "_astrid_darwin_peer")
+    with lock:
+        tracked.discard(process)
+
+
+def admit_darwin_custody_helper(process: subprocess.Popen) -> None:
+    """Admit one helper the pack host created into its Darwin custody exchange.
+
+    The Runtime tracks every helper of its foreground pack host so teardown can
+    reap a bound child. Off Darwin, and whenever no custody peer is being served,
+    admission is a strict no-op so the ordinary host loop is unaffected.
+    """
+    if sys.platform != "darwin" or getattr(process, "_astrid_scope_gated", False):
+        return
+    peer = _DARWIN_CUSTODY_PEER
+    if peer is None:
+        return
+    identity = _capture_native_host_launch_identity(process.pid)
+    peer.admit(process.pid, os.getpid(), identity["start_sec"], identity["start_usec"], process=process)
+    setattr(process, "_astrid_darwin_peer", peer)
+
+
+def track_owned_helper(process: subprocess.Popen, tracked: set[subprocess.Popen], lock) -> None:
+    """Keep local ownership even if the private peer has not bound yet.
+
+    Never wait on the peer while holding the process registry lock. The
+    caller checks for shutdown after registration under its existing policy.
+    """
+    try:
+        admit_darwin_custody_helper(process)
+    except Exception:
+        logging.getLogger(__name__).exception("Darwin custody admission refused for pid %s", process.pid)
+    finally:
+        with lock:
+            tracked.add(process)
+
+
+def _darwin_registration_digest(state_path: Path) -> str:
+    try:
+        return hashlib.sha256(state_path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise PackHostBootstrapError("Runtime custody registration is unavailable") from exc
+
+
+def _start_darwin_custody_peer(*, state_path: Path, attempt: str | None,
+                                published_digest: str | None = None) -> None:
+    """Bind the Runtime's inherited custody channel and serve its teardown machine."""
+    global _DARWIN_CUSTODY_PEER
+    channel = _darwin_custody_channel()
+    try:
+        if not attempt or not re.fullmatch(r"[0-9a-f]{32}", attempt):
+            raise PackHostBootstrapError("Runtime custody handoff names no pack host attempt")
+        digest = _darwin_registration_digest(state_path)
+        if published_digest is not None and digest != published_digest:
+            raise PackHostBootstrapError("Runtime custody registration changed before binding")
+        peer = _DarwinCustodyPeer(channel, attempt=attempt, registration=state_path, digest=digest)
+        channel.settimeout(_CUSTODY_EXCHANGE_TIMEOUT_SECONDS)
+        peer.bind()
+        channel.settimeout(None)
+    except BaseException:
+        channel.close()
+        raise
+    _DARWIN_CUSTODY_PEER = peer
+    # The ordinary host loop must run unblocked; teardown is answered off it.
+    threading.Thread(target=_serve_darwin_custody, args=(peer,),
+                     name="darwin-custody", daemon=True).start()
+
+
+def _serve_darwin_custody(peer: _DarwinCustodyPeer) -> None:
+    """Run the custody exchange in its own thread; a broken exchange aborts the host."""
+    status = 1
+    try:
+        status = peer.serve()
+    except (OSError, PackHostBootstrapError):
+        traceback.print_exc()
+    except BaseException:
+        logging.getLogger(__name__).exception("Unexpected Darwin custody failure")
+    finally:
+        os._exit(status)
 
 
 def _host_identity_matches(state: Mapping[str, Any]) -> bool:
@@ -2261,7 +2620,11 @@ def ensure_pack_host(
             f"generic Astrid pack host runtime identity is incomplete; {reconfigure_action}"
         )
 
-    runtime_support = worker_path.parent.parent
+    # The Runtime canonicalises its support root (``_DarwinHost.check_owner`` requires
+    # ``support.resolve(strict=True) == support``) and refuses a registration whose
+    # recorded ``support_root`` differs. Resolve once here so the v2 record, the child
+    # argv and the identity checks all agree under a symlinked ``$HOME``.
+    runtime_support = worker_path.parent.parent.resolve()
     host_root = runtime_support / "astrid-host"
     boot_manifest_path = host_root / "boot-manifest.json"
     state_path = runtime_support / "generic-host.json"
@@ -2469,6 +2832,14 @@ def ensure_pack_host(
                     raise PackHostBootstrapError("foreground pack host executable identity is unavailable")
                 process_state["process_image"] = image
             _write_object(state_path, process_state)
+            if _darwin_pack_host_service():
+                # The Runtime must take this lock nonblocking before acknowledging
+                # bind. Pin what we published, then yield the lock before waiting.
+                digest = _darwin_registration_digest(state_path)
+                platform.unlock_file(lock_handle.fileno())
+                acquired = False
+                _start_darwin_custody_peer(state_path=state_path, attempt=service_launch_id,
+                                           published_digest=digest)
             # Unwind the bootstrap lock before entering the worker loop. The
             # Runtime owns this process, including its eventual exit/restart.
             raise _ForegroundHost(argv, child_env, runtime_support if execution_origins else source_path)
@@ -2648,8 +3019,14 @@ def run_pack_host_foreground(value: Mapping[str, Any]) -> int:
             if path and path not in sys.path:
                 sys.path.insert(0, path)
         sys.argv = launch.argv[launch.argv.index("astrid.core.execution.generic_host"):]
-        return _cli()
+        status = _cli()
+        # EOF requests host cleanup before Runtime acknowledges the seal.
+        # A daemon thread alone cannot keep the process alive for settlement.
+        peer = _DARWIN_CUSTODY_PEER
+        if peer is not None:
+            peer.finish_foreground_drain()
+        return status
     raise PackHostBootstrapError("foreground pack host requires a complete Runtime worker handoff")
 
 
-__all__ = ["PACK_HOST_ACTOR", "PACK_HOST_SCOPES", "PackHostBootstrapError", "ensure_pack_host", "run_pack_host_foreground"]
+__all__ = ["PACK_HOST_ACTOR", "PACK_HOST_SCOPES", "PackHostBootstrapError", "admit_darwin_custody_helper", "ensure_pack_host", "run_pack_host_foreground"]

@@ -275,7 +275,7 @@ from astrid.core.execution.provider_route_grant import (
     ProviderRouteGrantError,
 )
 from astrid.core.execution.task_scope import TaskScopeUnresolved
-from astrid.core.execution.task_scope import spawn as spawn_task_scope
+from astrid.core.execution.task_scope import spawn_for_host as spawn_task_scope
 from astrid.core.execution.terminal_result import serialize_terminal_result
 from astrid.core.execution.thumbnail_settlement import generation_thumbnail_outputs
 from astrid.core.execution.warm_hold import DEFAULT_IDLE_SECONDS, WarmHolds, WarmLease, idle_seconds
@@ -6962,8 +6962,8 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             raise
 
     def _track_process(self, process: subprocess.Popen) -> None:
-        with self._process_lock:
-            self._active_processes.add(process)
+        from astrid.sdk.host_bootstrap import track_owned_helper
+        track_owned_helper(process, self._active_processes, self._process_lock)
         # A signal can arrive between Popen and registration in the set.  Do
         # not let that small window leave an owned child running after host
         # shutdown has begun.
@@ -6971,18 +6971,18 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             _terminate_process_group(process)
 
     def _untrack_process(self, process: subprocess.Popen) -> None:
-        with self._process_lock:
-            self._active_processes.discard(process)
+        from astrid.sdk.host_bootstrap import untrack_owned_helper
+        untrack_owned_helper(process, self._active_processes, self._process_lock)
 
     def _track_host_lifetime_process(self, process: subprocess.Popen) -> None:
-        with self._process_lock:
-            self._host_lifetime_processes.add(process)
+        from astrid.sdk.host_bootstrap import track_owned_helper
+        track_owned_helper(process, self._host_lifetime_processes, self._process_lock)
         if self._shutdown.is_set():
             raise HostError("host shutdown began during renderer child acquisition")
 
     def _untrack_host_lifetime_process(self, process: subprocess.Popen) -> None:
-        with self._process_lock:
-            self._host_lifetime_processes.discard(process)
+        from astrid.sdk.host_bootstrap import untrack_owned_helper
+        untrack_owned_helper(process, self._host_lifetime_processes, self._process_lock)
 
     def _renderer_scratch_account(self, root: Path) -> None:
         observed = self.execution_policy.evidence_bytes(root)
@@ -10580,7 +10580,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 process._astrid_process_birth = process_birth_identity(process.pid)
                 process._astrid_review_launch_nonce = review_nonce
             guards_due = 0.0
-            while process.poll() is None:
+            while _task_scope.poll(process) is None:
                 if render_scope:
                     observe_tree(process)
                 if review_session:
@@ -10911,7 +10911,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             if remotion_lease is not None:
                 remotion_lease.launched()
             guards_due = 0.0
-            while process.poll() is None:
+            while _task_scope.poll(process) is None:
                 if render_scope:
                     observe_tree(process)
                 if time.monotonic() >= guards_due:
