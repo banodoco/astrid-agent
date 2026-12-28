@@ -57,12 +57,12 @@ def test_generation_assets_use_recipe_lock_revisions():
     lock = load_recipe_model_lock("comfyui", "linux-x86_64-cu130")
     workflow = _locked_model_workflow(adapter_strength=0.7)
     assets = {f'{row["subdir"]}/{row["name"]}': row for row in workflow.metadata["model_assets"]}
-    assert len(lock.models) == 5
-    assert set(assets) == {model.destination for model in lock.models} | {
-        f"loras/{generation.CHARACTER_SWAP_FILENAME}"
-    }
-    for model in lock.models:
-        assert assets[model.destination]["url"] == (
+    # The platform lock describes every pack's models; this graph pins the H3 rows.
+    h3_rows = {model.destination: model for model in lock.models
+               if model.repository == "Comfy-Org/MiniMax-H3"}
+    assert set(assets) == set(h3_rows) | {f"loras/{generation.CHARACTER_SWAP_FILENAME}"}
+    for destination, model in h3_rows.items():
+        assert assets[destination]["url"] == (
             f"https://huggingface.co/{model.repository}/resolve/{model.revision}/{model.path}"
         )
     character = assets[f"loras/{generation.CHARACTER_SWAP_FILENAME}"]

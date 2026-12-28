@@ -263,7 +263,13 @@ def test_h3_public_workspace_helper_pin_matches_current_shared_fixture() -> None
     from tests.helpers import h3_cpu_runtime
 
     fixture = h3_cpu_runtime.PUBLIC_WORKSPACE_FIXTURE
-    assert fixture.is_file() and not fixture.is_symlink()
+    if not fixture.is_file():
+        # The shared fixture lives in the coordination checkout no CI job mounts, so
+        # the helper must refuse it rather than fall back to another copy.
+        with pytest.raises(RuntimeError, match="shared public workspace fixture is unavailable"):
+            h3_cpu_runtime._load_public_workspace_fixture()
+        return
+    assert not fixture.is_symlink()
     assert hashlib.sha256(fixture.read_bytes()).hexdigest() == (
         h3_cpu_runtime.PUBLIC_WORKSPACE_FIXTURE_SHA256
     )
@@ -598,7 +604,9 @@ def _managed_import_real_sdk_media(transport):
 
 
 def _managed_import_wire_response(headers, body):
-    digest = "sha256:" + hashlib.sha256(body).hexdigest()
+    # The generated client streams a file import's request body.
+    raw = body.read() if hasattr(body, "read") else body
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     data = {"object_id": digest, "digest": digest, "filename": headers["X-Original-Name"]}
     receipt = {"receipt_id": "fixture-import", "command_kind": "object.ingest",
                "idempotency_key": headers["Idempotency-Key"], "request_hash": "a" * 64,

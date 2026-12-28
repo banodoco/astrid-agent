@@ -91,12 +91,13 @@ def test_character_swap_revision_remains_pinned():
 
 def test_h3_workflow_model_urls_match_lock():
     lock = load_recipe_model_lock("comfyui", "linux-x86_64-cu130")
-    models = {model.destination: model for model in lock.models}
+    # The platform lock describes every pack's models; the H3 bundles pin its H3 rows.
+    models = {model.destination: model for model in lock.models
+              if model.repository == "Comfy-Org/MiniMax-H3"}
     locked_urls = {_required_locked_url(models, destination) for destination in models}
     assert len(locked_urls) == 5
-    # The active RunPod lock still describes the old FL2V asset. The H3 Ref2VA
-    # graph owns this separately pinned official Ref2V asset until that lock is
-    # updated in its owning lane; all five existing lock URLs remain required.
+    # The H3 Ref2VA graph owns a separately pinned official Ref2V asset until the
+    # lock is updated in its owning lane; all five existing lock URLs remain required.
     allowed = locked_urls | {CHARACTER_SWAP_URL, REF2V_LORA_URL}
     found = set()
     files_with_models = {}
