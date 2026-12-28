@@ -195,6 +195,25 @@ def handle(tmp_path: Path) -> subject.WorkerProcessHandle:
     )
 
 
+def absent_pid(first: int = 1234) -> int:
+    """A PID this host is not holding, for a fixture about a host already gone.
+
+    The release fence proves the exact process is gone, so its handle must name a
+    PID no live process holds: a live process at that PID whose birth scope cannot
+    be read (an unrelated system process owning the PID, say) is an *unresolved*
+    identity, not an absent one, and retirement is refused by design. A fixed
+    literal PID is therefore host-dependent; prefer one the host has already
+    passed, which Linux does not hand out again until its PID counter wraps.
+    """
+    for pid in range(first, 0, -1):
+        if not Path(f"/proc/{pid}").exists():
+            return pid
+    for pid in range(first + 1, first + 4096):
+        if not Path(f"/proc/{pid}").exists():
+            return pid
+    raise AssertionError("this host holds every candidate PID for the release-fence fixture")
+
+
 def test_independent_process_observation_rejects_pid_birth_drift(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -338,8 +357,12 @@ def test_release_fence_is_exact_idempotent_and_blocks_future_launches(
     root.mkdir(mode=0o700)
     fixture_root = tmp_path / "fixture"
     fixture_root.mkdir()
+    fixture_pid = absent_pid()
     owned = dataclasses.replace(
         handle(fixture_root),
+        pid=fixture_pid,
+        pgid=fixture_pid,
+        sid=fixture_pid,
         marker_path=str(root / (binding().physical_key + ".json")),
         lock_path=str(root / (binding().physical_key + ".lock")),
     )
@@ -365,7 +388,7 @@ def test_release_fence_is_exact_idempotent_and_blocks_future_launches(
         "release_fence_digest": receipt["release_fence_digest"],
     }
     assert len(receipt["release_fence_digest"]) == len("sha256:") + 64
-    # The fixture PID is already absent on this host, so exact retirement
+    # The fixture PID is chosen absent on this host, so exact retirement
     # proves absence under the shared target lock without a live observation.
     assert observed == []
 
