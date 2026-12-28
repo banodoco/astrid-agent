@@ -24,6 +24,7 @@ to stderr. Standard library only.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import os
@@ -32,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -231,6 +233,60 @@ def argv_for(tool: dict[str, Any], arguments: dict[str, Any], workdir: Path | No
     return argv + flags + trailing_files
 
 
+_COMMAND_LINE_MODULE = ("-m", "astrid.core.gateway")
+_COMMAND_LINE_NAMES = frozenset({"astrid-tools", "astrid-tools.exe"})
+
+
+def _is_command_line(argv: list[str]) -> bool:
+    """Whether this argv names Astrid's own command line, not another program."""
+    if not argv:
+        return False
+    if list(argv[1:3]) == list(_COMMAND_LINE_MODULE):
+        return True
+    return os.path.basename(str(argv[0])).lower() in _COMMAND_LINE_NAMES
+
+
+def _command_line_args(argv: list[str]) -> list[str]:
+    """The Astrid arguments in an argv that names the command line."""
+    if list(argv[1:3]) == list(_COMMAND_LINE_MODULE):
+        return [str(argument) for argument in argv[3:]]
+    return [str(argument) for argument in argv[1:]]
+
+
+def _run_command_line(argv: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    """Run one Astrid command in this process, capturing what it printed.
+
+    The tool server is resident, so starting the command line per call bought
+    nothing but a fresh interpreter and a fresh import of the resolution
+    machinery. The command runs here instead, with the caller's directory and
+    Astrid environment in force, and reports the same status and streams a
+    child would have.
+    """
+    from astrid.core import thin_client
+    from astrid.core.gateway import main as gateway_main
+
+    args = _command_line_args(argv)
+    previous_cwd = os.getcwd()
+    environ = _astrid_env()
+    added = {key: value for key, value in environ.items() if os.environ.get(key) != value}
+    current = {key: os.environ.get(key) for key in added}
+    stdout, stderr = io.StringIO(), io.StringIO()
+    status = 1
+    try:
+        os.environ.update({str(key): str(value) for key, value in added.items()})
+        os.chdir(cwd)
+        with thin_client.serving(), redirect_stdout(stdout), redirect_stderr(stderr):
+            status = gateway_main(args)
+    finally:
+        os.chdir(previous_cwd)
+        for key, value in current.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    return subprocess.CompletedProcess(argv, int(status), stdout.getvalue(), stderr.getvalue())
+
+
 def _astrid_env() -> dict[str, str]:
     env = dict(os.environ)
     if "ASTRID_RUNTIME_DATA_ROOT" not in env:
@@ -250,6 +306,12 @@ def _text(text: str, *, error: bool = False, structured: Any = None) -> dict[str
 
 def _run(argv: list[str], cwd: Path, *, timeout: float | None = None,
          install: bool = False) -> subprocess.CompletedProcess | dict[str, Any]:
+    if _is_command_line(argv) and not install:
+        # Astrid's own command line runs here: no child process per call. An
+        # engine install keeps its child, because it is a long, bounded,
+        # cancellable operation whose timeout is the only thing that reports an
+        # uncertain outcome, and it is not the warm per-call path.
+        return _run_command_line(argv, cwd)
     if timeout is None:
         timeout = TIMEOUT
     try:
@@ -744,6 +806,20 @@ def main(argv: list[str] | None = None) -> int:
     prompts = build_prompts(developer=True) if args.developer else build_prompts()
     state = {"tools": {**build_tools(), **_extra_tools()}, "prompts": prompts}
     log(f"ready: {len(state['tools'])} tools, {len(state['prompts'])} prompts")
+    # This process is the resident side: publish the thin-client channel when an
+    # endpoint has been published for it, so the command line needs no
+    # interpreter of its own and no resolution machinery of its own.
+    from astrid.core.gateway.resident import serve_published
+
+    resident = serve_published()
+    try:
+        return _serve_loop(state)
+    finally:
+        if resident is not None:
+            resident.stop()
+
+
+def _serve_loop(state: dict[str, Any]) -> int:
     for line in sys.stdin:
         if not line.strip():
             continue

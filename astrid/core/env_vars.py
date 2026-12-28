@@ -112,6 +112,11 @@ ASTRID_GENERATION_SESSION = "ASTRID_GENERATION_SESSION"
 interpreter that serves several jobs in-process. A pack reads it to know its
 per-target session may hold facts across jobs; a per-job process never has it."""
 
+ASTRID_THIN_CLIENT_ENDPOINT = "ASTRID_THIN_CLIENT_ENDPOINT"
+"""The local socket the resident side publishes for the thin command-line client
+(Plan 55 LS-10). Unset means no resident side is published, so the command line
+resolves the request itself exactly as before."""
+
 ASTRID_STRICT_INSTRUCTION_SUBST = "ASTRID_STRICT_INSTRUCTION_SUBST"
 """Set to ``1`` to force strict substitution of ``${ASTRID_…}`` placeholders in
 task operator views; raises AssertionError for unknown tokens instead of
@@ -171,6 +176,7 @@ __all__ = [
     "ASTRID_ENV_FILE",
     "ASTRID_INTERNAL_INVOCATION",
     "ASTRID_GENERATION_SESSION",
+    "ASTRID_THIN_CLIENT_ENDPOINT",
     "ASTRID_LOG_MAX_BYTES",
     "ASTRID_PACKS_PATH",
     "ASTRID_PROJECT_RUN",
