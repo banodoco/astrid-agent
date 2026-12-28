@@ -107,6 +107,9 @@ def _write_v3_pack(root: Path, pack_id: str, verbs: list[dict[str, str]]) -> Pat
                 "id": pack_id,
                 "name": pack_id,
                 "version": "1.0.0",
+                # External pack roots must declare pack_api compatibility or
+                # discovery quarantines them before their extensions are read.
+                "pack_api": "2.0",
                 "documents": {},
                 "extensions": {"generation": {"verbs": verbs}},
             }

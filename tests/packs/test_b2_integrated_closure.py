@@ -55,9 +55,13 @@ def test_catalog_preserves_stage1_capability_census() -> None:
     orchestrators = load_orchestrators(executor_registry=executors)
     elements = load_elements()
     assert tuple(pack.id for pack in packs) == PACK_IDS
+    # 51 executors: the 44 actions declared by the twelve shipped pack.yaml
+    # manifests (including the generation verbs ``vibecomfy.video_enhance`` and
+    # ``vibecomfy.character_animation``) plus the seven core-owned hivemind
+    # executors. config/astrid-beta-capabilities.json lists the same 51.
     assert (len(packs), len(executors.list()), len(orchestrators.list()), len(elements.list())) == (
         12,
-        49,
+        51,
         0,
         27,
     )
