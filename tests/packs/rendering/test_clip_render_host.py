@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ from astrid.core.element.catalog import _element_revision
 from astrid.core.element.registry import load_default_registry
 from astrid.core.rendering.verified_source import PreparedTimelineInputs, SOURCE_ENV
 from astrid.packs.rendering.actions.render.task_adapter import (
-    CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY, execute_clip_task,
+    CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY, CLIP_OUTPUTS, execute_clip_task,
 )
 from astrid.sdk.invocation import invoke_host_clip_render
 from runtime_protocol.errors import LeaseError
@@ -23,6 +24,15 @@ from runtime_protocol.timeline_commit_store import TimelineCommitStore, digest, 
 from runtime_protocol.timeline_commit_validation import validate_commit_value
 from tests.packs.rendering.test_clip_render import _digest, _host_selection, _lease, _output
 from tests.packs.rendering.test_python_element_adapter import pack, _load, _clip, _element_only_timeline
+
+
+def _decode_webm(payload: bytes, path: Path) -> bytes:
+    """Decoded RGBA frames of one VP9-alpha copy, through the libvpx decoder."""
+
+    path.write_bytes(payload)
+    return subprocess.run(["ffmpeg", "-v", "error", "-c:v", "libvpx-vp9", "-i", str(path),
+                           "-f", "rawvideo", "-pix_fmt", "rgba", "-"], check=True,
+                          capture_output=True).stdout
 
 
 class ClipCase:
@@ -101,6 +111,19 @@ class ClipCase:
         assert claim is not None and claim.get("attempt_id"), claim
         return claim
 
+    def run_clip_task(self, capability, *, out, values=None):
+        """Run the pack's real clip task once for the frozen inputs."""
+        values = dict(self.frozen["values"] if values is None else values)
+        identity = execute_clip_task(timeline=self.frozen["timeline"],
+            assets_registry=self.frozen["assets_registry"], clip_id=values["clip"], out=out,
+            mode="check" if capability == CLIP_CHECK_CAPABILITY else "render",
+            expected_identity=values.get("expected_identity"), quality=values.get("quality", "full"))
+        manifest = json.loads((out / "manifest.json").read_text())
+        types = {"clip_identity": "application/json", "clip_copy": "video/webm", "contact_sheet": "image/png"}
+        outputs = [_output(row["name"], (out / row["path"]).read_bytes(), row["path"], types[row["name"]], i)
+                   for i, row in enumerate(manifest["outputs"])]
+        return identity, outputs
+
     def execute(self, claim):
         task = self.service._task_resource(self.service.task(claim["task_id"]))
         capability = task["capability_id"]
@@ -118,16 +141,23 @@ class ClipCase:
             env = {}
             PreparedTimelineInputs.handoff_source(prepared, env)
             environment.setenv(SOURCE_ENV, env[SOURCE_ENV])
-            out = attempt / "outputs"
-            identity = execute_clip_task(timeline=Path(prepared["timeline"]),
-                assets_registry=Path(prepared["assets_registry"]), clip_id=values["clip"], out=out,
-                mode="check" if capability == CLIP_CHECK_CAPABILITY else "render",
-                expected_identity=values.get("expected_identity"), quality=values.get("quality", "full"))
-            manifest = json.loads((out / "manifest.json").read_text())
-            types = {"clip_identity": "application/json", "clip_copy": "video/webm", "contact_sheet": "image/png"}
-            outputs = [_output(row["name"], (out / row["path"]).read_bytes(), row["path"], types[row["name"]], i)
-                       for i, row in enumerate(manifest["outputs"])]
-        return identity, outputs
+            self.frozen = {"timeline": Path(prepared["timeline"]),
+                           "assets_registry": Path(prepared["assets_registry"]),
+                           "values": dict(values),
+                           "environment": {"ASTRID_SELECTED_PACK_MAP": json.dumps(selected),
+                                           SOURCE_ENV: env[SOURCE_ENV]}}
+            return self.run_clip_task(capability, out=attempt / "outputs")
+
+    def regenerate_copy(self, *, quality, expected_identity):
+        """Render the same frozen copy again, outside admission, into a fresh directory."""
+        out = self.tmp_path / "regenerated-copy"
+        out.mkdir()
+        values = {**self.frozen["values"], "quality": quality, "expected_identity": expected_identity}
+        with self.monkeypatch.context() as environment:
+            for key, value in self.frozen["environment"].items():
+                environment.setenv(key, value)
+            identity, outputs = self.run_clip_task(CLIP_COPY_CAPABILITY, out=out, values=values)
+        return identity, (out / CLIP_OUTPUTS["clip_copy"]).read_bytes()
 
     def settle(self, claim, outputs):
         return self.service.settle_attempt(claim["attempt_id"], {**_lease(claim), "outputs": outputs},
@@ -142,6 +172,11 @@ class ClipCase:
 
 @pytest.fixture
 def clip_case(pack, tmp_path, monkeypatch):
+    from runtime_protocol import store as runtime_store
+
+    # The test process renders synchronously between claim and settle, so the
+    # claim's lease must cover a real render on a shared, slower venue.
+    monkeypatch.setattr(runtime_store, "LEASE_SECONDS", 600)
     root = tmp_path / "realm"
     RealmStore.initialize(root).close()
     service = RuntimeService(root)
@@ -262,6 +297,80 @@ def test_preview_and_full_share_trimmed_frames_and_reuse_only_matching_quality(c
     for frames in (final_frames, preview_frames):
         assert frames[0].getpixel((14, 20))[3] >= 253
         assert frames[-1].getpixel((14, 20))[3] <= 2
+
+
+def test_managed_preview_and_full_publish_distinct_windows_and_reuse_them(clip_case, monkeypatch):
+    """The managed copy path publishes one window per quality and then reuses it.
+
+    Driving real managed preview and full requests, the adapter renders each
+    distinct window once; a second copy for the same revision and quality is
+    re-encoded from the retained intermediate instead of rendering again.
+    Identical trimmed source frames for the two copies are compared in
+    ``test_preview_and_full_share_trimmed_frames_and_reuse_only_matching_quality``.
+    """
+    import shutil
+
+    case = clip_case
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import elements, python_adapter
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg unavailable")
+    renders = []
+    original_render = python_adapter.render_window
+
+    def counted(*args, **kwargs):
+        renders.append(args[0])
+        return original_render(*args, **kwargs)
+
+    reads = []
+    original_read = elements._WindowCache.read
+
+    def observed_read(window_cache, key, destination):
+        hit = original_read(window_cache, key, destination)
+        reads.append((key, hit))
+        return hit
+
+    monkeypatch.setattr(python_adapter, "render_window", counted)
+    monkeypatch.setattr(elements._WindowCache, "read", observed_read)
+
+    def published():
+        return sorted(path.parent.name for path in elements.cache_root().glob("*/entry.json"))
+
+    def copy(quality):
+        assert case.request(quality, quality=quality)["phase"] == "check"
+        identity, _ = case.run(CLIP_CHECK_CAPABILITY)
+        assert case.request(quality, quality=quality)["phase"] == "copy"
+        rendered, _ = case.run(CLIP_COPY_CAPABILITY)
+        assert rendered == identity
+        complete = case.request(quality, quality=quality)
+        assert complete["phase"] == "complete" and complete["copy"]["current"] is True
+        return identity, complete["copy"]
+
+    preview_identity, preview_copy = copy("preview")
+    preview_windows = published()
+    assert len(preview_windows) == 1
+    assert reads == [(preview_windows[0], False)]
+    assert len(renders) == 1
+
+    full_identity, _ = copy("full")
+    full_windows = published()
+    assert preview_identity != full_identity
+    assert len(full_windows) == 2
+    assert reads[-1] == ((set(full_windows) - set(preview_windows)).pop(), False)
+    assert len(renders) == 2
+
+    # Force the copy to be regenerated for the same revision and quality: the
+    # published window is reused and no adapter runs again.
+    regenerated_identity, regenerated = case.regenerate_copy(
+        quality="preview", expected_identity=preview_identity)
+    assert regenerated_identity == preview_identity
+    assert reads[-1] == (preview_windows[0], True)
+    assert published() == full_windows
+    assert len(renders) == 2
+
+    retained = case.service.object(preview_copy["outputs"]["clip_copy"]["object_id"])[1]
+    frames = _decode_webm(regenerated, case.tmp_path / "regenerated.webm")
+    assert frames and frames == _decode_webm(retained, case.tmp_path / "retained.webm")
 
 
 @pytest.mark.parametrize("quality", ["unknown", "", None, 1, True, []])

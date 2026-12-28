@@ -787,7 +787,7 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
         if selections(config):
             registry, _ = stage_project_elements(config, workspace / "project-elements")
         lookup = elements._ElementLookup(None, registry=registry)
-        definition, _ = lookup.find(clip)
+        definition, label = lookup.find(clip)
         # Registry discovery names the original pack; a portable host capture
         # binds execution to its verified relocated copy. Resolve the same
         # relative element path inside that exact selected root.
@@ -826,10 +826,32 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
                 prepared.verify()
                 request = RenderRequest(SCHEMA_VERSION, str(timeline), "clip.webm",
                                         assets_registry_path=str(assets_registry))
-                with _scoped_env("ASTRID_RENDER_INHERIT_PROCESS_GROUP", "1"):
-                    intermediate = python_adapter.render_window(
-                        request, isolated, workspace=workspace, config={},
+                # The window identity carries the requested quality, so a
+                # preview never aliases the full-quality intermediate, and the
+                # shared derived cache — not this task — owns reuse. Regenerating
+                # the copy keeps the retained window.
+                window_key = elements.window_identity(
+                    isolated,
+                    asset_digests=elements.referenced_asset_digests(
+                        [clip], assets, assets_path=assets_registry),
+                    # The admitted, host-relocated definition is what renders;
+                    # never re-resolve it through the installed registry here.
+                    element_digests={label: python_adapter.python_source_digest(definition)},
+                    theme_digest=None,
+                    renderer_digest=python_adapter.renderer_digest(),
+                    adapter=elements.PYTHON_ADAPTER, prepared=prepared, quality=quality,
+                )
+
+                def produce(directory: Path) -> Path:
+                    return python_adapter.render_window(
+                        request, isolated, workspace=directory, config={},
                         elements=[definition], prepared=prepared,
+                    )
+
+                with _scoped_env("ASTRID_RENDER_INHERIT_PROCESS_GROUP", "1"):
+                    intermediate, _reused = elements.cached_window(
+                        elements._WindowCache(), window_key, window_dir=workspace / "window",
+                        produce=produce, verify=prepared.verify,
                     )
                     _encode_clip_copy(prepared, intermediate, out, workspace, fps=fps,
                                       offset=offset, speed=speed, frames=frames, quality=quality)

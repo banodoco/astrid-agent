@@ -662,6 +662,66 @@ def _render_with_python(request: RenderRequest, sub_timeline: Mapping[str, Any],
 RenderWindow = Callable[..., Path]
 
 
+def window_identity(
+    sub_timeline: Mapping[str, Any],
+    *,
+    asset_digests: Mapping[str, str],
+    element_digests: Mapping[str, str],
+    theme_digest: str | None,
+    renderer_digest: str,
+    adapter: str = REMOTION_ADAPTER,
+    prepared: Any | None = None,
+    quality: str = "full",
+) -> str:
+    """The content key of one window intermediate, including its render quality.
+
+    ``renderer_digest`` is the adapter's own identity; an admitted capture
+    (``prepared``) folds that capture's exact sources, versions and environment
+    in, so a reuse always looked at the bytes that will render.  ``quality`` is
+    explicit: a preview window never aliases a full-quality one.
+    """
+
+    if prepared is not None:
+        renderer_digest = hashlib.sha256(json.dumps(
+            [adapter, renderer_digest, prepared.identity], sort_keys=True,
+        ).encode()).hexdigest()
+    return window_cache_key(
+        sub_timeline,
+        asset_digests=asset_digests,
+        element_digests=element_digests,
+        theme_digest=theme_digest,
+        renderer_digest=renderer_digest,
+        quality=quality,
+    )
+
+
+def cached_window(
+    cache: _WindowCache,
+    key: str,
+    *,
+    window_dir: Path,
+    produce: Callable[[Path], Path],
+    verify: Callable[[], None] | None = None,
+) -> tuple[Path, bool]:
+    """Return ``(intermediate, hit)`` for one window, publishing a miss atomically.
+
+    The consumer always receives its own verified private copy beneath
+    ``window_dir``.  ``verify`` re-checks the admitted renderer bytes after
+    waiting behind another producer of the same key; the lock never covers the
+    render itself, so a slow window cannot block an unrelated one.
+    """
+
+    consumer = window_dir / "element-window.mov"
+    with cache.lock(key):
+        if verify is not None:
+            verify()
+        if cache.read(key, consumer):
+            return consumer, True
+        produced = Path(produce(window_dir))
+        cache.publish(key, produced)
+        return produced, False
+
+
 def resolve_element_clips(
     request: RenderRequest,
     *,
@@ -671,13 +731,16 @@ def resolve_element_clips(
     config: Mapping[str, Any],
     render_window: RenderWindow | None = None,
     python_render_window: RenderWindow | None = None,
+    quality: str = "full",
 ) -> tuple[RenderRequest, list[dict[str, Any]]]:
     """Run the element pass and return the media-only request FFmpeg composes.
 
     The returned request names a resolved timeline and registry written in
     ``workspace``.  It carries no materialization handoff: the original
     registry was verified by support, and the added intermediates are this
-    backend's own outputs.
+    backend's own outputs.  ``quality`` names the copy this pass serves and is
+    part of every window identity, so a preview window is never reused as a
+    full-quality one.
     """
 
     if any(str(clip.get("id", "")).startswith(INTERMEDIATE_PREFIX)
@@ -749,46 +812,38 @@ def resolve_element_clips(
         else:
             preparation = nullcontext(None)
         with preparation as prepared:
-            renderer_identity = rendered_by_adapter(window.adapter)
-            if prepared is not None:
-                renderer_identity = hashlib.sha256(json.dumps(
-                    [window.adapter, renderer_identity, prepared.identity],
-                    sort_keys=True,
-                ).encode()).hexdigest()
-            key = window_cache_key(
+            key = window_identity(
                 sub,
                 asset_digests=referenced_asset_digests(window.clips, assets, assets_path=assets_path),
                 element_digests=_element_digests(window.clips, theme_path=theme_path, registry=registry),
-                theme_digest=theme_digest,
-                renderer_digest=renderer_identity,
+                theme_digest=theme_digest, renderer_digest=rendered_by_adapter(window.adapter),
+                adapter=window.adapter, prepared=prepared, quality=quality,
             )
+
+            def produce(directory: Path) -> Path:
+                if claim.runner == "threejs":
+                    from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
+
+                    return threejs.render_window(request, sub, workspace=directory, config=config)
+                if pack_runner:
+                    return (python_render_window or _render_with_python)(
+                        request, sub, workspace=directory, config=config,
+                        elements=definitions, assets=resolved_assets, assets_dir=assets_path.parent,
+                        prepared=prepared,
+                    )
+                return (render_window or _render_with_remotion)(
+                    request, sub, workspace=directory, config=config,
+                )
+
             # The caller already owns this workspace through final assembly.
             # Unique private files also preserve an earlier successful window
             # while a later request in the same workspace is being rendered.
-            window_dir = Path(tempfile.mkdtemp(prefix=f"window-{index}-", dir=pass_dir))
-            consumer = window_dir / "element-window.mov"
-            with cache.lock(key):
-                if prepared is not None:
-                    prepared.verify()  # Reverify after waiting for another producer.
-                hit = cache.read(key, consumer)
-                if not hit:
-                    if claim.runner == "threejs":
-                        from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
-
-                        consumer = threejs.render_window(
-                            request, sub, workspace=window_dir, config=config,
-                        )
-                    elif pack_runner:
-                        consumer = (python_render_window or _render_with_python)(
-                            request, sub, workspace=window_dir, config=config,
-                            elements=definitions, assets=resolved_assets, assets_dir=assets_path.parent,
-                            prepared=prepared,
-                        )
-                    else:
-                        consumer = (render_window or _render_with_remotion)(
-                            request, sub, workspace=window_dir, config=config,
-                        )
-                    cache.publish(key, consumer)
+            consumer, hit = cached_window(
+                cache, key,
+                window_dir=Path(tempfile.mkdtemp(prefix=f"window-{index}-", dir=pass_dir)),
+                produce=produce,
+                verify=None if prepared is None else prepared.verify,
+            )
         name = f"{INTERMEDIATE_PREFIX}{index}"
         if name in table:
             raise ValueError(f"asset id {name!r} is reserved for element intermediates")
@@ -847,6 +902,7 @@ def resolve_element_clips(
 __all__ = [
     "ElementWindow",
     "cache_root",
+    "cached_window",
     "PYTHON_ADAPTER",
     "REMOTION_ADAPTER",
     "clip_adapter",
@@ -860,5 +916,6 @@ __all__ = [
     "resolve_element_clips",
     "renderer_for",
     "window_cache_key",
+    "window_identity",
     "window_timeline",
 ]
