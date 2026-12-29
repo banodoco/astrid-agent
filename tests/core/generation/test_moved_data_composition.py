@@ -426,15 +426,22 @@ def test_explicit_renderer_inventory_never_reads_ambient_or_unselected_bytes(mon
     renderer.write_text('id: render_fixture.chosen\nrequired_binaries: [selected-renderer]\n')
     (pack / 'pack.yaml').write_text(yaml.safe_dump(data), encoding='utf-8')
     forbidden = [tmp_path / 'ambient', project / 'astrid/packs', pack / 'unselected.yaml',
-                 pack / 'executor.yaml', pack / 'unselected.py', pack / 'renderer.yaml']
+                 pack / 'executor.yaml', pack / 'renderer.yaml']
     ambient = _write_pack(forbidden[0], 'ambient_fixture', schema_version=999)
+    # Per-pack admission statically parses every pack ``*.py`` for import policy
+    # (``astrid/pack_imports.py``; ``generic_host._quarantine_scope`` reuses the
+    # same scan), so python shipped inside the *selected* pack is read by design.
+    # The bytes that must stay unread are the ones outside the selected inventory:
+    # the ambient packs root the caller did not select.
+    unselected_python = ambient / 'unselected.py'
+    forbidden.insert(4, unselected_python)
     stale = forbidden[1] / 'rendering/rendering/renderers/stale'
     stale.mkdir(parents=True)
     (stale / 'renderer.yaml').write_text('id: unselected.stale\n')
     forbidden[2].write_text('id: unselected.payload\n')
     forbidden[3].write_text('id: unselected.executor\n')
     if undeclared_python:
-        forbidden[4].write_text('from astrid.core import forbidden_import\n')
+        unselected_python.write_text('from astrid.core import forbidden_import\n')
     forbidden[5].write_text('id: unselected.renderer\n')
     monkeypatch.setenv('ASTRID_PACKS_PATH', str(ambient))
     monkeypatch.setenv('ASTRID_HOME', str(tmp_path / 'empty-home'))
