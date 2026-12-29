@@ -7,12 +7,17 @@ import json
 import pytest
 
 from astrid.packs.h3_av.shared.budget import plan_pass_budgets
-from astrid.packs.h3_av.shared.compile import CompilationError
+from PIL import Image
+
+from astrid.packs.h3_av.shared.compile import CompilationError, compile_job
+from astrid.packs.h3_av.shared.prepare import prepare_request
+from astrid.packs.h3_av.shared.request import normalize_request
 from astrid.packs.h3_av.shared.planner import _declared_pass_view
 from astrid.packs.h3_av.shared.spec import H3SpecError, PassRepeat, resolve_declared_passes
 from astrid.packs.h3_av.shared.timing import SampledClock
 from astrid.packs.h3_av.shared.windows import plan_windows
 from tests.packs.h3_av.test_hp_1 import _compile
+from tests.packs.h3_av.test_socket_assembly import _admit_fixture
 
 W = 124  # smallest_h3_run_at_least(124): an ordinary pass's sampled frames
 EMPTY = {'providers': [], 'selected': []}
@@ -485,3 +490,40 @@ def test_repeat_windows_keep_a_clip_keyed_curve_continuous(tmp_path):
     assert curves[2][:17] == curves[1][-17:]
     assert curves[1][0] == 22 and curves[2][0] == 44  # clip frames, not window-local frames
     assert curves[0][0] == 0 and curves[2][-1] == record['delivered_frames'] - 1
+
+
+def _compile_guided(tmp_path, passes, provider_inputs=None):
+    """Compile the HP-1 fixture job with one timed image guide at delivered frame 3."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    image = tmp_path / 'guide.png'
+    Image.new('RGB', (64, 64), 'teal').save(image)
+    prepared = prepare_request(normalize_request({
+        'version': 2, 'duration': 1, 'prompt': 'A subject waves.', 'output': {'size': [64, 64]},
+        'media': [{'id': 'cue', 'asset': 'cue', 'role': 'guide', 'modality': 'image', 'at': {'frame': 3}}],
+        'settings': {'turbo': {'enabled': False}},
+    }), asset_map={'cue': str(image)})
+    prepared['job']['passes'] = passes
+    job, bindings = _admit_fixture(prepared, provider_inputs)
+    assert job['guides'][0]['resolved_frame'] == 3
+    return compile_job(job, bindings, tmp_path / 'compiled')
+
+
+def test_a_timed_guide_cannot_ride_every_window_of_a_repeated_pass(tmp_path):
+    # the guide lives in the conditioning every window reuses: frame 3 would land in each window
+    with pytest.raises(CompilationError, match="pass 'pass-1' repeats, so every window would carry the guide "
+                                               "at the same job frame: timed guide 'cue'"):
+        _compile_guided(tmp_path, [_repeat_pass(carry=17)])
+    # without the repeat the same guide compiles
+    _compile_guided(tmp_path / 'plain', [{'id': 'pass-1'}])
+
+
+def test_repeat_refuses_a_clock_typed_conditioning_fill_every_window_reuses(tmp_path, monkeypatch):
+    from tests.packs.h3_av.test_hp_1 import _providers
+    from tests.packs.h3_av.test_socket_assembly import _socket_provider
+
+    provider = _socket_provider('conditioning')  # shared fill: lowers clock-typed `at` to a graph literal
+    inputs = _providers(monkeypatch, provider)
+    with pytest.raises(CompilationError, match="pass 'pass-1' cannot repeat: provider fixture.conditioning "
+                                               "lowers clock-typed parameter 'at'.*every window reuses"):
+        _compile(tmp_path, [_repeat_pass()], inputs)
+    _compile(tmp_path / 'plain', [{'id': 'pass-1'}], inputs)

@@ -40,6 +40,7 @@ from astrid.packs.h3_av.shared.spec import resolve_declared_passes
 from astrid.packs.h3_av.shared.timing import SampledClock, job_clock, pass_clocks
 from tests.core.pack.test_transaction import Repository, accepted_refresh, install
 from tests.packs.h3_av.test_hp_1 import _compile, _providers
+from tests.packs.h3_av.test_hp_7 import _compile_guided
 from tests.packs.h3_av.test_hp_9 import JERK, _provider
 from tests.packs.h3_av.test_socket_assembly import _api, _socket_provider
 
@@ -220,6 +221,54 @@ def test_a_clock_typed_graph_literal_cannot_follow_a_retimed_pass(tmp_path, monk
     # the same provider on a pass the hold map does not reach compiles
     _compile(tmp_path / 'plain', [{'id': 'pass-1'}, {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'},
                                                     'providers': [model.id]}], base)
+
+
+def test_a_rack_curve_cannot_restart_in_every_window_of_a_repeated_pass(tmp_path, rack):
+    # one job-length curve would be read from its start by each window, contrary to HP-7
+    records = [{'id': 'base', 'providers': ['dials.rack']},
+               {'id': 'again', 'init': {'pass': 'base', 'output': 'decoded'}, 'providers': ['dials.rack'],
+                'budget': {'max_frames': 345, 'max_model_calls': 5}, 'repeat': {'count': 2, 'carry': 0}}]
+    job, prepared = _job(tmp_path, rack, records)
+    with pytest.raises(CompilationError, match="pass 'again' cannot repeat: .*provider dials.rack carries curve "
+                                               "audio .*one job-length input that would restart in every window"):
+        compile_job(job, prepared, tmp_path / 'out')
+
+
+def _stretched(provider):
+    return {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'}, 'providers': [provider],
+            'budget': {'max_frames': 345, 'max_model_calls': 5},
+            'actions': [{'id': 'jerk', 'action': JERK, 'after': 'pass-1', 'emits': 'hold_map'}]}
+
+
+def _jerk_inputs(monkeypatch, *providers):
+    base = _providers(monkeypatch, *providers)
+    jerk = _provider('jerk_oracle')
+    return ProviderInputs(contributions=(*providers, jerk), selected=(*base.selected, jerk.id),
+                          admitted_actions=(JERK,), parameters={**base.parameters, jerk.id: {}})
+
+
+def test_a_timed_guide_cannot_follow_a_retimed_pass(tmp_path, monkeypatch):
+    # the guide sits in the job-clock conditioning every pass reuses: on a stretched clock it lands at the wrong time
+    model = _socket_provider('model', anchor='before_sample')
+    inputs = _jerk_inputs(monkeypatch, model)
+    with pytest.raises(CompilationError, match="pass 'pass-2' is retimed by the hold map of action 'jerk', so the "
+                                               "guide would land at the wrong real time.*timed guide 'cue'"):
+        _compile_guided(tmp_path, [{'id': 'pass-1'}, _stretched(model.id)], inputs)
+    # the same guide on passes the hold map does not reach compiles
+    _compile_guided(tmp_path / 'plain', [{'id': 'pass-1'}, {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'}}])
+
+
+def test_a_clock_typed_conditioning_fill_cannot_follow_a_retimed_pass(tmp_path, monkeypatch):
+    # not named by the pass, so only the job-wide fill check sees it; its literal is evaluated on the job clock
+    shared = _socket_provider('conditioning')
+    stretched = _socket_provider('model', anchor='before_sample')
+    inputs = _jerk_inputs(monkeypatch, shared, stretched)
+    with pytest.raises(CompilationError, match="pass 'pass-2' is retimed by the hold map of action 'jerk'.*"
+                                               "provider fixture.conditioning lowers clock-typed parameter 'at'.*"
+                                               "every pass reuses"):
+        _compile(tmp_path, [{'id': 'pass-1'}, _stretched(stretched.id)], inputs)
+    _compile(tmp_path / 'plain', [{'id': 'pass-1'}, {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'},
+                                                    'providers': [stretched.id]}], inputs)
 
 
 # --- run time: the composed clock per pass writes each pass's curve -----------------------------------------------
