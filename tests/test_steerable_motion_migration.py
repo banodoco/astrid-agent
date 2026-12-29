@@ -2,12 +2,17 @@
 
 Covers first install, repeated upgrade, a stale provider point, a missing
 provider, a rename collision, active saved effects, unchanged historical
-receipts and an interrupted rollback. The engine is pure, so every case builds a
-plan, checks the migrated state and confirms the rollback restores the prior set.
+receipts and an interrupted rollback. The engine cases build a plan and check
+the migrated state; the on-disk cases upgrade a donor project and a real group
+transaction, interrupt publication and reopen from the journal.
 """
 from __future__ import annotations
 
-import copy
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
 
 from astrid.core.pack import steerable_motion_migration as migration
 from astrid.core.pack.steerable_motion_migration import (
@@ -15,12 +20,18 @@ from astrid.core.pack.steerable_motion_migration import (
     BLEND_PACK,
     HOST,
     HOST_RETIRED,
+    JOURNAL_NAME,
+    MigrationError,
+    Surfaces,
     plan_migration,
+    plan_upgrade,
+    recover,
     rollback_migration,
     scan_stale_paths,
     translate_pack_id,
     translate_point_id,
     translate_skill_id,
+    upgrade,
 )
 
 
@@ -278,9 +289,9 @@ def test_interrupted_rollback_restores_the_complete_prior_set():
     state = _legacy_host_state()
     plan = plan_migration(state)
     assert plan.status == "migrated"
-    # Simulate an interruption after the host rename but before the children.
-    interrupted = copy.deepcopy(plan.state)
-    interrupted["packs"] = {HOST: interrupted["packs"][HOST]}
+    # Rollback reads the captured pre-migration set, never a mutated copy of the plan.
+    plan.state["packs"].clear()
+    plan.state["opt_outs"]["claude"].append("tampered")
     restored = rollback_migration(plan)
     assert restored == plan.rollback
     assert restored["packs"] == state["packs"]
@@ -293,3 +304,320 @@ def test_translate_point_id_leaves_unrelated_points_alone():
     assert translate_point_id("h3_av.provider") == "steerable_motion.provider"
     assert translate_point_id("other.provider") == "other.provider"
     assert migration.translate_path("h3_av/docs/SKILL.md") == "steerable_motion/docs/SKILL.md"
+
+
+# ---------------------------------------------------------------------------
+# On-disk donor project: the upgrade as a product transition
+# ---------------------------------------------------------------------------
+
+SKILLS = {
+    "disabled_defaults": {"claude": ["h3_nkd_steering", "h3_experiments", "vendor_addon"], "codex": [],
+                          "hermes": []},
+    "installs": {"claude": {"h3_av": {"target": "/skills/h3_av", "mechanism": "symlink"},
+                            "h3_nkd_steering-nkd": {"target": "/skills/nkd"},
+                            "vendor_skill": {"target": "/skills/vendor", "note": "third party"}},
+                 "codex": {}, "hermes": {}},
+    "setup_selection": {"workspace_id": "w-1"},
+    "skills": {"claude": {"synced_at": None, "skills": {"h3_av": {"role": "main"}, "vendor_skill": {}}},
+               "codex": {"synced_at": None, "skills": {}}, "hermes": {"synced_at": None, "skills": {}}},
+    "version": 1,
+}
+DOC = "See [skill](packs/h3_av/docs/SKILL.md), [web](https://example.com/h3_av/x) and [own](docs/own.md).\n"
+TIMELINE = {
+    "version": 3,
+    "vendor": {"keep": ["me", {"nested": True}]},
+    "clips": [
+        {"id": "blend", "elementRef": {"packId": "h3_experiments", "kind": "effect",
+                                       "id": "omni_reference_blend", "revision": "r1"}},
+        {"id": "mask", "elementRef": {"packId": "h3_experiments", "kind": "effect",
+                                      "id": "mask_profile", "revision": "r2"}},
+        {"id": "other", "elementRef": {"packId": "vendor", "kind": "effect", "id": "wipe", "revision": "r3"}},
+        {"id": "bare", "clipType": "text"},
+    ],
+}
+RECEIPT = {"id": "release-17", "schema": "astrid-installed-defaults/v1", "status": "applied"}
+
+
+@pytest.fixture
+def donor(tmp_path: Path):
+    """A saved project on disk, as a Release 17 install left it."""
+    root = tmp_path / "project"
+    (root / "docs").mkdir(parents=True)
+    files = {
+        "skills": root / "skills.json",
+        "doc": root / "docs" / "SKILL.md",
+        "timeline": root / "timeline.json",
+        "receipt": root / "receipt.json",
+        "vendor": root / "vendor.json",
+    }
+    files["skills"].write_text(json.dumps(SKILLS, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    files["doc"].write_text(DOC, encoding="utf-8")
+    files["timeline"].write_text(json.dumps(TIMELINE, indent=2) + "\n", encoding="utf-8")
+    files["receipt"].write_text(json.dumps(RECEIPT, indent=2) + "\n", encoding="utf-8")
+    files["vendor"].write_text('{"third":  "party",\n "bytes":[1,2]}', encoding="utf-8")
+    surfaces = Surfaces(
+        journal=root / JOURNAL_NAME, skills=files["skills"], documents=(files["doc"],),
+        timelines=(files["timeline"],), receipts=(files["receipt"],))
+    return root, files, surfaces
+
+
+def _bytes(files):
+    return {name: path.read_bytes() for name, path in files.items()}
+
+
+def test_upgrading_an_on_disk_donor_translates_the_references_twice_over_safely(donor):
+    root, files, surfaces = donor
+    before = _bytes(files)
+    first = upgrade(surfaces)
+    assert first.plan.status == "migrated"
+    skills = json.loads(files["skills"].read_text())
+    assert skills["disabled_defaults"]["claude"] == ["nkd", "context_smashing", "vendor_addon"]
+    assert set(skills["installs"]["claude"]) == {"steerable_motion", "nkd-nkd", "vendor_skill"}
+    assert set(skills["skills"]["claude"]["skills"]) == {"steerable_motion", "vendor_skill"}
+    # Install records keep their target paths and every third-party field.
+    assert skills["installs"]["claude"]["vendor_skill"] == {"target": "/skills/vendor", "note": "third party"}
+    assert skills["setup_selection"] == {"workspace_id": "w-1"}
+    assert files["doc"].read_text() == DOC.replace("packs/h3_av/docs", "steerable_motion/docs")
+    clips = {clip["id"]: clip for clip in json.loads(files["timeline"].read_text())["clips"]}
+    assert clips["blend"]["elementRef"] == {"packId": "context_smashing", "kind": "effect",
+                                            "id": "omni_reference_blend", "revision": "r1"}
+    # The ambiguous experiments effect is not guessed into a blend, and nothing else moves.
+    assert clips["mask"] == TIMELINE["clips"][1]
+    assert clips["other"] == TIMELINE["clips"][2] and clips["bare"] == TIMELINE["clips"][3]
+    assert json.loads(files["timeline"].read_text())["vendor"] == TIMELINE["vendor"]
+    # Immutable evidence and unrelated third-party files are byte-identical.
+    after = _bytes(files)
+    assert after["receipt"] == before["receipt"] and after["vendor"] == before["vendor"]
+    assert not surfaces.journal.exists()
+
+    # A second upgrade is a verified no-op: no plan writes, no byte changes, no journal.
+    settled = _bytes(files)
+    second = upgrade(surfaces)
+    assert second.plan.changed is False and second.writes == ()
+    assert _bytes(files) == settled
+    assert not surfaces.journal.exists()
+
+
+def test_a_refused_donor_changes_nothing_and_names_the_recovery(donor):
+    root, files, surfaces = donor
+    clash = json.loads(files["skills"].read_text())
+    clash["installs"]["claude"]["steerable_motion"] = {"target": "/skills/other"}
+    files["skills"].write_text(json.dumps(clash, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    before = _bytes(files)
+    disk = upgrade(surfaces)
+    assert disk.refused and disk.writes == ()
+    (refusal,) = disk.plan.refusals
+    assert refusal.code == "locator_collision" and "Uninstall" in refusal.remedy
+    assert "locator_collision" in disk.guidance() and "steerable_motion" in disk.guidance()
+    assert _bytes(files) == before and not surfaces.journal.exists()
+
+    files["skills"].write_text("{not json", encoding="utf-8")
+    before = _bytes(files)
+    broken = upgrade(surfaces)
+    assert broken.refused
+    (unreadable,) = broken.plan.refusals
+    assert unreadable.code == "unreadable" and "repair or restore" in unreadable.remedy
+    assert _bytes(files) == before
+
+
+def test_an_interrupted_publication_restores_the_whole_prior_set_from_disk(donor):
+    root, files, surfaces = donor
+    before = _bytes(files)
+
+    def interrupt(phase: str) -> None:
+        if phase == "migrated:skills.json":
+            raise KeyboardInterrupt(phase)  # the process dies after the first rewrite
+
+    with pytest.raises(KeyboardInterrupt):
+        upgrade(surfaces, boundary=interrupt)
+    # Partway: one surface moved, the journal is durable, nothing has cleaned up.
+    assert surfaces.journal.exists()
+    assert _bytes(files)["skills"] != before["skills"]
+    assert _bytes(files)["timeline"] == before["timeline"]
+
+    # Reopen from disk alone: a fresh process knows only the journal path.
+    assert recover(Path(surfaces.journal)) == "restored"
+    assert _bytes(files) == before
+    assert not surfaces.journal.exists()
+    assert recover(surfaces.journal) == "none"
+
+    # The same interruption again, but the next upgrade recovers by itself and completes.
+    with pytest.raises(KeyboardInterrupt):
+        upgrade(surfaces, boundary=interrupt)
+    assert upgrade(surfaces).plan.status == "migrated"
+    assert not surfaces.journal.exists()
+    assert "steerable_motion" in json.loads(files["skills"].read_text())["installs"]["claude"]
+    after = _bytes(files)
+    assert after["receipt"] == before["receipt"] and after["vendor"] == before["vendor"]
+
+
+def test_a_surface_that_changes_after_planning_is_never_overwritten(donor):
+    root, files, surfaces = donor
+    from astrid.core.pack.steerable_motion_migration import begin
+
+    disk = plan_upgrade(surfaces)
+    files["doc"].write_text(DOC + "edited meanwhile\n", encoding="utf-8")
+    with pytest.raises(MigrationError, match="changed after planning"):
+        begin(disk)
+    assert not surfaces.journal.exists()
+
+
+def test_a_receipt_changed_during_publication_is_restored_and_refused(donor):
+    root, files, surfaces = donor
+    before = _bytes(files)
+
+    def tamper(phase: str) -> None:
+        if phase == "migrated:timeline.json":
+            files["receipt"].write_text("{}", encoding="utf-8")
+
+    with pytest.raises(MigrationError, match="Receipt"):
+        upgrade(surfaces, boundary=tamper)
+    assert recover(surfaces.journal) == "restored"
+    restored = _bytes(files)
+    assert {k: v for k, v in restored.items() if k != "receipt"} == {
+        k: v for k, v in before.items() if k != "receipt"}
+
+
+# ---------------------------------------------------------------------------
+# The real transition: install_group reconciling release defaults
+# ---------------------------------------------------------------------------
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(root), *args], check=True, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
+
+
+@pytest.fixture
+def release(tmp_path: Path):
+    from astrid.pack_api import VERSION
+
+    work = tmp_path / "source"
+    pack = work / "packs" / "shared"
+    pack.mkdir(parents=True)
+    (pack / "pack.yaml").write_text(
+        f"schema_version: 3\nid: shared\nname: Shared\nversion: 1.0.0\n"
+        f'pack_api: "{VERSION[0]}.{VERSION[1]}"\n'
+        "documentation: {kind: none, reason: Fixture.}\n", encoding="utf-8")
+    (pack / "payload.txt").write_text("v1\n", encoding="utf-8")
+    _git(work, "init", "-b", "main")
+    _git(work, "config", "user.name", "Migration Test")
+    _git(work, "config", "user.email", "migration@example.invalid")
+    _git(work, "add", "-A")
+    _git(work, "commit", "-m", "fixture")
+    commit = _git(work, "rev-parse", "HEAD")
+    from astrid.core.pack.identity import pack_digest
+
+    return {"source": work, "commit": commit, "digest": pack_digest(pack), "root": tmp_path / "Astrid" / "packs"}
+
+
+def _reconcile(release, **extra):
+    from astrid.core.pack.transaction import install_group
+
+    return install_group(
+        source=release["source"], revision=release["commit"], packs={"shared": "packs/shared"},
+        packs_root=release["root"], python_packages={}, origin="default", intent="defaults",
+        reconcile_defaults=True, expected_digests={"shared": release["digest"]}, **extra)
+
+
+def _seed_decline(release):
+    """A Release 17 collection whose recorded decline still names the retired NKD id."""
+    from astrid.core.pack.transaction import install_group
+
+    install_group(
+        source=release["source"], revision=release["commit"], packs={"shared": "packs/shared"},
+        packs_root=release["root"], python_packages={}, origin="default",
+        expected_digests={"shared": release["digest"]}, remove=("h3_nkd_steering",))
+
+
+def test_default_reconcile_publishes_the_upgrade_with_the_group(release, donor):
+    from astrid.core.pack.transaction import read_group
+
+    root, files, surfaces = donor
+    _seed_decline(release)
+    assert read_group(release["root"]).removals == ("h3_nkd_steering",)
+    before = _bytes(files)
+    result = _reconcile(release, migration=surfaces)
+    assert result.revision == read_group(release["root"]).revision
+    assert read_group(release["root"]).removals == ("nkd",)
+    assert json.loads(files["skills"].read_text())["disabled_defaults"]["claude"][0] == "nkd"
+    assert "packs/h3_av" not in files["doc"].read_text()
+    assert json.loads(files["timeline"].read_text())["clips"][0]["elementRef"]["packId"] == "context_smashing"
+    assert files["receipt"].read_bytes() == before["receipt"]
+    assert files["vendor"].read_bytes() == before["vendor"]
+    assert not (release["root"].parent / JOURNAL_NAME).exists()
+    # Reconciling again is settled: the surfaces keep their bytes.
+    settled = _bytes(files)
+    _reconcile(release, migration=surfaces)
+    assert _bytes(files) == settled
+    assert read_group(release["root"]).removals == ("nkd",)
+
+
+def test_a_group_that_fails_to_publish_restores_every_surface(release, donor):
+    from astrid.core.pack.transaction import read_group
+
+    root, files, surfaces = donor
+    _seed_decline(release)
+    before = _bytes(files)
+    revision = read_group(release["root"]).revision
+
+    def fail(phase: str) -> None:
+        if phase == "migrated:timeline.json":
+            raise RuntimeError("publication interrupted")
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        _reconcile(release, migration=surfaces, boundary=fail)
+    assert _bytes(files) == before
+    assert not (release["root"].parent / JOURNAL_NAME).exists()
+    assert read_group(release["root"]).revision == revision
+    assert read_group(release["root"]).removals == ("h3_nkd_steering",)
+
+
+def test_a_killed_publication_is_recovered_when_the_collection_reopens(release, donor, monkeypatch):
+    from astrid.core.pack.transaction import read_group
+    from astrid.core.pack import steerable_motion_migration as upgrade_state
+
+    root, files, surfaces = donor
+    _seed_decline(release)
+    before = _bytes(files)
+
+    def fail(phase: str) -> None:
+        if phase == "migrated:timeline.json":
+            raise RuntimeError("killed")
+
+    # A killed process cannot run its cleanup: leave the journal exactly as written.
+    monkeypatch.setattr(upgrade_state.Applied, "restore", lambda self: None)
+    with pytest.raises(RuntimeError, match="killed"):
+        _reconcile(release, migration=surfaces, boundary=fail)
+    monkeypatch.undo()
+    journal = release["root"].parent / JOURNAL_NAME
+    assert journal.exists() and _bytes(files)["skills"] != before["skills"]
+
+    # Reopening the collection restores the entire prior set before doing anything else.
+    from astrid.core.pack.transaction import install_group
+
+    install_group(source=release["source"], revision=release["commit"], packs={},
+                  packs_root=release["root"], python_packages={}, intent="update")
+    assert _bytes(files) == before and not journal.exists()
+    assert read_group(release["root"]).removals == ("h3_nkd_steering",)
+    # Retrying the transition now completes it.
+    _reconcile(release, migration=surfaces)
+    assert read_group(release["root"]).removals == ("nkd",)
+    assert json.loads(files["skills"].read_text())["disabled_defaults"]["claude"][0] == "nkd"
+
+
+def test_a_refused_upgrade_blocks_the_group_before_anything_is_written(release, donor):
+    from astrid.core.pack.install import PackInstallError
+    from astrid.core.pack.transaction import read_group
+
+    root, files, surfaces = donor
+    _seed_decline(release)
+    clash = json.loads(files["skills"].read_text())
+    clash["installs"]["claude"]["steerable_motion"] = {}
+    files["skills"].write_text(json.dumps(clash, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    before = _bytes(files)
+    revision = read_group(release["root"]).revision
+    with pytest.raises(PackInstallError) as caught:
+        _reconcile(release, migration=surfaces)
+    assert caught.value.code == "migration_refused" and "Uninstall" in str(caught.value)
+    assert _bytes(files) == before and read_group(release["root"]).revision == revision

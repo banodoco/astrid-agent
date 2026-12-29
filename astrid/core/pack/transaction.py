@@ -8,6 +8,7 @@ retires another attempt's publication or deletes an admitted generation.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -44,6 +45,7 @@ from astrid.core.pack.install import (
     _tree,
     install_pack,
 )
+from astrid.core.pack import steerable_motion_migration as upgrade_state
 from astrid.installer._pack_cleanup import remove_pack_tree
 from astrid.pack_build import build_pack_assets
 from astrid.pack_imports import ImportContract, check_pack_imports
@@ -1401,6 +1403,7 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                   refresh: Refresh | None = None,
                   consent: Callable[[Mapping[str, Any]], bool] | None = None,
                   on_prepared: Callable[[Mapping[str, Any]], None] | None = None,
+                  migration: upgrade_state.Surfaces | None = None,
                   boundary: Callable[[str], None] | None = None) -> GroupResult:
     """Validate -> build -> publish a same-source, same-commit dependency group.
 
@@ -1450,15 +1453,24 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
     with group_read_lock(root, exclusive=True) as custody:
         root.mkdir(exist_ok=True)
         old = _state(root)
+        # An upgrade interrupted before its group committed is undone from its
+        # journal; one whose group did commit is already the new truth.
+        journal = root.parent / upgrade_state.JOURNAL_NAME
+        upgrade_state.recover(journal, committed=lambda committed_tx: committed_tx == old["transaction_id"])
         committed_revision = old["revision"] + 1
         tombstones = set(old["removals"]) | (set(remove) if not reconcile_defaults else set())
+        upgrade_plan = None
+        applied = None
         if origin == "default" and reconcile_defaults:
-            # A release's default list moves choices across the Steerable Motion
-            # host rename once: a recorded removal of a retired default follows
-            # its successor, so a declined pack is not reinstalled under its new id.
-            from astrid.core.pack.steerable_motion_migration import translate_decline_id
-
-            tombstones = {translate_decline_id(i) for i in tombstones}
+            # A release's default list moves persisted choices across the Steerable
+            # Motion host rename once: declines, skill records, links and saved
+            # effect references are translated by one plan, published with the group.
+            surfaces = (dataclasses.replace(migration, journal=journal) if migration is not None
+                        else upgrade_state.discover(journal))
+            upgrade_plan = upgrade_state.plan_upgrade(surfaces, removed=tombstones)
+            if upgrade_plan.refused:
+                raise PackInstallError("migration_refused", upgrade_plan.guidance())
+            tombstones = set(upgrade_plan.removed)
         if intent in {"defaults", "update", "rollback"}:
             packs = {i: p for i, p in packs.items() if i not in tombstones}
         if intent == "explicit":
@@ -1805,6 +1817,11 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
             _verify_extension_admission(extension_sources)
             _verify_extension_admission(companion_host_seals)
             _verify_retained_collection(root, carried_ids, carried)
+            if upgrade_plan is not None:
+                # The prior bytes are journalled before the first rewrite; the
+                # finally below restores them unless this group publishes.
+                applied = upgrade_state.begin(upgrade_plan, transaction=tx)
+                applied.write(mark)
             _publish_and_verify_external_roots(
                 candidate, root, facts, _paths(candidate), retired, tx, state["revision"],
                 carried_ids=carried_ids, carried=carried, preserve=preserve)
@@ -1829,6 +1846,11 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                     published = (current.st_dev, current.st_ino) == candidate_identity
                 except OSError:
                     pass
+            if applied is not None:
+                try:
+                    applied.commit() if published else applied.restore()
+                except (OSError, upgrade_state.MigrationError):
+                    pass  # The journal stays; the next transaction recovers from it.
             if not published and candidate not in preserve and not _exchange_journal(root).exists():
                 remove_pack_tree(candidate, ignore_errors=True)
             remove_pack_tree(work, ignore_errors=True)
