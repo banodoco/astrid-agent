@@ -98,10 +98,23 @@ def _select_units(current_state: dict, harness: str, descriptors: Iterable[Skill
 
 
 
+def _upgrade_references(state_path: Path | None) -> None:
+    """Carry retired Steerable Motion ids in the install record and its views to their successors, once."""
+    from astrid.core.pack.steerable_motion_migration import Installation, upgrade_installation
+
+    target = state_path or state.state_path()
+    if target.is_file():
+        upgrade_installation(Installation(
+            journal=target.parent / ".steerable-motion-migration.json", skills_state=target,
+            view_roots=tuple(target.parent / "skills" / harness for harness in state.HARNESSES)))
+
+
 def _locked_operation(fn):
     @wraps(fn)
     def wrapped(*args, **kwargs):
         with state.locked(kwargs.get("state_path")):
+            if not kwargs.get("dry_run") and kwargs.get("proposed_state") is None:
+                _upgrade_references(kwargs.get("state_path"))
             return fn(*args, **kwargs)
     return wrapped
 
