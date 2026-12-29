@@ -476,3 +476,76 @@ def test_a_reused_worker_drops_the_graph_of_the_replaced_bundle(monkeypatch, tmp
         # The worker is reused: an unchanged bundle is served from its cache.
         assert module._workflows(entry) is seen[-1]
     assert seen == [["graph-a"], ["graph-b-longer"], ["graph-a"]]
+
+
+@pytest.fixture
+def worker_modules():
+    """Leave this worker's modules and import path as they were."""
+    from astrid.packs.vibecomfy import local_job
+
+    before, path_before, revisions = set(sys.modules), list(sys.path), dict(local_job._PACK_REVISIONS)
+    yield
+    for name in set(sys.modules) - before:
+        if name.partition(".")[0] in {"h3", "generation", "providers"}:
+            del sys.modules[name]
+    sys.path[:] = path_before
+    local_job._PACK_REVISIONS.clear()
+    local_job._PACK_REVISIONS.update(revisions)
+
+
+def _pack_copy(tmp_path: Path) -> Path:
+    root = tmp_path / HOST
+    shutil.copytree(FIXTURE / HOST, root, ignore=shutil.ignore_patterns("__pycache__"))
+    return root
+
+
+def test_a_reused_worker_runs_the_pack_source_at_each_a_b_a_switch(tmp_path, worker_modules):
+    from astrid.core.generation.local_job import JobInputError
+    from astrid.packs.vibecomfy.local_job import _CommittedBuildTransport, pack_module, pack_revision
+
+    root = _pack_copy(tmp_path)
+    timing = root / "h3" / "timing.py"
+    original = timing.read_bytes()
+
+    def frames() -> int:
+        return pack_module(root, "h3.timing").H3_RUN_STRIDE_FRAMES
+
+    # The same worker, the same path: each replacement is what runs, not the cached import.
+    assert frames() == 17
+    transport = _CommittedBuildTransport(root)
+    assert transport.module("h3.timing").H3_RUN_STRIDE_FRAMES == 17
+    timing.write_bytes(original.replace(b"H3_RUN_STRIDE_FRAMES = 17", b"H3_RUN_STRIDE_FRAMES = 31"))
+    assert frames() == 31
+    # A job admitted under A is refused rather than run on B's code, and does not evict B.
+    with pytest.raises(JobInputError, match="changed after admission"):
+        transport.module("h3.timing")
+    timing.write_bytes(original)
+    assert frames() == 17
+    assert transport.module("h3.timing").H3_RUN_STRIDE_FRAMES == 17
+    assert pack_revision(root) == transport.revision
+
+    # A second root offering the same top-level names replaces the first rather than being refused.
+    other = tmp_path / "other"
+    shutil.copytree(root, other)
+    (other / "h3" / "timing.py").write_bytes(original.replace(b"H3_RUN_STRIDE_FRAMES = 17", b"H3_RUN_STRIDE_FRAMES = 23"))
+    assert pack_module(other, "h3.timing").H3_RUN_STRIDE_FRAMES == 23
+    assert frames() == 17
+
+
+def test_installed_facts_never_outlive_their_job(tmp_path, worker_modules):
+    from astrid.packs.vibecomfy.local_job import installed_facts, pack_module
+
+    engine_facts = pack_module(_pack_copy(tmp_path), "h3.engine_facts")
+    registry_a, registry_b = object(), object()
+
+    with installed_facts(engine_facts, registry_a):
+        assert engine_facts.facts() is registry_a
+        # Interleaved: B starts inside A, fails, and A's pins are what A sees again.
+        with pytest.raises(RuntimeError, match="boom"):
+            with installed_facts(engine_facts, registry_b):
+                assert engine_facts.facts() is registry_b
+                raise RuntimeError("boom")
+        assert engine_facts.facts() is registry_a
+    # Nothing is inherited by the next job on this worker.
+    with pytest.raises(RuntimeError, match="not installed"):
+        engine_facts.facts()

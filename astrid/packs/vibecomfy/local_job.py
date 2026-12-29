@@ -1,11 +1,12 @@
 """VibeComfy-owned preparation and hook routing for machine jobs."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
 from types import FrameType
-from typing import Any, Mapping, NotRequired, TypedDict
+from typing import Any, Iterator, Mapping, NotRequired, TypedDict
 
 from astrid.core.generation.local_job import JobFileError, JobInputError
 
@@ -72,19 +73,84 @@ def _hook_module_attribute(contribution: Any, name: str, registry: Any = None) -
     return None
 
 
-def pack_module(root: Path, name: str) -> Any:
-    """Import ``name`` from the admitted pack at ``root``; a same-named module from elsewhere is refused."""
+#: Source revision of each pack root whose modules this worker has imported through ``pack_module``.
+_PACK_REVISIONS: dict[Path, str] = {}
+
+
+def pack_revision(root: Path) -> str:
+    """A digest of the Python source under ``root``: the revision ``pack_module`` imports."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    base = root.resolve()
+    for directory, subdirs, files in os.walk(base):
+        subdirs[:] = sorted(item for item in subdirs if item != "__pycache__")
+        for file in sorted(files):
+            if file.endswith(".py"):
+                path = Path(directory, file)
+                digest.update(path.relative_to(base).as_posix().encode("utf-8") + b"\0")
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def _modules_under(root: Path) -> list[str]:
+    import sys
+
+    return [name for name, module in list(sys.modules.items())
+            if not name.startswith("_astrid_ext_")  # registry-owned hook modules
+            and (origin := getattr(module, "__file__", None)) and Path(origin).resolve().is_relative_to(root)]
+
+
+def pack_module(root: Path, name: str, *, revision: str | None = None) -> Any:
+    """Import ``name`` from the admitted pack at ``root``; a same-named module from elsewhere is refused.
+
+    The pack's modules share absolute names across packs and revisions, so a
+    cached module is only reused for the revision it was imported at. When the
+    source under ``root`` has changed, or another pack root owns the same
+    top-level name, its modules are dropped and imported afresh, as a restart
+    would. A caller that was admitted under ``revision`` is refused once the
+    source is anything else, so a job never runs another revision's code.
+    """
     import importlib
     import sys
 
+    root = root.resolve()
+    current = pack_revision(root)
+    if revision is not None and revision != current:
+        raise JobInputError(f"the admitted pack at {root} changed after admission")
+    top = name.partition(".")[0]
+    stale = _modules_under(root) if _PACK_REVISIONS.get(root, current) != current else []
+    for other in [other for other in _PACK_REVISIONS if other != root]:
+        stale += [item for item in _modules_under(other) if item.partition(".")[0] == top]
+    for item in dict.fromkeys(stale):
+        sys.modules.pop(item, None)
+    _PACK_REVISIONS[root] = current
     text = str(root)
-    if text not in sys.path:
+    if sys.path[:1] != [text]:
+        if text in sys.path:
+            sys.path.remove(text)
         sys.path.insert(0, text)
+    importlib.invalidate_caches()
     module = importlib.import_module(name)
     origin = getattr(module, "__file__", None)
-    if not origin or not Path(origin).resolve().is_relative_to(root.resolve()):
+    if not origin or not Path(origin).resolve().is_relative_to(root):
         raise JobInputError(f"{name} is not a module of the admitted pack")
     return module
+
+
+@contextlib.contextmanager
+def installed_facts(engine_facts: Any, facts: Any) -> Iterator[None]:
+    """Install ``facts`` on the pack's ``engine_facts`` module for one call, then restore what was there.
+
+    The pack keeps them in a module global, so a job that returns or fails must
+    not leave its registry's pins for the next one to inherit.
+    """
+    previous = getattr(engine_facts, "_FACTS", None)
+    engine_facts.install(facts)
+    try:
+        yield
+    finally:
+        engine_facts.install(previous)
 
 
 class _CommittedBuildTransport:
@@ -96,9 +162,11 @@ class _CommittedBuildTransport:
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        # The revision this transport was admitted under; every later import must match it.
+        self.revision = pack_revision(root)
 
     def module(self, name: str) -> Any:
-        return pack_module(self.root, name)
+        return pack_module(self.root, name, revision=self.revision)
 
     def validate_prepared_source(self, inputs: dict[str, Any], files: dict[str, str]) -> None:
         _validate_prepared_handoff(self.module("generation.request"), self.module("generation.stages"),
@@ -122,15 +190,15 @@ class _CommittedBuildTransport:
         )
 
         engine_facts, stages = self.module("h3.engine_facts"), self.module("generation.stages")
-        # The hook installs its facts in its own import. This host also loads
-        # the normal module, including in a fresh worker.
-        engine_facts.install(comfyui_facts())
-        retained_state = stages.load_build_state(job_dir / "h3", execution_context=execution_context)
-        retained_compilation = stages.load_compilation_manifest(
-            job_dir / "h3", expected_digest=retained_state["plan"]["compilation_digest"],
-            expected_request_digest=retained_state["preparation"]["request_digest"],
-            preparation=retained_state["preparation"],
-        )
+        # This host installs its facts for the retained reads only; the pack's
+        # global is restored afterwards, including when a read fails.
+        with installed_facts(engine_facts, comfyui_facts()):
+            retained_state = stages.load_build_state(job_dir / "h3", execution_context=execution_context)
+            retained_compilation = stages.load_compilation_manifest(
+                job_dir / "h3", expected_digest=retained_state["plan"]["compilation_digest"],
+                expected_request_digest=retained_state["preparation"]["request_digest"],
+                preparation=retained_state["preparation"],
+            )
         admitted_inputs = retained_compilation["workflow_inputs"]
         admitted_assets = {
             row["binding"]: execution_asset_identity(row)
