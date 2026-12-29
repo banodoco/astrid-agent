@@ -4,8 +4,10 @@ Run against the Runtime CR-3d tip. The unchanged runtime.lock.json remains the
 orchestrator's integration pin, so the two-tip hosted run is a joined claim.
 """
 
+import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -163,3 +165,70 @@ def test_http_preview_quality_round_trip_and_full_isolation(clip_http):
     assert full["copy"]["current"] is True
     assert full["copy"]["render_identity"] != preview["copy"]["render_identity"]
     assert world.ok("preview", body=body)["copy"] == preview["copy"]
+
+
+@pytest.fixture
+def preview_world(tmp_path, monkeypatch):
+    # Runtime's own scheduling fixture, driven here by the actual installed SDK
+    # entry instead of its CPU stand-in.
+    checkout = Path(os.environ.get("ASTRID_RUNTIME_CHECKOUT", str(Path(runtime_protocol.__file__).resolve().parents[1])))
+    monkeypatch.syspath_prepend(str(checkout / "tests"))
+    # Runtime's tests name their sibling helper as ``tests.astrid_checkout``;
+    # this tree's own ``tests`` package owns that name, so load Runtime's file
+    # under it for the imports its fixtures make.
+    spec = importlib.util.spec_from_file_location("tests.astrid_checkout", checkout / "tests" / "astrid_checkout.py")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    monkeypatch.setitem(sys.modules, "tests.astrid_checkout", helper)
+    from test_element_preview_tasks import PreviewWorld, _admitted_owner_clip, _element_clip
+
+    world = PreviewWorld(tmp_path)
+    # ``py_fixture`` is declared by no source pack in this tree; ``rendering`` is.
+    world.clips = [_element_clip("element-a"), _admitted_owner_clip("element-b")]
+    try:
+        yield world
+    finally:
+        world.service.close()
+
+
+def test_installed_preview_refusal_keeps_accepted_edit_and_schedules_eligible_clip(preview_world):
+    from astrid.sdk.invocation import invoke_host_clip_preview
+
+    world = preview_world
+    world.service.register_clip_hosts(preview=invoke_host_clip_preview)
+    outcome = world.commit("edit-1")
+    # The SDK refuses the unadmitted owner with CapabilityValidationError, which
+    # is not a Runtime error; the commit must still return its receipt and head.
+    assert outcome["data"]["status"] == "accepted"
+    revision = outcome["data"]["canonical_document"]["parent_revision"]["revision_id"]
+    assert world.service.get_project_timeline(world.project, "main")["head_revision_id"] == revision
+    previews = {row["clip"]: row for row in world.previews()}
+    assert set(previews) == {"element-b"} and previews["element-b"]["stage"] == "check"
+    assert world.task_count() == 1
+    replay = world.replay()
+    assert replay["data"]["canonical_document"]["parent_revision"]["revision_id"] == revision
+    assert {row["task_id"] for row in world.previews()} == {previews["element-b"]["task_id"]}
+    assert world.task_count() == 1
+
+
+def test_installed_preview_refusal_after_settlement_keeps_the_settled_attempt(preview_world):
+    from astrid.sdk.invocation import invoke_host_clip_preview
+    from test_element_preview_tasks import _claim, _identity_output, _settle
+
+    world = preview_world
+    world.commit("edit-1")  # the CPU stand-in admits one check per clip
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    asked = []
+
+    def installed(**kwargs):
+        asked.append(kwargs["clip"])
+        return invoke_host_clip_preview(**kwargs)
+
+    world.service.register_clip_hosts(preview=installed)
+    record = _settle(world.service, check, _identity_output("a1" * 32), key="settle-check")
+    assert asked == ["element-a"]
+    assert record["data"]["task_id"] == check["task_id"]
+    assert record["data"]["state"] == "succeeded"
+    states = {(row["clip"], row["stage"]): row["status"] for row in world.previews()}
+    assert states[("element-a", "check")] == "completed"
+    assert ("element-a", "copy") not in states
