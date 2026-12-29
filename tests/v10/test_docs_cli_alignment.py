@@ -6,7 +6,8 @@ cli-journeys.md, every pack STAGE.md / SKILL.md, and every
 docs/contracts/*.md / docs/packs/*.md guide) must be a real
 command on the shipped eight-family gateway:
 
-- the first token must be one of the eight families, ``help``, ``--help``,
+- the first token must be one of the eight families, the two core
+  non-product routes (``generate``, ``skills``), ``help``, ``--help``,
   ``--version``, or a nested mount (``timelines shots``, ``media references``);
 - product-family verbs must be accepted by that family's argparse parser
   (built through ``astrid.core.cli.domain_product.FAMILY_PARSER_MODULES`` with
@@ -56,10 +57,13 @@ _BACKUP_COMMANDS = frozenset(
     {"create", "restore", "export", "tombstone", "recover", "purge"}
 )
 
-# Retired task-mode invocation strings that must not appear verbatim.
+# Retired task-mode invocation strings that must not appear verbatim. The
+# retired task-mode ``status`` is deliberately absent: it shares its spelling
+# with the live launcher route (``astrid.core.gateway`` builds
+# ``prog="astrid status"``, the top-level help lists it, and ``_LAUNCHER_ROUTES``
+# above accepts it), so only the unambiguous spellings are ghosts.
 _GHOST_STRINGS = (
     "astrid next",
-    "astrid status",
     "astrid attach",
     "astrid start ",
     "astrid ack",
@@ -222,6 +226,19 @@ def _auth_parser():
     return _parser()
 
 
+def _generation_parser():
+    """``astrid generate``'s parser, with every verb ``main`` registers."""
+    from astrid.core.generation.cli import _parser
+
+    return _parser(include_requirements=True)
+
+
+def _skills_parser():
+    from astrid.skills.cli import build_parser
+
+    return build_parser()
+
+
 def _pack_route_verbs() -> dict[str, frozenset[str]]:
     from astrid.core.gateway.hivemind import PACK_COMMANDS
 
@@ -341,6 +358,10 @@ def _validate_command(tokens: list[str], where: str) -> list[str]:
         return _validate_verb(tokens, where, _subcommands(_auth_parser()))
     if first == "dev":
         return _validate_verb(tokens, where, _DEV_COMMANDS)
+    if first == "generate":
+        return _validate_verb(tokens, where, _subcommands(_generation_parser()))
+    if first == "skills":
+        return _validate_verb(tokens, where, _subcommands(_skills_parser()))
     if first == "backup":
         return _validate_backup(tokens, where)
     pack_verbs = _pack_route_verbs()
@@ -356,6 +377,14 @@ def test_validator_surface_matches_gateway() -> None:
     )
     assert _known_top_level() >= _product_families() | {"dev", "doctor", "backup"}
     assert "serve" not in _known_top_level()
+    # ``status`` is the live launcher route (the top-level help lists it and
+    # ``_FLAG_ONLY_ROUTES`` accepts it), not the retired task-mode verb: that
+    # is why it is not one of ``_GHOST_STRINGS``.
+    assert _validate_command(["status", "--json"], "surface") == []
+    # ``generate`` and ``skills`` are core routes outside the product census:
+    # their verbs come from their own parsers, never from the family registry.
+    assert _validate_command(["generate", "list", "--json"], "surface") == []
+    assert _validate_command(["skills", "sync", "--developer"], "surface") == []
 
 
 def test_documented_commands_are_real_gateway_commands() -> None:
