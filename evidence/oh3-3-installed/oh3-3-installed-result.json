@@ -1,0 +1,490 @@
+{
+  "app": "astrid-r19-oh3-3-installed",
+  "cuda": "13.0",
+  "d5": {
+    "dense_token_ceiling": 12288,
+    "peak_vram_delta_bytes": 268435456,
+    "step_time_overhead": 0.05
+  },
+  "env": {
+    "MODAL_ENVIRONMENT": "main"
+  },
+  "gpu": "NVIDIA L40S",
+  "gpu_total_mib": 45508,
+  "kernel_matrix": {
+    "dense-bias": {
+      "operators": [
+        "share"
+      ],
+      "peak_vram_delta_bytes": 268435456,
+      "peak_vram_delta_mib": 256.0,
+      "step_time_overhead": 0.05,
+      "token_ceiling": 12287
+    },
+    "fused-span-mass": {
+      "operators": [
+        "share"
+      ],
+      "peak_vram_delta_bytes": 25165824,
+      "peak_vram_delta_mib": 24.0,
+      "step_time_overhead": 0.01,
+      "token_ceiling": 1048576
+    }
+  },
+  "measurements": {
+    "12287": {
+      "broker_fused": {
+        "cudnn": {
+          "ok": true,
+          "peak_bytes": 25164800,
+          "step_s": 0.004396579999999872,
+          "times_s": [
+            0.004462,
+            0.004427,
+            0.004397
+          ]
+        },
+        "efficient": {
+          "ok": true,
+          "peak_bytes": 25166848,
+          "step_s": 0.005905752000000319,
+          "times_s": [
+            0.005941,
+            0.005906,
+            0.005909
+          ]
+        },
+        "flash": {
+          "error": "RuntimeError: No available kernel. Aborting execution.",
+          "ok": false
+        },
+        "math": {
+          "ok": true,
+          "peak_bytes": 11073044992,
+          "step_s": 0.07777215799999926,
+          "times_s": [
+            0.077772,
+            0.208739,
+            0.207758
+          ]
+        }
+      },
+      "d5_versus_ramp": {
+        "broker_minus_ramp_dense_bytes": 0,
+        "broker_peak_bytes": {
+          "cudnn": 25164800,
+          "efficient": 25166848,
+          "math": 11073044992
+        },
+        "ramp_dense_peak_bytes": {
+          "cudnn": 25164800,
+          "efficient": 327156736,
+          "math": 11073044992
+        },
+        "stock_peak_bytes": {
+          "cudnn": 25164800,
+          "efficient": 25166848,
+          "flash": 25560064,
+          "math": 11073049088
+        },
+        "within_256MiB_vs_ramp_dense": true
+      },
+      "ramp_dense": {
+        "cudnn": {
+          "bias_mib": 288.0,
+          "ok": true,
+          "peak_bytes": 25164800,
+          "step_s": 0.00804937100000025,
+          "times_s": [
+            0.008152,
+            0.008053,
+            0.008049
+          ]
+        },
+        "efficient": {
+          "bias_mib": 288.0,
+          "ok": true,
+          "peak_bytes": 327156736,
+          "step_s": 0.009053928000000155,
+          "times_s": [
+            0.009139,
+            0.009054,
+            0.009268
+          ]
+        },
+        "flash": {
+          "error": "RuntimeError: No available kernel. Aborting execution.",
+          "ok": false
+        },
+        "math": {
+          "bias_mib": 288.0,
+          "ok": true,
+          "peak_bytes": 11073044992,
+          "step_s": 0.09754374800000054,
+          "times_s": [
+            0.097544,
+            0.22648,
+            0.219162
+          ]
+        }
+      },
+      "stock": {
+        "cudnn": {
+          "ok": true,
+          "peak_bytes": 25164800,
+          "step_s": 0.0027632909999999455,
+          "times_s": [
+            0.003166,
+            0.002763,
+            0.003099
+          ]
+        },
+        "efficient": {
+          "ok": true,
+          "peak_bytes": 25166848,
+          "step_s": 0.004443113999999859,
+          "times_s": [
+            0.004513,
+            0.007882,
+            0.004443
+          ]
+        },
+        "flash": {
+          "ok": true,
+          "peak_bytes": 25560064,
+          "step_s": 0.0028148900000002364,
+          "times_s": [
+            0.002896,
+            0.002815,
+            0.00282
+          ]
+        },
+        "math": {
+          "ok": true,
+          "peak_bytes": 11073049088,
+          "step_s": 0.07766303599999969,
+          "times_s": [
+            0.077669,
+            0.077663,
+            0.07767
+          ]
+        }
+      },
+      "unpatch": {
+        "cudnn": {
+          "ok": true,
+          "peak_bytes": 25164800,
+          "step_s": 0.0027459020000000223,
+          "times_s": [
+            0.002766,
+            0.003052,
+            0.002746
+          ]
+        },
+        "efficient": {
+          "ok": true,
+          "peak_bytes": 25166848,
+          "step_s": 0.004447115000000057,
+          "times_s": [
+            0.00624,
+            0.004447,
+            0.004461
+          ]
+        },
+        "flash": {
+          "error": "RuntimeError: No available kernel. Aborting execution.",
+          "ok": false
+        },
+        "math": {
+          "ok": true,
+          "peak_bytes": 11073044992,
+          "step_s": 0.07554118099999929,
+          "times_s": [
+            0.075541,
+            0.218215,
+            0.209724
+          ]
+        }
+      },
+      "unpatch_verdict": {
+        "cudnn": {
+          "clean": true,
+          "delta_pct": -0.63,
+          "stock_peak_bytes": 25164800,
+          "stock_step_s": 0.0027632909999999455,
+          "unpatch_peak_bytes": 25164800,
+          "unpatch_step_s": 0.0027459020000000223
+        },
+        "efficient": {
+          "clean": true,
+          "delta_pct": 0.09,
+          "stock_peak_bytes": 25166848,
+          "stock_step_s": 0.004443113999999859,
+          "unpatch_peak_bytes": 25166848,
+          "unpatch_step_s": 0.004447115000000057
+        },
+        "math": {
+          "clean": true,
+          "delta_pct": -2.73,
+          "stock_peak_bytes": 11073049088,
+          "stock_step_s": 0.07766303599999969,
+          "unpatch_peak_bytes": 11073044992,
+          "unpatch_step_s": 0.07554118099999929
+        }
+      }
+    },
+    "12288": {
+      "broker_fused": {
+        "cudnn": {
+          "ok": true,
+          "peak_bytes": 25166848,
+          "step_s": 0.004332771999999707,
+          "times_s": [
+            0.004501,
+            0.004483,
+            0.004333
+          ]
+        },
+        "efficient": {
+          "ok": true,
+          "peak_bytes": 25166848,
+          "step_s": 0.006347003000000129,
+          "times_s": [
+            0.006347,
+            0.006392,
+            0.006741
+          ]
+        },
+        "flash": {
+          "error": "RuntimeError: No available kernel. Aborting execution.",
+          "ok": false
+        },
+        "math": {
+          "ok": true,
+          "peak_bytes": 11073061376,
+          "step_s": 0.0748886190000011,
+          "times_s": [
+            0.185767,
+            0.074889,
+            0.246355
+          ]
+        }
+      },
+      "d5_versus_ramp": {
+        "broker_minus_ramp_dense_bytes": 0,
+        "broker_peak_bytes": {
+          "cudnn": 25166848,
+          "efficient": 25166848,
+          "math": 11073061376
+        },
+        "ramp_dense_peak_bytes": {
+          "cudnn": 25166848,
+          "efficient": 25166848,
+          "math": 11073061376
+        },
+        "stock_peak_bytes": {
+          "cudnn": 25166848,
+          "efficient": 25166848,
+          "flash": 25560064,
+          "math": 11073061376
+        },
+        "within_256MiB_vs_ramp_dense": true
+      },
+      "ramp_dense": {
+        "cudnn": {
+          "bias_mib": 288.0,
+          "ok": true,
+          "peak_bytes": 25166848,
+          "step_s": 0.005507157999998569,
+          "times_s": [
+            0.005641,
+            0.005529,
+            0.005507
+          ]
+        },
+        "efficient": {
+          "bias_mib": 288.0,
+          "ok": true,
+          "peak_bytes": 25166848,
+          "step_s": 0.006770794999999552,
+          "times_s": [
+            0.006771,
+            0.006802,
+            0.007116
+          ]
+        },
+        "flash": {
+          "error": "RuntimeError: No available kernel. Aborting execution.",
+          "ok": false
+        },
+        "math": {
+          "bias_mib": 288.0,
+          "ok": true,
+          "peak_bytes": 11073061376,
+          "step_s": 0.09288036400000088,
+          "times_s": [
+            0.093272,
+            0.09288,
+            0.264138
+          ]
+        }
+      },
+      "stock": {
+        "cudnn": {
+          "ok": true,
+          "peak_bytes": 25166848,
+          "step_s": 0.0034616949999994873,
+          "times_s": [
+            0.003462,
+            0.00352,
+            0.003525
+          ]
+        },
+        "efficient": {
+          "ok": true,
+          "peak_bytes": 25166848,
+          "step_s": 0.00520262299999974,
+          "times_s": [
+            0.005203,
+            0.005211,
+            0.005247
+          ]
+        },
+        "flash": {
+          "ok": true,
+          "peak_bytes": 25560064,
+          "step_s": 0.003547981000000533,
+          "times_s": [
+            0.003548,
+            0.003594,
+            0.003598
+          ]
+        },
+        "math": {
+          "ok": true,
+          "peak_bytes": 11073061376,
+          "step_s": 0.07890389199999959,
+          "times_s": [
+            0.078963,
+            0.078904,
+            0.079161
+          ]
+        }
+      },
+      "unpatch": {
+        "cudnn": {
+          "ok": true,
+          "peak_bytes": 25166848,
+          "step_s": 0.003034287000000191,
+          "times_s": [
+            0.003072,
+            0.003045,
+            0.003034
+          ]
+        },
+        "efficient": {
+          "ok": true,
+          "peak_bytes": 25166848,
+          "step_s": 0.005230229000000364,
+          "times_s": [
+            0.00523,
+            0.005243,
+            0.005338
+          ]
+        },
+        "flash": {
+          "error": "RuntimeError: No available kernel. Aborting execution.",
+          "ok": false
+        },
+        "math": {
+          "ok": true,
+          "peak_bytes": 11073061376,
+          "step_s": 0.07343680500000005,
+          "times_s": [
+            0.073437,
+            0.237793,
+            0.226875
+          ]
+        }
+      },
+      "unpatch_verdict": {
+        "cudnn": {
+          "clean": true,
+          "delta_pct": -12.35,
+          "stock_peak_bytes": 25166848,
+          "stock_step_s": 0.0034616949999994873,
+          "unpatch_peak_bytes": 25166848,
+          "unpatch_step_s": 0.003034287000000191
+        },
+        "efficient": {
+          "clean": true,
+          "delta_pct": 0.53,
+          "stock_peak_bytes": 25166848,
+          "stock_step_s": 0.00520262299999974,
+          "unpatch_peak_bytes": 25166848,
+          "unpatch_step_s": 0.005230229000000364
+        },
+        "math": {
+          "clean": true,
+          "delta_pct": -6.93,
+          "stock_peak_bytes": 11073061376,
+          "stock_step_s": 0.07890389199999959,
+          "unpatch_peak_bytes": 11073061376,
+          "unpatch_step_s": 0.07343680500000005
+        }
+      }
+    }
+  },
+  "pin": "e26129bf6efb6562e458385f84fec5c5079556a4",
+  "provenance": {
+    "attention_broker.py": {
+      "match": true,
+      "pinned": "895eeee3004fcf00983ee9669c7011ca9bb8c55ee9723821b5945ca356835cad",
+      "sha256": "895eeee3004fcf00983ee9669c7011ca9bb8c55ee9723821b5945ca356835cad"
+    },
+    "engine_facts.py": {
+      "match": true,
+      "pinned": "6663e5540a849dfa68f2fb87f638b98d217df5d6b8b214db27bc17f5edcb4d71",
+      "sha256": "6663e5540a849dfa68f2fb87f638b98d217df5d6b8b214db27bc17f5edcb4d71"
+    },
+    "errors.py": {
+      "match": true,
+      "pinned": "5216ddf1b67f41ca697edb6b733b47736816cda50effd016bf1292d6a441fd92",
+      "sha256": "5216ddf1b67f41ca697edb6b733b47736816cda50effd016bf1292d6a441fd92"
+    },
+    "request.py": {
+      "match": true,
+      "pinned": "aa2d12d5320d9ec41d6a36b68cbb9772356502cd6c66212ebc6f96699531fbf5",
+      "sha256": "aa2d12d5320d9ec41d6a36b68cbb9772356502cd6c66212ebc6f96699531fbf5"
+    }
+  },
+  "provider_admission_pinned": {
+    "ATTENTION": "attention",
+    "ATTENTION_MODES": [
+      "pull",
+      "share"
+    ]
+  },
+  "refusals": {
+    "12287": {
+      "admit_dense": "ADMITTED",
+      "admit_fused": "ADMITTED",
+      "guard_dense": "ADMITTED",
+      "guard_dense_sample_entered": true,
+      "guard_fused": "ADMITTED",
+      "guard_fused_sample_entered": true,
+      "select_kernel": "dense-bias"
+    },
+    "12288": {
+      "admit_dense": "REFUSED: the 'dense-bias' kernel serves at most 12287 tokens, not 12288; run a kernel that reaches 12288 tokens, or lower the token length to 12287",
+      "admit_fused": "ADMITTED",
+      "guard_dense": "REFUSED: the 'dense-bias' kernel serves at most 12287 tokens, not 12288; run a kernel that reaches 12288 tokens, or lower the token length to 12287",
+      "guard_dense_sample_entered": false,
+      "guard_fused": "ADMITTED",
+      "guard_fused_sample_entered": true,
+      "select_kernel": "fused-span-mass"
+    }
+  },
+  "schema": "astrid.oh3-3.installed-probe/v1",
+  "torch": "2.14.1+cu130"
+}

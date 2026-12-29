@@ -1,0 +1,30 @@
+# E07 deletion grep — raw (source only; .git, __pycache__, .ruff_cache excluded)
+
+## Steerable-Motion @ 8b79396f1f97e237ead7595dcb9d6cdf5d352b1b — RAMP subpack source
+$ grep -rn "optimized_attention_override\|patches_replace\|attn\.forward" subpacks/ramp --include=*.py
+subpacks/ramp/tests/test_ramp_paths.py:211:    opts = {BROKER_KEY: Broker, "optimized_attention_override": later}
+subpacks/ramp/tests/test_ramp_paths.py:216:        seen["raw"] = options["optimized_attention_override"]
+subpacks/ramp/tests/test_ramp_paths.py:229:    assert opts["optimized_attention_override"] is later
+subpacks/ramp/tests/test_ramp_paths.py:258:        captured["override"] = options.get("optimized_attention_override")
+subpacks/ramp/tests/test_ramp_paths.py:276:            "optimized_attention_override": "patch"}
+subpacks/ramp/tests/test_ramp_paths.py:284:    assert opts["optimized_attention_override"] == "patch"
+--- patches_replace (source) ---
+subpacks/ramp/tests/test_ramp_paths.py:252:    opts = {BROKER_KEY: Broker, "patches_replace": {"dit": {"x": 1}}}
+subpacks/ramp/tests/test_ramp_paths.py:257:        captured["blocks"] = dict(options.get("patches_replace"))
+subpacks/ramp/tests/test_ramp_paths.py:267:    assert opts == {BROKER_KEY: Broker, "patches_replace": {"dit": {"x": 1}}}
+subpacks/ramp/tests/test_ramp_paths.py:275:    opts = {BROKER_KEY: Broker, "patches_replace": saved_blocks,
+subpacks/ramp/tests/test_ramp_paths.py:283:    assert opts["patches_replace"] is saved_blocks      # untouched: RAMP wrote no blocks
+--- attn.forward / block replacement (source) ---
+(none in source)
+
+## astrid-agent @ e26129bf6efb6562e458385f84fec5c5079556a4 — production tree
+$ grep -rn "optimized_attention_override" astrid/
+astrid/core/pack/provider_admission.py:62:ATTENTION_SURFACE = 'optimized_attention_override'
+astrid/packs/h3_av/extensions/points/provider.schema.json:113:                "pattern": "^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+|optimized_attention_override)$"
+astrid/packs/h3_av/extensions/points/provider.schema.json:416:                      "pattern": "^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+|optimized_attention_override)$"
+astrid/packs/h3_av/shared/pack_testkit.py:323:            'optimized_attention_override', 'minimax_h3_sigma_shift_video',
+astrid/packs/h3_av/shared/attention_step.py:28:``optimized_attention_override`` write is this one call, in whichever seam owns
+astrid/packs/h3_av/shared/conformance.py:104:    r'|weights:[^\s;]+|forward_hook:[^\s;]+|denoise_mask_fn|optimized_attention_override)')
+
+## Steerable-Motion source (excluding caches): assignment forms
+(no assignment anywhere in *.py source)
