@@ -46,6 +46,7 @@ class EngineFacts:
     extension_metadata: Mapping[str, Mapping[str, Any]] = field(
         default_factory=lambda: MappingProxyType({}))
     read_extension_member: Callable[..., bytes] | None = None
+    hook_result: Callable[..., Any] | None = None
 
 
 def _freeze_extension_metadata(value: Any) -> Any:
@@ -375,7 +376,7 @@ def comfyui_facts(registry: Any = None) -> EngineFacts:
 
     from functools import partial
 
-    from astrid.core.generation.workflows import BuildTransport, RemoteBuildTransport
+    from astrid.core.generation.workflows import BuildTransport, HookResult, RemoteBuildTransport
     from astrid.core.media_framing import fill_filter, probe_streams
     from astrid.sdk.exceptions import CapabilityInvocationError
 
@@ -387,4 +388,5 @@ def comfyui_facts(registry: Any = None) -> EngineFacts:
                        invocation_error=CapabilityInvocationError, build_transport=BuildTransport,
                        remote_build_transport=RemoteBuildTransport, extension_facts=extension_facts,
                        extension_metadata=extension_metadata,
-                       read_extension_member=partial(_read_extension_member, registry))
+                       read_extension_member=partial(_read_extension_member, registry),
+                       hook_result=HookResult)
