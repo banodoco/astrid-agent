@@ -16,7 +16,6 @@ import io
 import json
 import os
 import secrets
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -466,6 +465,60 @@ def test_terminate_counterexample_refuses_stale_wrong_fork_and_corrupt_checkpoin
 
 
 # ------------------------------------------------------------------------------------------------
+# Test 6b - the host-service door is validated before any export/upload, and terminate is gated
+# ------------------------------------------------------------------------------------------------
+
+def test_validate_door_url_accepts_only_the_enumerated_loopback_ports():
+    for port in range(17340, 17350):
+        assert cw.validate_door_url(f"http://127.0.0.1:{port}", port) == f"http://127.0.0.1:{port}"
+    for url, port in (("http://127.0.0.1:17339", 17339), ("http://127.0.0.1:17350", 17350),
+                      ("http://127.0.0.1:17341", True), ("http://127.0.0.1:17341", 17342),
+                      ("http://0.0.0.0:17341", 17341), ("https://127.0.0.1:17341", 17341)):
+        with pytest.raises(CloudWorkspaceError) as refusal:
+            cw.validate_door_url(url, port)
+        assert refusal.value.code == "invalid_door_url", (url, port)
+
+
+def test_cloud_open_validates_the_host_service_door_before_it_exports_or_uploads(tmp_path):
+    store = FakeS3Store(KEY)
+    host = LocalHostService(url="http://127.0.0.1:17350")
+    author, remote = _client(), _client()
+    with pytest.raises(CloudWorkspaceError) as refusal:
+        cw.cloud_open(store=store, key=KEY, client=author, remote_client=remote, source_project_id="prj_a0",
+                      source_timeline_id="main", remote_project_id="prj_a1", fork_id="fork_a1_remote",
+                      parent_revision="rev-004", actor_state={"actor_id": ACTOR}, workdir=tmp_path,
+                      host_service=host, door_port=17341)
+    assert refusal.value.code == "invalid_door_url"
+    assert host.tunnels == [17341], "the door port must be asked for before the export"
+    assert store.objects == {} and remote.projects_created == [], "a refused door must not export or upload"
+
+
+def test_terminate_fork_settles_paid_jobs_and_requires_the_live_head_before_stopping_the_host(tmp_path):
+    store = FakeS3Store(KEY)
+    payload = _zip({"manifest.json": b"{}"})
+    key = "ws/a1.astrid.enc"
+    cw.backup(store=store, key=KEY, object_key=key, archive=_portable_archive(), payload=payload,
+              media=[_hex(OLD), _hex(AUDIO)], media_digests={"obj_shared_plate": OLD, "obj_a0_take_sel": AUDIO},
+              source_project_id="prj_a0", source_timeline_id="main", fork_id="fork_a1_remote",
+              parent_revision="rev-004", snapshot_head="rev-004", live_head="rev-004")
+    host = LocalHostService()
+    with pytest.raises(CloudWorkspaceError) as unsettled:
+        cw.terminate_fork(store=store, key=KEY, object_key=key, fork_id="fork_a1_remote", live_head="rev-004",
+                          host_service=host, host_id="aws-fork-1", pending_paid_jobs=("job-paid-1",))
+    assert unsettled.value.code == "unsettled_paid_job"
+    with pytest.raises(CloudWorkspaceError) as stale:
+        cw.terminate_fork(store=store, key=KEY, object_key=key, fork_id="fork_a1_remote", live_head="rev-006",
+                          host_service=host, host_id="aws-fork-1")
+    assert stale.value.code == "stale_checkpoint_head"
+    assert host.terminations == [], "neither refusal may reach the host service"
+    terminated = cw.terminate_fork(store=store, key=KEY, object_key=key, fork_id="fork_a1_remote", live_head="rev-004",
+                                   host_service=host, host_id="aws-fork-1")
+    assert host.terminations == [("aws-fork-1", terminated["authorization"])]
+    assert terminated["snapshot_head"] == terminated["authorization"]["snapshot_head"] == "rev-004"
+    assert terminated["terminated"]["state"] == "terminated"
+
+
+# ------------------------------------------------------------------------------------------------
 # Test 7 - V3-5: whole-workspace A+B backup restores with the external key and refuses without it
 # ------------------------------------------------------------------------------------------------
 
@@ -701,28 +754,64 @@ else:
     def ingest(project_id, payload, media_type, name):
         return service.ingest(project_id, payload, media_type=media_type, original_name=name, idempotency_key="ing-" + name)["data"]["object_id"]
 
-    def publication(project_id, timeline_id, picture, audio, revision_id):
+    def object_size(digest):
+        row = service.store.conn.execute(
+            "SELECT size FROM objects WHERE digest = ?", (str(digest).removeprefix("sha256:"),)).fetchone()
+        return int(row["size"])
+
+    def publication(project_id, timeline_id, picture, audio, revision_id, extra=None):
         parent, shots, internals = _closure(shared=True)
-        replacements = {OLD: picture, AUDIO: audio, "project-1": project_id}
+        # ``_closure`` pins one global shot/internal revision identity; the realm keys those
+        # rows by primary key alone, so two films (or two edits) in one realm collide unless
+        # each publication mints its own ids. Every id it can carry is made unique per
+        # (project_id, timeline_id, revision_id) and every digest recomputed afterwards.
+        token = "%s-%s" % (project_id, revision_id)
+        replacements = {OLD: picture, AUDIO: audio, "project-1": project_id, "main": timeline_id,
+                        "shot-shared": "shot-" + token, "shot-rev-1": "shot-rev-" + token,
+                        "internal-1": "internal-" + token,
+                        "item-1": "item-1-" + token, "item-audio": "item-audio-" + token}
         parent, shots, internals = (_replace_values(value, replacements) for value in (parent, shots, internals))
+        for occurrence in parent["payload"].get("occurrences") or []:
+            # the fixture pins a source trim its internal clip cannot execute; a portable
+            # projection must not carry a span the shared importer would reject
+            occurrence["source_offset"] = {"start": 0, "end": 0}
+        if extra is not None:
+            # a fork edit adds a new take; the original plate and voice stay in the closure
+            shots[0]["payload"]["items"] = list(shots[0]["payload"].get("items") or []) + [
+                {"item_id": "item-extra-" + token, "media_id": extra, "source_frame": None,
+                 "metadata": {"role": "alternate_visual"}}]
+        for row in shots:
+            # the placeholder text binding predates the managed text-media contract import enforces
+            pins = row["payload"].get("text_bindings") or []
+            if pins:
+                new_pins = []
+                for index, pin in enumerate(pins):
+                    kind = pin.get("kind") or "voiceover_script"
+                    # a slot is legal only for a prompt binding; a voiceover script carries none
+                    slot = pin.get("slot") if kind == "prompt" else None
+                    text = json.dumps({"slot": slot, "text": pin.get("text", "")}).encode()
+                    digest = ingest(project_id, text, "text/plain", "%s-binding-%d.txt" % (token, index))
+                    new_pins.append({"kind": kind, "slot": slot,
+                                     "media_id": digest, "content_hash": digest,
+                                     "byte_size": object_size(digest), "mime_type": "text/plain"})
+                row["payload"]["text_bindings"] = new_pins
         parent["content_digest"] = _digest(parent["payload"])
         shots[0]["content_digest"] = _digest(shots[0]["payload"])
         internals[0]["content_digest"] = _digest(internals[0]["payload"])
         return {"project_id": project_id, "timeline_id": timeline_id, "expected_head": None, "parent_revision_id": revision_id,
                 "parent_composition": parent["payload"], "shot_revisions": shots, "internal_timeline_revisions": internals}
 
-    def publish(project_id, timeline_id, revision_id, picture, audio):
-        seed_trusted_parent(service, publication(project_id, timeline_id, picture, audio, revision_id),
+    def publish(project_id, timeline_id, revision_id, picture, audio, extra=None):
+        seed_trusted_parent(service, publication(project_id, timeline_id, picture, audio, revision_id, extra=extra),
                             idempotency_key="seed-%s-%s" % (timeline_id, revision_id))
 
     def state(project_id, timeline_id):
         commits, _ = service._timeline_commits()
         commits.bootstrap(project_id, timeline_id, authorize=lambda: None)
         head = commits.head(project_id, timeline_id)
-        rows = service.store.connection().execute(
-            "SELECT digest FROM objects WHERE project_id = ? ORDER BY digest", (project_id,)).fetchall()
+        rows = service.store.list_project_objects(project_id)
         return {"project_id": project_id, "timeline_id": timeline_id, "revision_id": head["revision_id"],
-                "objects": [row[0] for row in rows]}
+                "objects": sorted(row["digest"] for row in rows)}
 
     films = {}
     for film in spec.get("films", []):
@@ -747,10 +836,11 @@ else:
                 reply = state(command["project"], command["timeline"])
             elif op == "edit":
                 picture, audio = command.get("picture"), command["audio"]
+                extra = None
                 if command.get("ingest"):
-                    picture = ingest(command["project"], base64.b64decode(command["ingest"]), command.get("media_type", "video/mp4"),
-                                     command.get("name", "take.mp4"))
-                publish(command["project"], command["timeline"], command["revision_id"], picture, audio)
+                    extra = ingest(command["project"], base64.b64decode(command["ingest"]), command.get("media_type", "video/mp4"),
+                                   command.get("name", "take.mp4"))
+                publish(command["project"], command["timeline"], command["revision_id"], picture, audio, extra)
                 reply = state(command["project"], command["timeline"])
                 reply["picture"] = picture
             elif op == "fence":
@@ -849,7 +939,7 @@ class _Server:
             try:
                 self.command(op="stop")
                 self.process.wait(timeout=60)
-            except Exception:
+            except Exception:  # noqa: BLE001 - a dead Runtime is stopped by signal instead
                 self.process.kill()
                 self.process.wait(timeout=60)
 
@@ -951,8 +1041,8 @@ class LocalHostService:
         return {"host_id": host_id, "state": "terminated", "snapshot_head": authorization["snapshot_head"]}
 
 
-def _project_state(server, project):
-    return server.command(op="state", project=project)
+def _project_state(server, project, timeline):
+    return server.command(op="state", project=project, timeline=timeline)
 
 
 @pytest.mark.integration
@@ -994,3 +1084,133 @@ def test_pack_directory_keeps_empty_directories_so_a_zero_object_realm_backup_re
     missing = adopt(Path(restored["staging"]), tmp_path / "missing-recovery")
     assert missing.returncode != 0 and "key" in missing.stderr.lower()
     assert not (tmp_path / "missing-recovery").exists()
+
+
+# ------------------------------------------------------------------------------------------------
+# Test 8 - the whole PC-3 story against two live Runtimes: open, fork, V2-4 terminate gate, pull
+# home and an unannounced SIGKILL cold restore that carries the original media bytes.
+# ------------------------------------------------------------------------------------------------
+
+@pytest.mark.integration
+def test_live_dual_runtime_cloud_open_fork_terminate_and_sigkill_cold_restore(tmp_path):
+    runtime = _pc3_runtime()
+    laptop = remote = cold = None
+    try:
+        laptop = _serve(runtime, tmp_path, "laptop", realm_id="film", films=[FILM_A, FILM_B],
+                        door_port=LOCAL_DOOR_PORT, door_origin=HOSTED_ORIGIN)
+        remote = _serve(runtime, tmp_path, "remote", realm_id="film", films=[],
+                        door_port=REMOTE_DOOR_PORT, door_origin=HOSTED_ORIGIN)
+
+        # Both doors answer their own realm at once, and neither admits a foreign page.
+        assert _port_open(LOCAL_DOOR_PORT) and _port_open(REMOTE_DOOR_PORT)
+        for port in (LOCAL_DOOR_PORT, REMOTE_DOOR_PORT):
+            assert _door(port, "/api/runtime/v1/health", origin=HOSTED_ORIGIN)[0] == 200
+            assert _door(port, "/api/runtime/v1/health", origin="https://evil.test")[0] == 403
+
+        film_a, film_b = laptop.ready["films"]["prj_a0"], laptop.ready["films"]["prj_b"]
+        a0, a0_timeline = film_a["project_id"], film_a["timeline_id"]
+        b_project, b_timeline = film_b["project_id"], film_b["timeline_id"]
+        plate, voice = film_a["objects"][0], film_a["objects"][-1]
+        local = _runtime_client(laptop, name="laptop")
+        remote_client = _runtime_client(remote, name="remote")
+        a0_head = _project_state(laptop, a0, a0_timeline)["revision_id"]
+
+        # `cloud open` exports A0 only, and pre-creates A1 on the still-clean remote realm.
+        store = FakeS3Store(KEY)
+        host = LocalHostService()
+        opened = cw.cloud_open(store=store, key=KEY, client=local, remote_client=remote_client, source_project_id=a0,
+                               source_timeline_id=a0_timeline, remote_project_id="prj_a1", fork_id="fork_a1_remote",
+                               parent_revision=a0_head, actor_state={"actor_id": ACTOR}, workdir=tmp_path,
+                               host_service=host, door_port=REMOTE_DOOR_PORT)
+        assert opened["door_url"] == "http://127.0.0.1:17341" == cw.DOOR_PREFIX + str(REMOTE_DOOR_PORT)
+        assert host.tunnels == [REMOTE_DOOR_PORT], "the door must be opened on the remote Runtime's port"
+        a1, a1_timeline = opened["remote_project_id"], opened["remote_timeline_id"]
+        imported = _project_state(remote, a1, a1_timeline)
+        assert imported["revision_id"], "A1 must carry an imported head"
+        assert {_digest(PLATE), _digest(VOICE)} <= set(imported["objects"]), "A1 must carry A0's media"
+        assert not {_digest(B_ONLY), _digest(B_VOICE)} & set(imported["objects"]), "A1 must not carry B's media"
+        for payload in (PLATE, VOICE):
+            assert _cas_object(remote.realm, _digest(payload)) == payload
+        for payload in (B_ONLY, B_VOICE):
+            assert _cas_object(remote.realm, _digest(payload)) is None, "B-only media must never reach the fork"
+
+        # Film B keeps advancing on the laptop while the fork is open on the remote.
+        b_local = laptop.command(op="edit", project=b_project, timeline=b_timeline, revision_id="b-local-1",
+                                 picture=film_b["objects"][0], audio=film_b["objects"][-1])
+        assert b_local["revision_id"] == "b-local-1"
+
+        # R1 then R2 on the fork; R2 ingests a brand-new take beside the original plate and voice.
+        r1_head = remote.command(op="edit", project=a1, timeline=a1_timeline, revision_id="r1",
+                                 picture=plate, audio=voice)["revision_id"]
+        r2_head = remote.command(op="edit", project=a1, timeline=a1_timeline, revision_id="r2", picture=plate,
+                                 ingest=base64.b64encode(R2_ONLY).decode(), media_type="video/mp4", name="r2.mp4",
+                                 audio=voice)["revision_id"]
+        assert (r1_head, r2_head) == ("r1", "r2")
+        assert _cas_object(remote.realm, _digest(R2_ONLY)) == R2_ONLY
+
+        object_key = "workspaces/148a/a1.astrid.enc"
+        fenced: list[dict] = []
+        checkpoint = {"store": store, "key": KEY, "client": remote_client, "fork": opened, "object_key": object_key,
+                      "fence_writes": lambda: fenced.append(remote.command(op="fence")),
+                      "flush": lambda: fenced.append(remote.command(op="flush")), "actor_state": {"actor_id": ACTOR},
+                      "workdir": tmp_path}
+
+        # V2-4: a valid-but-obsolete R1 checkpoint never authorizes terminating the acknowledged R2 head.
+        cw.checkpoint_fork(**checkpoint, snapshot_head=r1_head, live_head=r1_head)
+        assert fenced == [{"fenced": True}, {"flushed": True}]
+        with pytest.raises(CloudWorkspaceError) as stale:
+            cw.terminate_fork(store=store, key=KEY, object_key=object_key, fork_id="fork_a1_remote", live_head=r2_head,
+                              host_service=host, host_id="aws-fork-1")
+        assert stale.value.code == "stale_checkpoint_head"
+        with pytest.raises(CloudWorkspaceError) as unsettled:
+            cw.terminate_fork(store=store, key=KEY, object_key=object_key, fork_id="fork_a1_remote", live_head=r2_head,
+                              host_service=host, host_id="aws-fork-1", pending_paid_jobs=("job-paid-1",))
+        assert unsettled.value.code == "unsettled_paid_job"
+        assert host.terminations == [], "neither refusal may reach the host service"
+
+        checkpoint_r2 = cw.checkpoint_fork(**checkpoint, snapshot_head=r2_head, live_head=r2_head)
+        assert checkpoint_r2["snapshot_head"] == checkpoint_r2["live_head"] == r2_head
+        terminated = cw.terminate_fork(store=store, key=KEY, object_key=object_key, fork_id="fork_a1_remote",
+                                       live_head=r2_head, host_service=host, host_id="aws-fork-1")
+        assert terminated["snapshot_head"] == r2_head
+        assert [(host_id, record["snapshot_head"]) for host_id, record in host.terminations] == [("aws-fork-1", r2_head)]
+
+        # `cloud pull` brings R2 home as a fresh sibling, never into A0, and leaves B untouched.
+        pulled = cw.cloud_pull(store=store, key=KEY, local_client=local, object_key=object_key,
+                               target_project_id="prj_a2", workdir=tmp_path)
+        assert pulled["local_project_id"] not in (a0, b_project) and pulled["source_project_id"] == a0
+        assert pulled["snapshot_head"] == r2_head
+        for refusing in ({"overwrite": True}, {"target_project_id": a0}):
+            arguments = {"target_project_id": "prj_a2", "workdir": tmp_path, **refusing}
+            with pytest.raises(CloudWorkspaceError) as refusal:
+                cw.cloud_pull(store=store, key=KEY, local_client=local, object_key=object_key, **arguments)
+            assert refusal.value.code == "fork_overwrite_refused"
+        assert _project_state(laptop, a0, a0_timeline)["revision_id"] == a0_head, "A0 must not move"
+        assert _project_state(laptop, b_project, b_timeline)["revision_id"] == "b-local-1", "B must not move"
+        assert _cas_object(laptop.realm, _digest(R2_ONLY)) == R2_ONLY
+        pulled_state = _project_state(laptop, pulled["local_project_id"], pulled["local_timeline_id"])
+
+        # The AWS box dies unannounced; a cold restore from encrypted S3 rebuilds the same realm.
+        remote.kill()
+        remote = None
+        cold = _serve(runtime, tmp_path, "cold", realm_id="film", films=[])
+        cold_client = _runtime_client(cold, name="cold")
+        restored = cw.cloud_pull(store=store, key=KEY, local_client=cold_client, object_key=object_key,
+                                 target_project_id="prj_a3", workdir=tmp_path)
+        assert restored["snapshot_head"] == r2_head
+        cold_state = _project_state(cold, restored["local_project_id"], restored["local_timeline_id"])
+        # The head id and binding identities are project-scoped by design (a sibling project is a new
+        # realm identity), so the cold realm is proven by its durable content: the exact same media
+        # closure as the live pull, resolved to the same bytes below.
+        assert pulled_state["revision_id"].startswith("authoring-parent-revision-")
+        assert cold_state["revision_id"].startswith("authoring-parent-revision-")
+        assert cold_state["objects"] == pulled_state["objects"], "cold restore must rebuild the identical content"
+        envelope = json.loads(store.get(object_key + cw.ENVELOPE_SUFFIX)[0])
+        assert cold_state["objects"] == sorted(str(digest).removeprefix("sha256:")
+                                               for digest in envelope["digest_coverage"]["media_digests"].values())
+        for payload in (PLATE, VOICE, R2_ONLY):
+            assert _cas_object(cold.realm, _digest(payload)) == payload, payload[:8]
+    finally:
+        for server in (laptop, remote, cold):
+            if server is not None:
+                server.stop()
