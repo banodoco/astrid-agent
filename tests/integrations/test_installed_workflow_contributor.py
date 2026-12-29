@@ -199,6 +199,22 @@ def test_execution_finishes_once_and_replaces_the_output(world, tmp_path):
     assert result.evidence == {"view": {"branch": True, "outputs": 1}}
 
 
+def test_finish_injects_the_public_hook_result_constructor(tmp_path):
+    """An external hook can return the host's result without importing Astrid."""
+    evidence = {"view": {"outputs": 1}}
+    commitments = {"vibecomfy_run:0": {"task_id": "task-1", "attempt_id": "attempt-1"}}
+
+    def after_outputs(job_dir, inputs, files, outputs, *, engine):
+        return engine.hook_result(outputs=tuple(outputs), evidence=evidence, build_commitments=commitments)
+
+    job = {"job_dir": tmp_path, "hooks": {"after_outputs": after_outputs}}
+    output = str(tmp_path / "candidate.bin")
+    result = _engine_module().ComfyUIEngine().finish(job, [output])
+    assert isinstance(result, workflows.HookResult)
+    assert workflows.settle_hook_result(result) == workflows.HookResult(
+        outputs=(output,), evidence=evidence, build_commitments=commitments)
+
+
 def test_finish_evidence_is_bounded_and_binds_the_attempt(world, tmp_path):
     engine = _engine_module().ComfyUIEngine()
     result = engine.finish(_job(world, tmp_path, branch=False), [str(tmp_path / "raw.bin")])
