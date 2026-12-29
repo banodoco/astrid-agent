@@ -122,9 +122,10 @@ def _tree_fingerprint(root: Path) -> str:
     Every entry under *root* contributes its relative path, its file kind and —
     for directories and regular files — ``st_mtime_ns`` / ``st_ctime_ns``;
     regular files add ``st_size`` and symlinks add their target. On POSIX
-    nothing is opened, so an unchanged tree costs one ``lstat`` per entry
-    instead of a full content read, while the walk still covers added
-    manifests, alternate manifests, deleted resources and new symlinks that
+    nothing is opened, so an unchanged tree costs one ``os.scandir`` entry stat
+    per node — read once, with fewer path allocations — instead of a full
+    content read, while the walk still covers added manifests, alternate
+    manifests, deleted resources and new symlinks that
     canonical admission must reject.
 
     An edited pack file is still observed: any write updates both
@@ -145,10 +146,12 @@ def _tree_fingerprint(root: Path) -> str:
         digest.update(len(value).to_bytes(8, "big"))
         digest.update(value)
 
-    def visit(path: Path) -> None:
-        add(os.fsencode(path.relative_to(root)))
+    def visit(path: Path, relative: str, entry: os.DirEntry[str] | None = None) -> None:
+        add(os.fsencode(relative))
         try:
-            info = path.lstat()
+            # The parent's ``os.scandir`` already carries this entry's lstat
+            # result, so children cost no extra path build or second stat.
+            info = entry.stat(follow_symlinks=False) if entry is not None else path.lstat()
         except FileNotFoundError:
             add(b"missing")
             return
@@ -158,8 +161,13 @@ def _tree_fingerprint(root: Path) -> str:
             add(os.fsencode(os.readlink(path)))
         elif stat.S_ISDIR(mode):
             add(f"{info.st_mtime_ns}:{info.st_ctime_ns}".encode())
-            for child in sorted(path.iterdir()):
-                visit(child)
+            with os.scandir(path) as scan:
+                # Match pathlib's platform ordering, including Windows case
+                # normalization, rather than changing the fingerprint format.
+                children = sorted(scan, key=lambda child: os.path.normcase(child.name))
+            for child in children:
+                child_relative = child.name if relative == "." else os.path.join(relative, child.name)
+                visit(Path(child.path), child_relative, child)
         elif stat.S_ISREG(mode):
             if _POSIX_STAT_KEY:
                 add(f"{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}".encode())
@@ -171,7 +179,7 @@ def _tree_fingerprint(root: Path) -> str:
         else:
             raise OSError(f"cannot fingerprint non-regular pack resource: {path}")
 
-    visit(root)
+    visit(root, ".")
     return digest.hexdigest()
 
 

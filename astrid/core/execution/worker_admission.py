@@ -23,13 +23,25 @@ def _capability_digest(value: Any) -> str:
 
 def _source_digest_for_roots(
     roots: tuple[Path, ...] | list[Path], *, captured_roots: Mapping[Path, Path] | None = None,
+    _verified_digests: Mapping[Path, str] | None = None,
 ) -> str:
     from astrid.core.pack.identity import pack_digest
 
     # Relocation preserves legacy multi-root identity labels while measuring
     # independent captured bytes with the same pack-tree-v1 identity function.
+    def observed(root: Path) -> str:
+        measured_root = (captured_roots or {}).get(root, root).resolve()
+        # A caller that already content-read this exact root (a whole-pack
+        # validation in the same admission) hands back the digest it read rather
+        # than reading the tree a second time. The map is keyed by resolved
+        # identity and is always local to that admission, so a relocation, an
+        # unlisted root or any later call still reads the complete tree.
+        if _verified_digests is not None and measured_root in _verified_digests:
+            return _verified_digests[measured_root]
+        return pack_digest(measured_root)
+
     measured = [{"root": str(root.resolve()),
-                 "digest": pack_digest((captured_roots or {}).get(root, root).resolve())} for root in roots]
+                 "digest": observed(root)} for root in roots]
     return measured[0]["digest"] if len(measured) == 1 else _canonical_digest(measured)
 
 
