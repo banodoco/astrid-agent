@@ -318,7 +318,9 @@ def test_three_carry_windows_sample_in_order_and_deliver_one_clip(tmp_path):
     assert decoded_audio[0] == '10' and decoded_audio[1] == 'init_audio::pass-1.w2'
     for index in (1, 2):
         window = graph[samplers[index]]
-        encode = graph[window['inputs']['latent_image'][0]]
+        mask = graph[window['inputs']['latent_image'][0]]
+        assert mask['class_type'] == 'MiniMaxH3SetAVNoiseMask'
+        encode = graph[mask['inputs']['latent'][0]]
         assert encode['class_type'] == 'H3V2VGranularFractionalDenoise'
         assert encode['inputs']['source_fit'] == 'start'
         frames = graph[encode['inputs']['source_frames'][0]]
@@ -344,7 +346,7 @@ def test_three_carry_windows_sample_in_order_and_deliver_one_clip(tmp_path):
     assert sorted(audio_trims) == ['trim_audio::pass-1.w1', 'trim_audio::pass-1.w2']
     for row in audio_trims.values():
         assert (row['inputs']['start_index'], row['inputs']['duration']) == (17 / 24, (WINDOW - 17) / 24)
-    concats = _class(graph, 'ImageBatch')
+    concats = [key for key in _class(graph, 'ImageBatch') if key.startswith('concat::')]
     assert concats == ['concat::pass-1.w1', 'concat::pass-1.w2']
     assert graph[concats[0]]['inputs'] == {'image1': ['9', 0], 'image2': ['trim::pass-1.w1', 0]}
     assert graph[concats[1]]['inputs'] == {'image1': [concats[0], 0], 'image2': ['trim::pass-1.w2', 0]}
@@ -356,6 +358,64 @@ def test_three_carry_windows_sample_in_order_and_deliver_one_clip(tmp_path):
     assert receipt['repeat']['windows'][1]['init_encoding'] == {
         'node': 'H3V2VGranularFractionalDenoise', 'status': 'structure_only'}
     assert 'init_encoding' not in receipt['repeat']['windows'][0]
+
+
+def _slots(graph, ref):
+    """Per-frame values of a compiled MASK/IMAGE built from solid masks, repeats and joins."""
+    row = graph[ref[0]]
+    inputs, klass = row['inputs'], row['class_type']
+    if klass == 'SolidMask':
+        return [inputs['value']]
+    if klass in ('ImageToMask', 'MaskToImage'):
+        return _slots(graph, inputs['image' if klass == 'ImageToMask' else 'mask'])
+    if klass == 'RepeatImageBatch':
+        return _slots(graph, inputs['image']) * inputs['amount']
+    assert klass == 'ImageBatch'
+    return _slots(graph, inputs['image1']) + _slots(graph, inputs['image2'])
+
+
+def _window_masks(graph, sampler):
+    """The picture and sound denoise strength per slot that a window's sampler is handed."""
+    audio_node = graph[graph[sampler]['inputs']['latent_image'][0]]
+    encode = graph[audio_node['inputs']['latent'][0]]
+    assert (encode['inputs']['inside_strength'], encode['inputs']['outside_strength']) == (1, 0)
+    return _slots(graph, encode['inputs']['source_mask']), _slots(graph, audio_node['inputs']['audio_mask'])
+
+
+@pytest.mark.parametrize('carry', [1, 17])
+def test_carried_windows_keep_the_carry_slots_and_regenerate_the_rest(tmp_path, carry):
+    _, graph = _compile(tmp_path, [_repeat_pass(carry=carry)])
+    samplers = _class(graph, 'SamplerCustomAdvanced')
+    for sampler in samplers[1:]:
+        picture, sound = _window_masks(graph, sampler)
+        assert picture == sound == [0.0] * carry + [1.0] * (WINDOW - carry)
+
+
+@pytest.mark.parametrize('carry', [1, 17])
+def test_a_mask_respecting_sampler_gives_windows_that_deliver_one_clip(tmp_path, carry):
+    result, graph = _compile(tmp_path, [_repeat_pass(carry=carry)])
+    plan = plan_windows(3, carry, WINDOW, 123456789, path='pass-1.repeat')
+    samplers = _class(graph, 'SamplerCustomAdvanced')
+    for stream in (0, 1):  # picture, then sound
+        outputs = [[('window', 0, slot) for slot in range(WINDOW)]]
+        for index in (1, 2):
+            strength = _window_masks(graph, samplers[index])[stream]
+            tail = outputs[-1][WINDOW - carry:]
+            # a slot at strength 0 keeps the carried frame; any other regenerates
+            outputs.append([tail[slot] if value == 0 else ('window', index, slot)
+                            for slot, value in enumerate(strength)])
+        delivered = plan.deliver(outputs)
+        assert len(delivered) == _windows(result)['delivered_frames']
+        assert delivered[:WINDOW] == outputs[0]
+        # the clip is continuous: each seam keeps the earlier window's own frames
+        assert delivered[WINDOW - carry:WINDOW] == outputs[0][WINDOW - carry:]
+
+
+def test_an_all_regenerate_head_is_refused_by_delivery():
+    plan = plan_windows(2, 17, WINDOW, 11, path='pass-1.repeat')
+    outputs = [[('window', index, slot) for slot in range(WINDOW)] for index in (0, 1)]
+    with pytest.raises(ValueError, match='does not start with the carried context'):
+        plan.deliver(outputs)
 
 
 def test_zero_carry_windows_start_empty_and_deliver_every_frame(tmp_path):

@@ -11,7 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable, Mapping, TypedDict
+from typing import Any, Callable, Mapping, Sequence, TypedDict
 
 from .engine_facts import facts
 from .timing import ContinuationTiming, SampledClock, frame_index, plan_continuation, smallest_h3_run_at_least
@@ -1485,26 +1485,31 @@ def _socket_mask(assembly: Mapping[str, Any], stream: str, *, frames: int,
     These are compiler-owned core nodes, not a provider mask writer. Float
     masks stay in the graph instead of passing through an 8-bit image file.
     """
+    values = _socket_mask_values(assembly, stream, frames=frames)
+    if values is None:
+        return None
+    return _frame_mask(values, ident=f'socket_mask_{stream}', width=width, height=height)
+
+
+def _frame_mask(values: Sequence[float], *, ident: str, width: int, height: int):
+    """One float MASK frame per value, built from compiler-owned core nodes (runs share a solid mask)."""
     from itertools import groupby
 
     from vibecomfy.nodes.core import ImageBatch, MaskToImage, RepeatImageBatch, SolidMask
     from vibecomfy.templates import node
 
-    values = _socket_mask_values(assembly, stream, frames=frames)
-    if values is None:
-        return None
     combined = None
     for index, (value, run) in enumerate(groupby(values)):
         count = sum(1 for _ in run)
-        ident = f'socket_mask_{stream}_{index}'
-        mask = SolidMask(value=value, width=width, height=height, _id=ident)
-        image = MaskToImage(mask=mask.out('MASK'), _id=f'{ident}_image').out('IMAGE')
+        part = f'{ident}_{index}'
+        mask = SolidMask(value=value, width=width, height=height, _id=part)
+        image = MaskToImage(mask=mask.out('MASK'), _id=f'{part}_image').out('IMAGE')
         if count > 1:
-            image = RepeatImageBatch(image=image, amount=count, _id=f'{ident}_repeat').out('IMAGE')
+            image = RepeatImageBatch(image=image, amount=count, _id=f'{part}_repeat').out('IMAGE')
         combined = image if combined is None else ImageBatch(
-            image1=combined, image2=image, _id=f'{ident}_join').out('IMAGE')
+            image1=combined, image2=image, _id=f'{part}_join').out('IMAGE')
     return node('ImageToMask', _outputs=('MASK',), image=combined,
-                channel='red', _id=f'socket_mask_{stream}').out('MASK')
+                channel='red', _id=ident).out('MASK')
 
 
 def guide_crop(modality: str, frame: int, source_range: list[int], delivered_frames: int,
