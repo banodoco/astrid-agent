@@ -1580,7 +1580,7 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
     from vibecomfy.templates import node
     from vibecomfy.workflow_context import bind_workflow, reset_workflow
 
-    from .generation import _apply_socket_lowerings, lower_pass_sigmas, resolve_denoise
+    from .generation import _apply_socket_lowerings, _frame_mask, lower_pass_sigmas, resolve_denoise
     from .windows import plan_windows
 
     if state.get('still_canvas'):
@@ -1656,12 +1656,29 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                 sound = VAEDecodeAudio(samples=source, vae=audio_vae0, _id=audio_id)
                 return pictures.out('IMAGE'), sound.out('AUDIO')
 
+            carry_masks: dict[str, Any] = {}
+
             def encode_init(window_id: str, frames: Any, sound: Any, *,
-                            carry: bool = False) -> tuple[Any, Any, dict[str, Any]]:
+                            carry: bool = False, keep: int = 0) -> tuple[Any, Any, dict[str, Any]]:
+                """Encode ``frames`` as a window's start; ``keep`` leading slots hold carried context.
+
+                A mask value is the denoise strength: 1 regenerates a slot, 0 keeps it. Kept slots are
+                the previous window's decoded tail, so delivery can trim them and stay on one clip.
+                """
+                sound_mask = None
                 if carry:
                     # The edit pass's own regions and mask: only they re-denoise; the rest keeps the earlier pass.
                     source_mask = Handle(*_graph_source(graph, 'masked_edit', 'source_mask'), 'MASK')
                     inside = graph.nodes['masked_edit'].inputs['inside_strength']
+                elif keep:
+                    if not carry_masks:
+                        slots = [0.0] * keep + [1.0] * (plan.window_frames - keep)
+                        carry_masks['video'] = _frame_mask(slots, ident=f'carry_mask_video::{ident}',
+                                                           width=canvas['width'], height=canvas['height'])
+                        carry_masks['audio'] = _frame_mask(slots, ident=f'carry_mask_audio::{ident}',
+                                                           width=1, height=1)
+                    source_mask, sound_mask = carry_masks['video'], carry_masks['audio']
+                    inside = 1
                 else:
                     source_mask = SolidMask(value=1.0, width=canvas['width'], height=canvas['height']).out('MASK')
                     inside = 1
@@ -1683,7 +1700,16 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                 encoding = {'node': 'H3V2VGranularFractionalDenoise', 'status': 'structure_only'}
                 if carry:
                     encoding['edit'] = {'mask_node': source_mask.node_id, 'inside_strength': inside, 'outside_strength': 0}
-                return encode.out('LATENT'), encode.out('MODEL'), encoding
+                latent = encode.out('LATENT')
+                if sound_mask is not None:
+                    # The encode node's own audio mask is one strength for the whole window; slots need their own.
+                    latent = node('MiniMaxH3SetAVNoiseMask', _id=f'init_audio_mask::{window_id}',
+                                  _outputs=('latent',),
+                                  _native_ports={'native_input_names': ['latent', 'audio_mask'],
+                                                 'native_input_types': ['LATENT', 'MASK'],
+                                                 'native_output_names': ['latent'], 'native_output_types': ['LATENT']},
+                                  latent=latent, audio_mask=sound_mask).out('latent')
+                return latent, encode.out('MODEL'), encoding
 
             def sample_window(window_id: str, seed: int, latent: Any, model_source: Any, reuse: bool) -> Any:
                 pass_sockets = {**sockets, 'lowerings': [
@@ -1777,7 +1803,7 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                                                    start_index=(plan.window_frames - plan.carry) / 24,
                                                    duration=plan.carry / 24,
                                                    _id=f'carry_audio::{window_id}').out('AUDIO')
-                    latent, model_source, init_encoding = encode_init(window_id, tail, tail_audio)
+                    latent, model_source, init_encoding = encode_init(window_id, tail, tail_audio, keep=plan.carry)
                 window_outputs.append(sample_window(window_id, window.seed, latent, model_source,
                                                      index == 0 and position == 0))
                 encodings.append(init_encoding)
