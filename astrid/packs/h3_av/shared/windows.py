@@ -11,7 +11,7 @@ curve keeps running across windows instead of restarting in each one.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from .spec import MAX_REPEAT_COUNT
 from .timing import SampledClock
@@ -131,3 +131,30 @@ def plan_windows(count: int, carry: int, window_frames: int, seed: int, *, path:
     if covered != list(range(plan.delivered_frames)):
         raise ValueError(f"{path}: windows do not cover clip frames [0, {plan.delivered_frames}) exactly once")
     return plan
+
+
+def delivery_timing(duration: Any, passes: Sequence[Any] | None) -> dict[str, Any]:
+    """The generation timing of a job, following its final pass's repeat.
+
+    Without a repeat this is ``generation_timing(duration)``. A repeated pass
+    delivers ``WindowPlan.delivered_frames``, not the canvas: the sampled run
+    is one window, so the generated clip, its composition and its verified
+    coverage all have that length and nothing is trimmed. A repeat that does
+    not plan is left to the compiler to refuse; it keeps the plain timing.
+    """
+    from .generation import generation_timing
+
+    timing = generation_timing(duration)
+    last = passes[-1] if passes else None
+    repeat = last.get("repeat") if isinstance(last, Mapping) else None
+    if not isinstance(repeat, Mapping):
+        return timing
+    try:
+        plan = plan_windows(repeat.get("count"), repeat.get("carry"), timing["raw_frames"], 0, path="repeat")
+    except ValueError:
+        return timing
+    frames = plan.delivered_frames
+    return {**timing, "requested_frames": frames, "raw_frames": frames, "trim_tail_frames": 0,
+            "duration": frames / timing["fps"],
+            "repeat": {"count": plan.count, "carry": plan.carry, "window_frames": plan.window_frames,
+                       "delivered_frames": frames}}

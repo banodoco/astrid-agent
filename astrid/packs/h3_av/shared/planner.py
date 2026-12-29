@@ -15,16 +15,17 @@ from typing import Any, Mapping
 
 from .compile import CompilationError, compile_preparation
 from .engine_facts import facts
-from .generation import DEFAULT_SIZE, generation_timing
+from .generation import DEFAULT_SIZE
 from .prepare import prepare_request, write_preparation
 from .request import H3Request, H3RequestError
 from .request_v2 import json_times
 from .spec import H3Spec, canonical_spec, sampling_request
 from .static_regions import resolve_static_region
 from .timing import plan_continuation
+from .windows import delivery_timing
 
 
-def _timing(spec: H3Spec, compilation: Mapping[str, Any]) -> dict[str, Any]:
+def _timing(spec: H3Spec, compilation: Mapping[str, Any], passes: Any = None) -> dict[str, Any]:
     continuation = compilation.get("continuation_timing")
     if any(op.op == "extend" for op in spec.ops):
         if continuation is None:
@@ -39,7 +40,7 @@ def _timing(spec: H3Spec, compilation: Mapping[str, Any]) -> dict[str, Any]:
         context = details["context_frames"]
     else:
         details = dict(compilation.get("capabilities", {}).get("generation_timing")
-                       or generation_timing(spec.duration))
+                       or delivery_timing(spec.duration, passes))
         requested, raw = details["requested_frames"], details["raw_frames"]
         output, context = raw, 0
     fps, trim = details["fps"], details["trim_tail_frames"]
@@ -165,7 +166,7 @@ def plan_request(
             compilation = {"status": "compiled", **{key: compiled[key] for key in (
                 "profile", "compilation_digest", "manifest_path", "workflow_inputs", "capabilities", "limitations", "size")},
                 "effective_settings": compiled["effective_settings"]}
-        details = compiled.get("capabilities", {}).get("generation_timing") or generation_timing(request.value["duration"])
+        details = compiled.get("capabilities", {}).get("generation_timing") or delivery_timing(request.value["duration"], request.value.get("passes"))
         frames, raw, fps = details["requested_frames"], details["raw_frames"], details["fps"]
         timing = {"fps": fps, "requested": {"frames": frames, "duration": frames / fps},
                   "raw": {"frames": raw, "duration": raw / fps, "context_frames": 0,
@@ -326,7 +327,7 @@ def plan_request(
         if "effective_settings" in compiled:
             compilation["effective_settings"] = compiled["effective_settings"]
     preparation_path = write_preparation(root / "preparation.json", preparation)
-    timing = _timing(spec, compiled)
+    timing = _timing(spec, compiled, request.value.get("passes"))
     if timing["trim"]["tail_frames"]:
         warnings.append({"code": "h3.plan.tail_trim", "message":
                          f"Composition removes {timing['trim']['tail_frames']} excess H3 tail frames"})

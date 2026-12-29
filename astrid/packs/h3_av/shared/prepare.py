@@ -2067,10 +2067,11 @@ def prepare_request(
             for row in conditioning_measurements:
                 row.update({"slot": None, "tag": None, "binding_status": "provisional_until_lowering"})
                 row.pop("audio_tag", None)
-        from .generation import generation_timing
+        from .windows import delivery_timing
         if not audio_only and not continuation:
             try:
-                target_timing = generation_timing(float(request.value["duration"]))
+                # A repeated pass targets its delivered windows, not the canvas.
+                target_timing = delivery_timing(float(request.value["duration"]), request.value.get("passes"))
             except ValueError as exc:
                 raise PreparationError(str(exc)) from exc
         else:

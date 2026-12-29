@@ -527,3 +527,66 @@ def test_repeat_refuses_a_clock_typed_conditioning_fill_every_window_reuses(tmp_
                                                "lowers clock-typed parameter 'at'.*every window reuses"):
         _compile(tmp_path, [_repeat_pass()], inputs)
     _compile(tmp_path / 'plain', [{'id': 'pass-1'}], inputs)
+
+
+# --- the delivered length: plan, composition and verification agree ---
+
+@pytest.mark.ffmpeg
+def test_three_windows_plan_compose_and_verify_the_same_delivered_length(tmp_path):
+    import subprocess
+
+    from astrid.packs.h3_av.shared.compose import compose_candidate
+    from astrid.packs.h3_av.shared.planner import plan_request
+    from astrid.packs.h3_av.shared.verify import VerificationError, verify_candidate
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    portrait = tmp_path / 'portrait.png'
+    Image.new('RGB', (64, 64), 'teal').save(portrait)
+    delivered = 3 * WINDOW - 2 * 17  # one second asked for; three carried windows of 39 frames
+    request = normalize_request({
+        'version': 2, 'duration': 1, 'prompt': 'A subject waves.', 'output': {'size': [64, 64]},
+        'media': [{'id': 'portrait', 'asset': 'portrait', 'role': 'reference', 'modality': 'image'}],
+        'settings': {'turbo': {'enabled': False}},
+        'passes': [_repeat_pass(carry=17)],
+    })
+    assets = {'portrait': str(portrait)}
+
+    # plan: the planner and the compiled capabilities report the repeat's length
+    plan = plan_request(request, asset_map=assets, out_dir=tmp_path / 'plan')
+    assert plan['timing']['requested']['frames'] == plan['timing']['raw']['frames'] == delivered
+    assert plan['timing']['trim']['tail_frames'] == 0
+    assert plan['timing']['details']['repeat']['delivered_frames'] == delivered
+
+    preparation = prepare_request(request, asset_map=assets)
+    job, bindings = _admit_fixture(preparation, None)
+    compiled = compile_job(job, bindings, tmp_path / 'compiled')
+    capabilities = compiled['capabilities']
+    assert capabilities['repeat_delivered_frames'] == delivered
+    assert capabilities['generation_timing']['requested_frames'] == delivered
+    assert capabilities['generation_timing']['raw_frames'] == delivered
+    assert capabilities['generation_timing']['trim_tail_frames'] == 0
+    assert job['canvas']['frames'] == 24  # the canvas is shorter than what the windows deliver
+
+    # composition and verification: a synthetic three-window output of that length
+    generated = tmp_path / 'generated.mkv'
+    subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
+                    '-f', 'lavfi', '-i', 'color=c=red:s=64x64:r=24',
+                    '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000',
+                    '-frames:v', str(delivered), '-t', str(delivered / 24),
+                    '-c:v', 'ffv1', '-c:a', 'pcm_s16le', str(generated)], check=True)
+    composition = compose_candidate(preparation=preparation, generated=generated, out_dir=tmp_path / 'composed')
+    assert composition['coverage']['generated']['video']['frames'] == delivered
+    assert composition['coverage']['candidate']['video']['frames'] == delivered
+    assert composition['composition']['requested_frames'] == delivered
+    verification = verify_candidate(preparation=preparation, composition=composition)
+    assert verification['status'] == 'verified'
+    assert verification['coverage']['video']['frames'] == delivered
+
+    # a candidate trimmed to the canvas is refused rather than passed as the planned length
+    canvas = tmp_path / 'canvas.mkv'
+    subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', composition['candidate']['path'],
+                    '-frames:v', '24', '-t', '1', '-c:v', 'ffv1', '-c:a', 'pcm_s16le', str(canvas)], check=True)
+    forged = {**composition, 'candidate': {'path': str(canvas), 'sha256': hashlib.sha256(canvas.read_bytes()).hexdigest(),
+                                           'size': canvas.stat().st_size}}
+    with pytest.raises(VerificationError, match='does not match requested frame coverage'):
+        verify_candidate(preparation=preparation, composition=forged)

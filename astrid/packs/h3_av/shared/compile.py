@@ -1985,8 +1985,16 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
     passes = state.get("pass_receipts")
     pass_capabilities = ({"passes": passes, "pass_count": len(passes), "budget": state["pass_budget"]} if passes else {})
     repeats = [row['repeat']['delivered_frames'] for row in passes or () if 'repeat' in row]
+    timing = state["timing"]
     if repeats:
+        from .windows import delivery_timing
         pass_capabilities['repeat_delivered_frames'] = repeats[-1]
+        # The planned length is the repeat's, not the canvas': composition and
+        # verification read the same count back from the job.
+        timing = delivery_timing(Fraction(state["job"]["canvas"]["frames"], 24), state["job"].get("passes"))
+        if timing["requested_frames"] != repeats[-1]:
+            raise CompilationError(f"repeat plans {repeats[-1]} delivered frames but the job delivers "
+                                   f"{timing['requested_frames']}")
     length_limit = ("single pass, up to 3592 frames at 24 fps; outside 124–362 frames is untested"
                     if not repeats else
                     f"bounded repeat windows, up to {repeats[-1]} delivered frames at 24 fps; "
@@ -2002,7 +2010,7 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
             "audio_references": len(audio), "audio_reference_order": [media[row["occurrence"]]["asset"] for row in audio],
             "audio_reference_binding": "ordered standalone audio conditioning; tags follow paired video soundtracks",
             "reference_count_modality": "image", "conditioning": conditioning, **_conditioning_summary(conditioning),
-            "generation_timing": state["timing"], "output_contract": "muxed_av_full_timeline",
+            "generation_timing": timing, "output_contract": "muxed_av_full_timeline",
             "public_generation": {"modality": "video", "selectors": [{"selector": "main-0", "ordinal": 0,
                 "variant_key": "original", "required": True}], "internal_outputs": []},
             "validation": "CPU structural; live GPU acceptance pending"},

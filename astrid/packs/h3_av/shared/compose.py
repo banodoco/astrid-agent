@@ -265,6 +265,16 @@ def _generation_duration(preparation: Mapping[str, Any]) -> float:
     return float(request["output"]["duration"])
 
 
+def _generation_plan(preparation: Mapping[str, Any]) -> dict[str, Any]:
+    """The planned generation timing; a repeated pass delivers its windows, not the canvas."""
+    from .windows import delivery_timing
+
+    job = preparation.get("job")
+    request = preparation["request"]
+    passes = (job.get("passes") if isinstance(job, Mapping) else None) or request.get("passes")
+    return delivery_timing(_generation_duration(preparation), passes)
+
+
 def _require_decoded_video_size(video: Mapping[str, Any], *, role: str) -> None:
     if any(type(video.get(key)) is not int or video[key] <= 0 for key in ("width", "height")):
         raise CompositionError(f"{role} video has no usable decoded dimensions")
@@ -322,8 +332,7 @@ def _validate_generated_coverage(
     if _has_insert_video(preparation):
         return _validate_insert_generated_coverage(preparation, generated_video, generated_audio)
     if _is_source_free_generation(preparation):
-        from .generation import generation_timing
-        plan = generation_timing(_generation_duration(preparation))
+        plan = _generation_plan(preparation)
         video = _video_coverage(generated_video)
         _validate_video_size(preparation, video, role="generated")
         audio = _audio_coverage(generated_audio or generated_video)
@@ -377,8 +386,7 @@ def _validate_candidate_coverage(
     audio = _audio_coverage(candidate)
     timing = _continuation_timing(preparation)
     if _is_source_free_generation(preparation):
-        from .generation import generation_timing
-        plan = generation_timing(_generation_duration(preparation))
+        plan = _generation_plan(preparation)
         if video["fps"] != plan["fps"] or video["frames"] != plan["requested_frames"]:
             raise CompositionError("H3 generation candidate does not match requested frame coverage")
         requested_duration = plan["duration"]
@@ -2002,11 +2010,21 @@ def _exact_delivery_owners(preparation: Mapping[str, Any]):
     return owners
 
 
+def _delivered_frames(job: Mapping[str, Any]) -> int:
+    """Frames the job delivers: the canvas, or the windows of a repeated pass."""
+    from .windows import delivery_timing
+
+    canvas = job["canvas"]["frames"]
+    if not (job.get("passes") and isinstance(job["passes"][-1], Mapping) and "repeat" in job["passes"][-1]):
+        return canvas
+    return delivery_timing(Fraction(canvas, 24), job["passes"])["requested_frames"]
+
+
 def _exact_delivery_audio_clock(preparation: Mapping[str, Any], owners=None, *,
                                 defer_unmeasured: bool = False) -> tuple[int, int]:
     """Resolve the delivery clock without rounding native source endpoints."""
     job = preparation["job"]
-    total = job["canvas"]["frames"] * 2000
+    total = _delivered_frames(job) * 2000
     owners = _exact_delivery_owners(preparation) if owners is None else owners
     audio_owners = [(row, span) for row, span in owners if row["stream"] == "audio"]
     audio_rate = 48000
@@ -2063,7 +2081,7 @@ def _verify_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
     from PIL import Image, ImageChops
     owners = _exact_delivery_owners(preparation)
     width, height = _video_dimensions(_probe(candidate), role="candidate")
-    expected_frames = job["canvas"]["frames"]
+    expected_frames = _delivered_frames(job)
     coverage = _video_coverage(candidate)
     if coverage["frames"] != expected_frames or coverage["fps"] != 24:
         raise CompositionError("published RGB count differs from the resolved canvas")
