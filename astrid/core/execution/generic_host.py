@@ -4818,14 +4818,23 @@ def _run_pack_provenance(
 
 def _verify_admitted_source(admission: Mapping[str, Any]) -> None:
     """Validate a single run's observed source; never compare an install PIN."""
+    verified_digests: dict[Path, str] = {}
     if admission.get("selected_pack_map"):
         from astrid.core.pack.imports import validate_selected_pack_map
 
         try:
-            validate_selected_pack_map(admission["selected_pack_map"],
-                                       verified_relocations=admission.get("verified_pack_relocations"))
+            selected = validate_selected_pack_map(
+                admission["selected_pack_map"],
+                verified_relocations=admission.get("verified_pack_relocations"),
+            )
         except (OSError, ValueError) as exc:
             raise HostError(f"admitted capability source digest changed: {exc}") from exc
+        # These exact roots were fully read above. The source-root identity is
+        # another projection of this admission, not a second admission. Keep
+        # the result local to this call; every later validator/worker install
+        # still reads afresh and the worker retains its exact executable bytes.
+        verified_digests = {Path(row["root"]).expanduser().resolve(): row["source_digest"]
+                            for row in selected.values()}
     expected = str(admission.get("source_digest") or "")
     if not expected:
         return
@@ -4837,7 +4846,7 @@ def _verify_admitted_source(admission: Mapping[str, Any]) -> None:
     else:
         return
     try:
-        observed = _source_digest_for_roots(roots)
+        observed = _source_digest_for_roots(roots, _verified_digests=verified_digests)
     except (OSError, ValueError) as exc:
         raise HostError(f"admitted capability source digest changed: {exc}") from exc
     if observed != expected:
