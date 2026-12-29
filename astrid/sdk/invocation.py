@@ -1391,9 +1391,12 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
         identity = values.get("expected_identity")
         # A newer admission of a different identity fences out an old result
         # that had not yet settled; an already settled earlier copy survives failure.
-        if any(other_values.get("expected_identity") != identity
-               and str(other.get("created_at") or "") < str(row.get("updated_at") or "")
-               for other, other_values, _ in candidates[:index]):
+        # The identity being asked for is current whatever was admitted between
+        # (A to B to A): equal identity is equal content, so it is never stale.
+        if identity != render_identity and any(
+                other_values.get("expected_identity") != identity
+                and str(other.get("created_at") or "") < str(row.get("updated_at") or "")
+                for other, other_values, _ in candidates[:index]):
             continue
         outputs = _verified_clip_outputs(client, row, {"clip_copy", "contact_sheet"})
         if outputs is not None:
