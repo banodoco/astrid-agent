@@ -10,7 +10,7 @@ import pytest
 from astrid.packs.h3_av.shared.prepare import prepare_request
 from astrid.packs.h3_av.shared import verify as verify_module
 from astrid.packs.h3_av.shared.verify import VerificationError, verify_candidate
-from astrid.packs.h3_av.shared.compose import compose_candidate
+from astrid.packs.h3_av.shared.compose import _frames_digest, build_pass_receipt, compose_candidate, pass_receipt_rows
 
 from astrid.packs.h3_av.shared.request import normalize_request
 from astrid.packs.h3_av.shared.request_v2 import json_times
@@ -37,6 +37,19 @@ def _av(path: Path, *, color: str, freq: int, seconds: int) -> None:
          "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(path)],
         check=True,
     )
+
+
+def media_ownership(source: Path, candidate: Path) -> dict:
+    """The ownership record of a candidate whose first second is the source's, computed from the media itself."""
+    import hashlib
+    frames = verify_module._decode_frames(source)
+    delivered = verify_module._decode_frames(candidate)
+    samples = verify_module._decode_samples(source, 2)
+    rate = 48000
+    return {"first_frame": 0, "frames": len(delivered),
+            "video": [{"frames": [0, len(frames)], "owner": "source", "sha256": _frames_digest(frames)}],
+            "audio": [{"samples": [0, rate], "owner": "source", "channels": 2,
+                       "sha256": hashlib.sha256(samples[:rate * 4]).hexdigest()}]}
 
 
 @pytest.fixture()
@@ -283,3 +296,38 @@ def test_mask_size_must_match_preparation_asset_evidence(regional) -> None:
     record["size"] += 1
     with pytest.raises(VerificationError, match="mask provenance.*preparation asset"):
         verify_candidate(preparation=tampered, composition=composition, source=source)
+
+
+@pytest.fixture()
+def receipted(partial):
+    preparation, composition, source = partial
+    rows = pass_receipt_rows(
+        [{"id": "pass-1", "init": None, "sampling": {"seed": 1, "steps": 4}}],
+        source_sha256=composition["source"]["sha256"])
+    ownership = media_ownership(source, Path(composition["candidate"]["path"]))
+    composition = {**composition, "pass_receipt": build_pass_receipt(rows, ownership)}
+    assert verify_candidate(preparation=preparation, composition=composition, source=source)["status"] == "verified"
+    return preparation, composition, source
+
+
+@pytest.mark.parametrize("mutation, message", [
+    (lambda o: o.update(frames=o["frames"] - 1), "frame range the receipt declares"),
+    (lambda o: o.update(frames=o["frames"] + 1), "frame range the receipt declares"),
+    (lambda o: o["video"][0].update(sha256="0" * 64), "do not match the source digest"),
+    (lambda o: o["video"][0].update(frames=[0, 23]), "do not match the source digest"),
+    (lambda o: o["video"][0].update(frames=[0, 25]), "kept frame range is outside the final clip|not byte-identical"),
+    (lambda o: o["audio"][0].update(sha256="0" * 64), "do not match the source digest"),
+    (lambda o: o["audio"][0].update(samples=[0, 100000]), "outside the final clip|do not match the source digest"),
+])
+def test_ownership_not_reproduced_from_the_source_and_delivered_media_is_rejected(receipted, mutation, message) -> None:
+    preparation, composition, source = receipted
+    tampered = copy.deepcopy(composition)
+    mutation(tampered["pass_receipt"]["ownership"])
+    with pytest.raises(VerificationError, match=message):
+        verify_candidate(preparation=preparation, composition=tampered, source=source)
+
+
+def test_a_pass_receipt_needs_the_authoritative_source(receipted) -> None:
+    preparation, composition, _source = receipted
+    with pytest.raises(VerificationError, match="needs the authoritative source|source is required"):
+        verify_candidate(preparation=preparation, composition=composition)

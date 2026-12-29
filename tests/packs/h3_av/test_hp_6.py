@@ -22,6 +22,7 @@ from astrid.packs.h3_av.shared.prepare import prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
 from astrid.packs.h3_av.shared.timing import SampledClock, hold_map_frame_map
 from astrid.packs.h3_av.shared.verify import VerificationError, verify_candidate, verify_world_ownership
+from tests.packs.h3_av.test_verify_fail_closed import media_ownership
 
 REPO = Path(__file__).resolve().parents[3]
 SOURCE_SHA = "ab" * 32
@@ -137,6 +138,19 @@ def test_pass_output_pixels_never_satisfy_exactness():
                                source_samples=_source_samples(), final_samples=composed.samples)
 
 
+def test_a_delivered_container_may_round_a_sample_by_one_step_and_no_more():
+    clock, source, frames, composed = _restore()
+    samples = bytearray(composed.samples)
+    samples[8 * CHANNELS * 2] ^= 1  # kept sample 8 moves by one step
+    proof = verify_world_ownership(composed.ownership, source_frames=source, final_frames=composed.frames,
+                                   source_samples=_source_samples(), final_samples=bytes(samples), sample_tolerance=1)
+    assert proof['audio'] == KEPT_SAMPLES
+    samples[8 * CHANNELS * 2] ^= 3
+    with pytest.raises(VerificationError, match=r'kept samples \[8, 24\] are not byte-identical'):
+        verify_world_ownership(composed.ownership, source_frames=source, final_frames=composed.frames,
+                               source_samples=_source_samples(), final_samples=bytes(samples), sample_tolerance=1)
+
+
 def test_restoration_follows_a_checked_inverse_and_a_whole_world_clock():
     clock = _clock()
     picks = list(clock.recovery(path='fixture'))
@@ -206,15 +220,17 @@ def test_a_two_pass_receipt_round_trips_through_a_fresh_sdk_read_without_the_gra
     _av(source, color='blue', freq=440, seconds=1)
     _av(generated, color='red', freq=880, seconds=2)
     preparation = prepare_request(_request(), asset_map={'source': str(source)})
-    clock, world_source, frames, composed = _restore()
     import hashlib
     source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
     rows = pass_receipt_rows(_records(), source_sha256=source_sha,
                              transforms={'pass-1': [_transform()], 'pass-2': [_transform('mainodes.recover', 'inverts')]})
-    pass_receipt = build_pass_receipt(rows, composed.ownership)
     composition = compose_candidate(preparation=preparation, generated=generated, source=source,
-                                    out_dir=tmp_path / 'composition', pass_receipt=pass_receipt)
-    assert composition['pass_receipt'] == pass_receipt
+                                    out_dir=tmp_path / 'composition')
+    # the ownership is computed from this round trip's own source and delivered media
+    ownership = media_ownership(source, Path(composition['candidate']['path']))
+    assert ownership['frames'] == 48 and ownership['video'][0]['frames'] == [0, 24]
+    pass_receipt = build_pass_receipt(rows, ownership)
+    composition['pass_receipt'] = pass_receipt
     verification = verify_candidate(preparation=preparation, composition=composition, source=source)
     assert verification['status'] == 'verified' and verification['pass_receipt'] == pass_receipt
 
@@ -258,6 +274,15 @@ def test_a_two_pass_receipt_round_trips_through_a_fresh_sdk_read_without_the_gra
     forged['pass_receipt']['ownership']['video'][0]['owner'] = 'pass:pass-2'
     with pytest.raises(VerificationError, match='only the source can own a kept span'):
         verify_candidate(preparation=preparation, composition=forged, source=source)
+    # ... or whose recorded frame count or source digest the media does not reproduce
+    short = copy.deepcopy(composition)
+    short['pass_receipt']['ownership']['frames'] = 8
+    with pytest.raises(VerificationError, match='frame range the receipt declares'):
+        verify_candidate(preparation=preparation, composition=short, source=source)
+    unreproduced = copy.deepcopy(composition)
+    unreproduced['pass_receipt']['ownership']['video'][0]['sha256'] = '0' * 64
+    with pytest.raises(VerificationError, match='do not match the source digest'):
+        verify_candidate(preparation=preparation, composition=unreproduced, source=source)
     wrong_input = copy.deepcopy(composition)
     row = wrong_input['pass_receipt']['passes'][0]
     row['inputs'][0]['sha256'] = '0' * 64

@@ -6,6 +6,8 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
+from array import array
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -17,6 +19,7 @@ from .compose import (
     _exact_delivery_owners,
     _guard_unprepared_static_permissions,
     _mask_segment_evidence,
+    _CANONICAL_RGB_FILTER,
     _sample_digest,
     _segments_with_spatial_masks,
     _spatial_video_masks,
@@ -266,8 +269,51 @@ def _verify_provenance(preparation: Mapping[str, Any], composition: Mapping[str,
             raise VerificationError("composition asset provenance does not match preparation")
 
 
-def _verify_pass_receipt(composition: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """The pass receipt composition recorded, checked against the composed source."""
+def _decode_frames(path: Path) -> list[bytes]:
+    """Every picture of the first video stream as canonical rgb24 bytes."""
+    probed = _probe_strict(path)
+    video = next((s for s in probed["streams"] if s.get("codec_type") == "video"), None)
+    width, height = (video.get("width"), video.get("height")) if video else (None, None)
+    if type(width) is not int or type(height) is not int or width < 1 or height < 1:
+        raise VerificationError(f"{path.name}: no decodable video size to verify kept frames against")
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise VerificationError(f"ffmpeg is unavailable; cannot verify {path.name}")
+    try:
+        raw = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(path), "-map", "0:v:0", "-an",
+             "-vf", _CANONICAL_RGB_FILTER.format(size="iw:ih"), "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+            check=True, capture_output=True).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise VerificationError(f"could not decode the frames of {path.name}") from exc
+    size = width * height * 3
+    if not raw or len(raw) % size:
+        raise VerificationError(f"{path.name}: decoded video is not whole {width}x{height} frames")
+    return [raw[offset:offset + size] for offset in range(0, len(raw), size)]
+
+
+def _decode_samples(path: Path, channels: int) -> bytes:
+    """The first audio stream as 48 kHz 16-bit PCM in ``channels`` channels."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise VerificationError(f"ffmpeg is unavailable; cannot verify {path.name}")
+    try:
+        return subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(path), "-map", "0:a:0", "-vn",
+             "-ar", "48000", "-ac", str(channels), "-f", "s16le", "-"],
+            check=True, capture_output=True).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise VerificationError(f"could not decode the audio of {path.name}") from exc
+
+
+def _verify_pass_receipt(composition: Mapping[str, Any], *, source_path: Path | None,
+                         candidate_path: Path) -> Mapping[str, Any] | None:
+    """The pass receipt composition recorded, checked against the source and the delivered media.
+
+    Every kept span and digest the receipt records is reproduced from the
+    authoritative ``source_path`` and compared with the pictures and samples of
+    ``candidate_path``; the receipt's own word is never the witness.
+    """
     receipt = composition.get("pass_receipt")
     if receipt is None:
         return None
@@ -291,13 +337,41 @@ def _verify_pass_receipt(composition: Mapping[str, Any]) -> Mapping[str, Any] | 
             if not isinstance(run, Mapping) or run.get("owner") != "source":
                 raise VerificationError(f"kept {stream} owned by {run.get('owner') if isinstance(run, Mapping) else run!r} "
                                         "cannot be exact; only the source can own a kept span")
+    if source_path is None:
+        raise VerificationError("a pass receipt needs the authoritative source to verify its kept spans")
+    channels = {run.get("channels") for run in ownership.get("audio", ()) if isinstance(run, Mapping)}
+    if len(channels) > 1 or any(type(count) is not int or count < 1 for count in channels):
+        raise VerificationError("kept sample range is malformed")
+    width = 2 * next(iter(channels), 0)
+    verify_world_ownership(
+        ownership, source_frames=_decode_frames(source_path), final_frames=_decode_frames(candidate_path),
+        source_samples=_decode_samples(source_path, width // 2) if channels else None,
+        final_samples=_decode_samples(candidate_path, width // 2) if channels else None,
+        # The delivered container is decoded and resampled to the job rate; that
+        # moves a sample by at most one step. The digest stays exact.
+        sample_tolerance=1)
     return receipt
+
+
+def _max_sample_step(left: bytes, right: bytes) -> int:
+    """Largest difference between two equal-length little-endian 16-bit PCM runs."""
+    a, b = array("h"), array("h")
+    a.frombytes(left)
+    b.frombytes(right)
+    if sys.byteorder != "little":
+        a.byteswap()
+        b.byteswap()
+    return max(map(abs, map(int.__sub__, a, b)), default=0)
 
 
 def verify_world_ownership(ownership: Mapping[str, Any], *, source_frames: Sequence[bytes],
                            final_frames: Sequence[bytes], source_samples: bytes | None = None,
-                           final_samples: bytes | None = None) -> dict[str, Any]:
+                           final_samples: bytes | None = None, sample_tolerance: int = 0) -> dict[str, Any]:
     """Prove every kept frame and sample in the final clip is the source's bytes.
+
+    ``sample_tolerance`` (in 16-bit PCM steps, default exact) admits only the
+    rounding of decoding a delivered container; the recorded digest is always
+    reproduced exactly from the source.
 
     ``final_frames`` start at ``ownership['first_frame']``. The expected bytes
     always come from the source, and the digests the receipt recorded must be
@@ -343,7 +417,8 @@ def verify_world_ownership(ownership: Mapping[str, Any], *, source_frames: Seque
             raise VerificationError("kept sample range is outside the final clip")
         if hashlib.sha256(expected).hexdigest() != run.get("sha256"):
             raise VerificationError(f"kept samples {span} do not match the source digest the receipt recorded")
-        if final_samples[span[0] * width:span[1] * width] != expected:
+        delivered = final_samples[span[0] * width:span[1] * width]
+        if delivered != expected and (sample_tolerance < 1 or _max_sample_step(expected, delivered) > sample_tolerance):
             raise VerificationError(f"kept samples {span} are not byte-identical to the source")
         checked["audio"].append(list(span))
     return {"status": "source_owned_byte_identical", "owner": "source", **checked}
@@ -379,7 +454,6 @@ def verify_candidate(
     if composition.get("status") != "composed":
         raise VerificationError("composition is not settled")
     _verify_provenance(preparation, composition)
-    pass_receipt = _verify_pass_receipt(composition)
     candidate_info = composition.get("candidate")
     if not isinstance(candidate_info, Mapping):
         raise VerificationError("composition is missing candidate evidence")
@@ -455,6 +529,8 @@ def verify_candidate(
             source_path = Path(str(source_info.get("path", "")))
             if not source_path.is_file() or _sha256(source_path) != source_info.get("sha256"):
                 raise VerificationError("authoritative occurrence baseline does not match composition evidence")
+
+    pass_receipt = _verify_pass_receipt(composition, source_path=source_path, candidate_path=candidate_path)
 
     exact_delivery = None
     if "job" in preparation:
