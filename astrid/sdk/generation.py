@@ -2665,27 +2665,17 @@ class GenerationFacade:
                 asset_arguments: dict[str, Any] = {}
             if assets:
                 with stage("bundle materialisation"):
-                    import zipfile
-
-                    from astrid.packs.vibecomfy.asset_manifest import build_asset_manifest
+                    from astrid.packs.vibecomfy.asset_manifest import (
+                        build_asset_manifest,
+                        write_manifest_archive,
+                    )
                     manifest = build_asset_manifest(assets, lineage=transport.lineage)
                     archive = root / "assets.zip"
-                    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
-                        if pending is None:
-                            zipped.writestr("manifest.json", json.dumps(manifest))
-                            for record in manifest["assets"]:
-                                zipped.write(assets[record["binding"]], record["member"])
-                        else:
-                            # Approval covers exact archive bytes, independent of file mtimes.
-                            from shutil import copyfileobj
-
-                            zipped.writestr(zipfile.ZipInfo("manifest.json"), json.dumps(manifest))
-                            for record in manifest["assets"]:
-                                info = zipfile.ZipInfo(record["member"])
-                                info.compress_type = zipfile.ZIP_DEFLATED
-                                with Path(assets[record["binding"]]).open("rb") as src, zipped.open(
-                                        info, "w", force_zip64=True) as dst:
-                                    copyfileobj(src, dst)
+                    # The one shared writer stores each payload once, so two
+                    # bindings that name one file keep their separate records
+                    # and lineage without emitting a duplicate member. The
+                    # approval path pins exact bytes independent of mtimes.
+                    write_manifest_archive(manifest, assets, archive, deterministic=pending is not None)
                     asset_arguments["managed_assets"] = import_member(archive)
             if is_remote_target and entry_id != 'workflow':
                 with stage("bundle materialisation"):
