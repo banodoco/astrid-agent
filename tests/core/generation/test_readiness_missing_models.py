@@ -1,6 +1,7 @@
 """R4.H: a default whose model files the server does not list is not ready, in every command that says so."""
 from __future__ import annotations
 
+import copy
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,9 +30,12 @@ class _Fake(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.folders = folders
         self.installed: set[str] = set()
+        # Building the node table imports and walks the VibeComfy registry: seconds under load,
+        # against the product's 2-second probe. Do it once, before the server answers anyone.
+        self.base_info = target_info("t2i", vaes=(), unets=())
 
     def object_info(self):
-        info = target_info("t2i", vaes=(), unets=())
+        info = copy.deepcopy(self.base_info)
         for cls, (field, name) in FILES.items():
             info[cls]["input"]["required"][field] = [[name] if name in self.installed else []]
         return info

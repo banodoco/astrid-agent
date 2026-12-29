@@ -1276,13 +1276,18 @@ def test_registry_settling_owned_generator_four_file_readback_and_unchanged_skip
     assert generation[0]['ASTRID_PACKS_PATH'] == environment['ASTRID_PACKS_PATH']
 
 
-def _coarse_clock(monkeypatch):
-    # Coarse filesystem timestamps: no corpus mtime/ctime is after the probe start.
+def _probe_start_clock(monkeypatch, offset_seconds):
+    # Pin the probe's start time, as the product reads it, away from the filesystem's timestamps.
     real_time = remotion_runtime.time
-    far_future_ns = real_time.time_ns() + 100 * 365 * 24 * 3600 * 1_000_000_000
+    pinned_ns = real_time.time_ns() + offset_seconds * 1_000_000_000
     monkeypatch.setattr(remotion_runtime, 'time', SimpleNamespace(
         monotonic=real_time.monotonic, perf_counter=real_time.perf_counter,
-        time=real_time.time, time_ns=lambda: far_future_ns))
+        time=real_time.time, time_ns=lambda: pinned_ns))
+
+
+def _coarse_clock(monkeypatch):
+    # Coarse filesystem timestamps: no corpus mtime/ctime is after the probe start.
+    _probe_start_clock(monkeypatch, 100 * 365 * 24 * 3600)
 
 
 @pytest.mark.parametrize('changed', [True, False])
@@ -1363,6 +1368,10 @@ def test_registry_qualifying_discovery_refuses_corpus_change(tmp_path, monkeypat
         return json.loads(json.dumps(observation)), {'original_wait_exit_code': 0,
             'retained_set_final_census_complete': True, 'custody_admitted': True}
     monkeypatch.setattr(remotion_runtime, '_registry_probe', probe)
+    # The mutation lands microseconds after the probe starts, inside one tick of the filesystem's
+    # timestamp clock, so on a fast or loaded runner it can carry the start's own timestamp. The
+    # timestamp fence is what is under test: start the probe an hour before any timestamp.
+    _probe_start_clock(monkeypatch, -3600)
     with lock.remotion_render_lock(), pytest.raises(remotion_runtime.RemotionValidationError, match='corpus changed'):
         remotion_runtime._settle_registries(project, {'host': environment}, sys.executable)
     assert generation == []
@@ -1695,10 +1704,16 @@ def test_launch_validation_changed_schema_configuration_is_not_reused(tmp_path, 
     assert not list((tmp_path / 'artifacts').glob('remotion-validation-*.json'))
 
 
+def _shift_launch_clock(monkeypatch, offset_ns):
+    # Move only remotion_runtime's clock: patching ``time.time_ns`` on the shared module shifts every thread.
+    real_time = remotion_runtime.time
+    monkeypatch.setattr(remotion_runtime, 'time', SimpleNamespace(
+        monotonic=real_time.monotonic, perf_counter=real_time.perf_counter,
+        time=real_time.time, time_ns=lambda: real_time.time_ns() + offset_ns))
+
+
 def test_launch_digest_memo_reuses_bytes_but_keeps_fences_and_fresh_consumers(tmp_path, monkeypatch):
-    import time
-    clock = time.time_ns
-    monkeypatch.setattr(remotion_runtime.time, 'time_ns', lambda: clock() + 10_000_000_000)
+    _shift_launch_clock(monkeypatch, 10_000_000_000)
     original_open = Path.open
     reads = []
     def observed_open(path, mode='r', *args, **kwargs):
@@ -1724,9 +1739,7 @@ def test_launch_digest_memo_reuses_bytes_but_keeps_fences_and_fresh_consumers(tm
 @pytest.mark.parametrize('mutation_scan', [5])  # The final fresh fence before publication.
 @pytest.mark.parametrize('change', ['same_size_restored_mtime', 'add', 'remove', 'replace', 'chmod'])
 def test_launch_digest_memo_rejects_changes_at_every_fence(tmp_path, monkeypatch, mutation_scan, change):
-    import time
-    clock = time.time_ns
-    monkeypatch.setattr(remotion_runtime.time, 'time_ns', lambda: clock() + 10_000_000_000)
+    _shift_launch_clock(monkeypatch, 10_000_000_000)
     inputs = remotion_runtime._runtime_inputs
     count = 0
     def mutate(*args, **kwargs):
@@ -1764,7 +1777,10 @@ def test_launch_digest_memo_conservative_timestamps(tmp_path, monkeypatch, clock
     ticks = [now + 10_000_000_000] if clock_mode == 'backward' else [now]
     if clock_mode == 'future':
         os.utime(path, ns=(now + 20_000_000_000, now + 20_000_000_000))
-    monkeypatch.setattr(remotion_runtime.time, 'time_ns', lambda: ticks[0])
+    real_time = remotion_runtime.time
+    monkeypatch.setattr(remotion_runtime, 'time', SimpleNamespace(
+        monotonic=real_time.monotonic, perf_counter=real_time.perf_counter,
+        time=real_time.time, time_ns=lambda: ticks[0]))
     original_open = Path.open
     reads = []
     def observed_open(p, mode='r', *args, **kwargs):

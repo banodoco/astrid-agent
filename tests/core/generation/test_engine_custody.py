@@ -2447,6 +2447,11 @@ def test_local_wrapper_retains_lock_after_delayed_post_unknown_acceptance(tmp_pa
     from astrid.packs.vibecomfy.actions.run import run as run_action
     from astrid.core.generation.backends import comfy_target
 
+    # Waits on the test's own handshakes (server, child, contender processes), not product
+    # deadlines: a process start and import takes seconds on a loaded runner, so none may be tight.
+    # The 0.35 s contender lock deadline and the 0.05 s POST timeout below are the behaviour under test.
+    HANDSHAKE_WAIT = 60
+
     root = tmp_path / "managed-root"
     root.mkdir()
     workflow = tmp_path / "workflow.py"
@@ -2462,7 +2467,7 @@ def test_local_wrapper_retains_lock_after_delayed_post_unknown_acceptance(tmp_pa
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
             entered.set()
-            assert allow_acceptance.wait(5)
+            assert allow_acceptance.wait(HANDSHAKE_WAIT)
             accepted.set()
             try:
                 self.send_response(200)
@@ -2497,7 +2502,7 @@ def test_local_wrapper_retains_lock_after_delayed_post_unknown_acceptance(tmp_pa
     monkeypatch.setattr(managed_preparation.ManagedEnginePreparation, "__init__", capture_init)
 
     def prepared(self, *args, **kwargs):
-        lock = self.adapter.local_install_lock(self.root, deadline=time.monotonic() + 3,
+        lock = self.adapter.local_install_lock(self.root, deadline=time.monotonic() + HANDSHAKE_WAIT,
                                                 cancelled=self.cancelled, kind="job")
         lock.__enter__()
         self.lock = lock
@@ -2533,15 +2538,15 @@ def test_local_wrapper_retains_lock_after_delayed_post_unknown_acceptance(tmp_pa
         if not refs or refs[0]() is None:
             raise AssertionError("unresolved preparation was collected after wrapper unwind")
         unwound.set()
-        if not release_child.wait(8):
+        if not release_child.wait(HANDSHAKE_WAIT):
             raise AssertionError("test did not release child custody holder")
 
     child = mp.Process(target=run_wrapper_in_child)
 
     try:
         child.start()
-        assert entered.wait(8), "server did not receive the prompt POST"
-        assert unwound.wait(8), "wrapper did not unwind in child process"
+        assert entered.wait(HANDSHAKE_WAIT), "server did not receive the prompt POST"
+        assert unwound.wait(HANDSHAKE_WAIT), "wrapper did not unwind in child process"
         assert child.is_alive()
         contender = r'''
 import sys,time
@@ -2556,28 +2561,28 @@ except DeadlineExceeded:
 '''
         result = subprocess.run([sys.executable, "-c", contender, str(root), PLATFORM], cwd=os.getcwd(),
                                 env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-                                capture_output=True, text=True, timeout=5)
+                                capture_output=True, text=True, timeout=HANDSHAKE_WAIT)
         assert result.returncode == 0 and result.stdout.strip() == "excluded", result.stderr
         allow_acceptance.set()
-        assert accepted.wait(3), "delayed server did not accept the already sent POST"
+        assert accepted.wait(HANDSHAKE_WAIT), "delayed server did not accept the already sent POST"
         second = subprocess.run([sys.executable, "-c", contender, str(root), PLATFORM], cwd=os.getcwd(),
                                 env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-                                capture_output=True, text=True, timeout=5)
+                                capture_output=True, text=True, timeout=HANDSHAKE_WAIT)
         assert second.returncode == 0 and second.stdout.strip() == "excluded", second.stderr
         release_child.set()
-        child.join(timeout=8)
+        child.join(timeout=HANDSHAKE_WAIT)
         assert child.exitcode == 0
-        with adapter.local_install_lock(str(root), deadline=time.monotonic() + 2, kind="job"):
+        with adapter.local_install_lock(str(root), deadline=time.monotonic() + HANDSHAKE_WAIT, kind="job"):
             pass
     finally:
         release_child.set()
         allow_acceptance.set()
         if child.pid is not None and child.is_alive():
             child.terminate()
-            child.join(timeout=3)
+            child.join(timeout=HANDSHAKE_WAIT)
         server.shutdown()
         server.server_close()
-        thread.join(timeout=3)
+        thread.join(timeout=HANDSHAKE_WAIT)
 
 
 @pytest.mark.parametrize("system, expected", [
