@@ -629,6 +629,11 @@ CLIP_CHECK_CAPABILITY = "rendering.clip_check"
 CLIP_COPY_CAPABILITY = "rendering.clip_copy"
 CLIP_QUALITIES = ("full", "preview")
 CLIP_OUTPUTS = {"clip_copy": "clip.webm", "contact_sheet": "contact-sheet.png"}
+# Still-only limitation for Safari: a managed copy is exactly one VP9-alpha WebM
+# plus the contact sheet. No HEVC-alpha MOV variant is encoded or declared, so
+# the App's `hevc-alpha-mov` branch is never selected for managed output and
+# Safari shows the contact-sheet still. Adding the variant requires a managed
+# MOV output here and a real WebKit run decoding it through TimelineRenderer.
 _NATIVE_CLIP_GUIDANCE = (
     "Native clips do not have a renderer-owned copy; use "
     "astrid timelines show --clip or astrid timelines render --range."
@@ -722,6 +727,7 @@ def _encode_clip_copy(prepared: Any, source: Path, out: Path, workspace: Path,
 
     # Decode the intermediate's alpha and encode with libvpx; the native VP9
     # decoder does not expose the alpha plane, so use libvpx for stills too.
+    # This is the only motion format emitted (see CLIP_OUTPUTS): no MOV variant.
     video = out / CLIP_OUTPUTS["clip_copy"]
     # Keep the adapter, authored geometry and source clock identical. Reduce
     # only the settled copy resolution, after the exact same frame selection.

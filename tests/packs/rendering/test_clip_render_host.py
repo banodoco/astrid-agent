@@ -13,7 +13,7 @@ from astrid.core.element.catalog import _element_revision
 from astrid.core.element.registry import load_default_registry
 from astrid.core.rendering.verified_source import PreparedTimelineInputs, SOURCE_ENV
 from astrid.packs.rendering.actions.render.task_adapter import (
-    CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY, execute_clip_task,
+    CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY, CLIP_OUTPUTS, execute_clip_task,
 )
 from astrid.sdk.invocation import invoke_host_clip_render
 from runtime_protocol.errors import LeaseError
@@ -271,3 +271,15 @@ def test_host_refuses_unknown_quality_before_admission(clip_case, quality):
     with pytest.raises(CapabilityValidationError, match="quality"):
         clip_case.request(quality=quality)
     assert clip_case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+
+
+def test_managed_copy_is_declared_still_only_for_safari_with_no_mov_variant():
+    """Retain the limitation until a MOV variant is proved in a real WebKit Player."""
+    import yaml
+
+    manifest = yaml.safe_load((Path(__file__).parents[3] / "astrid/packs/rendering/pack.yaml").read_text())
+    outputs = manifest["actions"]["clip_copy"]["outputs"]
+    assert {o["name"]: o["path_template"] for o in outputs} == {
+        name: "{out}/" + filename for name, filename in CLIP_OUTPUTS.items()}
+    assert CLIP_OUTPUTS == {"clip_copy": "clip.webm", "contact_sheet": "contact-sheet.png"}
+    assert not any(o["path_template"].lower().endswith((".mov", ".mp4")) for o in outputs)

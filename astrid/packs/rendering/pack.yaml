@@ -1036,6 +1036,8 @@ actions:
         argv: ['{python_exec}', -m, astrid.packs.rendering.actions.render.task_adapter, --clip-mode, check, --timeline, '{timeline}', --assets, '{assets_registry}', --clip, '{clip}', --quality, '{quality}', --out, '{out}']
     resources:
     - {kind: implementation, path: actions/render/task_adapter.py}
+  # Limitation: the managed copy is VP9-alpha WebM only. No HEVC-alpha MOV is
+  # emitted, so Safari uses the contact-sheet still until that variant is proved.
   clip_copy:
     name: Render Clip Copy
     short_description: Render a frozen clip to transparent WebM and a contact sheet.
