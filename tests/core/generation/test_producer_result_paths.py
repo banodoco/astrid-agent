@@ -137,3 +137,108 @@ def test_after_outputs_refuses_an_inventory_only_result(tmp_path):
     with pytest.raises(AstridValueError, match="after_outputs requires a managed generation result"):
         run._refuse_unsealed_hook(spec)
     run._refuse_unsealed_hook("{}")  # no hook requested: nothing to refuse
+
+
+# --- one public constructor, normalized once, through managed copy-back -------------------
+
+CONTRACT = {"capability": "fixture.view.v1", "max_bytes": 4096}
+VIEW = {"view": {"branch": True}}
+
+
+def _settled_production(tmp_path):
+    destination = tmp_path / "producer"
+    production = _write_production(destination, _managed_payload(destination))
+    settings = _evidence_reference(destination, "effective-settings.json", "effective-settings.json", b'{"seed":7}\n')
+    producer_result.bind_executed_settings(
+        production, settings, task_id="task-1", attempt_id="attempt-1", staging_root=destination)
+    return production
+
+
+def _copy_back(tmp_path, hook, contract=CONTRACT):
+    run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
+    if contract is not None:
+        hook.producer_evidence = contract
+    return run._materialize_managed_generation_result(
+        tmp_path / "host", _settled_production(tmp_path), task_identity="task-1",
+        attempt_identity="attempt-1", workflow_path=tmp_path / "absent.py", after_outputs=hook)
+
+
+def _public(replacement, evidence=VIEW, **extra):
+    from astrid.core.generation.workflows import HookResult
+    return lambda paths: HookResult(outputs=(str(replacement), *map(str, paths[1:])), evidence=evidence, **extra)
+
+
+def _v1(replacement, evidence=VIEW):
+    """The legacy shape: a list subclass carrying the evidence as an attribute (H3's)."""
+    def hook(paths):
+        produced = type("V1Outputs", (list,), {})([replacement, *paths[1:]])
+        produced.producer_evidence = evidence
+        return produced
+    return hook
+
+
+@pytest.mark.parametrize("shape", [_public, _v1], ids=["public-hook-result", "v1-list"])
+def test_both_result_shapes_seal_the_actual_replacement_and_attempt(tmp_path, shape):
+    import hashlib
+    from astrid.core.generation.workflows import validate_hook_evidence
+    replacement = tmp_path / "scratch" / "composed.bin"
+    replacement.parent.mkdir()
+    replacement.write_bytes(b"composed by the hook")
+    manifest = _copy_back(tmp_path, shape(replacement))
+    replacement.unlink()  # the hook's scratch is gone; only managed custody remains
+    first = manifest["managed_generation_result"]["outputs"][0]
+    digest = hashlib.sha256(b"composed by the hook").hexdigest()
+    assert (tmp_path / "host" / first["path"]).read_bytes() == b"composed by the hook"
+    assert first["sha256"] == digest
+    sealed = manifest["managed_generation_result"]["evidence"]["producer"]["workflow_hook_evidence"]
+    assert sealed["authority"] == {"task_id": "task-1", "attempt_id": "attempt-1",
+                                   "primary_output_sha256": digest}
+    assert validate_hook_evidence(sealed, capability=CONTRACT["capability"], max_bytes=CONTRACT["max_bytes"],
+                                  authority=sealed["authority"]) == sealed
+    altered = {**sealed, "value": {"view": {"branch": False}}}
+    with pytest.raises(ValueError, match="digest or byte count is invalid"):
+        validate_hook_evidence(altered, capability=CONTRACT["capability"], max_bytes=CONTRACT["max_bytes"],
+                               authority=sealed["authority"])
+
+
+def test_public_hook_result_carries_build_commitments(tmp_path):
+    replacement = tmp_path / "composed.bin"
+    replacement.write_bytes(b"composed")
+    commitment = {"version": 1, "namespace": "fixture.build", "computed_digest": "sha256:" + "a" * 64,
+                  "task_id": "task-1", "attempt_id": "attempt-1", "output_role": "vibecomfy_run:0"}
+    manifest = _copy_back(tmp_path, _public(replacement, build_commitments={"vibecomfy_run:0": commitment}))
+    assert manifest["managed_generation_result"]["outputs"][0]["sha256"]
+    stale = {**commitment, "attempt_id": "attempt-0"}
+    from astrid.core.contracts.errors import AstridValueError
+    with pytest.raises(AstridValueError):
+        _copy_back(tmp_path / "stale", _public(replacement, build_commitments={"vibecomfy_run:0": stale}))
+
+
+@pytest.mark.parametrize("case", ["wrong_count", "missing", "undeclared", "oversized", "not_a_result",
+                                  "outputs_not_paths", "evidence_not_mapping"])
+def test_invalid_hook_results_fail_closed(tmp_path, case):
+    from astrid.core.contracts.errors import AstridValueError
+    from astrid.core.generation.workflows import HookResult
+    replacement = tmp_path / "composed.bin"
+    replacement.write_bytes(b"composed")
+    contract = CONTRACT
+    hook = _public(replacement)
+    match = None
+    if case == "wrong_count":
+        hook = lambda paths: HookResult(outputs=(str(replacement), str(replacement)), evidence=VIEW)  # noqa: E731
+        match = "one file per output"
+    elif case == "missing":
+        hook, match = _public(replacement, evidence=None), "omitted producer evidence"
+    elif case == "undeclared":
+        contract, match = None, "without an entry opt-in"
+    elif case == "oversized":
+        hook, match = _public(replacement, evidence={"view": "x" * 5000}), "exceeds its"
+    elif case == "not_a_result":
+        hook, match = (lambda paths: {"outputs": [str(replacement)]}), "HookResult or a list"  # noqa: E731
+    elif case == "outputs_not_paths":
+        hook = lambda paths: HookResult(outputs=(3,), evidence=VIEW)  # noqa: E731
+        match = "sequence of file paths"
+    elif case == "evidence_not_mapping":
+        hook, match = _public(replacement, evidence=["not", "a", "mapping"]), "evidence must be a mapping"
+    with pytest.raises(AstridValueError, match=match):
+        _copy_back(tmp_path, hook, contract)

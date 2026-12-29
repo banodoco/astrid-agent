@@ -300,3 +300,41 @@ def test_paired_fixture_parity_with_the_ir_bridge():
     """The second generator's ready graph is the IR bridge test's pinned fixture."""
     assert (FIXTURE / "ready" / "second.json").read_bytes() == IR_FIXTURE.read_bytes()
     assert json.loads(IR_FIXTURE.read_text())["nodes"][0]["type"] == "CheckpointLoaderSimple"
+
+
+def test_independent_producer_runs_through_managed_copy_back(world, tmp_path):
+    """The EX-11 hook's public HookResult is what the managed consumer settles, with no list shim."""
+    from astrid.core.generation import producer_result
+    from astrid.core.generation.workflows import HookResult, validate_hook_evidence
+    from tests.test_producer_evidence_f06 import _evidence_reference, _managed_payload, _write_production
+
+    engine = _engine_module().ComfyUIEngine()
+    job = _job(world, tmp_path, branch=True)
+    assert isinstance(engine.finish(job, [str(tmp_path / "raw.bin")]), HookResult)
+
+    destination = tmp_path / "producer"
+    production = _write_production(destination, _managed_payload(destination))
+    settings = _evidence_reference(destination, "effective-settings.json", "effective-settings.json", b'{"seed":7}\n')
+    producer_result.bind_executed_settings(
+        production, settings, task_id="task-1", attempt_id="attempt-1", staging_root=destination)
+
+    def after_outputs(paths):
+        return engine.finish(job, [str(path) for path in paths])
+
+    after_outputs.producer_evidence = {"capability": CAPABILITY, "max_bytes": MAX_BYTES}
+    run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
+    manifest = run._materialize_managed_generation_result(
+        tmp_path / "host", production, task_identity="task-1", attempt_identity="attempt-1",
+        workflow_path=tmp_path / "absent.py", after_outputs=after_outputs)
+    (tmp_path / "job" / "composed.bin").unlink()  # the hook's scratch is cleaned up
+
+    first = manifest["managed_generation_result"]["outputs"][0]
+    composed = b"composed by the second generator"
+    assert (tmp_path / "host" / first["path"]).read_bytes() == composed
+    assert first["sha256"] == hashlib.sha256(composed).hexdigest()
+    sealed = manifest["managed_generation_result"]["evidence"]["producer"]["workflow_hook_evidence"]
+    assert sealed["authority"] == {"task_id": "task-1", "attempt_id": "attempt-1",
+                                   "primary_output_sha256": first["sha256"]}
+    assert sealed["value"] == {"view": {"branch": True, "outputs": 1}}
+    assert validate_hook_evidence(sealed, capability=CAPABILITY, max_bytes=MAX_BYTES,
+                                  authority=sealed["authority"]) == sealed

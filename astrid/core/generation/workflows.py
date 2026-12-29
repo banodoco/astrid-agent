@@ -60,10 +60,40 @@ class BuildTransport:
 
 @dataclass(frozen=True)
 class HookResult:
-    """An after_outputs result with optional, explicitly opted-in producer evidence."""
+    """An after_outputs result with optional, explicitly opted-in producer evidence.
+
+    ``build_commitments`` carries the per-output build commitments an admitted build
+    produced; the host binds them to the settled outputs.
+    """
 
     outputs: tuple[Any, ...]
     evidence: Mapping[str, Any] | None = None
+    build_commitments: Mapping[str, Any] | None = None
+
+
+def settle_hook_result(raw: Any) -> HookResult:
+    """Normalize an engine ``finish`` return into one ``HookResult``, once.
+
+    The public ``HookResult`` passes through validated. A v1 result — an iterable of paths,
+    optionally carrying ``producer_evidence`` and ``build_commitments`` attributes — is
+    converted. Anything else fails closed so the host never reads attributes by guess.
+    """
+    if isinstance(raw, HookResult):
+        outputs, evidence, commitments = raw.outputs, raw.evidence, raw.build_commitments
+    elif isinstance(raw, (list, tuple)):
+        outputs = raw
+        evidence = getattr(raw, "producer_evidence", None)
+        commitments = getattr(raw, "build_commitments", None)
+    else:
+        raise ValueError("after_outputs must return a HookResult or a list of output paths")
+    if not isinstance(outputs, (list, tuple)) or not all(
+            isinstance(item, (str, Path)) for item in outputs):
+        raise ValueError("after_outputs outputs must be a sequence of file paths")
+    if evidence is not None and not isinstance(evidence, Mapping):
+        raise ValueError("after_outputs evidence must be a mapping")
+    if commitments is not None and not isinstance(commitments, Mapping):
+        raise ValueError("after_outputs build commitments must be a mapping")
+    return HookResult(outputs=tuple(outputs), evidence=evidence, build_commitments=commitments)
 
 
 def seal_hook_evidence(value: Mapping[str, Any], *, capability: str, max_bytes: int,

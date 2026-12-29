@@ -408,13 +408,19 @@ def _materialize_managed_generation_result(
     if evidence_contract is not None:
         rebased_payload["evidence"]["producer"]["workflow_hook_evidence_required"] = dict(evidence_contract)
     if after_outputs is not None and rebased_outputs:
-        hook_result = after_outputs([managed_root / row["path"] for row in rebased_outputs])
-        workflow_hook_evidence = getattr(hook_result, "producer_evidence", None)
+        from astrid.core.generation.workflows import settle_hook_result
+        try:
+            hook_result = settle_hook_result(after_outputs([managed_root / row["path"] for row in rebased_outputs]))
+        except ValueError as exc:
+            raise AstridValueError(str(exc)) from exc
+        workflow_hook_evidence = hook_result.evidence
         if evidence_contract is None and workflow_hook_evidence is not None:
             raise AstridValueError("workflow hook returned producer evidence without an entry opt-in")
         if evidence_contract is not None and workflow_hook_evidence is None:
             raise AstridValueError("workflow hook omitted producer evidence required by its entry opt-in")
-        commitments = getattr(hook_result, "build_commitments", None)
+        if len(hook_result.outputs) != len(rebased_outputs):
+            raise AstridValueError("after_outputs must return one file per output")
+        commitments = hook_result.build_commitments
         if commitments is not None:
             from astrid.core.execution.build_commitment import bind_output_commitments
             from astrid.core.execution.host_errors import HostError
@@ -423,9 +429,7 @@ def _materialize_managed_generation_result(
                     commitments, rebased_outputs, task_id=task_identity, attempt_id=attempt_identity)
             except HostError as exc:
                 raise AstridValueError(str(exc)) from exc
-        produced = [Path(item) for item in hook_result]
-        if len(produced) != len(rebased_outputs):
-            raise AstridValueError("after_outputs must return one file per output")
+        produced = [Path(item) for item in hook_result.outputs]
         for row, replacement in zip(rebased_outputs, produced):
             target = managed_root / row["path"]
             if target.suffix != replacement.suffix:
