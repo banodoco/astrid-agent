@@ -88,20 +88,27 @@ def test_http_clip_request_runs_shared_check_copy_and_returns_managed_objects(cl
 def test_http_missing_stale_revision_and_caller_authority_are_refused(clip_http):
     world, case = clip_http, clip_http.case
     selector = {"project": case.project, "revision": "revision-1", "clip": "clip-1"}
-    for body, status in (({"project": case.project, "clip": "clip-1"}, 422),
-                         ({**selector, "revision": "missing"}, 404)):
-        reply = world.request(body=body)
-        assert reply.status == status, reply.body
-    for field in ("timeline_snapshot", "timeline_snapshot_ref", "timeline_authority", "renderer_pack_digest",
-                  "expected_identity", "current", "inputs"):
-        reply = world.request(body={**selector, field: "forged"})
-        assert reply.status == 422, reply.body
+    # Both routes hand the parsed body to the freeze unchanged, so a missing
+    # selector field or a caller-supplied authority field is refused before
+    # anything indexes or projects it. The render route and the lookup route
+    # share one handler, so each refusal is checked on both.
+    for lookup in (False, True):
+        for missing in ("project", "revision", "clip"):
+            reply = world.request(body={k: v for k, v in selector.items() if k != missing}, lookup=lookup)
+            assert reply.status == 422, reply.body
+        unknown = world.request(body={**selector, "revision": "missing"}, lookup=lookup)
+        assert unknown.status == 404, unknown.body
+        for field in ("timeline_snapshot", "timeline_snapshot_ref", "timeline_authority", "renderer_pack_digest",
+                      "expected_identity", "current", "inputs"):
+            reply = world.request(body={**selector, field: "forged"}, lookup=lookup)
+            assert reply.status == 422, reply.body
     case.publish("revision-2")
-    stale = world.request(body=selector)
-    assert stale.status == 409, stale.body
     other = case.service.create_project({"slug": "other", "name": "Other"}, idempotency_key="other")
-    foreign = world.request(body={**selector, "project": other["id"], "revision": "revision-2"})
-    assert foreign.status == 404, foreign.body
+    for lookup in (False, True):
+        stale = world.request(body=selector, lookup=lookup)
+        assert stale.status == 409, stale.body
+        foreign = world.request(body={**selector, "project": other["id"], "revision": "revision-2"}, lookup=lookup)
+        assert foreign.status == 404, foreign.body
     assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
 
 
