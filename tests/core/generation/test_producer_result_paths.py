@@ -127,7 +127,7 @@ def test_after_outputs_replaces_the_output_before_its_digest_is_recorded(tmp_pat
         "request_digest": "b" * 64, "token": "public-token-field", "secret": "public-secret-field"}}
 
 
-def test_after_outputs_refuses_an_inventory_only_result(tmp_path):
+def test_after_outputs_refuses_an_inventory_only_result(tmp_path, steerable_motion_host):
     """No managed result to seal: a requested after_outputs hook fails closed instead of being skipped."""
     import json
     import pytest
