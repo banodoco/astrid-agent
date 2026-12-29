@@ -654,6 +654,25 @@ def select_clip(config: Mapping[str, Any], clip_id: str) -> Mapping[str, Any]:
     return clip
 
 
+def clip_renders_in_pack_runner(config: Mapping[str, Any], clip: Mapping[str, Any]) -> bool:
+    """Whether the clip's resolved renderer is a pack runner, the only kind that draws a copy.
+
+    A browser-rendered (Remotion) element names a pack but has no renderer
+    here, so its elementRef alone does not make it eligible. An element or
+    renderer that cannot be resolved raises rather than answering.
+    """
+    from astrid.core.rendering.project_elements import selections, stage_project_elements
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
+
+    with tempfile.TemporaryDirectory(prefix=".clip-eligibility-") as scratch:
+        registry = None
+        if selections(config):
+            registry, _ = stage_project_elements(config, Path(scratch) / "project-elements")
+        lookup = elements._ElementLookup(None, registry=registry)
+        definition, _ = lookup.find(clip)
+        return lookup.renderers.renderer_for(clip, definition).runner == "pack"
+
+
 def _isolated_clip(config: Mapping[str, Any], clip: Mapping[str, Any]):
     """Keep the authored canvas and source-frame clock at every copy quality."""
     import copy

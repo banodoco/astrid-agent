@@ -163,3 +163,48 @@ def test_http_preview_quality_round_trip_and_full_isolation(clip_http):
     assert full["copy"]["current"] is True
     assert full["copy"]["render_identity"] != preview["copy"]["render_identity"]
     assert world.ok("preview", body=body)["copy"] == preview["copy"]
+
+
+def _browser_rendered(case):
+    """Point the fixture clip at a built-in element no pack runner draws (Remotion)."""
+    clip = case.config["clips"][0]
+    clip["clipType"] = "text-card"
+    clip["elementRef"] = {"packId": "rendering", "kind": "effect", "id": "text-card"}
+    clip.pop("params", None)
+    case.publish("revision-2")
+    return clip
+
+
+def test_http_browser_rendered_element_is_refused_before_any_task_is_admitted(clip_http):
+    world, case = clip_http, clip_http.case
+    _browser_rendered(case)
+    for lookup in (False, True):
+        reply = world.request(body={"project": case.project, "revision": "revision-2", "clip": "clip-1"},
+                              lookup=lookup)
+        assert reply.status == 422 and b"browser" in reply.body, reply.body
+    assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+
+
+def test_host_preview_skips_browser_rendered_elements_before_admission(clip_http):
+    from astrid.sdk.exceptions import CapabilityValidationError
+    from astrid.sdk.invocation import host_clip_preview_eligible, invoke_host_clip_preview
+
+    case = clip_http.case
+
+    def eligible():
+        config = {key: value for key, value in case.snapshot["config"].items() if key != "clips"}
+        config["registry"] = case.snapshot["registry"]
+        return host_clip_preview_eligible(clip=case.snapshot["config"]["clips"][0], snapshot=config)
+
+    assert eligible() is True
+    _browser_rendered(case)
+    assert eligible() is False
+    admitted = []
+    with pytest.raises(CapabilityValidationError):
+        invoke_host_clip_preview(
+            case.client, snapshot=case.snapshot, authority=case.authority, clip="clip-1",
+            quality="preview", admission_key="preview-key",
+            submit=lambda *args: admitted.append(args),
+        )
+    assert admitted == []
+    assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
