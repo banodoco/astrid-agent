@@ -234,7 +234,8 @@ def test_verified_lifecycle_records_shim_and_prints_final_hint(tmp_path, monkeyp
     write_json(root / "install.json", {"owner": LABEL, "data_root": str(data)})
     backend = LifecycleBackend(root, data)
     lines = []
-    backend.service = Service(root, tmp_path / "install.log", Mock(return_value=""), home=tmp_path / "home", system=system)
+    backend.service = Service(root, tmp_path / "install.log", Mock(return_value="ASTRID_TASK_COUNT=0"),
+                              home=tmp_path / "home", system=system)
     shim_path = root / "astrid.cmd" if system == "win32" else backend.service.home / ".local/bin/astrid"
     backend.log, backend.say = tmp_path / "install.log", lines.append
     backend.open = lambda: Backend.open(backend)
@@ -245,14 +246,14 @@ def test_verified_lifecycle_records_shim_and_prints_final_hint(tmp_path, monkeyp
         python = old_root / "py/bin/python"
         python.parent.mkdir(parents=True)
         python.touch()
-        backend.old = Version(old_root, python, old_root / "profile.json", {})
+        backend.old = Version(old_root, python, old_root / "profile.json", {}, release=1)
         write_json(old_root / "version.json", backend.old.document())
         if mode == "repair":
             backend.verify = lambda *_args, **_kwargs: None
             backend.restart_required = lambda: False
         shim, _ = launcher.install_shim(backend.service)
         shim.write_text(shim.read_text() + "\n# old content\n")
-    Installer(root, data, backend, say=lines.append).run(mode, {})
+    Installer(root, data, backend, say=lines.append).run(mode, {"release": 1})
     record = read_json(root / "install.json")
     if system == "win32":
         assert launcher.owned_shim(Path(record["command_shim"]))
