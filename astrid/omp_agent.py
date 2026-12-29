@@ -31,7 +31,7 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "timelines":
 from .core.auth import AUTH_COMMANDS, contributor_auth_system_notice, run_auth
 from .core.util.http import os_trust_ssl_context, request_error_host
 from .core.util.process import replace_process
-from .version import ASTRID_VERSION
+from .version import ASTRID_VERSION, version_line
 
 DEFAULT_AGENT = "astrid"
 ASTRID_OPENROUTER_DEFAULT_MODEL: str | None = "openrouter/deepseek/deepseek-v4.1-flash-1017"  # DeepSeek V4.1 Flash 1017 (OpenRouter, Oct 2026); applied only when no default is set
@@ -159,7 +159,7 @@ OMP binary: OMP_BIN env var, else the branded Astrid-compatible build, then PATH
 def _print_version(stream=None) -> None:
     """Print Astrid's product version without booting the OMP runtime."""
     stream = sys.stdout if stream is None else stream
-    print(f"astrid/{ASTRID_VERSION}", file=stream)
+    print(version_line(ASTRID_VERSION), file=stream)
 
 
 def _print_agent_profile_file(stream=None) -> int:
@@ -173,10 +173,14 @@ def _print_agent_profile_file(stream=None) -> int:
 
 
 def _print_unified_help(stream=None) -> None:
-    """Print the top-level command contract without starting OMP or a runtime."""
+    """Print the top-level command contract without starting OMP, a runtime, or pack discovery."""
     stream = sys.stdout if stream is None else stream
     print(_USAGE, end="", file=stream)
-    print("Toolkit families: " + " ".join(sorted(_toolkit_families())), file=stream)
+    # The launcher help states the static product surface only. Enumerating the
+    # installed pack families would run a full pack discovery (about 1.7 s: a
+    # 0.3 s import plus a 1.4 s scan) on every ``astrid --help``. The gateway
+    # route ``astrid help`` still lists the discovered families.
+    print("Toolkit families: " + " ".join(sorted(_PRODUCT_TOOLKIT_FAMILIES)), file=stream)
     print(
         "\nExamples:\n"
         "  astrid projects list --json\n"
@@ -734,6 +738,15 @@ def main(argv: list[str] | None = None) -> int:
         from .core.pack.cli import main as packs_main
 
         return packs_main(rest[1:])
+
+    # Same reachability for the element CLI: `astrid project-pack admit …` (the
+    # documented tail) and its `astrid elements …` family form both route here.
+    if rest and rest[0] in {"project-pack", "elements"}:
+        from .core.element.cli import main as element_main, route_argv
+
+        _element_argv = route_argv(rest)
+        if _element_argv is not None:
+            return element_main(_element_argv)
 
     if rest and rest[0] == "install":
         return _dispatch_toolkit(rest)

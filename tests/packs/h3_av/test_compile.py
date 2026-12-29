@@ -24,7 +24,7 @@ PROMPT = (
 
 def _request(prompt: str = PROMPT):
     return normalize_request({
-        "version": 2, "duration": 8, "prompt": prompt, "continuation": True,
+        "version": 2, "duration": 8, "prompt": prompt,
         "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 4]}],
         "settings": {"seed": 42, "steps": 8},
@@ -33,10 +33,14 @@ def _request(prompt: str = PROMPT):
 
 def test_compile_freezes_bundle_and_is_deterministic(tmp_path: Path) -> None:
     from tests.packs.h3_av.test_real_media_preflight import _ffmpeg
+    from vibecomfy.cli_loader import load_workflow_any
 
     source = tmp_path / "source.mp4"
+    # The typed prefix continuation keeps the source's picture and its sound.
     _ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24",
-            "-frames:v", "96", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(source))
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-frames:v", "96", "-t", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest", str(source))
     request = _request()
     preparation = prepare_request(request, asset_map={"source": str(source)})
 
@@ -50,12 +54,18 @@ def test_compile_freezes_bundle_and_is_deterministic(tmp_path: Path) -> None:
     assert inputs["seed"] == 42
     assert inputs["steps"] == 8
     assert inputs["prompt"] == PROMPT
-    assert inputs["duration"] == 141 / 24
-    assert inputs["source_start"] == 0.0
-    assert inputs["source_frames"] == 96
-    assert inputs["source_video"] == next(
-        iter(first["managed_assets"]["manifest"]["assets"])
-    )["member"].split("/")[-1]
+    # The typed prefix reads the same source facts in the native graph: the
+    # source member is loaded from its first frame for 96 frames into a
+    # 141-frame (141 / 24 s) extension.
+    source_member = next(iter(first["managed_assets"]["manifest"]["assets"]))["member"].split("/")[-1]
+    assert inputs["source_video"] == source_member
+    graph = load_workflow_any(first["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=inputs)
+    loader = graph[first["capabilities"]["source_node"]]["inputs"]
+    assert loader["video"] == source_member
+    assert loader["start_time"] == 0.0
+    assert loader["frame_load_cap"] == 96
+    assert graph["target"]["inputs"]["length"] == 141
+    assert first["continuation_timing"]["raw_extension_frames"] == 141
     assert first["continuation_timing"]["requested_new_frames"] == 96
     assert first["continuation_timing"]["generated_capacity_frames"] == 102
     assert first["continuation_timing"]["trim_tail_frames"] == 6
@@ -86,5 +96,3 @@ def test_compilation_manifest_round_trips(tmp_path: Path) -> None:
     persisted = json.loads(Path(result["manifest_path"]).read_text(encoding="utf-8"))
     assert persisted["compilation_digest"] == result["compilation_digest"]
     assert persisted["capabilities"]["operation"] == "transform"
-
-

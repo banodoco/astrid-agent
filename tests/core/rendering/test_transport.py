@@ -527,7 +527,13 @@ def test_sigterm_ignoring_child_is_escalated_and_reaped(tmp_path: Path) -> None:
     _assert_pid_disappears(parent_pid)
 
 
-@pytest.mark.parametrize("timeout", [10, None])
+# The finite deadline only has to stay armed until the SIGINT lands; its size is
+# not the contract. 10 s bounded CPU-bound work before the interrupt (two
+# interpreter starts, a fork/exec and one or two full /proc censuses), which a
+# loaded unit shard outlasted (CI 49164626804: wall-clock RendererTimeoutError,
+# 2 of 2). Measured 0.2 s idle and 1.6 s at 15x CPU oversubscription, so 60 s
+# keeps the deadline far from that window and inside the 120 s per-test cap.
+@pytest.mark.parametrize("timeout", [60, None])
 @pytest.mark.posix_native  # POSIX-only process-group API
 def test_sigint_kills_process_group_reaps_and_reraises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout: float | None
@@ -544,6 +550,8 @@ def test_sigint_kills_process_group_reaps_and_reraises(
                 interrupted.append(True)
                 # Deliver SIGINT synchronously after ancestry has been
                 # captured, rather than racing the census subprocess itself.
+                # The fixture publishes the child pid when it forks, so this
+                # readiness never waits on the grandchild's interpreter start.
                 os.kill(os.getpid(), signal.SIGINT)
         return live
 

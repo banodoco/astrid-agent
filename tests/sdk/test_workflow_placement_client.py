@@ -5,10 +5,13 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from astrid.core.generation import settings
 from astrid.sdk.generation import GenerationFacade
@@ -170,25 +173,20 @@ def test_omitted_client_keeps_ambient_store_and_sequential_clients_are_isolated(
         ambient_target.stop()
 
 
-def test_existing_workflow_refusal_precedes_placement_store_access(monkeypatch, tmp_path):
-    from astrid.core.generation.preflight import GenerationReadinessError
+def test_two_output_source_reaches_the_placement_store(monkeypatch, tmp_path):
+    """Every declared sink is admitted; a two-output source is no longer refused up front."""
+    source = tmp_path / "sam-audio-separation.api.json"
+    shutil.copyfile(Path(__file__).parents[2] / "astrid/packs/h3_av/docs/workflows" / source.name, source)
+    resolved = []
 
-    source = tmp_path / "workflow.json"
-    source.write_text("{}", encoding="utf-8")
-    source.with_suffix(".vibe.json").write_text(json.dumps({"outputs": [
-        {"node_id": "9", "output_type": "SaveImage"},
-        {"node_id": "10", "output_type": "SaveVideo"},
-    ]}), encoding="utf-8")
-    monkeypatch.setattr(settings, "_store_factory",
-                        lambda: (_ for _ in ()).throw(AssertionError("placement was resolved early")))
+    def get_user_app_state(_key):
+        resolved.append(_key)
+        raise RuntimeError("placement was resolved")
 
-    try:
-        GenerationFacade().workflow(workflow=source, placement="auto", client=_client(_store("unused")))
-    except GenerationReadinessError as exc:
-        assert exc.code == "unsupported_output_cardinality"
-        assert "produces 2 outputs; Phase 1 supports exactly one" in str(exc)
-    else:
-        raise AssertionError("the existing two-output refusal was not preserved")
+    with pytest.raises(RuntimeError, match="placement was resolved"):
+        GenerationFacade().workflow(workflow=source, placement="auto", client=_client(SimpleNamespace(
+            get_user_app_state=get_user_app_state)), dry_run=True)
+    assert len(resolved) == 1
 
 
 def test_sdk_open_uses_one_health_and_handshake_for_workflow_schema_lookup(

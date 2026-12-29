@@ -198,6 +198,7 @@ def test_generic_host_cli_requires_existing_manifest_and_never_writes(
     assert not (tmp_path / ".astrid" / "astrid.sqlite3").exists()
 
 
+@pytest.mark.usefixtures("restore_generic_host_stop_handlers")
 def test_generic_host_cli_reads_explicit_manifest_without_sqlite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

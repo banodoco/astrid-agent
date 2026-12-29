@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -47,14 +48,40 @@ def source_manifest(source_checkout: Path, runtime_checkout: Path, runtime_envir
             "runtime_checkout": str(runtime_checkout), "runtime_environment": runtime_environment}
 
 
+RESOLUTION_PATTERN = re.compile(r"^[1-9][0-9]*x[1-9][0-9]*$")
+
+
+def probed_resolution(path: Path) -> str | None:
+    """The real ``WxH`` of a local media file, or ``None`` when it cannot be probed."""
+    from astrid.core.media import MediaProbeError
+    from astrid.sdk.authoring_media import _metadata
+
+    try:
+        metadata = _metadata(path)
+    except (MediaProbeError, OSError, ValueError):
+        return None
+    width, height = metadata.get("width"), metadata.get("height")
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        return None
+    return f"{width}x{height}"
+
+
+def _asset_record(media: Mapping[str, Any]) -> dict[str, Any]:
+    """One registry asset record: the media's identity plus its resolution when declared."""
+    record = {"media_id": media["object_id"],
+              "content_sha256": media["object_id"].removeprefix("sha256:"), "type": "video"}
+    resolution = media.get("resolution")
+    if isinstance(resolution, str) and RESOLUTION_PATTERN.match(resolution):
+        record["resolution"] = resolution
+    return record
+
+
 def media_only_publication(project_id: str, media: Sequence[Mapping[str, Any]], *, seconds: int = CLIP_SECONDS) -> dict[str, Any]:
     """The reference timeline: the clips end to end on one visual track, nothing else.
 
     ``_seed_timeline`` commits its ``parent_composition`` and admits its ``dependency_manifest`` media.
     """
-    assets = {f"clip{n}": {"media_id": m["object_id"],
-                            "content_sha256": m["object_id"].removeprefix("sha256:"), "type": "video"}
-              for n, m in enumerate(media, 1)}
+    assets = {f"clip{n}": _asset_record(m) for n, m in enumerate(media, 1)}
     clips = [{"id": f"clip-{n}", "clipType": "media", "track": "video", "asset": f"clip{n}",
               "at": seconds * (n - 1), "from": 0, "to": seconds, "speed": 1}
              for n in range(1, len(media) + 1)]
@@ -185,8 +212,10 @@ def build_reference(workdir: Path, *, env: Mapping[str, str], source_checkout: P
             clip = clips / f"clip{index + 1}.mp4"
             _run(ffmpeg_clip_argv(clip, index, seconds=seconds, size=size), env,
                  f"ffmpeg clip {index + 1}", None if tiny else FFMPEG_SECONDS)
-            media.append(service.ingest(project["id"], clip.read_bytes(), media_type="video/mp4", original_name=clip.name,
-                                        idempotency_key=f"journey-clip-{index + 1}")["data"])
+            ingested = service.ingest(project["id"], clip.read_bytes(), media_type="video/mp4", original_name=clip.name,
+                                      idempotency_key=f"journey-clip-{index + 1}")["data"]
+            resolution = probed_resolution(clip)
+            media.append({**ingested, "resolution": resolution} if resolution is not None else ingested)
         _seed_timeline(service, media_only_publication(project["id"], media, seconds=seconds))
     finally:
         service.close()

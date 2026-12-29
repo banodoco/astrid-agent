@@ -83,7 +83,7 @@ def test_h3_handle_resolution_merges_json_map_with_document_relative_siblings(tm
             "ordinal": 0, "digest": digest, "filename": "source.mp4",
         }]),
     )
-    monkeypatch.setattr(generation, "_resolve_invoke_destination",
+    monkeypatch.setattr(generation, "_resolve_invoke_project",
                         lambda **_kwargs: (None, "selected-project"))
     observed: dict = {}
 
@@ -182,7 +182,7 @@ def test_run_handle_passes_h3_validation_build_and_state_archive_with_same_asset
             "ordinal": 0, "digest": source_digest, "filename": "source.mp4",
         }]),
     )
-    monkeypatch.setattr(generation, "_resolve_invoke_destination",
+    monkeypatch.setattr(generation, "_resolve_invoke_project",
                         lambda **_kwargs: (None, "selected-project"))
     evidence: dict = {}
     job_dir = tmp_path / "h3-build"

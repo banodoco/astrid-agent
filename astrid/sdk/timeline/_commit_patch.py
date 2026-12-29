@@ -639,12 +639,14 @@ class CommitPatch:
             after = inverse_closure(self.outputs[step['id']], self.inverse_sources.get(ordinal, []),
                                     inverse_records=self.inverse_records.get(ordinal, ()))
             record = plan.records[ordinal]
-            # ABI-1 fork captures must stay exactly the four native bindings; the
-            # fork verifier has no legacy shape for physical effect pins. Every
-            # other legacy step keeps the pins Runtime needs for inverse.
-            fork_step = any(plan.records[i]['command']['op'] == 'occurrence.fork'
-                            for i in step['command_ordinals'])
-            if self.v2 or (self.active and not fork_step):
+            # A pure ABI-1 fork capture must stay exactly the four native
+            # bindings; the fork verifier has no legacy shape for physical
+            # effect pins. A legacy batch that also edits (a `[fork, edit]`
+            # step) keeps the pins Runtime needs for its inverse, and every v2
+            # step keeps them.
+            fork_only_step = all(plan.records[i]['command']['op'] == 'occurrence.fork'
+                                 for i in step['command_ordinals'])
+            if self.v2 or (self.active and not fork_only_step):
                 for index, effect in enumerate(step['patch']):
                     segment = next(((first, second) for source_ordinal in step['command_ordinals']
                         for stage, (first, second) in zip(

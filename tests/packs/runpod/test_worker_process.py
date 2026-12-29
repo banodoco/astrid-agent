@@ -557,6 +557,52 @@ def test_linux_owned_host_survives_launcher_and_exact_stop(tmp_path: Path, monke
         run(owner.stop(owned))
 
 
+@pytest.mark.linux_native
+def test_canonical_linux_birth_id_round_trips_from_dict_and_launch(
+    tmp_path: Path, owned_process_groups
+) -> None:
+    """#1064: the canonical Linux birth scope must survive the launcher, not spin to timeout.
+
+    A real owned host writes ``proc-start-ticks:<tick>;boot:<boot_id>;pidns:<inode>``;
+    ``from_dict`` accepts that exact handle and ``launch_owned_process`` returns it, while
+    the strict ``_identity`` charset still rejects ``;`` for pod/account/executor ids.
+    """
+    canonical = subject.process_birth_identity(os.getpid())
+    assert subject.linux_birth_scope(canonical) is not None
+    # The strict ownership identifier validator is unchanged, so ';' stays rejected there.
+    with pytest.raises(subject.WorkerProcessError):
+        subject._identity(canonical)
+    # A safe non-Linux birth token stays valid; a malformed or arbitrary ';' token does not.
+    assert subject._birth_identity("boot:567") == "boot:567"
+    for rejected in ("proc-start-ticks:1;boot:b", "not;a;birth", "proc-start-ticks:1;boot:b;pidns:0"):
+        with pytest.raises(subject.WorkerProcessError):
+            subject._birth_identity(rejected)
+
+    # A canonical scoped birth round-trips through the ownership marker reader.
+    restored = subject.WorkerProcessHandle.from_dict(
+        dataclasses.replace(handle(tmp_path), birth_id=canonical).as_dict()
+    )
+    assert restored.birth_id == canonical
+
+    # The launcher must return the host's canonical birth instead of looping to its 5 s deadline.
+    request = {
+        "binding": dataclasses.asdict(binding()),
+        "ownership_root": str(tmp_path / "owners"),
+        "incarnation": "canonical-birth-host",
+        "python_executable": sys.executable,
+        "argv": [sys.executable, "-c", "import time; time.sleep(30)"],
+    }
+    launched = subject.launch_owned_process(request)
+    owned_process_groups.add_group(launched["pgid"])
+    try:
+        assert subject.linux_birth_scope(launched["birth_id"]) is not None
+        assert subject.WorkerProcessHandle.from_dict(launched).birth_id == launched["birth_id"]
+    finally:
+        assert subject.stop_owned_process(
+            subject.WorkerProcessHandle.from_dict(launched)
+        )["stopped"] is True
+
+
 @pytest.mark.parametrize("epoch", [0, -1, True, "2"])
 def test_epoch_requires_positive_integer(epoch: Any) -> None:
     with pytest.raises(subject.WorkerProcessError, match="positive integer"):

@@ -57,14 +57,14 @@ the look plate, the character sheet and the previous anchor.
 
 ## 4. Model limits that split shots
 
-Read current limits with `astrid generate describe --entry h3`; these were true
-for H3 in Release 16 and drive the splitting rules:
+Read current limits with `astrid generate describe --entry h3`; the values
+below drive the splitting rules:
 
 | Limit | Value | Consequence |
 | --- | --- | --- |
 | Frame grid | 24 fps | Cut points and ranges on whole frames |
 | Reference clips | video/audio 2–15 s each, 15 s totals | Voice references of 2–15 s; one voice recording ≤ 15 s |
-| Continuation size | 1024×576 | Continuations are upscaled/cropped to the project frame |
+| Default canvas | 1024×576 when `output.size` is omitted, continuations included; a default, not a hard limit (each side 32–16384 in multiples of 32) | Without `output.size`, continuations are upscaled/cropped to the project frame |
 | Timeline still | 1 or 4 frames; the rest is generated | An anchor is a first frame, not an end frame |
 | Endpoints | A bridge that keeps two placed clips at both ends is not supported in one job | You cannot force a segment to end on the next anchor: cut on action at beat changes, or continue from the previous take with the next anchor as a reference |
 | References | ≤ 9 images, 3 videos, 3 audio, 12 total | Enough for anchor + look plate + sheet + previous |

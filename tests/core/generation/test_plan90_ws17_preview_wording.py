@@ -17,7 +17,10 @@ import pytest
 from astrid.core.generation import requirements
 
 
-BOUNDARY = "This preview is read-only. Grant-dependent apply is unavailable in Release 17."
+# Replaces the retired Release 17 deferral text (Lead ruling #2449 7683642196):
+# apply now exists, and the preview still names what changes the target.
+BOUNDARY = ("This preview is read-only. Only --apply with the exact digest of an approved "
+            "plan changes the target, and apply refuses while this issue remains.")
 
 
 def _case():
@@ -42,6 +45,7 @@ def _project(value, args, source, code, **kwargs):
     assert retry[:4] == ["astrid", "generate", "requirements", str(source)]
     assert "--apply" not in retry
     assert BOUNDARY in fix["instruction"]["step"]
+    assert "Release 17" not in fix["instruction"]["step"]
     return issue, fix
 
 

@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import readline from 'node:readline';
 import {createRequire, syncBuiltinESMExports} from 'node:module';
 import { openBrowser, renderFrames, selectComposition } from '@remotion/renderer';
-import { sharedBrowserExecutable } from '../shared-browser.mjs';
+import { chromeModeForExecutable, sharedBrowserExecutable } from '../shared-browser.mjs';
 
 // Retain the owner's startup temp context before requests can replace TMPDIR.
 // A warm Chrome profile must outlive each invocation's temporary media tree.
@@ -148,6 +148,11 @@ function failureDetails(error, depth = 0) {
     stack: String(value.stack ?? '').slice(0, 4096)};
   if (Array.isArray(value.coldLaunchObservations)) {
     details.cold_launches = value.coldLaunchObservations;
+    // Chrome explains its own startup failure on stderr; surface the tail
+    // directly instead of leaving it inside every observation.
+    const tails = value.coldLaunchObservations
+      .map(record => record?.stderr?.tail).filter(tail => typeof tail === 'string' && tail);
+    if (tails.length) details.child_stderr_tail = tails.join('').slice(-8192);
   }
   if (depth < 2 && value.cause !== undefined) details.cause = failureDetails(value.cause, depth + 1);
   return details;
@@ -176,6 +181,17 @@ async function closeSession() {
   projectDir = null;
 }
 
+// The browser launch for one admitted request. An explicit chromeMode wins;
+// otherwise the mode follows the executable Remotion will actually launch, so
+// an override pointing at Chrome for Testing is not launched as a shell.
+function browserLaunchOptions(request) {
+  const browserExecutable = request.browserExecutable ?? sharedBrowserExecutable() ?? null;
+  return {browserExecutable,
+    chromeMode: request.chromeMode ?? chromeModeForExecutable(browserExecutable) ?? 'headless-shell',
+    chromiumOptions: {headless: true}, logLevel: 'error'};
+}
+
+
 async function startSession(request) {
   await closeSession();
   projectDir = resolve(request.projectDir);
@@ -185,8 +201,7 @@ async function startSession(request) {
   // Read the admitted request field directly, so a previous request or
   // inherited owner environment cannot silently enable this diagnostic.
   const diagnosticsEnabled = request.environment?.ASTRID_FRAME_WORKER_CHROME_DIAGNOSTICS === '1';
-  const options = {browserExecutable: request.browserExecutable ?? sharedBrowserExecutable() ?? null,
-    chromiumOptions: {headless: true}, logLevel: 'error'};
+  const options = browserLaunchOptions(request);
   try {
     browser = await openRetainedColdBrowser(options, diagnosticsEnabled);
   } catch (firstError) {
@@ -318,7 +333,8 @@ const applyFrameRequestEnvironment = (target, environment) => {
   Object.assign(target, environment ?? {});
 };
 
-export const _test = { framesOptions, frameDiagnostics, boundsCollector, applyFrameRequestEnvironment };
+export const _test = { framesOptions, frameDiagnostics, boundsCollector, applyFrameRequestEnvironment,
+  browserLaunchOptions, failureDetails };
 
 async function renderRequest(request) {
   if (sessionCleanupError) throw sessionCleanupError;

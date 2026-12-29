@@ -171,6 +171,11 @@ class GenerationResult:
     #: Per-output backend metadata, aligned with image_paths.
     output_metadata: list[dict[str, Any]] = field(default_factory=list)
 
+    #: Plan 37 ``destination`` result block, attached by the facade when the
+    #: request named one: the saved variant's identity and the timeline step's
+    #: ``placed``/``failed``/``not_requested`` outcome. ``None`` without one.
+    destination: dict[str, Any] | None = None
+
     @property
     def ok(self) -> bool:
         """A generation succeeded exactly when it carries no :class:`ExecError`."""
@@ -214,6 +219,7 @@ class GenerationResult:
             "logs": self.logs,
             "backend_metadata": self.backend_metadata,
             "diagnostics_path": str(self.diagnostics_path) if self.diagnostics_path else None,
+            "destination": self.destination,
         }
         return result
 
@@ -240,12 +246,26 @@ class GenerationResult:
                 recovery=error_raw.get("recovery", ""),
             )
 
+        # Settled payloads may carry only the manifest, which records the
+        # backend's measured duration; never let rehydration lose it to the
+        # 0 default. An explicit positive top-level value wins.
+        duration_ms = data.get("duration_ms", 0)
+        if not duration_ms:
+            manifest = data.get("manifest")
+            candidate = manifest.get("duration_ms") if isinstance(manifest, dict) else None
+            if isinstance(candidate, bool):
+                candidate = None
+            elif isinstance(candidate, float) and candidate.is_integer():
+                candidate = int(candidate)
+            if isinstance(candidate, int) and candidate > 0:
+                duration_ms = candidate
+
         return cls(
             image_paths=image_paths,
             seed_used=data.get("seed_used", 0),
             model_actual=data.get("model_actual", ""),
             cost_usd=data.get("cost_usd"),
-            duration_ms=data.get("duration_ms", 0),
+            duration_ms=duration_ms,
             applied_features=list(data.get("applied_features", [])),
             dropped_features=list(data.get("dropped_features", [])),
             request_id=data.get("request_id"),
@@ -266,6 +286,7 @@ class GenerationResult:
             logs=list(data.get('logs', [])),
             backend_metadata=dict(data.get("backend_metadata") or {}),
             diagnostics_path=Path(diagnostics_raw) if diagnostics_raw else None,
+            destination=data.get("destination"),
         )
 
 

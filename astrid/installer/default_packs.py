@@ -249,10 +249,87 @@ def _matches(manifest: dict, root: Path) -> bool:
         return _matches_locked(manifest, root)
 
 
+def _selected_default_pins(manifest: dict, snapshot, *, candidates=()) -> dict:
+    """Project the existing companion policy from verified, already-local packs.
+
+    The collection supplies removal/retained-origin context. Candidate groups
+    supply exact release metadata, including a prepared version during recovery.
+    Nothing is acquired, built or published to answer this read-only question.
+    """
+    _load()
+    from astrid.core.pack.canonical import validate_canonical_pack
+    from astrid.core.pack.defaults import _requested_pack_ids, select_default_addons
+    from astrid.core.pack.release_manifest import admitted_pack_pin
+    from astrid.core.pack.transaction import _BUNDLED_CORE_ROOT, _facts, _paths
+
+    source, revision, packs, _digests = _default_pins(manifest)
+    approved = manifest.get("packs", {})
+    requested = _requested_pack_ids(manifest, packs)
+    if set(requested) == set(packs):
+        return approved  # Legacy/all-pins manifests retain their strict policy.
+    source = _git_source(source) if source else None
+    removed = frozenset(snapshot.removals)
+    requested = tuple(i for i in requested if i not in removed)
+    pins = {i: {**pin, "repo": source} for i, pin in approved.items()}
+    staged = {}
+    for pack_id, pin in approved.items():
+        for candidate in candidates or (snapshot,):
+            path = candidate.paths.get(pack_id)
+            if path is None:
+                continue
+            try:
+                with group_read_lock(path.parent):
+                    verify_release_default(path, pin)
+                    metadata = validate_canonical_pack(path, expected_pack_id=pack_id).definition.to_dict()
+                staged[pack_id] = (metadata, pins[pack_id])
+                break
+            except (OSError, ValueError, PackInstallError):
+                # An unavailable unselected optional pack is irrelevant. The
+                # selector refuses if a reachable companion needs this entry.
+                continue
+    if any(i not in staged for i in requested):
+        raise PackInstallError("pin_mismatch", "A selected default has no exact admitted source metadata.")
+    hosts = {i: staged[i][0] for i in requested}
+    installed_origins = {}
+    for pack_id, path in snapshot.paths.items():
+        pin = (admitted_pack_pin(path) if pack_id in snapshot.pins
+               else read_pin(path / "PIN") if (path / "PIN").is_file() else {})
+        if pin is None:
+            raise PackInstallError("pin_mismatch", "A retained pack lost its canonical PIN binding.")
+        origin = pin.get("origin", "folder")
+        installed_origins[pack_id] = (
+            "other_source" if origin == "default" and pin.get("source", "").split("#", 1)[0] != source
+            else origin)
+        if pack_id not in hosts and pack_id not in removed and pack_id != "personal" and origin != "default":
+            metadata, _facts_record = _facts(path)
+            if metadata.get("default_addons"):
+                hosts[pack_id] = metadata
+    for pack_id, path in _paths(_BUNDLED_CORE_ROOT).items():
+        if pack_id == "personal" or pack_id in removed:
+            continue
+        installed_origins.setdefault(pack_id, "core")
+        if pack_id in hosts:
+            continue
+        try:
+            metadata = validate_canonical_pack(path, expected_pack_id=pack_id).definition.to_dict()
+        except (OSError, ValueError):
+            continue  # Match the transaction's canonical bundled-host policy.
+        if metadata.get("default_addons"):
+            hosts[pack_id] = metadata
+    selection = select_default_addons(
+        requested=requested, hosts=hosts, approved_pins=pins, staged=staged,
+        source=source, revision=revision, origin="default",
+        installed_origins=installed_origins, removed=removed)
+    return {i: approved[i] for i in selection.pack_ids}
+
+
 def _matches_locked(manifest: dict, root: Path) -> bool:
     _load()
     snapshot = read_group(root)
-    wanted = manifest.get("packs", {})
+    try:
+        wanted = _selected_default_pins(manifest, snapshot)
+    except (OSError, ValueError, PackInstallError):
+        return False
     for pack_id, pin in wanted.items():
         if pack_id in snapshot.removals:
             continue
@@ -364,11 +441,46 @@ def _validate_receipt(record: dict, folder: Path, root: Path, manifest: dict) ->
                     or value["pack_ids"] != sorted(set(value["pack_ids"]))
                     or not isinstance(value["pins"], dict) or set(value["pins"]) != set(value["pack_ids"])):
                 raise ValueError("Invalid prepared group identity.")
+            selected_pins = manifest.get("packs", {})
+            if kind == "publication" and "requested_packs" in manifest:
+                from astrid.core.pack.defaults import _requested_pack_ids
+
+                _source, _revision, approved, _digests = _default_pins(manifest)
+                if set(_requested_pack_ids(manifest, approved)) != set(approved):
+                    # A receipt describes its own publication, not today's
+                    # user choices. Before exchange the prior is live; after
+                    # exchange it is retained under this exact transaction ID.
+                    with group_read_lock(root):
+                        active = read_group(root)
+                        previous_identity = (value["previous_transaction_id"], value["previous_revision"])
+                        retained = root.parent / ".astrid-retired" / value["transaction_id"]
+                        prior = active
+                        if (prior.transaction_id, prior.revision) != previous_identity:
+                            if not retained.is_dir():
+                                raise ValueError("The receipt's prior collection is unavailable.")
+                            prior = read_group(retained)
+                        if (prior.transaction_id, prior.revision) != previous_identity:
+                            raise ValueError("The receipt's prior collection identity changed.")
+                        prepared = _read_record(folder / _PREPARED, required=True)
+                        if (prepared.get("schema") != _SCHEMA
+                                or prepared.get("manifest_sha256") != record["manifest_sha256"]):
+                            raise ValueError("The receipt's prepared release changed.")
+                        stage = folder / "default-packs-stage/packs"
+                        with group_read_lock(stage):
+                            staged = read_group(stage)
+                            if (staged.transaction_id, staged.revision) != (prepared.get("transaction_id"), prepared.get("revision")):
+                                raise ValueError("The prepared release collection identity changed.")
+                            candidates = [staged, active]
+                            if retained.is_dir():
+                                candidates.append(read_group(retained))
+                            selected_pins = _selected_default_pins(manifest, prior, candidates=candidates)
+                        if not set(selected_pins) <= set(value["pins"]):
+                            raise ValueError("Publication omits a selected default.")
             for pack_id, pin in value["pins"].items():
                 if pin is not None and _validate_pin(pin)["origin"] != "default":
                     raise ValueError("Default delivery cannot roll back a user pack.")
                 if kind == "publication":
-                    selected = manifest["packs"].get(pack_id)
+                    selected = selected_pins.get(pack_id)
                     expected = (None if selected is None else {"version": 1, "origin": "default",
                                 "source": _git_source(selected["repo"]) + "#" + pack_id,
                                 "commit": selected["commit"], "digest_rule": "pack-tree-v1", "digest": selected["digest"]})

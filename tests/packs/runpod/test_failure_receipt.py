@@ -158,15 +158,10 @@ def test_input_rejected_diagnostic_keeps_only_allowlisted_facts(machine_case, re
     c = machine_case
     frame = {"code": "input_rejected", "category": "input", "node_id": "1", "node_class": "TextToSpeech",
              "field": "speaker", "constraint": "enum"}
-    original = c.pod.exec
-
-    def with_frame(command, timeout=600):
-        if command.startswith("tail -c") and command.endswith("/stdout"):
-            return 0, FRAME + json.dumps(frame) + "\n", ""
-        return original(command, timeout)
-
+    # SP-4: the failed job's own command pipes the diagnostic producer's frame into
+    # its report, which is exactly the bytes the one return archive carries back.
+    c.pod.report_filter = lambda _stdout: FRAME + json.dumps(frame) + "\n"
     c.pod.fail_jobs = {" generate cpu-image "}
-    c.pod.exec = with_frame
     _run(c, receipts)
     receipt = _only(receipts)
     assert receipt["stage"] == "workflow_validation" and receipt["stage_basis"] == "diagnostic"
@@ -367,7 +362,8 @@ def test_host_job_function_puts_timing_on_terminal_machine_and_writes_the_receip
 
     c = machine_case
     _claim_machine(c)
-    monkeypatch.setattr(machine_run, "resolve_machine", lambda kind: SimpleNamespace(for_host=lambda *a, **k: c.machine))
+    selected = SimpleNamespace(lifecycle=None, paid=None, for_host=lambda *a, **k: c.machine)
+    monkeypatch.setattr(machine_run, "resolve_machine", lambda *_: pytest.fail("second machine lookup"))
     monkeypatch.setattr(failure_receipt, "failures_root", lambda: receipts)
     context = SimpleNamespace(get=lambda **k: c.adapter, begin=lambda *a: None, done=lambda *a: None)
 
@@ -378,7 +374,7 @@ def test_host_job_function_puts_timing_on_terminal_machine_and_writes_the_receip
 
     def host_job(job, terminal):
         return generic_host.GenericPackHost._run_machine_job(
-            host, SimpleNamespace(id="vibecomfy.run"), {}, job.policy, context, dict(job.inputs),
+            host, SimpleNamespace(id="vibecomfy.run"), {}, job.policy, (context, selected), dict(job.inputs),
             root=job.scratch, output_root=job.scratch / "outputs", cancelled=lambda: False,
             cancel_signal=None, task_id="task", attempt_id=job.attempt_id, fence=1, terminal=terminal)
 
@@ -388,6 +384,7 @@ def test_host_job_function_puts_timing_on_terminal_machine_and_writes_the_receip
                         lambda task: {"metadata": {"model": "cpu-image", "mode": "t2i"}})
     monkeypatch.setenv("ASTRID_MACHINE_POLL_SECONDS", "0")
     host_job(good, ok)
+    ok.pop("machine_finalizer")(True)  # Simulate the host's confirmed terminal publication.
     assert ok["machine"]["timing"]["phases"]["execution"]["seconds"] is not None and ok["machine"]["files"]
     assert not receipts.exists()
 
@@ -395,6 +392,7 @@ def test_host_job_function_puts_timing_on_terminal_machine_and_writes_the_receip
     bad = {}
     with pytest.raises(rm.MachineError):
         host_job(c.job(2), bad)
+    bad.pop("machine_finalizer")(True)
     receipt = _only(receipts)
     assert receipt["identity"]["attempt_id"] == "attempt-2" and receipt["stage"] == "execution"
     assert bad["machine"]["timing"] == receipt["timing"]
@@ -433,7 +431,8 @@ def test_a_non_runpod_machine_failure_writes_no_runpod_receipt_and_no_timing(tmp
         def release(self, lease, success):  # pragma: no cover - claim fails first
             raise AssertionError("nothing was claimed")
 
-    monkeypatch.setattr(machine_run, "resolve_machine", lambda kind: SimpleNamespace(for_host=lambda *a, **k: Other()))
+    selected = SimpleNamespace(lifecycle=None, paid=None, for_host=lambda *a, **k: Other())
+    monkeypatch.setattr(machine_run, "resolve_machine", lambda *_: pytest.fail("second machine lookup"))
     monkeypatch.setattr(failure_receipt, "failures_root", lambda: tmp_path / "failures")
     monkeypatch.setattr(generic_host, "_task_generation_intent", lambda task: {"metadata": {"model": "cpu-image"}})
     context = SimpleNamespace(get=lambda **k: None, begin=lambda *a: None, done=lambda *a: None)
@@ -444,10 +443,21 @@ def test_a_non_runpod_machine_failure_writes_no_runpod_receipt_and_no_timing(tmp
 
     with pytest.raises(RuntimeError, match="no capacity"):
         generic_host.GenericPackHost._run_machine_job(
-            Host(), SimpleNamespace(id="vibecomfy.run"), {}, {"kind": "other"}, context, {},
+            Host(), SimpleNamespace(id="vibecomfy.run"), {}, {"kind": "other"}, (context, selected), {},
             root=tmp_path, output_root=tmp_path / "out", cancelled=lambda: False, cancel_signal=None,
             task_id="task", attempt_id="a1", fence=1, terminal=terminal)
-    assert seen["timing"] is None and terminal == {}
+    assert seen["timing"] is None
+    # SP-5: the fail-closed path records ONE shared machine execution receipt — the
+    # run was never fetched, so it published nothing — and never a RunPod receipt.
+    # The receipt carries only the shared, provider-neutral contract fields: no
+    # RunPod identity, no timing and no private provider text (the RuntimeError
+    # message is never copied into it).
+    assert terminal == {"machine": {"execution_receipt": {
+        "schema": "astrid.execution-receipt.v1", "schema_version": 1,
+        "request_digest": None, "transport": "machine", "outcome": "not_fetched",
+        "task_id": "task", "attempt_id": "a1", "outputs": [],
+    }}}
+    assert "no capacity" not in json.dumps(terminal) and "private" not in json.dumps(terminal)
     assert not (tmp_path / "failures").exists()
 
 

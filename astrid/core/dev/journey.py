@@ -39,6 +39,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from runtime_protocol import platform
 
 from astrid.core.dev import reference_realm
+from astrid.sdk.workspace_client import PROTOCOL, SCHEMA_DIGEST, WorkspaceClient, WorkspaceClientError
 
 # No phase is judged by how long it takes: durations and machine load are recorded for information.
 # A command is stopped only when it is genuinely hung, with no exit within a ceiling many times its
@@ -425,6 +426,22 @@ def _free_port() -> int:
         return probe.getsockname()[1]
 
 
+def _quick_workspace_refs(endpoint: str, token: str, *, realm_id: str, instance_id: str) -> tuple[dict, dict]:
+    """Bind both listings to the same adopted Runtime, including its boot session."""
+    client = WorkspaceClient(endpoint, token)
+    health = client.health()
+    handshake = client.handshake("astrid-quick-journey", "1", ["handshake", "projects:read"])
+    authority = client.expected_authority()
+    if (not authority or authority["realm_id"] != realm_id or authority["runtime_instance_id"] != instance_id
+            or any(row["protocol"] != PROTOCOL or row["schema_digest"] != SCHEMA_DIGEST for row in (health, handshake))):
+        raise JourneyFailure("quick_browser", "Runtime handshake or health does not match the adopted workspace")
+    projects, _ = client.list_projects(limit=100)
+    project = next(row for row in projects if row["slug"] == reference_realm.PROJECT_SLUG)
+    timelines, _ = client.list_timelines(project["project_id"], limit=100)
+    timeline = next(row for row in timelines if row["timeline_id"] == reference_realm.TIMELINE_ID)
+    return project, timeline
+
+
 def _quick_browser_exchange(runner: Runner, *, root: Path, env: dict[str, str], app_checkout: Path,
                             source_manifest: Path, revisions: Mapping[str, Any], realm_id: str,
                             runtime_checkout: Path, source_checkout: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -434,15 +451,12 @@ def _quick_browser_exchange(runner: Runner, *, root: Path, env: dict[str, str], 
     try:
         discovery = json.loads(discovery_file.read_text())
         instance_id = discovery["runtime_instance_id"]
+        if discovery.get("active_realm") != realm_id or not instance_id:
+            raise JourneyFailure("quick_browser", "running Runtime identity does not match the adopted realm")
         endpoint, token = read_runtime_access(data_root)
-        projects = runtime_request(endpoint, "GET", "/v1/projects?limit=100", token=token)["items"]
-        project = next(row for row in projects if row["slug"] == reference_realm.PROJECT_SLUG)
-        timelines = runtime_request(endpoint, "GET", f"/v1/projects/{project['project_id']}/timelines?limit=100", token=token)["items"]
-        timeline = next(row for row in timelines if row["timeline_id"] == reference_realm.TIMELINE_ID)
-    except (OSError, ValueError, KeyError, StopIteration, JourneyFailure) as exc:
+        project, timeline = _quick_workspace_refs(endpoint, token, realm_id=realm_id, instance_id=instance_id)
+    except (OSError, ValueError, KeyError, StopIteration, JourneyFailure, WorkspaceClientError) as exc:
         raise JourneyFailure("quick_browser", f"cannot describe the adopted QUICK workspace: {exc}") from exc
-    if discovery.get("active_realm") != realm_id or not instance_id:
-        raise JourneyFailure("quick_browser", "running Runtime identity does not match the adopted realm")
     app_credentials = data_root / "credentials" / "product.json"
     if not app_credentials.is_file():
         app_credentials = astrid_credential

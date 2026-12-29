@@ -25,12 +25,96 @@ from astrid.core.util.generation_helpers import (
     output_suffix,
 )
 from astrid.core.util.http import (
+    WAVESPEED_API_URL,
     HttpClient,
     default_client,
+    wavespeed_poll,
+    wavespeed_submit,
     wavespeed_submit_and_poll,
 )
 
 logger = logging.getLogger(__name__)
+
+
+#: Reference parameters whose bytes the host cannot bind before a managed step.
+_REFERENCE_PARAMS = frozenset({
+    "image_ref", "image_refs", "mask_ref", "image_end_ref", "video_ref", "video_refs",
+    "audio_ref", "audio_refs",
+})
+
+
+def declared_request(entry: ModelEntry, mode: str, params: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Return the endpoint and the exact provider payload for one reference-free WaveSpeed request.
+
+    A managed step binds this payload to its approval, so the host and the action
+    compute it the same way. A request that names a local reference is refused:
+    the approval cannot bind bytes the host has not seen.
+    """
+    from astrid.core.execution.managed_service import ManagedServiceRefused
+
+    try:
+        backend_spec: BackendSpec = entry.modes[mode].backends["wavespeed"]
+    except KeyError as exc:
+        raise ValueError(
+            f"model {getattr(entry, 'id', '?')!r} mode {mode!r} has no wavespeed backend"
+        ) from exc
+    param_map: dict[str, str] = dict(backend_spec.param_map)
+    if not param_map:
+        param_map = dict(WavespeedBackend.DEFAULT_PARAM_MAP.get(mode, {}))
+    payload: dict[str, Any] = {}
+    for canon, remote_param in param_map.items():
+        if canon == "count":
+            continue
+        if canon not in params or params[canon] is None:
+            continue
+        if canon in _REFERENCE_PARAMS:
+            raise ManagedServiceRefused(
+                f"managed wavespeed step {getattr(entry, 'id', '?')}@{mode} cannot bind the local "
+                f"reference {canon!r}"
+            )
+        payload[remote_param] = params[canon]
+    for hint_key, hint_value in (backend_spec.hints or {}).items():
+        if hint_key == "guidance_scale_override":
+            payload["guidance_scale"] = hint_value
+        else:
+            payload.setdefault(hint_key, hint_value)
+    return backend_spec.endpoint, payload
+
+
+def _complete_managed_wavespeed(managed: Any, client: HttpClient, endpoint: str,
+                                api_key: str, *, wait: int | None) -> dict[str, Any]:
+    """Complete one approved WaveSpeed step through the host's C25-03 store.
+
+    The prediction id is acknowledged durably before the first poll; a restart
+    reattaches to it without a second submit. Only the approved outbound fields
+    travel, so the request cannot drift from its approval.
+    """
+    from astrid.core.execution.managed_service import ManagedProviderTransport, complete_step
+
+    def submit_fn(fields: dict[str, Any]) -> str:
+        return wavespeed_submit(client, endpoint, dict(fields), api_key)["prediction_id"]
+
+    def poll_fn(call_id: str) -> dict[str, Any]:
+        return wavespeed_poll(
+            client,
+            {"prediction_id": call_id,
+             "result_url": f"{WAVESPEED_API_URL}/api/v3/predictions/{call_id}/result"},
+            api_key,
+            max_wait_sec=wait or 600,
+        )
+
+    transport = ManagedProviderTransport(
+        provider=managed.step.approval.provider,
+        operation=managed.step.approval.operation,
+        submit_fn=submit_fn,
+        poll_fn=poll_fn,
+    )
+    reply, _first = complete_step(
+        managed.step, managed.journal, transport,
+        outbound=dict(managed.step.approval.outbound),
+        input_digests=managed.input_digests,
+    )
+    return dict(reply["result"])
 
 
 # ---------------------------------------------------------------------------
@@ -81,6 +165,8 @@ class WavespeedBackend(BackendAdapter):
         mode: str,
         params: dict[str, Any],
         out_dir: Path,
+        *,
+        managed: Any | None = None,
     ) -> GenerationResult:
         mode_spec = entry.modes[mode]
         backend_spec: BackendSpec = mode_spec.backends["wavespeed"]
@@ -116,12 +202,15 @@ class WavespeedBackend(BackendAdapter):
 
         # --- submit + poll ---------------------------------------------------
         t0 = time.monotonic()
-        result = wavespeed_submit_and_poll(
-            self._client,
-            endpoint,
-            payload,
-            api_key,
-        )
+        if managed is not None:
+            result = _complete_managed_wavespeed(managed, self._client, endpoint, api_key, wait=None)
+        else:
+            result = wavespeed_submit_and_poll(
+                self._client,
+                endpoint,
+                payload,
+                api_key,
+            )
         duration_ms = int((time.monotonic() - t0) * 1000)
 
         # --- extract metadata ------------------------------------------------

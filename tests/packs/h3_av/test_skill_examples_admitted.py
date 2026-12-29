@@ -458,6 +458,7 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
                           source_range=[{'frame': 7}, {'frame': 46}])
     assignments = [hole['name'] + '=' + json.dumps(values[hole['name']]) for hole in document['template']['holes']]
     request = fill(document, assignments)
+    assert "continuation" not in request
     path = tmp_path / 'request.json'
     path.write_text(json.dumps(request))
     observed = {}
@@ -479,6 +480,20 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
         assert graph['prefix_assemble']['class_type'] == 'MiniMaxH3AssembleExtension'
         assert graph['timed_guide_0']['class_type'] == 'MiniMaxH3AddGuide'
         assert graph['timed_guide_0']['inputs']['frame_idx'] == 62
+
+
+def test_typed_extension_emits_flag_free_document():
+    from fractions import Fraction
+    from astrid.packs.h3_av.shared.spec import H3Spec, Operation, Source, _normalize_spec
+
+    operation = Operation("extend", (Fraction(2), Fraction(3)), stream="av")
+    spec = H3Spec("Continue the action.", Fraction(3),
+                  Source("source", (Fraction(0), Fraction(2))), ops=(operation,))
+    document = {}
+    normalized = _normalize_spec(spec, None, request_document=document)
+    assert "continuation" not in document
+    assert normalized.ops == (operation,)
+    assert normalize_request(document).canonical.ops == (operation,)
 
 
 def test_installed_template_occurrence_dry_run_and_replay(tmp_path, monkeypatch, capsys):
@@ -595,7 +610,9 @@ def _guard_skill_prose_fields(text, schema):
     # explicitly documented non-fields. Unknown identifiers cannot silently
     # become invented request fields.
     nonfields = {'describe', 'end', 'template', 'request'}
-    for token in re.findall(r'`([^`]+)`', text):
+    # Match complete backtick delimiters so a fenced command cannot consume
+    # one delimiter of a later inline field and hide that field from the guard.
+    for _, token in re.findall(r'(?<!`)(`+)(?!`)(.*?)\1(?!`)', text, re.S):
         if re.fullmatch(r'[a-z_][a-z_0-9]*', token):
             assert token in fields or token in nonfields, token
         match = re.fullmatch(r'role:\s*([a-z_]+)', token)
@@ -617,23 +634,69 @@ def test_skill_recipe_links_resolve_to_installed_templates():
         assert find(f'h3:{name}')['template']['name'] == name
 
 
-def test_skill_guards_reject_bad_prose():
-    """Negative controls exercise forms outside the kind table and links."""
-    text = SKILL.read_text()
+@pytest.mark.parametrize(('guard', 'bad', 'reason'), [
+    pytest.param(_guard_skill_recipes_and_requests,
+                 ' Inline request: `{"version": 2, "prompt": "x"}`.',
+                 'inline request text', id='inline-json-request'),
+    pytest.param(_guard_skill_recipes_and_requests,
+                 ' Inline version: 2 and prompt: x.',
+                 'request text', id='inline-request-fields'),
+    pytest.param(_guard_skill_recipes_and_requests,
+                 '\nversion: 2\nprompt: x\n',
+                 'request text', id='multiline-request-fields'),
+    pytest.param(_guard_skill_recipes_and_requests,
+                 ' Try h3:imaginary-recipe for this shot.',
+                 'imaginary-recipe', id='unknown-recipe'),
+    pytest.param(_guard_skill_prose_fields, ' Set settings.imaginary to 1.',
+                 'settings.imaginary', id='unknown-setting'),
+    pytest.param(_guard_skill_prose_fields, ' Set settings.turbo.imaginary to 1.',
+                 'settings.turbo.imaginary', id='unknown-nested-setting'),
+    pytest.param(_guard_skill_prose_fields, ' Set `imaginary_field` to 1.',
+                 'imaginary_field', id='unknown-bare-field'),
+    pytest.param(_guard_skill_prose_fields, ' Use `role: imaginary`.',
+                 'role: imaginary', id='invalid-role-value'),
+])
+@pytest.mark.parametrize('context', [
+    pytest.param('', id='plain'),
+    pytest.param('\n```sh\nastrid generate templates show h3:NAME\n```\n',
+                 id='after-shell-fence'),
+])
+def test_skill_guards_reject_bad_prose(guard, bad, reason, context):
+    """Each control is invalid and rejected for its own reason, even after a fence."""
+    import re
     from astrid.core.generation.templates import installed
+
+    text = SKILL.read_text() + context
     names = {name.removeprefix('h3:') for name, _, _ in installed() if name.startswith('h3:')}
     schema = json.loads((SKILL.parent.parent / 'schemas/request.v2.json').read_text())
-    _guard_skill_prose_fields(text, schema)
-    for bad in (' Inline request: `{"version": 2, "prompt": "x"}`.',
-                ' Inline version: 2 and prompt: x.',
-                '\nversion: 2\nprompt: x\n',
-                ' Try h3:imaginary-recipe for this shot.'):
-        with pytest.raises(AssertionError):
-            _guard_skill_recipes_and_requests(text + bad, names)
-    for bad in (' Set settings.imaginary to 1.', ' Set settings.turbo.imaginary to 1.', ' Set `imaginary_field` to 1.',
-                ' Use `role: imaginary`.'):
-        with pytest.raises(AssertionError):
-            _guard_skill_prose_fields(text + bad, schema)
+    if guard is _guard_skill_prose_fields:
+        allowed = schema
+        # Check the live schema before expecting rejection: a newly admitted
+        # field or value must not silently turn a control into valid prose.
+        if reason == 'settings.imaginary':
+            assert 'imaginary' not in schema['$defs']['settings']['properties']
+        elif reason == 'settings.turbo.imaginary':
+            assert 'imaginary' not in schema['$defs']['settings']['properties']['turbo']['properties']
+        elif reason == 'role: imaginary':
+            # role is real; this control rejects its value, not its field name.
+            assert 'imaginary' not in schema['$defs']['media']['properties']['role']['enum']
+        else:
+            fields, nodes = set(), [schema]
+            while nodes:
+                node = nodes.pop()
+                if isinstance(node, dict):
+                    fields.update(node.get('properties', {}))
+                    nodes.extend(node.values())
+                elif isinstance(node, list):
+                    nodes.extend(node)
+            assert reason not in fields, reason
+    else:
+        allowed = names
+        if reason == 'imaginary-recipe':
+            assert reason not in names
+    guard(text, allowed)
+    with pytest.raises(AssertionError, match=rf'^{re.escape(reason)}(?:\n|$)'):
+        guard(text + bad, allowed)
 
 
 def test_skill_kind_table_matches_describe_and_schema():
@@ -676,6 +739,15 @@ def test_skill_length_leaves_room_for_later_sections():
     actual = len(SKILL.read_text().splitlines())
     allowed = 120
     assert actual <= allowed, f'H3 skill has {actual} lines; allowed {allowed}'
+
+
+def test_skills_tell_the_agent_to_follow_the_task_it_admits():
+    """I29 (#3474): an admitted `--no-wait` job is followed, not watched by polling `tasks show`."""
+    retake = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av/docs/retake/takes/SKILL.md"
+    for label, path in (("h3_av generate skill", SKILL), ("retake takes skill", retake)):
+        prose = " ".join(path.read_text(encoding="utf-8").split())
+        assert "astrid tasks follow <task> --project <P>" in prose, label
+        assert "in the background" in prose, label
 
 
 @pytest.mark.parametrize(("name", "frames", "holds"), [

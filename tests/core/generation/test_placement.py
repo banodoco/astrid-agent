@@ -110,3 +110,25 @@ def test_policy_is_typed():
     with pytest.raises(AstridError):
         PlacementPolicy.from_mapping({"idle_timeout_s": -1})
     assert PlacementPolicy.from_mapping({"gpu_types": ["A100"]}).gpu_types == ("A100",)
+
+
+def test_listing_hint_never_admits_a_machine_during_registry_failure(monkeypatch):
+    from astrid.core.extensions.registry import ExtensionRegistry
+
+    def fail_load(self):
+        raise RuntimeError('registry unavailable')
+
+    monkeypatch.setattr(ExtensionRegistry, 'load', fail_load)
+    monkeypatch.setattr(placements, '_runpod_leases', lambda kind: pytest.fail('read unavailable journal'))
+    with pytest.raises(AstridError, match='registry unavailable'):
+        placements.validate_placement(Placement(kind='runpod', machine='pod-a'))
+    assert placements.validate_placement(Placement()) == Placement()
+
+
+def test_disabled_runpod_is_not_an_implicit_machine(monkeypatch):
+    from astrid.core.extensions import registry
+
+    monkeypatch.setattr(registry, 'disabled_ids', lambda: frozenset({'runpod.runpod'}))
+    assert 'runpod' not in placements.registered_machine_kinds()
+    with pytest.raises(AstridError, match='unknown placement kind'):
+        placements.validate_placement(Placement(kind='runpod'))

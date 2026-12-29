@@ -49,7 +49,14 @@ def test_gate5_normal_import_yields_exact_old_media_before_authoring(tmp_path, m
             "Gate 5 media fixture", slug="gate5-media", idempotency_key="gate5-project"
         )
         project_id = project["project_id"]
-        timelines, next_cursor = client.list_timelines(project_id)
+        health = client.health()
+        handshake = client.handshake("gate5-media", "test", ["projects:read"])
+        assert health.status == "ok" and handshake.schema_digest == health.schema_digest
+        assert handshake.actor_id == "owner" and handshake.realm_id == client.get_realm().realm_id
+        timelines, next_cursor = client.list_timelines(project_id, expected_authority={
+            "actor_id": handshake.actor_id, "realm_id": handshake.realm_id,
+            "runtime_instance_id": health.runtime_instance_id, "runtime_session_id": health.runtime_session_id,
+        })
         assert timelines == []
         assert next_cursor is None
         image = _fixture_image()

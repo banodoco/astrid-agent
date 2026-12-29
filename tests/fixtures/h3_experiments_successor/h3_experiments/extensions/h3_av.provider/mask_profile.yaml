@@ -1,0 +1,158 @@
+{
+  "api": 1,
+  "version": "0.1.0",
+  "summary": "Beta — Mask Profile",
+  "example": "See the Mask Profile section in docs/SKILL.md.",
+  "effects": "none",
+  "status": "experimental",
+  "sockets": [
+    "actions"
+  ],
+  "nodes": [
+    {
+      "repository": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment.git",
+      "commit": "14cc4824d965f7c900b427b4d2d0241c8e7df58c",
+      "classes": [
+        "H3ExperimentsMaskProfile"
+      ]
+    }
+  ],
+  "ports": {
+    "mask": "MASK",
+    "mask_A": "MASK",
+    "mask_B": "MASK"
+  },
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "mode": {
+        "type": "string",
+        "enum": [
+          "original",
+          "gaussian",
+          "interior_gradient",
+          "average_inside"
+        ],
+        "default": "interior_gradient"
+      },
+      "transition_width": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 4096,
+        "default": 96
+      },
+      "outer_fade": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 4096,
+        "default": 24
+      },
+      "curve": {
+        "type": "string",
+        "enum": [
+          "smoothstep",
+          "linear"
+        ],
+        "default": "smoothstep"
+      },
+      "blur": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 256,
+        "default": 32
+      }
+    },
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0,
+    "node_classes": [
+      "H3ExperimentsMaskProfile"
+    ],
+    "noise_mask": false
+  },
+  "dependencies": [],
+  "capabilities": {
+    "h3_experiments.mask_profile": {
+      "family": "Context",
+      "shared_fields": {},
+      "params": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "original",
+            "gaussian",
+            "interior_gradient",
+            "average_inside"
+          ],
+          "default": "interior_gradient"
+        },
+        "transition_width": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 4096,
+          "default": 96
+        },
+        "outer_fade": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 4096,
+          "default": 24
+        },
+        "curve": {
+          "type": "string",
+          "enum": [
+            "smoothstep",
+            "linear"
+          ],
+          "default": "smoothstep"
+        },
+        "blur": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256,
+          "default": 32
+        }
+      },
+      "limits": {
+        "reason": "Mask Profile requires a MASK input shaped H×W or T×H×W and returns two complementary MASK outputs; the managed standalone action has no approved two-mask execution/output binding or cached node pin yet. No files are produced. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/masks/mask_profile.py#L14-L63",
+        "input_shape": "H×W or T×H×W",
+        "outputs": [
+          "mask_A",
+          "mask_B"
+        ],
+        "conditioning_write": "None; output masks only, never a latent noise_mask write."
+      },
+      "conflicts": [],
+      "node_requirements": [],
+      "status": "unavailable",
+      "source_kind": "node_schema",
+      "source_ref": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/masks/mask_profile.py#L14-L63",
+      "footprint": {
+        "writes": [],
+        "requirements": [],
+        "refuses": [],
+        "cost": 0,
+        "node_classes": [],
+        "noise_mask": false
+      }
+    }
+  },
+  "actions": [
+    "h3_experiments.mask_profile"
+  ],
+  "admit": "admit.py:admit_mask_profile",
+  "intent": {
+    "line": "Beta — Mask Profile",
+    "choose_when": "Choose when complementary spatial weights are needed for later regional conditioning.",
+    "gives_up": "Mask Profile requires a MASK input shaped H×W or T×H×W and returns two complementary MASK outputs; the managed standalone action has no approved two-mask execution/output binding or cached node pin yet. No files are produced. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/masks/mask_profile.py#L14-L63"
+  },
+  "templates": [
+    "docs/templates/steer-generated-timeline.md"
+  ],
+  "skill_section": "docs/SKILL.md#mask-profile"
+}

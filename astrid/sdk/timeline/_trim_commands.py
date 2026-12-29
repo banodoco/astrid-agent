@@ -7,7 +7,7 @@ import re
 from astrid.sdk import timeline_intent as intent
 
 from ._command_state import CommandError
-from ._common import TimelineEditError
+from ._common import TimelineEditError, _media_kind
 from .capture import CLIP_FIELDS, RELATIONS, number
 from .units import LIVE_SCENE, live_scene_duration, trim_source_interval
 
@@ -67,8 +67,9 @@ def clip_trim(ctx, command):
         source = {key: ctx.read('parent/registry', ['assets', asset, key]) for key in
                   ('media_id', 'object_id', 'digest', 'content_digest', 'type', 'duration',
                    'duration_ms', 'duration_seconds', 'source', 'source_window', 'time_map', 'timeMap')}
-        if source['type'] == 'image':
-            raise CommandError('cannot source-trim an image: images have no source window',
+        if _media_kind(source) == 'image':
+            raise CommandError('cannot source-trim an image: images have no source window; '
+                               'set its length with hold= (e.g. clip.hold_for(2) / add(..., hold=2))',
                                kind='unsupported_media', ref=ref)
         if any(source[key] is not None for key in ('source', 'source_window', 'time_map', 'timeMap')):
             raise CommandError('clip.trim v1 does not support a mapped media source', kind='unsupported_map', ref=ref)

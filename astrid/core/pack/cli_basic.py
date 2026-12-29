@@ -23,6 +23,7 @@ from astrid.core.pack import (
     discover_packs,
     packs_root,
 )
+from astrid.core.pack.install import _with_violations
 from astrid.core.pack.loader import scan_packs
 from astrid.core.pack.personal import resolve_personal_packs_root
 from astrid.core.pack.validate import (
@@ -367,6 +368,11 @@ def _validation_report(path: Path):
     return validate_pack_roots((path,), context="standalone", root=path)
 
 
+def _print_skipped_entries(report: Any) -> None:
+    for entry in getattr(report, "skipped", ()):
+        print(f"  skipped: {entry.path} (authoring_only)")
+
+
 def _print_validation_dispositions(report: Any) -> None:
     counts = report.counts
     support_counts: dict[str, int] = {}
@@ -410,6 +416,7 @@ def _print_validation_dispositions(report: Any) -> None:
         "  excluded: "
         f"{', '.join(report.excluded) if report.excluded else 'none'}"
     )
+    _print_skipped_entries(report)
 
 
 def cmd_validate(argv: list[str]) -> int:
@@ -468,6 +475,7 @@ def cmd_validate(argv: list[str]) -> int:
         _print_validation_dispositions(report)
     else:
         print(f"valid: {resolved} (context={report.context})")
+        _print_skipped_entries(report)
     return 0
 
 
@@ -508,7 +516,7 @@ def _validation_errors(pack_root: Path, schema_errors: list[str]) -> list[str]:
         None,
     )
     if incompatible is not None and incompatible.error not in errors:
-        errors.append(incompatible.error)
+        errors.append(_with_violations(incompatible.error, incompatible.import_violations))
     return errors
 
 
@@ -847,6 +855,7 @@ def _handle_validate(args: argparse.Namespace) -> int:
         _print_validation_dispositions(report)
     else:
         print(f"valid: {resolved} (context={report.context})")
+        _print_skipped_entries(report)
     return 0
 
 

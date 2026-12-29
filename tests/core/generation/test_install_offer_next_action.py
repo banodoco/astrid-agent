@@ -1,4 +1,4 @@
-"""94-F: Release 16's unavailable install offer and manual setup route."""
+"""94-F: Release 18's unavailable install offer and manual setup route."""
 import copy
 import json
 import sys
@@ -15,7 +15,7 @@ from tests.core.generation.test_desktop_rungs import installation_for
 from tests.core.generation.test_generate_targets_desktop import OTHER, URL, scenario
 
 
-UNAVAILABLE = "Managed ComfyUI install is not available in Release 16."
+UNAVAILABLE = "Managed ComfyUI install is not available in Release 18."
 MANUAL = "manually install and start your own ComfyUI"
 RECHECK = ["astrid", "generate", "targets", "--placement", "auto"]
 
