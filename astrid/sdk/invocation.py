@@ -1402,6 +1402,31 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
     return None
 
 
+def _running_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: str,
+                       render_identity: str, quality: str = "full") -> str | None:
+    """The newest queued or running copy admitted for exactly this checked identity."""
+    from astrid.sdk.pagination import paged_rows
+    from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY
+
+    rows = paged_rows(client.tasks.list, project, limit=50)
+    if rows is None:
+        raise CapabilityInvocationError("cannot list Runtime clip tasks")
+    found = []
+    for row in rows:
+        if (not isinstance(row, Mapping) or row.get("capability_id") != CLIP_COPY_CAPABILITY
+                or row.get("state") not in {"queued", "running", "claimed"}):
+            continue
+        spec = task_executable_spec(row)
+        values = spec.get("inputs") if isinstance(spec, Mapping) else None
+        authority = values.get("timeline_authority") if isinstance(values, Mapping) else None
+        if (not isinstance(authority, Mapping) or authority.get("timeline_id") != timeline_id
+                or values.get("clip") != clip_id or values.get("quality", "full") != quality
+                or values.get("expected_identity") != render_identity):
+            continue
+        found.append((str(row.get("created_at") or ""), str(row.get("task_id") or row.get("id") or "")))
+    return max(found)[1] if found else None
+
+
 def _clip_copy_result(client: Any, project: str, copy: Mapping[str, Any], *, reused: bool,
                       materialize: bool = True) -> InvocationResult:
     from astrid.sdk.media_handles import _view_root, save_media
@@ -1466,7 +1491,26 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
     lookup = dict(project=project, timeline_id=authority["timeline_id"],
                   clip_id=frozen["clip"], render_identity=identity, quality=frozen["quality"])
     copy = lookup_clip_copy(client, **lookup)
-    if copy is not None and (copy["current"] or _lookup_only):
+    if copy is not None and copy["current"]:
+        return _clip_copy_result(client, project, copy, reused=True, materialize=_materialize)
+    if not _check_wait:
+        # A host step that cannot wait follows the copy already admitted for
+        # this identity (the automatic preview or an earlier click) instead of
+        # settling on its own check and admitting a duplicate. Any older copy
+        # rides along so the caller keeps showing it while this one runs.
+        running = _running_clip_copy(client, **lookup)
+        if running is not None:
+            task = client.tasks.show(running)
+            task = task.data if hasattr(task, "data") else task
+            carried = (_clip_copy_result(client, project, copy, reused=True, materialize=_materialize).outputs
+                       if copy is not None else {})
+            return InvocationResult(
+                capability_id=CLIP_COPY_CAPABILITY, capability_type="executor", native_kind="executor",
+                ok=True, outputs=carried, raw_result=task, run_id=task.get("run_id"),
+                kernel_run_id=task.get("run_id"), kernel_task_id=running,
+                kernel_attempt_id=task.get("attempt_id"),
+            )
+    if copy is not None and _lookup_only:
         return _clip_copy_result(client, project, copy, reused=True, materialize=_materialize)
     if _lookup_only:
         return check
@@ -1515,10 +1559,17 @@ def _host_clip_step(client: Any, *, snapshot: Mapping[str, Any], authority: Mapp
     )
     task = client.tasks.show(result.kernel_task_id)
     outputs = result.outputs.get("managed_outputs")
-    copy = ({"task_id": result.kernel_task_id, "attempt_id": result.kernel_attempt_id,
+    # The copy belongs to the task and attempt that wrote it, which differs
+    # from the running task an older copy rides along with.
+    first = outputs[0] if outputs else {}
+    copy = ({"task_id": first.get("task_id", result.kernel_task_id),
+             "attempt_id": first.get("attempt_id", result.kernel_attempt_id),
              "current": result.outputs["current"], "render_identity": result.outputs["render_identity"],
              "outputs": {row["output_port"]: dict(row) for row in outputs}} if outputs else None)
-    complete = copy is not None or (lookup_only and task["state"] in {"completed", "succeeded"})
+    # A copy still rendering for this identity is not the end of the request,
+    # even when an older copy rides along for the caller to keep showing.
+    settled = task["state"] in {"completed", "succeeded"}
+    complete = settled and (copy is not None or lookup_only)
     return {"project_id": authority["project_id"], "timeline_id": authority["timeline_id"],
             "revision_id": authority["parent_revision_id"], "clip": clip,
             "phase": "complete" if complete else ("check" if result.capability_id == "rendering.clip_check" else "copy"),
