@@ -476,3 +476,77 @@ def test_a_reused_worker_drops_the_graph_of_the_replaced_bundle(monkeypatch, tmp
         # The worker is reused: an unchanged bundle is served from its cache.
         assert module._workflows(entry) is seen[-1]
     assert seen == [["graph-a"], ["graph-b-longer"], ["graph-a"]]
+
+
+@pytest.fixture
+def pack_copies(monkeypatch, tmp_path):
+    """Two copies of the host pack at distinct roots, with the process's import state restored after."""
+    from astrid.packs.vibecomfy import local_job
+
+    before, path_before = set(sys.modules), list(sys.path)
+    monkeypatch.setattr(local_job, "_ADOPTED", None)
+    roots = []
+    for name in ("one", "two"):
+        root = tmp_path / name / HOST
+        shutil.copytree(FIXTURE / HOST, root, ignore=shutil.ignore_patterns("__pycache__"))
+        roots.append(root)
+    yield local_job, roots
+    for name in set(sys.modules) - before:
+        origin = getattr(sys.modules[name], "__file__", None)
+        if origin and Path(origin).is_relative_to(tmp_path):
+            del sys.modules[name]
+    sys.path[:] = [entry for entry in sys.path if entry in path_before or not Path(entry).is_relative_to(tmp_path)]
+
+
+def test_pack_module_binds_each_dependency_to_the_revision_on_disk_through_a_b_a(pack_copies):
+    local_job, (root, _) = pack_copies
+    timing = root / "h3" / "timing.py"
+    original = timing.read_bytes()
+
+    def revision() -> str:
+        # ``h3.generation`` imports ``h3.timing``: the dependency, not the entry, carries the revision.
+        local_job.pack_module(root, "h3.generation")
+        return getattr(sys.modules["h3.timing"], "REVISION", "A")
+
+    assert revision() == "A"
+    timing.write_text(original.decode("utf-8") + '\nREVISION = "B"\n', encoding="utf-8")
+    assert revision() == "B"
+    timing.write_bytes(original)
+    assert revision() == "A"
+    assert Path(sys.modules["h3.timing"].__file__).resolve().is_relative_to(root.resolve())
+
+
+def test_pack_module_follows_the_admitted_pack_between_roots(pack_copies):
+    local_job, (first, second) = pack_copies
+    assert Path(local_job.pack_module(first, "h3.engine_facts").__file__).resolve().is_relative_to(first.resolve())
+    assert str(first.resolve()) in sys.path
+    module = local_job.pack_module(second, "h3.engine_facts")
+    assert Path(module.__file__).resolve().is_relative_to(second.resolve())
+    assert str(first.resolve()) not in sys.path
+    assert sys.modules["h3.engine_facts"] is module
+
+
+def test_interleaved_and_failed_jobs_never_inherit_another_registrys_facts(pack_copies):
+    local_job, (first, second) = pack_copies
+    pins_a, pins_b = SimpleNamespace(registry="a"), SimpleNamespace(registry="b")
+
+    module = local_job.pack_module(first, "h3.engine_facts")
+    with pytest.raises(RuntimeError, match="not installed"):
+        module.facts()
+
+    # Job A builds, job B builds and finishes inside it, job A finishes: each sees only its own pins.
+    with local_job._installed_facts(module, pins_a):
+        assert module.facts() is pins_a
+        other = local_job.pack_module(second, "h3.engine_facts")
+        with local_job._installed_facts(other, pins_b):
+            assert other.facts() is pins_b
+        with pytest.raises(RuntimeError, match="not installed"):
+            other.facts()
+
+    # A job that fails after installing leaves nothing behind for the next one.
+    again = local_job.pack_module(first, "h3.engine_facts")
+    with pytest.raises(ValueError):
+        with local_job._installed_facts(again, pins_a):
+            raise ValueError("job failed")
+    with pytest.raises(RuntimeError, match="not installed"):
+        again.facts()

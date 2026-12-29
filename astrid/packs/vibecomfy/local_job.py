@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType
-from typing import Any, Mapping, NotRequired, TypedDict
+from typing import Any, Iterator, Mapping, NotRequired, TypedDict
 
 from astrid.core.generation.local_job import JobFileError, JobInputError
 
@@ -72,19 +73,85 @@ def _hook_module_attribute(contribution: Any, name: str, registry: Any = None) -
     return None
 
 
+# The (root, revision) whose modules this process last adopted. The pack's modules use shared absolute names
+# (``h3``, ``generation``), so one process holds one revision of one pack at a time.
+_ADOPTED: tuple[str, str] | None = None
+_SKIPPED_DIRS = frozenset({"__pycache__", ".git", "node_modules"})
+
+
+def _pack_revision(root: Path) -> str:
+    """A digest of the pack's Python sources, so a replacement at the same path is a different revision."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    for folder, folders, names in os.walk(root):
+        folders[:] = sorted(name for name in folders if name not in _SKIPPED_DIRS)
+        for name in sorted(names):
+            if name.endswith(".py"):
+                path = Path(folder) / name
+                digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def _is_under(module: Any, roots: tuple[Path, ...]) -> bool:
+    places = [getattr(module, "__file__", None)]
+    try:
+        places.extend(getattr(module, "__path__", None) or ())
+    except Exception:
+        pass
+    return any(place and Path(place).resolve().is_relative_to(root) for place in places for root in roots)
+
+
 def pack_module(root: Path, name: str) -> Any:
-    """Import ``name`` from the admitted pack at ``root``; a same-named module from elsewhere is refused."""
+    """Import ``name`` from the admitted pack at ``root``; a same-named module from elsewhere is refused.
+
+    The pack's modules share absolute names, so they are bound to the revision of the pack that loaded them. When
+    the process moves to another pack, or the same path now holds other bytes, the previous revision's modules and
+    ``sys.path`` entry are dropped first and the import runs against the current files.
+    """
     import importlib
     import sys
 
+    global _ADOPTED
+    root = root.resolve()
     text = str(root)
-    if text not in sys.path:
-        sys.path.insert(0, text)
+    adopting = (text, _pack_revision(root))
+    if _ADOPTED != adopting:
+        # Moving to another pack or revision: nothing of the previous one stays importable. On first adoption only
+        # same-named modules from elsewhere go; anything already loaded from this root is kept as the hooks hold it.
+        previous = Path(_ADOPTED[0]) if _ADOPTED is not None else None
+        tops = {entry.name.removesuffix(".py") for entry in root.iterdir()
+                if entry.suffix == ".py" or (entry / "__init__.py").is_file()}
+        for module_name, module in list(sys.modules.items()):
+            # Registry-loaded hooks (``_astrid_ext_*``) are revision-keyed by the registry itself.
+            if module_name.startswith("_astrid_ext_"):
+                continue
+            if ((module_name.partition(".")[0] in tops and (previous is not None or not _is_under(module, (root,))))
+                    or (previous is not None and _is_under(module, (previous,)))):
+                del sys.modules[module_name]
+        if previous is not None and previous != root:
+            sys.path[:] = [entry for entry in sys.path if entry != str(previous)]
+        importlib.invalidate_caches()
+    _ADOPTED = adopting
+    if sys.path[:1] != [text]:
+        sys.path[:] = [text, *(entry for entry in sys.path if entry != text)]
     module = importlib.import_module(name)
     origin = getattr(module, "__file__", None)
-    if not origin or not Path(origin).resolve().is_relative_to(root.resolve()):
+    if not origin or not Path(origin).resolve().is_relative_to(root):
         raise JobInputError(f"{name} is not a module of the admitted pack")
     return module
+
+
+@contextmanager
+def _installed_facts(engine_facts: Any, facts: Any) -> Iterator[None]:
+    """Install ``facts`` into the pack's shared module for one job step and restore what was there after it."""
+    previous = getattr(engine_facts, "_FACTS", None)
+    engine_facts.install(facts)
+    try:
+        yield
+    finally:
+        engine_facts.install(previous)
 
 
 class _CommittedBuildTransport:
@@ -122,35 +189,35 @@ class _CommittedBuildTransport:
         )
 
         engine_facts, stages = self.module("h3.engine_facts"), self.module("generation.stages")
-        # The hook installs its facts in its own import. This host also loads
-        # the normal module, including in a fresh worker.
-        engine_facts.install(comfyui_facts())
-        retained_state = stages.load_build_state(job_dir / "h3", execution_context=execution_context)
-        retained_compilation = stages.load_compilation_manifest(
-            job_dir / "h3", expected_digest=retained_state["plan"]["compilation_digest"],
-            expected_request_digest=retained_state["preparation"]["request_digest"],
-            preparation=retained_state["preparation"],
-        )
-        admitted_inputs = retained_compilation["workflow_inputs"]
-        admitted_assets = {
-            row["binding"]: execution_asset_identity(row)
-            for row in retained_compilation.get("managed_assets", {}).get("manifest", {}).get("assets", [])
-            if row["binding"] in admitted_inputs}
-        expected_inputs = json.dumps({
-            "workflow_inputs": {name: value for name, value in admitted_inputs.items()
-                                if name not in admitted_assets},
-            "managed_assets": admitted_assets,
-        }, sort_keys=True, allow_nan=False)
-        with tempfile.TemporaryDirectory(prefix="admitted-execution-", dir=job_dir) as retained_dir:
-            retained_bundle = Path(retained_dir)
-            for name, member in retained_compilation["workflow"].items():
-                data = Path(member["path"]).read_bytes()
-                if hashlib.sha256(data).hexdigest() != member["sha256"]:
-                    raise JobInputError("admitted execution member changed before retention")
-                (retained_bundle / name).write_bytes(data)
-            identity = loaded_workflow_execution_identity(
-                load_workflow_path(retained_bundle / "workflow.py", retained_bundle / "load"))
-        return {"identity": identity, "inputs": expected_inputs, "assets": admitted_assets}
+        # The hook installs its facts in its own import. This host also loads the normal module, including in a
+        # fresh worker; its facts last only for this step, so another job never reads this registry's pins.
+        with _installed_facts(engine_facts, comfyui_facts()):
+            retained_state = stages.load_build_state(job_dir / "h3", execution_context=execution_context)
+            retained_compilation = stages.load_compilation_manifest(
+                job_dir / "h3", expected_digest=retained_state["plan"]["compilation_digest"],
+                expected_request_digest=retained_state["preparation"]["request_digest"],
+                preparation=retained_state["preparation"],
+            )
+            admitted_inputs = retained_compilation["workflow_inputs"]
+            admitted_assets = {
+                row["binding"]: execution_asset_identity(row)
+                for row in retained_compilation.get("managed_assets", {}).get("manifest", {}).get("assets", [])
+                if row["binding"] in admitted_inputs}
+            expected_inputs = json.dumps({
+                "workflow_inputs": {name: value for name, value in admitted_inputs.items()
+                                    if name not in admitted_assets},
+                "managed_assets": admitted_assets,
+            }, sort_keys=True, allow_nan=False)
+            with tempfile.TemporaryDirectory(prefix="admitted-execution-", dir=job_dir) as retained_dir:
+                retained_bundle = Path(retained_dir)
+                for name, member in retained_compilation["workflow"].items():
+                    data = Path(member["path"]).read_bytes()
+                    if hashlib.sha256(data).hexdigest() != member["sha256"]:
+                        raise JobInputError("admitted execution member changed before retention")
+                    (retained_bundle / name).write_bytes(data)
+                identity = loaded_workflow_execution_identity(
+                    load_workflow_path(retained_bundle / "workflow.py", retained_bundle / "load"))
+            return {"identity": identity, "inputs": expected_inputs, "assets": admitted_assets}
 
 
 def _normalized_build_bundle(built: Mapping[str, Any], job_dir: Path) -> Path:
