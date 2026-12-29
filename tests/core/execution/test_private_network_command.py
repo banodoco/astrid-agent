@@ -31,7 +31,9 @@ def _command(tmp_path, form):
     )
     if form == "-m":
         (root / "command.py").write_text(code)
-        args = ["-m", "command"]
+        # The selected pack owns its module namespace; the host admits only
+        # ``astrid.packs.<pack_id>`` (astrid/core/pack/imports.py::pack_command_args).
+        args = ["-m", "astrid.packs.leaf.command"]
     else:
         encoded = base64.b64encode(code.encode()).decode()
         args = ["-c", "exec(__import__('base64').b64decode(" + repr(encoded) + "))"]
