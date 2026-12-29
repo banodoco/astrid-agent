@@ -285,10 +285,14 @@ def test_managed_host_prepares_before_sandboxed_worker(tmp_path, monkeypatch, re
             return original_check(self)
         monkeypatch.setattr(ManagedEnginePreparation, 'check', cancel_before_start)
     receipt_written = threading.Event()
+    # One host writes a task's receipt several times, the last after its cleanup:
+    # a later task waits on its own receipt, not on an earlier task's late write.
+    task_receipts = {}
     original_write = GenericPackHost._write_task_result
     def write_receipt(self, terminal):
         result = original_write(self, terminal)
         if terminal.get('status') in {'failed', 'cancelled', 'succeeded'} and (tmp_path / 'attempt/result.json').is_file():
+            task_receipts.setdefault(terminal['task']['id'], threading.Event()).set()
             receipt_written.set()
         return result
     monkeypatch.setattr(GenericPackHost, '_write_task_result', write_receipt)
@@ -374,13 +378,12 @@ def test_managed_host_prepares_before_sandboxed_worker(tmp_path, monkeypatch, re
                     assert health['healthy'] and launch['env']['CUDA_VISIBLE_DEVICES'] == '2'
                 if failure == 'device-ambient':
                     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '1')
-                    receipt_written.clear()
                     # cause 47950c4a0; ruling: machines 11:35 Sat
-                    with pytest.raises(Exception, match=r'Engine request does not match the bound launch or owner\.'):
+                    with pytest.raises(Exception, match=r'Engine request does not match the bound launch or owner\.') as refusal:
                         GenerationFacade().workflow(workflow=bundle / 'workflow.py', placement='managed',
                             inputs={}, client=sdk, project=project_id, align='align', wait=True,
                             timeout_seconds=120, poll_seconds=0.05)
-                    assert receipt_written.wait(10), 'host refusal receipt did not complete after Runtime settlement'
+                    assert task_receipts.setdefault(refusal.value.task_id, threading.Event()).wait(10), 'host refusal receipt did not complete after Runtime settlement'
                     refused = json.loads((tmp_path / 'attempt/result.json').read_text())
                     assert refused['error']['code'] == 'endpoint_ownership'
                     assert service_launches[-2:] == ['0', '1']

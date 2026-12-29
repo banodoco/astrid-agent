@@ -10,9 +10,15 @@ menus from its install receipt, and returns the real output keys.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
+import shlex
 import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
 import threading
 from pathlib import Path
 
@@ -23,7 +29,7 @@ import requests
 from astrid.core.execution.generic_host import GenericPackHost, RuntimeProtocolClient
 from astrid.core.generation import engine_recipe as _engine_recipe
 from astrid.core.generation.delivery import deliver_generation
-from astrid.packs.runpod import target_selection
+from astrid.packs.runpod import remote_placement, target_selection
 from astrid.sdk import AstridClient, generation
 from astrid.sdk.generation import GenerationFacade
 from astrid.sdk.remote import RemoteAstridClient
@@ -186,6 +192,71 @@ class SlotPod(MachineProviderHTTP):
                     engine_recipe.load_recipe(engine, "linux-x86_64-cu130").health.required_nodes}
         self.comfy = PodComfy(set(classes) | required, self._installed_files, extra=pin_object_info())
         self._outputs = {}
+        # This pod's own warm-attestation state: empty, as on a pod no job has run on.
+        self._attestation_root = Path(attempts).parent / "pod-attestation"
+
+    def command(self, command):
+        if " -m astrid.packs.runpod.attestation observe " in command:
+            # The pod's attestation comparison (remote_placement._attested_installed), run by the
+            # product's own observe() over this pod's attestation state, as the pod would run it.
+            from astrid.packs.runpod import attestation
+            self.commands.append(command)
+            request = json.loads(shlex.split(command)[-1])
+            request.pop("root"), request.pop("seconds")
+            return 0, json.dumps(attestation.observe(self._attestation_root, **request))
+        return super().command(command)
+
+    def _start_generation(self, directory, detached):
+        # A job's detached command opens by unpacking the handoff archive the controller put
+        # (machine.py _start), so the job directory exists on the pod only after that step.
+        line = next(row for row in detached.splitlines() if row.startswith("tar -xf "))
+        words = shlex.split(line)
+        archive, root = words[2], words[words.index("-C") + 1]
+        with tarfile.open(fileobj=io.BytesIO(self.files.pop(archive))) as payload:
+            for member in payload.getmembers():
+                if member.isfile():
+                    self.files[f"{root}/{member.name}"] = payload.extractfile(member).read()
+        super()._start_generation(directory, detached)
+
+    def _advance(self, directory):
+        context = (self.detached[directory]["job"].get("execution") or {}).get("build_execution_context")
+        if not isinstance(context, dict):
+            return super()._advance(directory)
+        # A host that admitted a build commitment hands its per-role context to the job; the
+        # worker's run manifest echoes it as the output's provenance.build_commitment, and the
+        # host refuses an output whose commitment differs (test_modal_generation_cpu does the same).
+        from unittest import mock
+        from astrid.pack_api import build_manifest
+
+        def committed(**manifest):
+            for row in manifest["outputs"]:
+                row["provenance"] = {"build_commitment": {
+                    "version": context["version"], "namespace": context["namespace"],
+                    "computed_digest": context["expected_digest"], "task_id": context["task_id"],
+                    "attempt_id": context["attempt_id"], "output_role": context["output_role"]}}
+            return build_manifest(**manifest)
+
+        with mock.patch("astrid.pack_api.build_manifest", committed):
+            return super()._advance(directory)
+
+    def _exit(self, directory, code, stdout):
+        super()._exit(directory, code, stdout)
+        job = self.detached.get(directory)
+        if job is None:
+            return
+        # The job's last pod-side steps (remote_placement.return_archive_command): its printed
+        # marks become the report, then the product's own script archives what the job left.
+        root = job["root"]
+        self.files[f"{root}/{remote_placement.REPORT_NAME}"] = stdout
+        with tempfile.TemporaryDirectory() as scratch:
+            for path, data in self.files.items():
+                if path.startswith(root + "/"):
+                    target = Path(scratch) / path[len(root) + 1:]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+            subprocess.run([sys.executable, "-c", remote_placement._RETURN_ARCHIVE_SCRIPT, scratch], check=True)
+            self.files[f"{root}/{remote_placement.RETURN_ARCHIVE_NAME}"] = (
+                Path(scratch) / remote_placement.RETURN_ARCHIVE_NAME).read_bytes()
 
     def _installed_files(self):
         files = []

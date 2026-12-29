@@ -1276,6 +1276,11 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
             (start_action, _), _ = self._start_checked_engine(runner)
             if start_action == "skipped":
                 self._preparing_engine = False
+            else:
+                # A fresh start executes the installed ComfyUI and its venv, so
+                # the base this job audited before alignment is no longer the
+                # base that ran: the post-doctor attestation reads it again.
+                self._note_installation_mutation()
             expected = runner.health.object_info_sha256
             request = {"argv": argv, "endpoint": f"http://127.0.0.1:{self.recipe.start.port}",
                        "expected_schema_sha256": expected,

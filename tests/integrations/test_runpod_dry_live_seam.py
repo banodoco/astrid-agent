@@ -197,8 +197,8 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
         return {'id': job_id, 'dir': str(tmp_path / 'pod-agent' / job_id)}
     adapter = SimpleNamespace(placement=transport, lease_owner=owner)
     # cause 9e5a1963a; ruling: machines 11:35 Sat
-    lease = machine.MachineLease(SimpleNamespace(claim=owner.record), SimpleNamespace(ops=SimpleNamespace(job_start=job_start)),
-                                 SimpleNamespace(note=lambda *args, **kwargs: None), {}, False)
+    lease = machine.MachineLease(SimpleNamespace(claim=owner.record, operation_id='1' * 32), SimpleNamespace(ops=SimpleNamespace(job_start=job_start)),
+                                 SimpleNamespace(note=lambda *args, **kwargs: None, steps=[]), {}, False)
     monkeypatch.setattr(machine, 'RUNS_ROOT', str(tmp_path / 'pod' / 'runs'))
     scratch = tmp_path / 'controller'
     scratch.mkdir()
@@ -207,8 +207,15 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
                      inputs=inputs, invocation_id='task:attempt', task_id='task', attempt_id='attempt',
                      scratch=scratch, progress_path=scratch / 'progress.json', align=align)
     remote = machine.RunPodMachine(adapter).start(lease, job)
+    # The job's whole input crosses as one archive; the pod's detached command unpacks it
+    # (machine.py _start) before anything runs, so unpack the exact bytes that were shipped.
+    import io
+    import tarfile
     job_path = Path(remote.remote_root) / 'job.json'
-    assert job_path.read_bytes() == transport.uploads[str(job_path)]
+    with tarfile.open(fileobj=io.BytesIO(transport.uploads[f'{remote.remote_root}/job-inputs.tar'])) as payload:
+        shipped_job = payload.extractfile('job.json').read()
+        payload.extractall(remote.remote_root, filter='data')
+    assert job_path.read_bytes() == shipped_job
     shipped = json.loads(job_path.read_bytes())
     dry_values = json.loads(dry_bindings)
     media_bindings = {}
