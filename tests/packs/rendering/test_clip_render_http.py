@@ -156,3 +156,73 @@ def test_http_preview_quality_round_trip_and_full_isolation(clip_http):
     assert full["copy"]["current"] is True
     assert full["copy"]["render_identity"] != preview["copy"]["render_identity"]
     assert world.ok("preview", body=body)["copy"] == preview["copy"]
+
+
+def _schedule_preview(case):
+    """Run Runtime's own scheduler for the saved revision, as an accepted commit does."""
+    service = case.service
+    from astrid.sdk.invocation import invoke_host_clip_preview, invoke_host_clip_render
+    service.register_clip_hosts(clip=invoke_host_clip_render, preview=invoke_host_clip_preview)
+    payload = json.loads(service.store.conn.execute(
+        "SELECT payload_json FROM parent_composition_revisions WHERE id=?", (case.revision,)).fetchone()[0])
+    [(clip, key)] = service._element_preview_targets(payload)
+    service._advance_element_preview(project_id=case.project, timeline_id="timeline-1",
+                                     revision_id=case.revision, clip=clip, admission_key=key)
+    return key
+
+
+def _task_count(case):
+    return case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+
+
+def _preview_body(case):
+    return {"project": case.project, "revision": case.revision, "clip": "clip-1", "quality": "preview"}
+
+
+def test_http_preview_request_follows_scheduled_check_and_copy_without_new_tasks(clip_http):
+    world, case = clip_http, clip_http.case
+    body = _preview_body(case)
+    _schedule_preview(case)
+    [scheduled] = case.service.store.conn.execute("SELECT id FROM tasks").fetchall()
+    for key, lookup in (("lookup", True), ("explicit", False)):
+        seen = world.ok(key, lookup=lookup, body=body)
+        assert seen["phase"] == "check" and seen["task"]["task_id"] == scheduled["id"]
+    case.run(CLIP_CHECK_CAPABILITY)
+    # A settled check completes a lookup even though no copy exists yet.
+    looked = world.ok("lookup", lookup=True, body=body)
+    assert looked["phase"] == "complete" and looked["copy"] is None
+    assert looked["task"]["capability_id"] == CLIP_CHECK_CAPABILITY
+    copying = world.ok("explicit", body=body)
+    assert copying["phase"] == "copy" and copying["copy"] is None
+    assert copying["task"]["capability_id"] == CLIP_COPY_CAPABILITY
+    case.run(CLIP_COPY_CAPABILITY)
+    for key, lookup in (("lookup", True), ("explicit", False)):
+        finished = world.ok(key, lookup=lookup, body=body)
+        assert finished["phase"] == "complete" and finished["copy"]["current"] is True
+    assert _task_count(case) == 2
+
+
+@pytest.mark.parametrize("stage", ["check", "copy"])
+@pytest.mark.parametrize("ending", ["failed", "cancelled"])
+def test_http_preview_request_reports_scheduled_failure_or_cancellation_without_retry(clip_http, stage, ending):
+    world, case = clip_http, clip_http.case
+    body = _preview_body(case)
+    _schedule_preview(case)
+    if stage == "copy":
+        case.run(CLIP_CHECK_CAPABILITY)
+    claim = case.claim(CLIP_CHECK_CAPABILITY if stage == "check" else CLIP_COPY_CAPABILITY)
+    if ending == "failed":
+        case.service.fail_attempt(claim["attempt_id"], {**_lease(claim),
+            "error": {"code": "executor_failed", "message": "fixture failure"}}, idempotency_key="fail-scheduled")
+    else:
+        case.service.cancel_task_canonical(claim["task_id"], idempotency_key="cancel-scheduled")
+    tasks = _task_count(case)
+    for key, lookup in (("lookup", True), ("explicit", False), ("explicit", False)):
+        seen = world.ok(key, lookup=lookup, body=body)
+        if lookup and stage == "copy":
+            # The lookup only reads its settled check; the copy's ending is the explicit step's to report.
+            assert seen["phase"] == "complete" and seen["copy"] is None
+        else:
+            assert seen["task"]["task_id"] == claim["task_id"]
+            assert seen["phase"] == stage and seen["task"]["state"] == ending
+        assert _task_count(case) == tasks
