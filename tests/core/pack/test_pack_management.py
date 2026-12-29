@@ -253,3 +253,25 @@ def test_managed_helper_entry_serves_the_view_as_the_runtime_dispatches_it(world
     assert reply["version"] == 1
     assert reply["view"]["version"] == 1
     assert reply["view"]["revision"] == read_group(world.root).revision
+
+
+def test_choices_are_discoverable_before_preview_and_after_removal(world: SimpleNamespace) -> None:
+    request = {"version": 1, "action": "choices"}
+    before = read_group(world.root)
+    assert _call(world, request) == {"version": 1, "choices": {
+        "revision": before.revision, "offered": ["nkd", "ramp"], "restorable": []}}
+    assert read_group(world.root).transaction_id == before.transaction_id
+    with pytest.raises(PackInstallError):
+        _call(world, {**request, "selected": []})
+    with pytest.raises(PackInstallError):
+        _preview(world, selected=["nkd"])  # discovery does not loosen confirmation
+    _call(world, _commit_request(_preview(world, selected=["nkd"], declined=["ramp"]), ATTEMPT))
+    removed = read_group(world.root)
+    assert _call(world, request)["choices"] == {
+        "revision": removed.revision, "offered": ["nkd"], "restorable": ["ramp"]}
+    assert read_group(world.root).transaction_id == removed.transaction_id
+    restored = _call(world, {"version": 1, "action": "preview", "revision": removed.revision,
+                             "selected": ["nkd"], "declined": [], "restored": ["ramp"]})["preview"]
+    _call(world, {**_commit_request(restored, "b" * 32), "selected": ["nkd"], "restored": ["ramp"],
+                  "identities": {**restored["identities"], **restored["restorable_identities"]}})
+    assert set(read_group(world.root).paths) == set(before.paths)
