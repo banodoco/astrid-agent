@@ -68,7 +68,16 @@ def test_as_entry_no_run_saves_and_queues_nothing(tmp_path: Path, monkeypatch, c
     class _Recording(BaseHTTPRequestHandler):
         def _record(self) -> None:
             seen.append((self.command, self.path))
-            self.send_error(404)
+            if self.path.startswith("/object_info"):
+                # Canonicalising a saved UI workflow reads the attached server's node schema.
+                body = json.dumps({"KSampler": {"input": {"required": {}}}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_error(404)
 
         do_GET = do_POST = _record
 
@@ -99,7 +108,9 @@ def test_as_entry_no_run_saves_and_queues_nothing(tmp_path: Path, monkeypatch, c
     assert code == 0
     assert saved == {"saved": True, "ran": False, "entry": "lighthouse", "replaced": False}
     assert [request for request in seen if request[1].startswith("/prompt")] == []
-    assert seen == []
+    # Saving reads the attached server's node schema (plans/20-zero-to-first-image P4.4: UI JSON is
+    # converted against it) and nothing else: no write, no prompt, no other read.
+    assert set(seen) == {("GET", "/object_info")}
     assert entries_dir.exists() and any(entries_dir.iterdir())
 
 
