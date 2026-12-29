@@ -1517,33 +1517,66 @@ def _retimed_passes(passes: Any) -> dict[str, str]:
     return retimed
 
 
-def _refuse_retimed_literal_clocks(passes: Any, snapshot: Any, retimed: Mapping[str, str]) -> None:
+def _job_clocked_inputs(snapshot: Any, rows: Any) -> list[tuple[str, str, str]]:
+    """(provider, kind, why) for each fill input that follows the job's own clip clock.
+
+    A clock-typed parameter lowered to a graph literal, or a curve carried as
+    audio, is keyed to clip time and evaluated once for the whole job.
+    """
+    fields = {row['id']: row['fields'] for row in snapshot.as_dict()['providers']}
+    found: list[tuple[str, str, str]] = []  # kind: 'curve' or 'literal'
+    for row in rows:
+        provider = fields.get(row['provider'], {})
+        clocks = provider.get('clocks', {})
+        record = next((item for item in provider.get('lowerings', ()) if item['id'] == row['id']), {})
+        for port, binding in row['inputs'].items():
+            if 'binding' in binding and 'loader' not in binding:
+                found.append((row['provider'], 'curve', f"carries curve audio {binding['binding']!r} on {port}"))
+            elif record.get('inputs', {}).get(port, {}).get('parameter') in clocks:
+                found.append((row['provider'], 'literal', f"lowers clock-typed parameter "
+                              f"{record['inputs'][port]['parameter']!r} to the graph literal {row['id']}.{port}"))
+    return found
+
+
+def _shared_fills(sockets: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Provider fills applied once to the job-wide graph that every pass and window reuses."""
+    sampler_phase = {id(row) for row in _sampler_phase_lowerings(sockets)}
+    return [row for row in sockets.get('lowerings', ()) if id(row) not in sampler_phase]
+
+
+def _refuse_retimed_literal_clocks(passes: Any, snapshot: Any, retimed: Mapping[str, str],
+                                   sockets: Mapping[str, Any]) -> None:
     """A retimed pass cannot take a clock-typed value as a compile-time graph literal.
 
     Its composed clock exists only once the earlier pass's action has emitted
     its hold map, so only a curve carried as audio can follow it (one run input
-    per retimed pass, written from that clock with ``write_curve_audio``).
+    per retimed pass, written from that clock with ``write_curve_audio``). That
+    holds for the fills the pass names and for the job-wide fills it reuses.
     """
-    providers = {row['id']: row['fields'] for row in snapshot.as_dict()['providers']}
+    if not retimed:
+        return
+    shared = _job_clocked_inputs(snapshot, _shared_fills(sockets))
     for declared in passes:
         if declared.id not in retimed:
             continue
-        for provider in declared.providers:
-            fields = providers.get(provider, {})
-            clocks = fields.get('clocks', {})
-            for record in fields.get('lowerings', ()):
-                for port, binding in record['inputs'].items():
-                    if binding.get('parameter') in clocks:
-                        raise CompilationError(
-                            f"pass {declared.id!r} is retimed by the hold map of action {retimed[declared.id]!r}, "
-                            f"which exists only after that action runs; provider {provider} lowers clock-typed "
-                            f"parameter {binding['parameter']!r} to the graph literal {record['id']}.{port} at "
-                            "compile time. Carry the curve as audio instead")
-
+        own = _job_clocked_inputs(snapshot, [row for row in _sampler_phase_lowerings(sockets)
+                                                      if row['provider'] in declared.providers])
+        for provider, kind, why in own:
+            if kind == 'curve':
+                continue  # the pass's own curve audio is its own run input
+            raise CompilationError(
+                f"pass {declared.id!r} is retimed by the hold map of action {retimed[declared.id]!r}, "
+                f"which exists only after that action runs; provider {provider} {why} at compile time. "
+                "Carry the curve as audio instead")
+        for provider, _kind, why in shared:
+            raise CompilationError(
+                f"pass {declared.id!r} is retimed by the hold map of action {retimed[declared.id]!r}, "
+                f"which exists only after that action runs; provider {provider} {why} in a fill every pass "
+                "reuses, so it follows the job clock, not this pass's composed clock")
 
 
 def _refuse_repeat_windows(passes: Any, snapshot: Any, *, continuation: bool,
-                           bridge: Any) -> None:
+                           bridge: Any, sockets: Mapping[str, Any]) -> None:
     """Refuse a repeat the compiler cannot sample as one contiguous native clip."""
     for declared in passes:
         if declared.repeat is None:
@@ -1552,6 +1585,7 @@ def _refuse_repeat_windows(passes: Any, snapshot: Any, *, continuation: bool,
             raise CompilationError(f"pass {declared.id!r} cannot repeat a continuation or bridge: "
                                    "repeat windows must sample one contiguous native clip")
     providers = {row['id']: row['fields'] for row in snapshot.as_dict()['providers']}
+    shared = _job_clocked_inputs(snapshot, _shared_fills(sockets))
     for declared in passes:
         if declared.repeat is None:
             continue
@@ -1561,6 +1595,15 @@ def _refuse_repeat_windows(passes: Any, snapshot: Any, *, continuation: bool,
                     f"pass {declared.id!r} cannot repeat: repeat windows evaluate clip-time through the "
                     f"window clock; provider {provider} declares clock-typed parameters whose lowering "
                     "is per job, not per window")
+        for provider, _kind, why in _job_clocked_inputs(snapshot, [
+                row for row in _sampler_phase_lowerings(sockets) if row['provider'] in declared.providers]):
+            raise CompilationError(
+                f"pass {declared.id!r} cannot repeat: repeat windows evaluate clip-time through the window "
+                f"clock; provider {provider} {why}, one job-length input that would restart in every window")
+        for provider, _kind, why in shared:
+            raise CompilationError(
+                f"pass {declared.id!r} cannot repeat: provider {provider} {why} in a fill every window "
+                "reuses, so it follows the job clock, not each window's clock")
 
 
 def _graph_source(graph: Any, to_node: str, to_input: str) -> tuple[str, str]:
@@ -1597,6 +1640,21 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                                "the audio time mask applies to the edit pass only")
     if state['settings'].get('adapter'):
         raise CompilationError("declared passes cannot compose with a Character Swap adapter")
+    guides = state['inputs'].guides
+    if guides:
+        # Every pass and window reuses the one conditioning that already holds the
+        # timed guides, so a guide at frame N would sit at job frame N in each
+        # window, and at the wrong real time on a stretched pass's clock.
+        timed = _retimed_passes(state['passes'])
+        for declared in state['passes']:
+            if declared.repeat is not None or declared.id in timed:
+                why = ('repeats, so every window would carry the guide at the same job frame'
+                       if declared.repeat is not None else
+                       f"is retimed by the hold map of action {timed[declared.id]!r}, so the guide would land "
+                       "at the wrong real time on its composed clock")
+                raise CompilationError(
+                    f"pass {declared.id!r} {why}: timed guide {guides[0]['id']!r} is job-clock conditioning "
+                    "shared by every pass; remove the guide or the repeat/retiming")
     classes: dict[str, list[str]] = {}
     for ident, row in graph.nodes.items():
         classes.setdefault(row.class_type, []).append(ident)
@@ -2202,8 +2260,9 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
             pass_budget = plan_pass_budgets(passes, snapshot.as_dict(), frames=len(frame_map))
         except ValueError as exc:
             raise CompilationError(str(exc)) from exc
-        _refuse_repeat_windows(passes, snapshot, continuation=continuation, bridge=bridge)
-        _refuse_retimed_literal_clocks(passes, snapshot, _retimed_passes(passes))
+        _refuse_repeat_windows(passes, snapshot, continuation=continuation, bridge=bridge,
+                               sockets=sockets)
+        _refuse_retimed_literal_clocks(passes, snapshot, _retimed_passes(passes), sockets)
     destination.mkdir(parents=True, exist_ok=True)
     if adapters:
         # Preserve the admitted adapter's authored-control refusals before any
