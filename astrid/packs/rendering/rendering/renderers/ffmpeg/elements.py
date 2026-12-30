@@ -22,11 +22,17 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shutil
+import stat
+import tempfile
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+
+from filelock import FileLock
 
 from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
 from astrid.core.rendering.registry import ClipRendererClaim, ClipRendererRegistry
@@ -43,6 +49,13 @@ _REMOTION_CONFIG_KEYS = ("project_dir", "composition_id", "theme_path", "min_fre
 # (shared modules imported by the component).
 _PACK_SOURCE_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css"})
 _SKIPPED_DIRS = frozenset({"node_modules", "__pycache__", ".git"})
+# Limits cover complete derived video payloads, not caller-owned render scratch.
+# An oversized window still renders, but is not retained in the shared cache.
+WINDOW_CACHE_MAX_BYTES = 2 * 1024**3
+WINDOW_CACHE_MAX_ENTRIES = 128
+_WINDOW_CACHE_FORMAT = "astrid.element-window-cache.v1"
+_CACHE_KEY = re.compile(r"[0-9a-f]{64}")
+_CACHE_WRITING = re.compile(r"\.writing-[0-9a-f]{32}")
 
 
 @dataclass(frozen=True)
@@ -92,7 +105,8 @@ def element_windows(
                 if other_adapter != adapter:
                     raise ValueError(
                         f"Visual overlap on track {track.get('id')!r}: clip {other_clip.get('id')!r} "
-                        f"({other_adapter}) and {span[3].get('id')!r} ({adapter}) use different renderers"
+                        f"({other_adapter}) and {span[3].get('id')!r} ({adapter}) use different renderers; "
+                        "move one clip to another track"
                     )
             active.append((span[1], adapter, span[3]))
             by_adapter.setdefault(adapter, []).append(span)
@@ -157,8 +171,9 @@ def window_cache_key(
     element_digests: Mapping[str, str],
     theme_digest: str | None,
     renderer_digest: str,
+    quality: str = "full",
 ) -> str:
-    """Content key for one intermediate; any pixel-changing input changes it."""
+    """Content key for one intermediate; preview cannot alias full quality."""
 
     identity = {
         "version": ELEMENT_PASS_VERSION,
@@ -168,16 +183,192 @@ def window_cache_key(
         "theme": theme_digest,
         "renderer": renderer_digest,
     }
+    if quality not in ("full", "preview"):
+        raise ValueError("Unknown element window quality")
+    if quality != "full":
+        identity["quality"] = quality
     payload = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def cache_root() -> Path:
-    """The element intermediates' directory inside the render frame cache."""
+    """Derived windows share the installation's existing Runtime data root."""
 
-    from astrid.packs.rendering.actions.timeline_visualize.composed_frame import default_cache_root
+    from astrid.sdk.storage_root import resolve_runtime_data_root
 
-    return default_cache_root() / "element-windows"
+    return resolve_runtime_data_root() / "cache" / "element-windows"
+
+
+class _WindowCache:
+    """Atomic, bounded derived entries; consumers own independent workspace bytes.
+
+    The cache lock covers lookup/copy/publication/eviction, never rendering.
+    Fixed lock stripes serialize producers of the same key without an unbounded
+    collection of lock files. A process exit releases both kinds of OS lock.
+    No registry ever points into this cache: eviction cannot remove a live
+    consumer's last good copy, including between resolution and FFmpeg startup.
+    External hardlink references are exempt from the caps until released.
+    """
+
+    def __init__(self) -> None:
+        self.root = cache_root()
+        for path in (self.root, *self.root.parents, self.root / ".locks"):
+            if path.is_symlink():
+                raise ValueError(f"element window cache contains a symlink: {path}")
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / ".locks").mkdir(exist_ok=True)
+
+    def lock(self, key: str | None = None) -> FileLock:
+        # A fixed 64-file producer-lock pool, plus one metadata lock. Never
+        # remove lock files: waiters must continue to lock the same inode.
+        name = "cache" if key is None else str(int(key[:2], 16) % 64)
+        path = self.root / ".locks" / f"{name}.lock"
+        if path.is_symlink():
+            raise ValueError(f"element window cache lock is a symlink: {path}")
+        return FileLock(path)
+
+    @staticmethod
+    def _remove_entry(path: Path) -> bool:
+        """Remove only this cache's two regular files, never follow links."""
+        if path.is_symlink() or not path.is_dir():
+            return False
+        children = list(path.iterdir())
+        if any(child.name not in {"window.mov", "entry.json"}
+               or not stat.S_ISREG(child.lstat().st_mode) for child in children):
+            return False
+        # An external hardlink is an outstanding reference. Private consumer
+        # copies do not need this exemption, but never reclaim a linked entry.
+        if any(child.stat().st_nlink > 1 for child in children):
+            return False
+        for child in children:
+            child.unlink()
+        path.rmdir()
+        return True
+
+    def _recover_writes(self) -> None:
+        # Called only under the metadata lock. A living writer holds that
+        # lock for its entire staging/publication, so these are abandoned.
+        for path in self.root.iterdir():
+            if _CACHE_WRITING.fullmatch(path.name):
+                self._remove_entry(path)
+
+    def _entry(self, key: str) -> tuple[Path, dict[str, Any]] | None:
+        path = self.root / key
+        video, manifest = path / "window.mov", path / "entry.json"
+        try:
+            if (path.is_symlink() or not path.is_dir()
+                    or not stat.S_ISREG(video.lstat().st_mode)
+                    or not stat.S_ISREG(manifest.lstat().st_mode)):
+                return None
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            if (not isinstance(data, dict) or data.get("format") != _WINDOW_CACHE_FORMAT
+                    or data.get("key") != key
+                    or type(data.get("bytes")) is not int or data["bytes"] <= 0
+                    or data["bytes"] != video.stat().st_size
+                    or not isinstance(data.get("sha256"), str)
+                    or not _CACHE_KEY.fullmatch(data["sha256"])):
+                return None
+        except (OSError, ValueError, UnicodeError):
+            return None
+        return video, data
+
+    def _prune(self) -> None:
+        """Bound retained owned entry files (logical bytes, including manifests).
+
+        The publication preflight checks video size alone; this is the actual
+        retention limit. Under the metadata lock, reap incomplete final-key
+        directories using the same ownership/refusal rules as staging cleanup.
+        Referenced entries still count but cannot be evicted until released.
+        Unfamiliar or symlinked directories, refused staging debris, directory
+        overhead and the fixed lock pool are outside this bound: it is not a
+        cap on the entire cache root's filesystem usage.
+        """
+        entries = []
+        for path in self.root.iterdir():
+            if not _CACHE_KEY.fullmatch(path.name):
+                continue
+            try:
+                directory = path.lstat()
+                if not stat.S_ISDIR(directory.st_mode):
+                    continue
+                children = [(child.name, child.lstat()) for child in path.iterdir()]
+                if any(name not in {"window.mov", "entry.json"}
+                       or not stat.S_ISREG(info.st_mode) for name, info in children):
+                    continue
+                if self._entry(path.name) is None and self._remove_entry(path):
+                    continue
+                size = sum(info.st_size for _, info in children)
+                entries.append((directory.st_mtime_ns, path.name, size))
+            except FileNotFoundError:
+                # A derived file may have been removed outside the cache.
+                continue
+        total, count = sum(row[2] for row in entries), len(entries)
+        for _, key, size in sorted(entries):
+            if total <= WINDOW_CACHE_MAX_BYTES and count <= WINDOW_CACHE_MAX_ENTRIES:
+                break
+            if self._remove_entry(self.root / key):
+                total -= size
+                count -= 1
+
+    def read(self, key: str, destination: Path) -> bool:
+        """Verify and copy while eviction is excluded; return only complete bytes."""
+        with self.lock():
+            self._recover_writes()
+            entry = self._entry(key)
+            if entry is None:
+                self._prune()
+                return False
+            video, metadata = entry
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temporary = destination.with_name(f".{uuid.uuid4().hex}.tmp.mov")
+            try:
+                try:
+                    shutil.copyfile(video, temporary)
+                except FileNotFoundError:
+                    # Bytes removed outside the cache between stat and read.
+                    return False
+                if (temporary.stat().st_size != metadata["bytes"]
+                        or _file_digest(temporary) != metadata["sha256"]):
+                    return False
+                os.replace(temporary, destination)
+                try:
+                    os.utime(video.parent, None)  # Durable LRU across restarts.
+                except FileNotFoundError:
+                    pass  # The verified private copy survives missing cache bytes.
+                self._prune()
+                return True
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def publish(self, key: str, produced: Path) -> None:
+        """Publish an immutable pair by directory rename; keep the producer's copy."""
+        size = produced.stat().st_size
+        if size <= 0:
+            raise ValueError("element window renderer produced an empty file")
+        with self.lock():
+            self._recover_writes()
+            self._prune()
+            if size > WINDOW_CACHE_MAX_BYTES or WINDOW_CACHE_MAX_ENTRIES <= 0:
+                return
+            final = self.root / key
+            if final.exists() or final.is_symlink():
+                # Missing/partial/corrupt bytes regenerate. An unfamiliar or
+                # referenced entry stays untouched; the private render works.
+                if not self._remove_entry(final):
+                    return
+            staging = self.root / f".writing-{uuid.uuid4().hex}"
+            staging.mkdir()
+            try:
+                video = staging / "window.mov"
+                shutil.copyfile(produced, video)
+                metadata = {"format": _WINDOW_CACHE_FORMAT, "key": key,
+                            "bytes": video.stat().st_size, "sha256": _file_digest(video)}
+                (staging / "entry.json").write_text(json.dumps(metadata), encoding="utf-8")
+                os.replace(staging, final)
+            finally:
+                if staging.exists():
+                    self._remove_entry(staging)
+            self._prune()
 
 
 def _file_digest(path: Path) -> str:
@@ -348,29 +539,30 @@ def renderer_for(clip: Mapping[str, Any], *, theme_path: Path | None = None,
 
 def clip_adapter(clip: Mapping[str, Any], *, theme_path: Path | None = None,
                  lookup: _ElementLookup | None = None) -> str:
-    """Compatibility spelling for consumers needing just the runtime id."""
-    return renderer_for(clip, theme_path=theme_path, lookup=lookup).id
+    """Resolve the runtime id, refusing a clip whose definition cannot be read."""
+    lookup = lookup or _ElementLookup(theme_path)
+    problem = clip_resolution_problem(clip, lookup=lookup)
+    if problem:
+        raise ValueError(problem)
+    return renderer_for(clip, lookup=lookup).id
 
 
 def clip_resolution_problem(clip: Mapping[str, Any], *, lookup: _ElementLookup) -> str | None:
-    """Why a clip's pinned ``elementRef`` does not resolve in the render registry.
+    """Why an element clip cannot be resolved; native world clips need no definition."""
+    from astrid.packs.rendering.rendering.renderers.threejs.element import CLIP_TYPE
 
-    ``clip_adapter`` treats an unresolved clip as Remotion so that the Remotion
-    path reports unregistered legacy elements as before; that silent fallback
-    hid a real failure for pinned references (the element absent from the
-    registry the render worker loads).  Only clips carrying a pinned reference
-    report a problem here; ``None`` means it resolves or has no reference.
-    """
-
-    ref = clip.get("elementRef")
-    if not (isinstance(ref, Mapping) and ref.get("packId")):
+    if clip.get("clipType") == CLIP_TYPE:
         return None
+    ref = clip.get("elementRef")
     try:
         lookup.find(clip)
-    except Exception as exc:  # noqa: BLE001
-        return (f"element {ref.get('id')!r} of pack {ref.get('packId')!r} at revision "
-                f"{ref.get('revision')!r} is not in the render registry ({type(exc).__name__}: {exc}); "
-                f"the registry holds {_registry_candidates(lookup, str(ref.get('id')))}")
+    except Exception as exc:  # noqa: BLE001 - report the actual registry failure
+        if isinstance(ref, Mapping) and ref.get("packId"):
+            return (f"element {ref.get('id')!r} of pack {ref.get('packId')!r} at revision "
+                    f"{ref.get('revision')!r} is not in the render registry ({type(exc).__name__}: {exc}); "
+                    f"the registry holds {_registry_candidates(lookup, str(ref.get('id')))}")
+        return (f"element {clip.get('clipType')!r} could not be resolved in the render registry "
+                f"({type(exc).__name__}: {exc})")
     return None
 
 
@@ -465,6 +657,66 @@ def _render_with_python(request: RenderRequest, sub_timeline: Mapping[str, Any],
 RenderWindow = Callable[..., Path]
 
 
+def window_identity(
+    sub_timeline: Mapping[str, Any],
+    *,
+    asset_digests: Mapping[str, str],
+    element_digests: Mapping[str, str],
+    theme_digest: str | None,
+    renderer_digest: str,
+    adapter: str = REMOTION_ADAPTER,
+    prepared: Any | None = None,
+    quality: str = "full",
+) -> str:
+    """The content key of one window intermediate, including its render quality.
+
+    ``renderer_digest`` is the adapter's own identity; an admitted capture
+    (``prepared``) folds that capture's exact sources, versions and environment
+    in, so a reuse always looked at the bytes that will render.  ``quality`` is
+    explicit: a preview window never aliases a full-quality one.
+    """
+
+    if prepared is not None:
+        renderer_digest = hashlib.sha256(json.dumps(
+            [adapter, renderer_digest, prepared.identity], sort_keys=True,
+        ).encode()).hexdigest()
+    return window_cache_key(
+        sub_timeline,
+        asset_digests=asset_digests,
+        element_digests=element_digests,
+        theme_digest=theme_digest,
+        renderer_digest=renderer_digest,
+        quality=quality,
+    )
+
+
+def cached_window(
+    cache: _WindowCache,
+    key: str,
+    *,
+    window_dir: Path,
+    produce: Callable[[Path], Path],
+    verify: Callable[[], None] | None = None,
+) -> tuple[Path, bool]:
+    """Return ``(intermediate, hit)`` for one window, publishing a miss atomically.
+
+    The consumer always receives its own verified private copy beneath
+    ``window_dir``.  ``verify`` re-checks the admitted renderer bytes after
+    waiting behind another producer of the same key; the lock never covers the
+    render itself, so a slow window cannot block an unrelated one.
+    """
+
+    consumer = window_dir / "element-window.mov"
+    with cache.lock(key):
+        if verify is not None:
+            verify()
+        if cache.read(key, consumer):
+            return consumer, True
+        produced = Path(produce(window_dir))
+        cache.publish(key, produced)
+        return produced, False
+
+
 def resolve_element_clips(
     request: RenderRequest,
     *,
@@ -473,6 +725,7 @@ def resolve_element_clips(
     assets: Mapping[str, Any],
     config: Mapping[str, Any],
     render_window: RenderWindow | None = None,
+    quality: str = "full",
 ) -> tuple[RenderRequest, list[dict[str, Any]]]:
     """Run the element pass and return the media-only request FFmpeg composes.
 
@@ -484,7 +737,9 @@ def resolve_element_clips(
     The returned request names a resolved timeline and registry written in
     ``workspace``.  It carries no materialization handoff: the original
     registry was verified by support, and the added intermediates are this
-    backend's own outputs.
+    backend's own outputs.  ``quality`` names the copy this pass serves and is
+    part of every window identity, so a preview window is never reused as a
+    full-quality one.
     """
 
     from astrid.packs.rendering.rendering.renderers import clip_runner
@@ -518,8 +773,7 @@ def resolve_element_clips(
     # when a window of that family exists.
     digests: dict[str, str] = {}
 
-    root = cache_root()
-    root.mkdir(parents=True, exist_ok=True)
+    cache = _WindowCache()
     pass_dir = workspace / "element-pass"
     pass_dir.mkdir(parents=True, exist_ok=True)
     resolved_assets = copy.deepcopy(dict(assets))
@@ -536,10 +790,15 @@ def resolve_element_clips(
         sub = window_timeline(timeline_data, window)
         claim = lookup.renderers.resolve(window.adapter)
         runner = clip_runner.bind(claim)
+        # The caller already owns this workspace through final assembly, and the
+        # shared derived cache — not this pass — owns reuse.  One private
+        # consumer directory per call preserves an earlier successful window
+        # while a later request in the same workspace is being rendered.
+        window_dir = Path(tempfile.mkdtemp(prefix=f"window-{index}-", dir=pass_dir))
         bound = clip_runner.ClipWindow(
             request=request,
             sub_timeline=sub,
-            workspace=pass_dir / f"window-{index}",
+            workspace=window_dir,
             config=config,
             claim=claim,
             window=window,
@@ -558,21 +817,21 @@ def resolve_element_clips(
                 element_digests=_element_digests(window.clips, theme_path=theme_path, registry=registry),
                 theme_digest=theme_digest,
                 renderer_digest=prepared.cache_identity,
+                quality=quality,
             )
-            cached = root / f"{key}.mov"
-            prepared.verify()
-            hit = cached.is_file()
-            if not hit:
-                produced = prepared.render(bound.workspace)
-                staging = root / f".{key}.{os.getpid()}.tmp.mov"
-                shutil.move(str(produced), staging)
-                os.replace(staging, cached)
+
+            def produce(directory: Path) -> Path:
+                return prepared.render(directory)
+
+            consumer, hit = cached_window(
+                cache, key, window_dir=window_dir, produce=produce, verify=prepared.verify,
+            )
         name = f"{INTERMEDIATE_PREFIX}{index}"
         if name in table:
             raise ValueError(f"asset id {name!r} is reserved for element intermediates")
         seconds = (window.end - window.start) / fps
         table[name] = {
-            "file": str(cached),
+            "file": str(consumer),
             "type": "video/quicktime",
             "duration": seconds,
             "fps": fps,
@@ -628,6 +887,7 @@ def resolve_element_clips(
 __all__ = [
     "ElementWindow",
     "cache_root",
+    "cached_window",
     "PYTHON_ADAPTER",
     "REMOTION_ADAPTER",
     "clip_adapter",
@@ -640,5 +900,6 @@ __all__ = [
     "resolve_element_clips",
     "renderer_for",
     "window_cache_key",
+    "window_identity",
     "window_timeline",
 ]
