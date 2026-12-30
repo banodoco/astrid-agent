@@ -114,11 +114,21 @@ def test_provider_network_hook_blocks_connect_before_socket_call(monkeypatch):
         (socket.socket, "sendto"): Mock(),
     }
     network_policy._patch_socket(originals)
-    stream = type("Stream", (), {"type": socket.SOCK_STREAM})()
-    socket.socket.connect(stream, ("provider.example", 443))
-    with pytest.raises(network_policy.NetworkPolicyError):
-        socket.socket.connect(stream, ("outside.example", 443))
-    connect.assert_called_once_with(stream, ("provider.example", 443))
+    try:
+        stream = type("Stream", (), {"type": socket.SOCK_STREAM})()
+        socket.socket.connect(stream, ("provider.example", 443))
+        with pytest.raises(network_policy.NetworkPolicyError):
+            socket.socket.connect(stream, ("outside.example", 443))
+        connect.assert_called_once_with(stream, ("provider.example", 443))
+    finally:
+        # _patch_socket rewrites the socket module itself (getaddrinfo, socketpair and the
+        # socket methods); monkeypatch knows nothing about those writes. Put every function
+        # back, as tests/core/execution/test_network_policy_popen_class.py's fixture does: a
+        # later test in this process otherwise speaks through this guard, whose policy denies
+        # the loopback address its Runtime needs ("network policy denied dns destination
+        # 127.0.0.1").
+        for (owner, name), value in originals.items():
+            setattr(owner, name, value)
 
 
 def test_non_macos_provider_guard_does_not_add_os_sandbox(monkeypatch, tmp_path):
