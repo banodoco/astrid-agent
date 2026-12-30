@@ -309,6 +309,13 @@ def test_runtime_refusal_messages_reach_add_unchanged(tmp_path, monkeypatch, sta
     observed = []
 
     def refuse(method, url, headers, body):
+        if url.endswith("/media-imports/clones"):
+            # Plan 80 IP-3: a timeline add asks the clone route first.  This
+            # Runtime's per-object limit is 1024 bytes, far under this >2 MiB
+            # file, so the clone is refused with a typed code and the add falls
+            # back to the sized stream below, whose refusal this test pins.
+            return 400, {}, json.dumps(
+                {"code": "too-large", "message": "source is over the per-object limit"}).encode()
         assert method == "POST" and url.endswith("/media-imports")
         assert int(headers["Content-Length"]) == before[1]
         assert headers["X-Expected-Digest"] == before[0]
