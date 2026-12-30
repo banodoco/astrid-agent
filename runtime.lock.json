@@ -2,7 +2,7 @@
   "files": {
     "astrid/core/timeline/schema/timeline-config.schema.json": {
       "from": "contract/schemas/timeline-config.schema.json",
-      "sha256": "sha256:599f6fc2ff76a3385f99427f5861a81f3eb1b5c4232a5017fc143f0a154741cf"
+      "sha256": "sha256:c943442bffee6a6926fe3996b7a025632637345e1e319910e26009af6e11f4c3"
     },
     "astrid_runtime_client/__init__.py": {
       "from": "packages/python/astrid_runtime_client/__init__.py",
@@ -67,6 +67,6 @@
   },
   "manifest": "contract/artifacts.json",
   "producer": "astrid-runtime",
-  "producer_version": "sha256:317a58d02c6e3b8dc346a0aeef0886068aec74e978e07d1f2bf1565585e58474",
-  "source_commit": "603972c9bdbd4001eb8cab32b4352b83fd481e0a"
+  "producer_version": "sha256:184974d964bec3e889e6245b6abb11411799b9e7654b55c9ecc938ea58ec8c18",
+  "source_commit": "63bd750a4c9dd7624aef9f5b986366f552131c59"
 }

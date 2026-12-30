@@ -47,7 +47,7 @@
     "astrid/packs/local/shared/readiness-image.tsx": "sha256:353c117886d9dcc0932ae16e25ca4b85e2433919ceaebff7834a96142441dd99",
     "astrid/packs/rendering/editor/catalog.ts": "sha256:991d4d5c69ece561b4f6aba62a5a1270777efbfc7ea35e72bff72737cae87139",
     "astrid/packs/rendering/elements/catalog.ts": "sha256:ba52e657246bca69563e8b0efc1acd0d1306a884af813b1724e5c3ec05077123",
-    "astrid/packs/rendering/pack.yaml": "sha256:ca14b5eea0f6f11cb873fe0e54728b8bf4005c97d617618c452229a64617e3b4",
+    "astrid/packs/rendering/pack.yaml": "sha256:93702ce303f3485c93d240a2ee4973c0359367035847e0d4cb00eb114f710f30",
     "astrid/packs/rendering/rendering/elements/animations/fade-up/element.yaml": "sha256:cb1d70d85ec4112b684fee0db140d7643cb6ae1a8de9a0f1d5780bfe343db553",
     "astrid/packs/rendering/rendering/elements/animations/fade/element.yaml": "sha256:4f99f4507aaa992c9d5d1ba3501c2073f8c5f6a6ad213be0fda76938742d6138",
     "astrid/packs/rendering/rendering/elements/animations/scale-in/element.yaml": "sha256:5e0b8d36adcc55c5dd372f5313f155147dc93bdb09c78161c7f84c08ea088cb4",
@@ -93,7 +93,7 @@
     "astrid/packs/threejs_worlds/ui/threejs-live-editor/shotStillRenderer.tsx": "sha256:12f10827613b561f25ca27b7aca0de7afa0d7c8b14e4da7a53087e0117942bea",
     "astrid/packs/threejs_worlds/ui/threejs-live-editor/shotStills.ts": "sha256:147d7965ec7aed6a232dcb3405a2168565c3d15525beee1ceb351016f8852b83",
     "astrid/packs/threejs_worlds/ui/threejs-live-editor/useShotStill.ts": "sha256:7bd997ed889e63172019dcbe418a77a9af9e0de1f993a9cff8bd2d786186ce03",
-    "astrid/tools/catalog.json": "sha256:403ab4addcdf59c9f317b07ee482f16d6cb916e0f54c5d7109f5b92bb2ba4cad",
+    "astrid/tools/catalog.json": "sha256:739aedb4e204e4669db08ce59a632cf7dba55f4d8b2e3694059ddc6088f1a38c",
     "cli-surface.json": "sha256:ac1edc905e1bf63fc41cb90f8d3d51ec536508cb61aa500dedf3f08e066d833a",
     "remotion/public/fonts/DepartureMono-Regular.woff2": "sha256:5b4fed1daa90708aa9c6ee1190abca9dc22164a1c1def0020386e46b61038cfb",
     "remotion/public/fonts/FONT_PROVENANCE.md": "sha256:f67cf424fcb63d4fc17e5cef0e4dbeea837aae1eb3f1eb1e081170c5822e2eec",
@@ -116,5 +116,5 @@
     "schemas/public-boundary/fixtures/redaction.json": "sha256:d827821a8b1c1bd9b50fa695550deeb770175e283b9949635d1c85ee03bece46"
   },
   "producer": "astrid-agent",
-  "version": "sha256:29efc21bd1e594850dd9933c634fec166ae1e52fd79621c71a905025cc9ab654"
+  "version": "sha256:5171eae270e8db8c74e67b87a77fcb00f425d10fa25ea68888da793fe2c0895c"
 }

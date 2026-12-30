@@ -1403,15 +1403,18 @@ def _prepare_clip_render_inputs(
     project_root: str | Path | None = None,
     _frozen: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    from astrid.packs.rendering.actions.render.managed_timeline import (
-        resolve_managed_render_snapshot,
+    from astrid.packs.rendering.actions.render.managed_timeline import resolve_managed_render_snapshot
+    from astrid.packs.rendering.actions.render.task_adapter import (
+        CLIP_QUALITIES, RenderExportRefused, clip_renders_in_pack_runner, select_clip,
     )
-    from astrid.packs.rendering.actions.render.task_adapter import RenderExportRefused, select_clip
 
     if client is None:
         raise CapabilityInvocationError("clip rendering requires a connected Runtime")
-    if set(inputs) - {"clip", "timeline_ref", "expected_version"}:
+    if set(inputs) - {"clip", "timeline_ref", "expected_version", "quality"}:
         raise CapabilityValidationError("clip rendering cannot use film export options")
+    quality = inputs.get("quality", "full")
+    if quality not in CLIP_QUALITIES:
+        raise CapabilityValidationError("clip render quality must be full or preview")
     clip_id = inputs.get("clip")
     if not isinstance(clip_id, str) or not clip_id.strip():
         raise CapabilityValidationError("clip must be a non-empty ID")
@@ -1458,8 +1461,20 @@ def _prepare_clip_render_inputs(
                   if row.id == owner and row.source_kind in {"source", "local"}]
     if len(discovered) != 1:
         raise CapabilityValidationError(f"clip renderer owner {owner!r} is not an admitted source pack")
+    # Resolved renderer eligibility, before any task is admitted: an admitted
+    # pack is not enough, since a browser-rendered element has no pack runner and
+    # would otherwise be admitted and only fail later inside the render.
+    try:
+        pack_runner = clip_renders_in_pack_runner(config, clip)
+    except Exception as exc:  # noqa: BLE001 - an unresolvable renderer is never an eligible one
+        raise CapabilityValidationError(f"clip renderer cannot be resolved: {exc}") from exc
+    if not pack_runner:
+        raise CapabilityValidationError(
+            "clip is rendered in the browser and has no renderer-owned copy; "
+            "use timelines show --clip or timelines render --range"
+        )
     return {
-        "clip": clip_id, "renderer_pack": owner,
+        "clip": clip_id, "quality": quality, "renderer_pack": owner,
         "renderer_pack_digest": pack_digest(discovered[0].pack_dir),
         "timeline_snapshot": {"config": dict(config), "registry": dict(registry)},
         "timeline_authority": authority,
@@ -1503,15 +1518,17 @@ def _verified_clip_outputs(client: Any, task: Mapping[str, Any], ports: set[str]
 
 
 def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: str,
-                     render_identity: str) -> dict[str, Any] | None:
-    """Select the newest admitted usable copy; a late completion cannot replace it.
+                     render_identity: str, quality: str = "full") -> dict[str, Any] | None:
+    """Select the newest admitted usable copy of this quality; fence late completions.
 
     A receipt naming no render identity can never be an approved copy, so it is
     never selected: nothing could bind or declare it.
     """
-    from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY
+    from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY, CLIP_QUALITIES
     from astrid.sdk.pagination import paged_rows
 
+    if quality not in CLIP_QUALITIES:
+        raise CapabilityValidationError("clip render quality must be full or preview")
     rows = paged_rows(client.tasks.list, project, limit=50)
     if rows is None:
         raise CapabilityInvocationError("cannot list Runtime clip tasks")
@@ -1524,6 +1541,8 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
         authority = values.get("timeline_authority") if isinstance(values, Mapping) else None
         if not isinstance(authority, Mapping) or authority.get("timeline_id") != timeline_id or values.get("clip") != clip_id:
             continue
+        if values.get("quality", "full") != quality:
+            continue
         candidates.append((row, values, authority))
     candidates.sort(key=lambda item: (
         int(item[2].get("config_version") or 0), str(item[0].get("created_at") or ""),
@@ -1535,9 +1554,12 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
             continue
         # A newer admission of a different identity fences out an old result
         # that had not yet settled; an already settled earlier copy survives failure.
-        if any(other_values.get("expected_identity") != identity
-               and str(other.get("created_at") or "") < str(row.get("updated_at") or "")
-               for other, other_values, _ in candidates[:index]):
+        # The identity being asked for is current whatever was admitted between
+        # (A to B to A): equal identity is equal content, so it is never stale.
+        if identity != render_identity and any(
+                other_values.get("expected_identity") != identity
+                and str(other.get("created_at") or "") < str(row.get("updated_at") or "")
+                for other, other_values, _ in candidates[:index]):
             continue
         outputs = _verified_clip_outputs(client, row, {"clip_copy", "contact_sheet"})
         if outputs is not None:
@@ -1638,11 +1660,13 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
     verified = _verified_clip_outputs(client, task, {"clip_identity"}) if isinstance(task, Mapping) else None
     if verified is None:
         raise CapabilityInvocationError("clip check did not settle a verified identity")
-    identity = json.loads(verified["clip_identity"][1]).get("identity")
-    if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
+    checked = json.loads(verified["clip_identity"][1])
+    identity = checked.get("identity") if isinstance(checked, Mapping) else None
+    if (not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity)
+            or checked.get("quality", "full") != frozen["quality"]):
         raise CapabilityInvocationError("invalid checked clip render identity")
     lookup = dict(project=project, timeline_id=authority["timeline_id"],
-                  clip_id=frozen["clip"], render_identity=identity)
+                  clip_id=frozen["clip"], render_identity=identity, quality=frozen["quality"])
     copy = lookup_clip_copy(client, **lookup)
     if copy is not None and (copy["current"] or _lookup_only):
         return _clip_copy_result(client, project, copy, reused=True, checked_identity=identity,
@@ -1663,19 +1687,13 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
                              materialize=_materialize)
 
 
-def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
-                            authority: Mapping[str, Any], clip: str, submit: Any,
-                            idempotency_key: str, lookup_only: bool = False,
-                            project_root: str | Path | None = None) -> dict[str, Any]:
-    """Advance one browser request through the SDK's fenced clip orchestration.
+#: Automatic element previews render only this quality; full-quality copies stay
+#: a deliberate browser request.
+ELEMENT_PREVIEW_QUALITY = "preview"
 
-    Runtime supplies the snapshot and the authenticated task-admission callback.
-    No stage waits while its SQLite writer is held. Repeating the request uses
-    the same durable check/copy tasks, including after a disconnect or restart.
-    A settled copy is returned as one declared managed copy (``managed_copy``,
-    carrying its copy binding) with the status that binding has for the
-    requested saved revision (``copy_status``: current or stale).
-    """
+
+def _host_clip_stage(submit: Any):
+    """Turn one host-owned task admission into a stage the shared path drives."""
     def invoke_stage(capability_id, *, inputs, idempotency_key, **_):
         task = submit(capability_id, inputs, idempotency_key)
         state = task["state"]
@@ -1686,11 +1704,17 @@ def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
             kernel_attempt_id=task.get("attempt_id"),
             error=task.get("result") if state in {"failed", "cancelled"} else None,
         )
+    return invoke_stage
 
+
+def _host_clip_step(client: Any, *, snapshot: Mapping[str, Any], authority: Mapping[str, Any],
+                    clip: str, quality: str, idempotency_key: str, submit: Any,
+                    project_root: str | Path | None = None, lookup_only: bool = False):
+    """Advance the shared frozen check/copy path one step and read its evidence."""
     result = _invoke_clip_render(
-        client, inputs={"clip": clip}, project=authority["project_id"], wait=False,
+        client, inputs={"clip": clip, "quality": quality}, project=authority["project_id"], wait=False,
         timeout_seconds=1, poll_seconds=1, idempotency_key=idempotency_key,
-        project_root=project_root, _frozen=(snapshot, authority), _invoke=invoke_stage,
+        project_root=project_root, _frozen=(snapshot, authority), _invoke=_host_clip_stage(submit),
         _materialize=False, _check_wait=False, _lookup_only=lookup_only,
     )
     task = client.tasks.show(result.kernel_task_id)
@@ -1704,6 +1728,73 @@ def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
             "revision_id": authority["parent_revision_id"], "clip": clip,
             "phase": "complete" if complete else ("check" if result.capability_id == "rendering.clip_check" else "copy"),
             "task": task, "copy": copy}
+
+
+def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
+                            authority: Mapping[str, Any], clip: str, submit: Any,
+                            idempotency_key: str, lookup_only: bool = False,
+                            project_root: str | Path | None = None,
+                            quality: str = "full") -> dict[str, Any]:
+    """Advance one browser request through the SDK's fenced clip orchestration.
+
+    Runtime supplies the snapshot and the authenticated task-admission callback.
+    No stage waits while its SQLite writer is held. Repeating the request uses
+    the same durable check/copy tasks, including after a disconnect or restart.
+    A settled copy is returned as one declared managed copy (``managed_copy``,
+    carrying its copy binding) with the status that binding has for the
+    requested saved revision (``copy_status``: current or stale).
+    """
+    return _host_clip_step(
+        client, snapshot=snapshot, authority=authority, clip=clip, quality=quality,
+        idempotency_key=idempotency_key, submit=submit, project_root=project_root,
+        lookup_only=lookup_only,
+    )
+
+
+def host_clip_preview_eligible(*, clip: Mapping[str, Any], snapshot: Mapping[str, Any]) -> bool:
+    """Resolved renderer eligibility of one frozen element clip, for Runtime's scheduler.
+
+    ``snapshot`` is the frozen config without its clips plus its registry, as
+    Runtime sees it. Only a clip whose resolved renderer is a pack runner is
+    eligible; a browser-rendered element, an unresolved element or renderer
+    raises or answers False, and Runtime schedules no task for it.
+    """
+    from astrid.packs.rendering.actions.render.task_adapter import (
+        RenderExportRefused, clip_renders_in_pack_runner, select_clip,
+    )
+
+    config = {key: value for key, value in snapshot.items() if key != "registry"}
+    config["clips"] = [clip]
+    try:
+        select_clip(config, clip.get("id"))
+    except RenderExportRefused:
+        return False  # a native clip has no renderer-owned copy
+    ref = clip.get("elementRef")
+    if not isinstance(ref, Mapping) or not isinstance(ref.get("packId"), str) or not ref["packId"]:
+        return False  # a live clip names no renderer-owned element
+    return clip_renders_in_pack_runner(config, clip)
+
+
+def invoke_host_clip_preview(client: Any, *, snapshot: Mapping[str, Any],
+                             authority: Mapping[str, Any], clip: str, quality: str,
+                             admission_key: str, submit: Any) -> dict[str, Any]:
+    """Advance one automatic element preview Runtime scheduled after a commit.
+
+    This preview-only entry sits beside the browser entry on the same frozen
+    check/copy path: it admits the preview quality the edit asks for and can
+    never admit a full-quality copy, a film export or a paid or remote target
+    on its own. An already current preview copy of the same identity is reused
+    rather than rendered again, and the identity Runtime admitted under keeps a
+    repeated or restarted request on the same durable tasks.
+    """
+    if quality != ELEMENT_PREVIEW_QUALITY:
+        raise CapabilityValidationError("automatic element previews admit preview quality only")
+    if not isinstance(admission_key, str) or not admission_key.strip():
+        raise CapabilityValidationError("automatic element previews require their admission key")
+    return _host_clip_step(
+        client, snapshot=snapshot, authority=authority, clip=clip, quality=quality,
+        idempotency_key=admission_key, submit=submit,
+    )
 
 
 def _prepare_managed_render_inputs(
@@ -5263,6 +5354,7 @@ def invoke(
     recovery_path: Path | str | None = None,
     resume: bool = False,
     read_managed_outputs: bool = False,
+    variant_context: Mapping[str, Any] | None = None,
     _recovery: Any | None = None,
 ) -> InvocationResult:
     """Invoke a selected capability through Runtime or the installed host bridge.
@@ -5271,6 +5363,9 @@ def invoke(
     Inside an admitted action, a private host bridge handles child calls.
     ``child_key`` identifies one logical child (and requires that bridge);
     omitting it uses a stable key derived from exact capability and inputs.
+    ``variant_context`` is the already-resolved generation lineage a published
+    result appends to; it is resolved from a ``destination`` (Plan 37 G4) and
+    is never read from request inputs.
     """
     from . import _child_bridge
 
@@ -5417,25 +5512,6 @@ def invoke(
         # Apply caller/mode checks before delegated child dispatch as well as
         # top-level preflight. Child file custody still belongs to the bridge.
         _validate_render_input_mode(request_inputs)
-    variant_context: dict[str, Any] | None = None
-    variant_of_supplied = "variant_of" in request_inputs
-    primary_supplied = "primary" in request_inputs
-    variant_of = request_inputs.pop("variant_of", None)
-    primary = request_inputs.pop("primary", "preserve")
-    if (variant_of_supplied or primary_supplied) and intent_modality is None:
-        raise CapabilityValidationError(
-            "variant_of and primary are only accepted for generation capabilities"
-        )
-    _validate_variant_controls(
-        variant_of if variant_of_supplied else None,
-        primary,
-        modality=intent_modality,
-        primary_supplied=primary_supplied,
-    )
-    if variant_of is not None:
-        # Project resolution below may use the Runtime's durable selection;
-        # defer the read-only lineage lookup until that identity is known.
-        variant_context = {"variant_of": variant_of, "primary": primary}
     generation_intent: dict[str, Any] | None = None
     if "generation_intent" in request_inputs:
         if intent_modality is None and capability.id != "vibecomfy.run":
@@ -5546,14 +5622,6 @@ def invoke(
                     operation=f"{capability.capability_type} invocation"
                 )
             )
-    if variant_context is not None:
-        resolved_variant = _resolve_generation_variant(
-            _client,
-            project=project,
-            variant_of=variant_context["variant_of"],
-            primary=variant_context["primary"],
-        )
-        variant_context = resolved_variant
 
     # Media handles (reference names, prior outputs, digests) and the
     # generation ``references=[{ref, role}]`` sugar resolve here, inside the

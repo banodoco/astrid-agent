@@ -74,6 +74,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import re
 from collections.abc import Iterable
 from copy import deepcopy
 from functools import partial
@@ -296,6 +297,45 @@ class Machine:
         if self.lifecycle is not None and name != "entry_refusal":
             raise MachineRunError(f"{self.lifecycle} {name} requires host binding")
         return getattr(self._entry, name)
+
+    def quote_review(self) -> dict[str, Any] | None:
+        """An optional per-call local pin review, with no host or transport binding.
+
+        A provider may supply facts, never an executable command. Only the
+        contributing pack's read-only status check can be offered.
+        """
+        if self.lifecycle != "per_call" or not self.paid or self.contribution is None:
+            return None
+        read_pin = getattr(self._entry, "quote_pin", None)
+        if read_pin is None:
+            return None
+        pin = read_pin()
+        if (not isinstance(pin, dict) or not isinstance(pin.get("profile"), str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", pin["profile"])
+                or not isinstance(pin.get("quote_pin"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", pin["quote_pin"])):
+            raise ValueError("the deployment has no valid quote pin")
+        # The status check selects the profile from the environment and only compares
+        # ``--profile``, so a shell without that export refuses the check. The export
+        # the command depends on therefore travels with the command.
+        raw_export = pin.get("env")
+        export = ({name: value for name, value in raw_export.items()
+                   if isinstance(name, str) and name and isinstance(value, str) and value}
+                  if isinstance(raw_export, Mapping) else {})
+        step = "Review the local deployment pin and both prices offline; no provider is opened."
+        if export:
+            step += (" Run it with "
+                     + " ".join(f"{name}={value}" for name, value in sorted(export.items()))
+                     + " exported: the status check selects the profile from that environment and only "
+                       "compares --profile, so the flag alone is refused.")
+        return {"id": f"review-{self.contribution.key}-price", "who": "human", "scope": "read_only",
+                "instruction": {"step": step,
+                                "then_argv": ["astrid", self.contribution.pack, "status",
+                                              "--profile", pin["profile"], "--quote-pin",
+                                              pin["quote_pin"], "--json"]},
+                "details": {"pin": deepcopy(pin), "export": export, "action": (
+                    "Review the local deployment pin and both prices. Give the operator the "
+                    "provider_binding, request_sha256 and project_id for a separate PaidCallApproval.")}}
 
     def validate_policy(self, policy: Mapping[str, Any], *,
                         lifecycle: Mapping[str, Any] | None = None) -> None:

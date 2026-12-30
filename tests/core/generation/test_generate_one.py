@@ -43,3 +43,18 @@ def test_generate_refuses_in_one_place_from_entry_data(facade):
     with pytest.raises(CapabilityValidationError, match="inputs"):
         facade.generate("cat-image", ["not", "a", "map"])
     assert facade.calls == []
+
+
+def test_generate_forwards_explicit_destination_as_a_request_option(facade):
+    destination = {"timeline": {"timeline": "intro", "track": "V1", "at": 1.0}}
+    assert facade.generate("cat-image", {"prompt": "x"}, "local", destination=destination) == "image"
+    assert facade.calls == [("image", {
+        "entry": "cat-image", "placement": "local", "prompt": "x", "destination": destination,
+    })]
+
+
+@pytest.mark.parametrize("outer", [None, {"variant_of": "take"}])
+def test_generate_never_promotes_model_inputs_to_a_destination(facade, outer):
+    with pytest.raises(CapabilityValidationError, match="destination"):
+        facade.generate("cat-video", {"destination": {"variant_of": "input"}}, destination=outer)
+    assert facade.calls == []

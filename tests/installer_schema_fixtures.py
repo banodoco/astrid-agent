@@ -7,6 +7,8 @@ def remove_round1b_schema_objects(connection):
     the published producer correctly refuses. Keep the old fixture's data and
     version assertions while removing every later schema object.
     """
+    # The v33 document-owner relation is absent from every historical fixture.
+    connection.execute("DROP TABLE project_document_owners")
     connection.execute("DROP INDEX idx_generations_gen")
     for table in ("timeline_document_input_links", "timeline_document_input_bindings",
                   "timeline_document_input_contents", "timeline_commit_history"):
