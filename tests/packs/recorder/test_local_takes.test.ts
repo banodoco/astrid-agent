@@ -251,6 +251,45 @@ describe('local takes', () => {
     expect(finished.completed_at).not.toBeNull();
   });
 
+  it('finishes a take as partial in one step, with the reason it stopped', async () => {
+    const { store } = harness();
+    await store.begin(beginRequest('take-1'));
+    await store.append('take-1', 0, piece('one'));
+    const finished = await store.finish('take-1', {
+      duration_seconds: 2,
+      marks: [],
+      audio: null,
+      partial_reason: 'The camera was taken away.',
+    });
+
+    expect(finished).toMatchObject({ state: 'partial', partial_reason: 'The camera was taken away.', duration_seconds: 2 });
+    expect(finished.completed_at).not.toBeNull();
+    expect((await store.get('take-1'))?.state).toBe('partial');
+  });
+
+  it('keeps on the take why its cards could not be matched, and nothing when they could', async () => {
+    const { store, reopen } = harness();
+    await store.begin(beginRequest('take-1'));
+    await store.append('take-1', 0, piece('one'));
+    expect((await store.get('take-1'))?.cards_note).toBeNull();
+
+    await store.finish('take-1', {
+      duration_seconds: 2,
+      marks: [],
+      audio: null,
+      cards_note: 'The card times could not be matched to the recording, so the take has no card marks.',
+    });
+    expect(await reopen().get('take-1')).toMatchObject({
+      state: 'complete',
+      cards_note: 'The card times could not be matched to the recording, so the take has no card marks.',
+    });
+
+    await store.begin(beginRequest('take-2'));
+    await store.append('take-2', 0, piece('one'));
+    await store.finish('take-2', { duration_seconds: 2, marks: [], audio: null });
+    expect((await reopen().get('take-2'))?.cards_note).toBeNull();
+  });
+
   it('keeps the marks that came with the last piece until the final ones arrive', async () => {
     const { store } = harness();
     await store.begin(beginRequest('take-1'));

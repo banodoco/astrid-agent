@@ -24,6 +24,7 @@
  * Rehearse for the script and coming back puts them on the same card.
  */
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { clock, readingKey } from '../../readingKeys';
 import { openPickups, readPickup } from '../../pickups';
 import type { RehearseSpot } from '../../session';
 import type { Script, ScriptPoint } from '../../script';
@@ -116,18 +117,10 @@ export function RehearseView({ script, visible, big, spot, onSpot }: RehearseVie
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
-    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    if (inField(event.target)) return;
-    if (event.key === ' ' && isControl(event.target)) return;
-    if (event.key === 'ArrowLeft') {
-      event.preventDefault();
-      go(index - 1);
-      return;
-    }
-    if (event.key === 'ArrowRight' || event.key === ' ') {
-      event.preventDefault();
-      go(index + 1);
-    }
+    const key = readingKey(event);
+    if (key === null) return;
+    event.preventDefault();
+    go(key === 'previous' ? index - 1 : index + 1);
   }
 
   return (
@@ -286,25 +279,4 @@ function promptsFor(script: Script, mode: RehearseMode): readonly Prompt[] {
     });
   }
   return prompts;
-}
-
-/** True while the focus is in something a person types into, where Space and the arrows belong to the field. */
-function inField(target: EventTarget | null): boolean {
-  const element = target as HTMLElement | null;
-  if (element === null || typeof element.tagName !== 'string') return false;
-  const tag = element.tagName.toLowerCase();
-  return tag === 'input' || tag === 'textarea' || tag === 'select' || element.isContentEditable === true;
-}
-
-/** True while the focus is on something Space would press, so it must not also move the rehearsal on. */
-function isControl(target: EventTarget | null): boolean {
-  const element = target as HTMLElement | null;
-  if (element === null || typeof element.closest !== 'function') return false;
-  return element.closest('button, a, summary') !== null;
-}
-
-/** Milliseconds as `m:ss`. */
-function clock(milliseconds: number): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }

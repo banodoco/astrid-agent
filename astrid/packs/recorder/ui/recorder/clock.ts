@@ -14,6 +14,20 @@
  * Pause is not supported in this version, so the mapping is one straight line:
  * `media = rate * (wall - fileStart)`.
  *
+ * ## Short takes
+ *
+ * A rate can only be measured as well as the window it is measured over. With the
+ * first sample known to a frame and the last to the end's lag, a five-second take
+ * "measures" a clock that is out by thousands of ppm, which no clock is. So when no
+ * run of piece timecodes is long enough, and the window is too short for the
+ * measured rate to be better than {@link MAX_DRIFT_PPM}, the seconds pass at the wall
+ * clock's rate (`rateBasis: 'nominal'`: at most 500 ppm out, which is 5 ms in ten
+ * seconds) and the marks hang from the first sample. A file that is not the length of
+ * its window, by more than the start's error, the end's lag and that much drift, is
+ * still refused, in seconds: a missing second in a six-second take is not drift. A
+ * voice take is the same: its second is a sample count, so only where the count began
+ * is found from the readings when they are too close together to give a slope.
+ *
  * ## What the engine collects
  *
  * Every time is `performance.now()` in milliseconds, read as the first
@@ -143,7 +157,7 @@ export interface MediaMark {
 /** How the file's start and rate were found. */
 export interface ClockFit {
   readonly startBasis: 'first-sample' | 'chunk-bounds' | 'recording-window' | 'sample-counts';
-  readonly rateBasis: 'chunk-timecodes' | 'final-length' | 'recording-window' | 'sample-counts';
+  readonly rateBasis: 'chunk-timecodes' | 'final-length' | 'nominal' | 'recording-window' | 'sample-counts';
   /** Wall moment of media second 0. */
   readonly fileStartMs: number;
   /** Media seconds per wall second, minus one, in millionths. */
@@ -236,10 +250,32 @@ export function mapWebmMarks(
       startBasis = 'chunk-bounds';
     }
   } else if (hasFirst) {
-    // One long baseline from the start to the stop: the end's lag is the error.
-    rate = lengthS / ((endMs - (END_LAG_S * MS) / 2 - startMs) / MS);
-    rateErrorS = END_LAG_S / 2;
-    rateBasis = 'final-length';
+    // From the first sample to the stop, less half the allowance for the last sample's lag.
+    const windowS = (endMs - (END_LAG_S * MS) / 2 - startMs) / MS;
+    // What a rate measured over this window could be out by: the start's error and the end's lag over its length.
+    const measuredErrorS = startErrorS + END_LAG_S / 2;
+    if (windowS > 0 && measuredErrorS / windowS <= maxDrift) {
+      // One long baseline from the start to the stop: the end's lag is the error.
+      rate = lengthS / windowS;
+      rateErrorS = END_LAG_S / 2;
+      rateBasis = 'final-length';
+    } else {
+      // A window this short cannot measure a rate better than a clock can be assumed to keep it:
+      // the first sample's error over a few seconds is a bigger "drift" than any clock has.
+      // The seconds pass at the wall clock's rate, to within the most a clock may be out by.
+      // What is still refused is a file that is not the length of the time it was recorded
+      // for, by more than the start, the end's lag and that drift can explain.
+      const room = measuredErrorS + maxDrift * Math.max(windowS, 0);
+      if (!(Math.abs(lengthS - windowS) <= room)) {
+        return refuse(
+          'clocks-disagree',
+          `The file measures ${lengthS.toFixed(2)} s, and the time from its first sample to the stop is ${windowS.toFixed(2)} s.`,
+        );
+      }
+      rate = 1;
+      rateErrorS = maxDrift * Math.max(windowS, 0);
+      rateBasis = 'nominal';
+    }
   } else {
     // Only the recording window. The file lies somewhere inside it; the slack is the error,
     // with room for the clocks running apart over the whole length.
@@ -294,16 +330,42 @@ export function mapWavMarks(
   if (problem) return refuse('bad-marks', problem);
 
   const origin = readings[0].atMs;
-  const line = fitLine(readings.map((r) => [r.atMs - origin, (r.samples / sampleRate) * MS]));
-  const rate = line.slope;
-  if (Math.abs(rate - 1) > MAX_DRIFT_PPM * 1e-6) {
-    return refuse('clocks-disagree', `The sample counter runs ${Math.round((rate - 1) * 1e6)} ppm from the wall clock.`);
-  }
+  const points = readings.map((r) => [r.atMs - origin, (r.samples / sampleRate) * MS] as const);
+  const spanMs = points[points.length - 1][0];
+  const line = fitLine(points);
+  const maxDrift = MAX_DRIFT_PPM * 1e-6;
   // A card shown at wall `w` is in the sample that reaches the counter `latency` later.
   const shiftMs = (latencyS ?? 0) * MS;
+  const latencyErrorS = latencyS === null ? UNKNOWN_LATENCY_S : KNOWN_LATENCY_S;
+
+  if (3 * line.slopeError > maxDrift) {
+    // The readings are too few seconds apart for their slope to be told from a steady clock.
+    // The file's second is the sample count whatever the wall clock says, so only where the
+    // count began has to be found: the middle of how far each reading is ahead of the wall clock.
+    const ahead = points.map(([x, y]) => y - x);
+    const centre = median(ahead);
+    // Few readings make the usual spread (the median's) look like nothing at all, so the body of
+    // them, all but the outer tenth at each end, is what the middle is claimed to be good to.
+    const sorted = [...ahead].sort((x, y) => x - y);
+    const body = (sorted[Math.ceil(0.9 * (sorted.length - 1))] - sorted[Math.floor(0.1 * (sorted.length - 1))]) / 2;
+    const spread = Math.max(JITTER_FLOOR, 1.4826 * median(ahead.map((a) => Math.abs(a - centre))), body);
+    const nominal: ClockFit = {
+      startBasis: 'sample-counts',
+      rateBasis: 'nominal',
+      fileStartMs: origin - centre - shiftMs,
+      driftPpm: 0,
+    };
+    const nominalErrorS = (3 * spread) / MS + latencyErrorS + (maxDrift * spanMs) / MS;
+    return finish(marks, (wallMs) => (wallMs + shiftMs - origin + centre) / MS, lengthS, nominal, nominalErrorS, maxErrorS);
+  }
+
+  const rate = line.slope;
+  // A slope is measured, and noise moves it: only what that noise cannot explain is a clock out of bounds.
+  if (Math.abs(rate - 1) - 3 * line.slopeError > maxDrift) {
+    return refuse('clocks-disagree', `The sample counter runs ${Math.round((rate - 1) * 1e6)} ppm from the wall clock.`);
+  }
   const mediaS = (wallMs: number) => line.at(wallMs + shiftMs - origin) / MS;
-  const errorS =
-    (3 * line.sigma) / MS + (latencyS === null ? UNKNOWN_LATENCY_S : KNOWN_LATENCY_S) + (3 * line.slopeError * (readings[readings.length - 1].atMs - origin)) / MS;
+  const errorS = (3 * line.sigma) / MS + latencyErrorS + (3 * line.slopeError * spanMs) / MS;
   const fit: ClockFit = {
     startBasis: 'sample-counts',
     rateBasis: 'sample-counts',

@@ -11,8 +11,8 @@
  *
  * What is proved here is the shell: one declared panel, a start view that offers
  * what the pack can actually do, the host's full-screen frame, and an editor that
- * gives the panel no documents surface being told so in one sentence. There is no
- * recording in this version, and nothing on screen offers or promises any.
+ * gives the panel no documents surface being told so in one sentence. Recording is
+ * its own view and is proved in `test_panel_record.test.tsx`.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import recorderExtension, {
@@ -141,14 +141,19 @@ describe('recorder pack panel', () => {
     expect(words(PANEL)).not.toContain('New script');
   });
 
-  it('offers no camera, microphone or take, and no button that does nothing', async () => {
-    mounted = mountPanel();
+  it('opens on the script, with Record one tab along and nothing of it showing, and no button that does nothing', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, sampleScript());
+    mounted = mountPanel({ documents });
     await settle();
 
-    // The words a recording promise would use. "Recorded" and "Reopen" belong to
-    // pickups — a decision about one line — and are not that promise.
-    const promise = /\b(camera|webcam|microphone|mic|takes?|timeline|recording|start recording)\b/i;
-    expect(words(PANEL)).not.toMatch(promise);
+    // Recording is a view of its own: opening the panel shows the script, and neither the camera,
+    // the microphone nor the takes are on the page until the person goes to Record.
+    expect(find(SCRIPT_VIEW)).not.toBeNull();
+    expect(document.querySelector('[data-testid="astrid-recorder-record"]')).toBeNull();
+    expect(document.querySelector('video, audio')).toBeNull();
+    expect(words(PANEL)).not.toMatch(/\b(takes?|turn on|microphone)\b/i);
+    expect(byText('button', 'Record')).toHaveAttribute('type', 'button');
     for (const button of document.querySelectorAll<HTMLButtonElement>('button')) {
       expect(button.disabled).toBe(false);
     }

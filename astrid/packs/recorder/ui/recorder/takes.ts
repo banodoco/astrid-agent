@@ -241,19 +241,24 @@ export function buildTake(
  */
 export function takeProblems(take: Take): string[] {
   const problems: string[] = [];
+  // A visit and a mark are each known by one id, across the whole take.
   const named = new Map<string, string>();
-  const claim = (id: string, name: string): void => {
-    const first = named.get(id);
+  const claimIn = (ids: Map<string, string>, id: string, name: string): void => {
+    const first = ids.get(id);
     if (first) problems.push(`${name} is recorded as the same item as ${first}, so the take cannot be read safely`);
-    else named.set(id, name);
+    else ids.set(id, name);
   };
+  const claim = (id: string, name: string): void => claimIn(named, id, name);
 
   const promptsById = new Map<string, TakePrompt>();
   for (const prompt of take.prompts) {
     const name = `The visit to card ${prompt.card_id}`;
     claim(prompt.id, name);
-    for (const line of prompt.lines) claim(line.id, `A line of ${name}`);
-    for (const point of prompt.points) claim(point.id, `A point of ${name}`);
+    // Lines and points keep the ids the script gave them, so two visits to one card, or two
+    // pickups on one card or one line, carry the same ones. Within a visit they are unique.
+    const inside = new Map<string, string>();
+    for (const line of prompt.lines) claimIn(inside, line.id, `A line of ${name}`);
+    for (const point of prompt.points) claimIn(inside, point.id, `A point of ${name}`);
     promptsById.set(prompt.id, prompt);
   }
 

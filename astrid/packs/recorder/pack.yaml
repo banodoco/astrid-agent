@@ -6,12 +6,15 @@ status: active
 domain: media
 stability: experimental
 support: core
-description: Write a script card by card in the editor, rehearse it aloud, and keep
-  pickups — the lines read differently — beside it.
+description: Write a script card by card in the editor, rehearse it aloud, record it
+  on camera or voice only, and keep pickups — the lines read differently — beside it.
+  Takes stay on this device until you add them to Astrid.
 keywords:
 - recorder
 - script
 - rehearsal
+- recording
+- take
 - pickup
 - editor
 documentation:
@@ -92,6 +95,12 @@ ui:
       path: ui/recorder/captureLocks.ts
     - kind: support
       path: ui/recorder/voiceCapture.ts
+    # What the panel takes from the editor session and the browser, and the keys
+    # that read a script, shared by Rehearse and Record.
+    - kind: support
+      path: ui/recorder/services.ts
+    - kind: support
+      path: ui/recorder/readingKeys.ts
     # The three views of one script, and the pieces they are built from.
     - kind: support
       path: ui/recorder/views/start/StartView.tsx
@@ -103,6 +112,30 @@ ui:
       path: ui/recorder/views/rehearse/RehearseView.tsx
     - kind: support
       path: ui/recorder/views/pickups/PickupsView.tsx
+    # The Record view: its screens, the flow that keeps the frozen words, and the
+    # takes list.
+    - kind: support
+      path: ui/recorder/views/record/RecordView.tsx
+    - kind: support
+      path: ui/recorder/views/record/SetupStage.tsx
+    - kind: support
+      path: ui/recorder/views/record/LiveStage.tsx
+    - kind: support
+      path: ui/recorder/views/record/AfterStage.tsx
+    - kind: support
+      path: ui/recorder/views/record/TakesList.tsx
+    - kind: support
+      path: ui/recorder/views/record/TakePlayer.tsx
+    - kind: support
+      path: ui/recorder/views/record/RecoveryNotice.tsx
+    - kind: support
+      path: ui/recorder/views/record/Widgets.tsx
+    - kind: support
+      path: ui/recorder/views/record/flow.ts
+    - kind: support
+      path: ui/recorder/views/record/run.ts
+    - kind: support
+      path: ui/recorder/views/record/useRecorder.ts
 extensions:
   astrid:
     skills:

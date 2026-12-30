@@ -1,13 +1,17 @@
 ---
 name: recorder
-description: Write and edit the Recorder's scripts, cards and pickups as project data, so the panel in the video editor reads what you wrote.
+description: Write and edit the Recorder's scripts, cards and pickups as project data, so the panel in the video editor reads what you wrote. The person records takes in the panel; they stay on their device and you cannot see them yet.
 ---
 
 # Recorder
 
-The Recorder is a panel in the video editor with three views of one document: **Script** (the whole script as cards), **Rehearse** (one card at a time, large, with a timer) and **Pickups** (the single lines said differently). A person reads and fixes words in the panel; you own the same document, so what you write turns up there and what they write is what you read next.
+The Recorder is a panel in the video editor with four views of one document: **Script** (the whole script as cards), **Rehearse** (one card at a time, large, with a timer), **Record** (read the script to camera, or to the microphone alone, and keep the takes) and **Pickups** (the single lines said differently). A person reads and fixes words in the panel; you own the same document, so what you write turns up there and what they write is what you read next.
 
-**This version does not record.** There is no camera, no microphone, no takes, and nothing goes on the timeline. A card's `target_seconds` is how long the card should take to say — it is not a take and it is not attached to any media. Never offer to record, and never tell the person a take was kept.
+**Recording exists, and it is the person's.** In Record they turn on the camera or microphone, press Record, read the cards, and Stop. A card's `target_seconds` is how long the card should take to say; it is not a take. Never start a recording for them or offer to.
+
+**Takes stay on the person's device, and you cannot see them yet.** A take is kept in their browser until they add it to Astrid, and adding is not something you can do or check from here. You have no way to list, play, count or place a take, so never say a take exists, was kept, or is on the timeline. If they ask, send them to the Takes list under Record.
+
+**Words to leave alone while they record.** You cannot tell when a recording is under way, so when the person says they are about to record or are recording, make no changes to the words of the cards being read until they say they have stopped: a card's `title`, `lines` `text`, `points`, `direction` and `target_seconds`, and a pickup's `text_override`, `points` and `direction`. The panel freezes the words when they press Record, so a change made during the take is not what they read, and the take keeps the words it showed. For the same reason, keep every existing card, line, point and pickup `id` as it is: a take names the cards it read by their ids. Other changes, such as adding a card at the end, can be made as normal; say in one line what you changed.
 
 ## The document
 
@@ -66,6 +70,6 @@ jq '[.pickups[] | select(.line_id == "l2") | {id, status, title}]' script.json  
 
 A pickup is one line said differently: `line_id` names the line it replaces, `text_override` is the replacement wording (`null` reads the card's line as it stands, which is what the panel shows), and `points`, `direction` and `target_seconds` override the card's when they are set. Make a new one `open`, and reword it by writing its `text_override`.
 
-`status` belongs to the person. `recorded` and `dismissed` say what they did with the words, and only they know that, so **change `status` only when they ask you to** — never to tidy up, and never to close a pickup you think has been dealt with. Two things follow. When you are asked to set it, set exactly the one asked for and say what you set. And when a pickup is not needed any more, ask: a pickup that is wrong as words is reworded, or deleted once they agree, while one that was read or set aside is left as it is, because that is the record of what happened.
+`status` belongs to the person. `recorded` and `dismissed` say what they did with the words, and only they know that, so **change `status` only when they ask you to** — recording a pickup never marks it recorded, and after a take the panel offers them "Mark recorded" to press — never to tidy up, and never to close a pickup you think has been dealt with. Two things follow. When you are asked to set it, set exactly the one asked for and say what you set. And when a pickup is not needed any more, ask: a pickup that is wrong as words is reworded, or deleted once they agree, while one that was read or set aside is left as it is, because that is the record of what happened.
 
 The panel reads again when it is shown and when the window comes back, so after a write, say in one line what changed.
