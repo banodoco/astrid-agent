@@ -1722,6 +1722,42 @@ def _check_locked_host_registration(state: Mapping[str, Any], support: Path) -> 
         )
 
 
+def _registration_superseded_by_live_owner(state: Mapping[str, Any], support: Path) -> bool:
+    """True when this root's live Runtime owner has replaced the one that registered.
+
+    A managed registration records its owner's Runtime instance but no owner
+    process, so its own bytes cannot show that the supervisor which would reap
+    it is gone.  Runtime publishes that owner as a pair -- ``discovery.json``
+    and ``instance.lock`` naming one pid, birth and instance -- so a pair that
+    agrees with the kernel identity of a live process, and whose instance
+    differs from the registration's, proves the recorded supervisor belonged to
+    a Runtime this support root has already replaced.
+    """
+    recorded = state.get("runtime_instance_id")
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    discovery = _read_object(support / "discovery.json")
+    owner_lock = _read_object(support / "instance.lock")
+    if discovery is None or owner_lock is None:
+        return False
+    pid, birth = discovery.get("pid"), discovery.get("process_birth_id")
+    instance = discovery.get("runtime_instance_id")
+    if (type(pid) is not int or pid <= 1 or not isinstance(birth, str) or not birth
+            or not isinstance(instance, str) or not instance or instance == recorded
+            or owner_lock.get("pid") != pid
+            or owner_lock.get("process_birth_id") != birth
+            or owner_lock.get("runtime_instance_id") != instance):
+        return False
+    ready = _read_object(support / "generic-host.ready.json")
+    if (ready is None or ready.get("runtime_instance_id") != recorded
+            or str(ready.get("pid")) != str(state.get("pid"))
+            or str(ready.get("process_birth_id")) != str(state.get("process_birth_id"))):
+        return False
+    observed = platform.process_identity(pid)
+    return bool(observed and observed.get("birth_id")
+                and platform.process_birth_matches(birth, str(observed["birth_id"])) is True)
+
+
 def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: bool = False,
                         current_runtime_instance_id: str | None = None,
                         attach_reason: str | None = None) -> None:
@@ -1732,11 +1768,15 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
     """
     _check_locked_host_registration(state, support)
     if (sys.platform.startswith("linux")
-            and state.get("runtime_service_launch_id") is not None):
+            and state.get("runtime_service_launch_id") is not None
+            and not _registration_superseded_by_live_owner(state, support)):
         # The registration's attempt, not the caller's environment or claimed
         # mode, decides that a current receipt is required. A Linux foreground
         # caller without the service environment may not retire a supervised
-        # host, and neither may a lifecycle-lock helper.
+        # host, and neither may a lifecycle-lock helper. A registration this
+        # root's live owner has already replaced is the one exception: its
+        # supervisor left with the Runtime it belonged to, so no attempt of it
+        # can ever hold a receipt and waiting for one only strands the markers.
         receipt = _current_service_launch_receipt()
         if (receipt is None or not _same_support_root(receipt, support)
                 or receipt.get("runtime_service_launch_id")
