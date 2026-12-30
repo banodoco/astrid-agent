@@ -33,6 +33,12 @@ python3 -m astrid.core.pack.cli validate .
 # valid: /path/to/my_video_tools (context=standalone)
 ```
 
+`--role ui` gives you a browser panel instead of a dummy one: one `.tsx` entry
+with its extension manifest beside it, a working notes panel, and the
+`documents.note` format its data is stored in. A panel is compiled before it is
+installed, so that path has two commands rather than one — see
+[Build and install a local pack](#build-and-install-a-local-pack).
+
 `new` writes a `pack.yaml` that already validates, one `docs/SKILL.md`, and
 only the role folders you asked for. `--starter wrapper` and `--starter nested`
 cover wrapping an external package and placing a pack inside another
@@ -58,7 +64,11 @@ my_video_tools/
   actions/               # role: callable functions
     transcribe.py
   ui/                    # role: contributions received by a host
-    editor/extension.tsx
+    editor/
+      extension.tsx      # the one browser entry
+      astrid-extension.json  # the one manifest beside it, which the entry imports
+      NotesPanel.tsx
+      notes.ts
   rendering/             # role: renderers, planners, finalizers, elements
     highlight/
       renderer.yaml
@@ -69,7 +79,7 @@ my_video_tools/
 | Section in `pack.yaml` | Role folder | What a declaration points at |
 |---|---|---|
 | `actions` | `actions/` | `invocation.path` of a `python` action must be beneath `actions/` |
-| `ui` | `ui/` | `entry` must be beneath `ui/` |
+| `ui` | `ui/` | a `ui.editor` `entry` must be a `.tsx` file beneath `ui/`, with one extension manifest beside it |
 | `rendering` | `rendering/` | `path` (a renderer, planner, finalizer or element descriptor) must be beneath `rendering/` |
 | `documents` | none | `schema` is inline JSON Schema, or a relative path to one |
 
@@ -152,12 +162,43 @@ ui:
     type: editor
     entry: ui/editor/extension.tsx
     target: video-editor
+    compatibility:
+      sdk: "1"
+    resources:
+      - kind: support
+        path: ui/editor/astrid-extension.json
+      - kind: support
+        path: ui/editor/NotesPanel.tsx
+      - kind: support
+        path: ui/editor/notes.ts
 ```
 
-`type: editor` takes `entry` (beneath `ui/`) and optional `target`,
-`compatibility` and `resources`. `type: tool` is a whole-Tool contribution: it
-requires `target: astrid` and `compatibility: {host: "1"}`. The Runtime and host
-decide how a contribution mounts; the pack only declares it.
+A `ui.editor` pack holds **one browser panel**. Its `entry` is one `.tsx` file
+beneath `ui/`, and beside that file sits exactly one extension manifest
+(`astrid-extension.json` or `extension.json`): the manifest the installer
+admits, which the entry imports instead of repeating, so the two cannot differ.
+
+```ts
+import extensionManifest from './astrid-extension.json';
+
+export default defineExtension({
+  manifest: extensionManifest as unknown as ExtensionManifest,
+  activate(ctx) {
+    const registration = ctx.ui.registerRenderer('my_notes.panel.notes', (props) => /* the panel */);
+    return { dispose: () => registration.dispose() };
+  },
+});
+```
+
+That manifest carries `id` (`<pack>.<name>`), `version` (semver), `label`,
+`apiVersion: 1`, a `contributions` list — the panels, commands and slots the pack
+adds — and, because an installed pack is third-party code, a `publisher` and an
+SPDX `license`. `packs new --role ui` writes all of it plus a working notes panel
+over a `documents.note` format; start there rather than by hand.
+
+`type: tool` is a whole-Tool contribution: it requires `target: astrid` and
+`compatibility: {host: "1"}`. The Runtime and host decide how a contribution
+mounts; the pack only declares it.
 
 ### Rendering
 
@@ -848,7 +889,10 @@ that annotation is runtime-only.
 - every declared file exists inside the pack with no symlink, including the
   documentation pointer, `required_context`, `resources`, and each
   declaration's own `resources`;
-- each rendering descriptor's identity matches its declaration.
+- each rendering descriptor's identity matches its declaration;
+- a `ui.editor` pack's entry is one `.tsx` file beneath `ui/`, keeps exactly one
+  extension manifest beside it, imports the editor SDK and that manifest, and
+  declares a `publisher`, an SPDX `license` and `apiVersion: 1` in the manifest.
 
 Errors name the pack and the offending field, for example:
 
@@ -856,6 +900,7 @@ Errors name the pack and the offending field, for example:
 [layout] my_video_tools: actions.transcribe.invocation.path must be beneath actions/
 [layout] my_video_tools: resource 'docs/references/settings.schema.json' is missing or escapes owner root
 [layout] my_video_tools: rendering.highlight.path: descriptor identity 'my_video_tools.wave' must match 'my_video_tools.highlight'
+[layout] my_notes: pack.yaml: ui.editor.entry must import its manifest from 'astrid-extension.json' instead of repeating it, so the manifest the editor admits and the one the module exports cannot differ.
 ```
 
 Validation does not import or execute pack code, require a bound Astrid
@@ -864,6 +909,44 @@ the pack's tests as described in the
 [pack testing skill](../../astrid/packs/_core/docs/pack-testing/SKILL.md), and
 regenerate the capability catalog after a manifest change with
 `python scripts/gen_capability_index.py`.
+
+## Build and install a local pack
+
+`validate` is static. Installing a pack that declares a browser `ui.editor` entry
+also compiles that entry, because the App loads a built module:
+
+```bash
+# 1. Write the pack. Everything a panel needs is under pack.yaml and ui/.
+python3 -m astrid.core.pack.cli new my_notes --role ui --destination ./my_notes
+
+# 2. Change it, then check it the way the installer will.
+python3 -m astrid.core.pack.cli validate ./my_notes
+
+# 3. Start the workspace from source. It prepares the release-pinned Node and
+#    esbuild and prints the toolchain lock to pass on. Its own hint line names the
+#    toolchain only; the pack id goes on the command as well:
+#      Pack panel builds: astrid packs add <pack folder> --toolchain <path>
+cd <app checkout> && npm run dev:local
+
+# 4. Install it. The pack id must be the one pack.yaml declares; without --yes the
+#    source and permission declarations are shown and you are asked to accept them.
+python3 -m astrid.core.pack.cli add ./my_notes --pack-id my_notes \
+  --packs-root ~/Astrid/packs --toolchain <the printed path> --yes
+
+# 5. Change the pack, then run the same command again to reinstall it. The second
+#    run builds the edited entry and the new build is the one the collection holds.
+```
+
+`validate` and `add` read one rule set (`astrid/core/pack/editor_entry.py`), so a
+pack that validates passes exactly the entry rules the installer applies and is
+never refused for a different reason — but passing them is not a promise it
+installs: the build still compiles the entry and can refuse the pack, and the
+install step shows the source and permission declarations it wants accepted.
+The build itself is the release-pinned Node/esbuild lock (`--toolchain`, or
+`ASTRID_PACK_TOOLCHAIN`); a managed install may already carry its own lock, and
+the command says so when none is selected. The App then reads the built
+manifest, so the `publisher` and SPDX `license` it requires must be in the
+manifest the entry imports.
 
 ## Reference examples
 

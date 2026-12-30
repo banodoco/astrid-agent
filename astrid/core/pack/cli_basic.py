@@ -200,12 +200,26 @@ def _starter_manifest(
         manifest["agent"]["normal_entrypoints"] = [f"{pack_id}.{action_name}"]
 
     if "ui" in roles:
+        # One panel and the project data it edits. The sidecar manifest beside the
+        # entry is the one `packs add` admits and the one the entry imports, so a
+        # pack like this is installable as generated.
         manifest["ui"] = {
             "editor": {
                 "type": "editor",
                 "entry": "ui/editor/extension.tsx",
                 "target": "video-editor",
+                "compatibility": {"sdk": "1"},
+                "resources": [
+                    {"kind": "support", "path": "ui/editor/astrid-extension.json"},
+                    {"kind": "support", "path": "ui/editor/NotesPanel.tsx"},
+                    {"kind": "support", "path": "ui/editor/notes.ts"},
+                ],
             }
+        }
+        # The format key is `note`, so the kind is `<pack_id>.note` and the content
+        # marker is `<pack_id>.note/v1`.
+        manifest["documents"] = {
+            "note": {"format_version": 1, "schema": "schemas/note.schema.json"}
         }
 
     if "rendering" in roles:
@@ -220,6 +234,8 @@ def _starter_manifest(
         {"kind": "reference", "path": "docs/references/guide.md"},
         {"kind": "template", "path": "docs/templates/input.json"},
     ]
+    if "ui" in roles:
+        resources.append({"kind": "example", "path": "examples/note.json"})
     if "shared" in roles:
         resources.append({"kind": "shared", "path": "shared/README.md"})
     if starter == "nested":
@@ -232,12 +248,23 @@ def _starter_skill(pack_id: str, pack_name: str) -> str:
     return _SKILL_MD_STUB.format(pack_id=pack_id, pack_name=pack_name)
 
 
+# The published documentation root: a pack generated outside this checkout links to the
+# public guide rather than to a path that only exists on the machine that wrote it.
+_PUBLIC_DOCS = "https://github.com/banodoco/astrid-agent/blob/main"
+
+
 def _guide_link_for(target: Path) -> str:
-    """The repo-relative link to the installed workflow guide, from one pack root."""
+    """The link to the workflow guide: relative inside this checkout, else the published one.
+
+    A pack generated anywhere else — a user's own folder, a wheel install — cannot link
+    to a path inside this checkout, so it points at the public documentation instead.
+    """
     from astrid.core.foundation.paths import REPO_ROOT
     from astrid.pack_extensions import GUIDE_ANCHOR, GUIDE_PATH
 
     guide = REPO_ROOT / GUIDE_PATH
+    if not target.resolve().is_relative_to(REPO_ROOT.resolve()):
+        return f"{_PUBLIC_DOCS}/{GUIDE_PATH}#{GUIDE_ANCHOR}"
     return f"{Path(os.path.relpath(guide, target)).as_posix()}#{GUIDE_ANCHOR}"
 
 
@@ -268,6 +295,11 @@ def _starter_readme(
             "This standalone pack owns its small public implementation. Add only the role folders "
             "you use; supporting references, templates, and assets stay beside their owner."
         )
+    panel = ""
+    if "ui" in roles:
+        panel = "\n" + _PANEL_README_ROW.replace("__PACK_ID__", pack_id).replace(
+            "__PACK_NAME__", pack_name
+        )
     return f"""# {pack_name}
 
 This starter uses the `{starter}` authoring route and declares the `{role_text}` role(s).
@@ -286,7 +318,7 @@ python3 -m astrid.core.pack.cli validate .
 
 The authored guide is [docs/SKILL.md](docs/SKILL.md). It links to the supporting
 [reference](docs/references/guide.md) and [input template](docs/templates/input.json).
-"""
+{panel}"""
 
 
 def _starter_reference(*, starter: str) -> str:
@@ -308,6 +340,668 @@ public package after the repository is installed.
 Keep action-specific helpers next to their action. Add `ui/`, `rendering/`, or `shared/` only when
 the pack declares that role; there are no required empty category folders.
 """
+
+
+# The `--role ui` starter: one panel, its manifest, and the storage module both the
+# panel and an agent's `documents` commands check their data with. The files are
+# written as the author reads them; `__PACK_ID__` and `__PACK_NAME__` are the only
+# two tokens filled in, so nothing has to be edited twice to make them agree.
+_PANEL_EXTENSION_TSX = '''/**
+ * The pack's editor entry: it declares one panel and registers what renders it.
+ *
+ * The manifest is the file beside this one — the same file `astrid packs add` admits
+ * — so this entry cannot export a manifest the editor did not admit.
+ */
+import { createElement } from 'react';
+import { defineExtension, type ExtensionManifest, type PanelRenderProps } from '@astrid/editor-sdk';
+import extensionManifest from './astrid-extension.json';
+import { NotesPanel } from './NotesPanel';
+
+/** Declared by this extension's `panel` contribution in astrid-extension.json. */
+const NOTES_RENDER_ID = '__PACK_ID__.panel.notes';
+
+export default defineExtension({
+  // The object is JSON, so its id needs the brand the SDK type carries: the loader
+  // compares this manifest with the admitted one field by field, not by type.
+  manifest: extensionManifest as unknown as ExtensionManifest,
+
+  activate(ctx) {
+    // Return an element rather than calling the component: hooks and drafts belong to
+    // the panel instance the host keeps, not to activation. Registration is disposed
+    // with the extension.
+    const registration = ctx.ui.registerRenderer<PanelRenderProps>(NOTES_RENDER_ID, (props) =>
+      createElement(NotesPanel, { visible: props.visible, documents: ctx.creative.documents }),
+    );
+    return {
+      dispose() {
+        registration.dispose();
+      },
+    };
+  },
+});
+'''
+
+_PANEL_NOTES_TS = '''/**
+ * The pack's only storage module: every note the panel or an agent reads and writes
+ * goes through here.
+ *
+ * The panel and an agent edit the same project documents, so this module checks a note
+ * against the pack's own schema — the same `schemas/note.schema.json` that
+ * `astrid documents create` and `astrid documents update` check — before it is stored
+ * or shown, and every update sends the version it read. A refused write stores nothing:
+ * the caller keeps its value and reads again before retrying.
+ */
+import {
+  createDocumentSchemaChecker,
+  type DocumentSchemaChecker,
+  type ProjectDocumentSurface,
+} from '@astrid/editor-sdk';
+import noteSchema from '../../schemas/note.schema.json';
+
+/** The declared format: `documents.note` in pack.yaml, so the kind is `<pack_id>.note`. */
+export const NOTE_KIND = '__PACK_ID__.note';
+/** The content marker every stored note carries. */
+export const NOTE_MARKER = '__PACK_ID__.note/v1';
+
+export interface NoteItem {
+  readonly id: string;
+  readonly text: string;
+  readonly done: boolean;
+}
+
+export interface Note {
+  readonly schema: string;
+  readonly title: string;
+  readonly items: readonly NoteItem[];
+}
+
+/** One note as the store holds it: the content, and the version it was read at. */
+export interface LoadedNote {
+  readonly id: string;
+  readonly version: number;
+  readonly content: Note;
+}
+
+/** One stored document this pack cannot show, and why. */
+export interface RefusedNote {
+  readonly id: string;
+  readonly problem: string;
+}
+
+export interface NotesView {
+  readonly notes: readonly LoadedNote[];
+  readonly refused: readonly RefusedNote[];
+}
+
+const checker: DocumentSchemaChecker = createDocumentSchemaChecker(noteSchema);
+
+/** The first field the schema refuses, or null when the note is one this pack accepts. */
+export function noteProblem(note: unknown): string | null {
+  const [issue] = checker.check(note);
+  if (!issue) return null;
+  // A note that is not an object at all has no field to name.
+  return issue.path ? `${issue.path}: ${issue.message}` : `note: ${issue.message}`;
+}
+
+/** A new, empty note. Item ids are the pack's own job; keep them stable. */
+export function newNote(title: string): Note {
+  return { schema: NOTE_MARKER, title, items: [] };
+}
+
+/**
+ * One note on screen: what the store holds, the version the person's draft was started
+ * from, and the draft itself.
+ *
+ * A draft keeps the version and content it was started from until the person resolves
+ * it, so reading the store again can never turn someone's unsaved text into a write
+ * over the edit that arrived in between.
+ */
+export interface NoteRow {
+  readonly stored: LoadedNote;
+  readonly base: LoadedNote;
+  readonly draft: Note | null;
+}
+
+/** A row showing the store's note, with no draft open. */
+export function noteRow(stored: LoadedNote): NoteRow {
+  return { stored, base: stored, draft: null };
+}
+
+/** The note a row shows: the person's draft where there is one. */
+export function shownNote(row: NoteRow): Note {
+  return row.draft ?? row.stored.content;
+}
+
+/** Whether the store moved on since this row's draft was started. */
+export function movedOn(row: NoteRow): boolean {
+  return row.draft !== null && row.stored.version !== row.base.version;
+}
+
+/** Read the note again: an open draft keeps the version and content it was started from. */
+export function refreshedRow(row: NoteRow | undefined, stored: LoadedNote): NoteRow {
+  if (!row || row.draft === null) return noteRow(stored);
+  return { stored, base: row.base, draft: row.draft };
+}
+
+/** Take the person's text on that version. */
+export function editedRow(row: NoteRow, draft: Note): NoteRow {
+  return { ...row, draft };
+}
+
+/** Drop the draft and show what the store has. */
+export function adoptStoredRow(row: NoteRow): NoteRow {
+  return noteRow(row.stored);
+}
+
+/** After a save: the draft leaves, and text typed since *pending* stays as the next draft. */
+export function savedRow(row: NoteRow | undefined, saved: LoadedNote, pending: Note): NoteRow {
+  const typedSince = row && row.draft !== null && row.draft !== pending ? row.draft : null;
+  return { stored: saved, base: saved, draft: typedSince };
+}
+
+/** Read one note again as a row's newest stored value. */
+export async function reloadNote(documents: ProjectDocumentSurface, id: string): Promise<LoadedNote> {
+  const stored = await documents.get(id);
+  return { id, version: stored.version, content: stored.content as Note };
+}
+
+/** Every note in this project, with the stored documents this pack has to skip. */
+export async function loadNotes(documents: ProjectDocumentSurface): Promise<NotesView> {
+  const notes: LoadedNote[] = [];
+  const refused: RefusedNote[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await documents.list(NOTE_KIND, cursor ? { cursor } : {});
+    for (const document of page.items) {
+      const problem = noteProblem(document.content);
+      if (problem) refused.push({ id: document.document_id, problem });
+      else notes.push({ id: document.document_id, version: document.version, content: document.content as Note });
+    }
+    cursor = page.next_cursor ?? undefined;
+  } while (cursor);
+  return { notes, refused };
+}
+
+/** Create one note, checked before it is stored. */
+export async function createNote(documents: ProjectDocumentSurface, content: Note): Promise<LoadedNote> {
+  refuse(content);
+  const created = await documents.create(NOTE_KIND, content);
+  return { id: created.document_id, version: created.version, content };
+}
+
+/**
+ * Write one note back at *version* — the version that was read.
+ *
+ * A refusal (a newer version is stored, or the schema refuses the content) throws and
+ * stores nothing, so the caller keeps its value and reads again before retrying.
+ */
+export async function updateNote(
+  documents: ProjectDocumentSurface,
+  id: string,
+  version: number,
+  content: Note,
+): Promise<LoadedNote> {
+  refuse(content);
+  const saved = await documents.update(id, content, version);
+  return { id, version: saved.version, content };
+}
+
+/** Whether a failed write was refused because the note moved on (HTTP 409 `conflict`). */
+export function isConflict(error: unknown): boolean {
+  const failure = error as { status?: unknown; code?: unknown } | null;
+  return failure?.status === 409 || failure?.code === 'conflict';
+}
+
+/** One line for the person: the store's own message, where there is one. */
+export function describe(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+
+function refuse(content: Note): void {
+  const problem = noteProblem(content);
+  if (problem) throw new Error(`This is not a ${NOTE_KIND} note: ${problem}`);
+}
+'''
+
+_PANEL_TSX = '''/**
+ * The pack's one surface: the project's notes, their titles and their items.
+ *
+ * Styles are inline and use Astrid's own colour variables (`src/index.css`), so the
+ * panel follows the App's light and dark themes and brings no stylesheet, no Tailwind
+ * and no icon library. Everything it reads or writes goes through `notes.ts`, so the
+ * panel and an agent check the same data the same way.
+ */
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
+import type { ProjectDocumentSurface } from '@astrid/editor-sdk';
+import {
+  adoptStoredRow,
+  createNote,
+  describe,
+  editedRow,
+  isConflict,
+  loadNotes,
+  movedOn,
+  newNote,
+  noteRow,
+  refreshedRow,
+  reloadNote,
+  savedRow,
+  shownNote,
+  updateNote,
+  NOTE_KIND,
+  type LoadedNote,
+  type Note,
+  type NoteRow,
+} from './notes';
+
+export interface NotesPanelProps {
+  /** A hidden panel stays mounted, so refresh when this becomes true, not on mount. */
+  readonly visible: boolean;
+  readonly documents: ProjectDocumentSurface;
+}
+
+const MOVED_ON = 'This note changed elsewhere while you were editing. Your text is kept: use "Keep mine" to save it over that version, or "Use the stored note" to drop it.';
+
+const colour = {
+  surface: 'hsl(var(--background))',
+  text: 'hsl(var(--foreground))',
+  muted: 'hsl(var(--muted-foreground))',
+  border: 'hsl(var(--border))',
+  card: 'hsl(var(--card))',
+  ring: 'hsl(var(--ring))',
+};
+
+const panel: CSSProperties = {
+  display: 'flex', flexDirection: 'column', gap: '0.5rem', height: '100%', minHeight: 0,
+  overflowY: 'auto', padding: '0.75rem', boxSizing: 'border-box',
+  background: colour.surface, color: colour.text, fontSize: '0.8125rem', lineHeight: 1.4,
+  outlineColor: colour.ring, outlineOffset: '-2px',
+};
+const header: CSSProperties = { display: 'flex', alignItems: 'center', gap: '0.5rem' };
+const heading: CSSProperties = { margin: 0, fontSize: '0.8125rem', fontWeight: 600 };
+const button: CSSProperties = {
+  font: 'inherit', padding: '0.2rem 0.5rem', borderRadius: '0.375rem', cursor: 'pointer',
+  border: `1px solid ${colour.border}`, background: colour.card, color: colour.text,
+  outlineColor: colour.ring, outlineOffset: '2px',
+};
+const list: CSSProperties = { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '0.5rem' };
+const card: CSSProperties = { border: `1px solid ${colour.border}`, borderRadius: '0.5rem', padding: '0.5rem 0.625rem', background: colour.card };
+const title: CSSProperties = {
+  font: 'inherit', fontWeight: 600, width: '100%', boxSizing: 'border-box', padding: '0.15rem 0.25rem',
+  border: `1px solid ${colour.border}`, borderRadius: '0.375rem', background: colour.surface, color: colour.text,
+  outlineColor: colour.ring, outlineOffset: '2px',
+};
+const items: CSSProperties = { listStyle: 'none', margin: '0.5rem 0 0', padding: 0, display: 'flex', flexDirection: 'column', gap: '0.15rem' };
+const item: CSSProperties = { display: 'flex', alignItems: 'baseline', gap: '0.4rem', cursor: 'pointer' };
+const done: CSSProperties = { color: colour.muted, textDecoration: 'line-through' };
+const note: CSSProperties = { margin: 0, color: colour.muted };
+const status: CSSProperties = { margin: 0, padding: '0.3rem 0.4rem', border: `1px solid ${colour.border}`, borderRadius: '0.375rem', color: colour.muted };
+const choices: CSSProperties = { display: 'flex', gap: '0.4rem', marginTop: '0.4rem' };
+
+export function NotesPanel({ visible, documents }: NotesPanelProps) {
+  const [rows, setRows] = useState<readonly NoteRow[]>([]);
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  // Refresh reads the rows through a ref: depending on `rows` would rebuild the
+  // callback on every keystroke and re-run the effects below.
+  const open = useRef<readonly NoteRow[]>(rows);
+  open.current = rows;
+  // The draft each row is saving right now, so Enter followed by blur writes once.
+  const saving = useRef(new Map<string, Note>());
+
+  const put = useCallback((id: string, change: (row: NoteRow) => NoteRow) => {
+    setRows((current) => current.map((row) => (row.stored.id === id ? change(row) : row)));
+  }, []);
+
+  /** Read the project's notes again, keeping every open draft on the version it was started from. */
+  const refresh = useCallback(async () => {
+    try {
+      const view = await loadNotes(documents);
+      const next = view.notes.map((stored) => refreshedRow(open.current.find((row) => row.stored.id === stored.id), stored));
+      setRows(next);
+      const moved = next.filter(movedOn).length;
+      setMessage(moved
+        ? MOVED_ON
+        : view.refused.length
+          ? `${view.refused.length} note${view.refused.length === 1 ? '' : 's'} could not be read: ${view.refused[0].id} ${view.refused[0].problem}`
+          : '');
+    } catch (error) {
+      setMessage(describe(error, 'Could not read this project\u2019s notes.'));
+    }
+  }, [documents]);
+
+  // On open, and whenever the window comes back with the panel showing.
+  useEffect(() => {
+    if (visible) void refresh();
+  }, [visible, refresh]);
+  useEffect(() => {
+    const onFocus = () => {
+      if (visible) void refresh();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [visible, refresh]);
+
+  /**
+   * Store the row's draft. The note is read again first — on open, on focus and here,
+   * before saving — so the version sent back is the one that is stored now, and a note
+   * that moved on since this draft was started is left for the person to resolve.
+   */
+  const write = useCallback(async (row: NoteRow, replace: boolean) => {
+    const pending = row.draft;
+    const id = row.stored.id;
+    if (!pending || saving.current.get(id) === pending) return;
+    saving.current.set(id, pending);
+    setBusy(true);
+    try {
+      const latest = await reloadNote(documents, id);
+      if (!replace && latest.version !== row.base.version) {
+        put(id, (current) => refreshedRow(current, latest));
+        setMessage(MOVED_ON);
+        return;
+      }
+      const saved = await updateNote(documents, id, latest.version, pending);
+      setRows((current) => current.map((row) => (row.stored.id === id ? savedRow(row, saved, pending) : row)));
+      setMessage('');
+    } catch (error) {
+      // The text stays on screen: it is the only copy of what the person typed.
+      setMessage(isConflict(error) ? MOVED_ON : describe(error, 'Could not save the note.'));
+      if (isConflict(error)) {
+        try {
+          const latest = await reloadNote(documents, id);
+          put(id, (current) => refreshedRow(current, latest));
+        } catch {
+          // The note could not be read back; the message above still says the text is kept.
+        }
+      }
+    } finally {
+      saving.current.delete(id);
+      setBusy(false);
+    }
+  }, [documents, put]);
+
+  /** Keep the person's text on this row, on the version it was started from. */
+  const edit = useCallback((row: NoteRow, draft: Note) => {
+    put(row.stored.id, () => editedRow(row, draft));
+  }, [put]);
+
+  /** Tick one item: the tick is shown and saved, and stays on screen if the save is refused. */
+  const tick = useCallback((row: NoteRow, at: number) => {
+    const draft = shownNote(row);
+    const next = { ...draft, items: draft.items.map((entry, index) => (index === at ? { ...entry, done: !entry.done } : entry)) };
+    edit(row, next);
+    void write({ ...row, draft: next }, false);
+  }, [edit, write]);
+
+  /** Drop this row's draft and show what the store has. */
+  const useStored = useCallback((row: NoteRow) => {
+    put(row.stored.id, adoptStoredRow);
+    setMessage('');
+  }, [put]);
+
+  const add = useCallback(async () => {
+    setBusy(true);
+    try {
+      const created = await createNote(documents, newNote('New note'));
+      setRows((current) => [noteRow(created), ...current]);
+      setMessage('');
+    } catch (error) {
+      setMessage(describe(error, 'Could not add a note.'));
+    } finally {
+      setBusy(false);
+    }
+  }, [documents]);
+
+  return (
+    <div style={panel} data-testid="__PACK_ID__-notes-panel">
+      <div style={header}>
+        <h2 style={heading}>Notes</h2>
+        <span style={{ ...note, marginLeft: 'auto' }}>{rows.length === 1 ? '1 note' : `${rows.length} notes`}</span>
+        <button type="button" style={button} onClick={() => void add()} disabled={busy}>New note</button>
+      </div>
+      {message ? <p role="status" aria-live="polite" style={status}>{message}</p> : null}
+      {rows.length === 0 ? (
+        <p style={note}>No notes in this project yet: add one here, or ask your agent to write a {NOTE_KIND} document.</p>
+      ) : null}
+      <ul style={list}>
+        {rows.map((row) => {
+          const draft = shownNote(row);
+          const moved = movedOn(row);
+          return (
+            <li key={row.stored.id} style={card}>
+              <input
+                style={title}
+                aria-label="Note title"
+                value={draft.title}
+                onChange={(event) => edit(row, { ...draft, title: event.target.value })}
+                onBlur={() => void write(row, false)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void write(row, false);
+                }}
+              />
+              {draft.items.length === 0 ? (
+                <p style={{ ...note, marginTop: '0.4rem' }}>
+                  No items yet. Ask your agent to add them to <code>{NOTE_KIND}</code> — it is the same note.
+                </p>
+              ) : (
+                <ul style={items}>
+                  {draft.items.map((entry, index) => (
+                    <li key={entry.id}>
+                      <label style={item}>
+                        <input type="checkbox" checked={entry.done} onChange={() => tick(row, index)} />
+                        <span style={entry.done ? done : undefined}>{entry.text}</span>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {moved ? (
+                <div style={choices}>
+                  <button type="button" style={button} onClick={() => void write(row, true)}>Keep mine</button>
+                  <button type="button" style={button} onClick={() => useStored(row)}>Use the stored note</button>
+                </div>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+'''
+
+
+_PANEL_SKILL_MD = '''---
+name: __PACK_ID__
+description: "Use the __PACK_NAME__ pack to keep notes beside a project: the one format it declares, the panel, and the exact commands that create, read and change a note."
+---
+
+# __PACK_NAME__
+
+A note is project data, not panel state: the panel in the video editor and an agent
+edit the same records, in either order, and neither has to be open for the other.
+
+## The format
+
+`pack.yaml` declares one format, `documents.note`: the kind is `__PACK_ID__.note`,
+its format version is 1, and every stored note carries the content marker
+`__PACK_ID__.note/v1`. The schema is `schemas/note.schema.json`, and
+`examples/note.json` is a whole note that passes it.
+
+```json
+{
+  "schema": "__PACK_ID__.note/v1",
+  "title": "First note",
+  "items": [{ "id": "item-1", "text": "Replace this line", "done": false }]
+}
+```
+
+`title` is what the person reads and edits in the panel. Every item has a fixed
+`id` and a `done` flag, and the array order is the order shown — ids are the pack's
+own job, not the schema's. Stored notes are checked against the schema on every
+write, so a wrong field is refused by name rather than saved.
+
+## Commands
+
+```bash
+PROJECT="<the project id>"
+KIND="__PACK_ID__.note"
+
+# Create one note: --format json reads the whole document from the file, and the
+# write is checked against schemas/note.schema.json before it is stored.
+astrid documents create --project "$PROJECT" --kind "$KIND" --format json --file examples/note.json
+
+# List them, then read one: `--json` prints the document and the version to send back.
+astrid documents list --project "$PROJECT" --kind "$KIND"
+astrid documents show <document-id> --project "$PROJECT" --json
+
+# Change the note and send the WHOLE document back at the version you read.
+astrid documents update <document-id> --project "$PROJECT" --expected-version <version> --format json --file ./note.json
+```
+
+`documents create` and `documents update` are also the MCP tools `documents_create`
+and `documents_update`, generated from the same commands, so a panel and an agent
+refuse bad data the same way.
+
+## When a write is refused
+
+- **A stale version.** The message names the version that is stored now and your
+  file is untouched. Read the note again at that version, apply your change to what
+  you read, and send it back with the new `--expected-version`. Never resend the old
+  copy: that is how a tick made in the panel and an edit made by an agent overwrite
+  each other.
+- **A field the schema refuses.** The message names the field path (for example
+  `items[0].id`). Fix that field and resend; nothing was stored.
+- **An unknown format version.** A different `format_version` for this key is a
+  different format: change the pack's schema and its version together, or leave the
+  stored documents alone.
+
+## The panel
+
+The pack declares one panel, `Notes` (`ui/editor/extension.tsx`), which renders
+`ui/editor/NotesPanel.tsx` over `ui/editor/notes.ts`. It lists the project's notes,
+adds one, edits a title in place, and ticks items. When it cannot save — the note
+changed underneath it — it keeps the person's text and says so, so ask before
+replacing it.
+
+## Limits
+
+- A note belongs to one project. The same pack in two projects has two documents,
+  and a document cannot be shared or moved between projects.
+- Keep one note under 256 KiB and this format to hundreds of notes.
+- There is no history: a version is the compare-and-swap stamp for a whole-document
+  write, not a revision to go back to.
+'''
+
+_PANEL_README_ROW = '''The pack also declares one panel and one data format, both of them examples:
+
+- `ui/editor/` holds the panel, and `ui/editor/astrid-extension.json` beside it is
+  the manifest Astrid admits when the pack is installed — the entry imports that
+  file rather than repeating it, so the two cannot differ.
+- `pack.yaml`'s `documents.note` is the pack's one data format: kind
+  `__PACK_ID__.note`, schema `schemas/note.schema.json`, and `examples/note.json`
+  a whole note that passes it.
+- `ui/editor/notes.ts` is the pack's only storage module, and it checks every
+  value against `schemas/note.schema.json` — the same schema an agent's
+  `astrid documents create` and `astrid documents update` check — so a person
+  and an agent refuse the same values.
+
+Two values are yours, not Astrid's, and are worth changing before you publish:
+the manifest's `publisher` (the pack id here) and its `license` (an SPDX
+identifier; `MIT` here). Rename the manifest `id` and change the contribution
+`render` id in the same file together with the constant the entry repeats in
+`ui/editor/extension.tsx`.
+
+Install it and start the editor with the workspace launcher (`npm run dev:local`),
+then copy the `--toolchain` path it prints:
+
+```bash
+astrid packs validate .
+astrid packs add . --pack-id __PACK_ID__ --packs-root ~/Astrid/packs --toolchain <the printed path> --yes
+```
+'''
+
+
+def _panel_starter_files(pack_id: str, pack_name: str) -> dict[str, str]:
+    """The `--role ui` files: a working panel, its manifest and its note format."""
+    files = {
+        "ui/editor/extension.tsx": _PANEL_EXTENSION_TSX,
+        "ui/editor/NotesPanel.tsx": _PANEL_TSX,
+        "ui/editor/notes.ts": _PANEL_NOTES_TS,
+        "ui/editor/astrid-extension.json": json.dumps(_panel_extension_manifest(pack_id, pack_name), indent=2) + "\n",
+        "schemas/note.schema.json": json.dumps(_panel_note_schema(pack_id, pack_name), indent=2) + "\n",
+        "examples/note.json": json.dumps(_panel_note_example(pack_id), indent=2) + "\n",
+        "docs/SKILL.md": _PANEL_SKILL_MD,
+    }
+    return {
+        path: text.replace("__PACK_ID__", pack_id).replace("__PACK_NAME__", pack_name)
+        for path, text in files.items()
+    }
+
+
+def _panel_extension_manifest(pack_id: str, pack_name: str) -> dict[str, Any]:
+    """The one extension manifest: the file the build admits and the entry imports."""
+    return {
+        "id": f"{pack_id}.panel",
+        "version": "0.1.0",
+        "label": pack_name,
+        "description": f"The {pack_name} panel: keep notes beside the project.",
+        "apiVersion": 1,
+        # Yours to change: an installed extension must name its publisher and its license.
+        "publisher": pack_id,
+        "license": "MIT",
+        "contributions": [
+            {
+                "id": "notes",
+                "kind": "panel",
+                "label": "Notes",
+                "render": f"{pack_id}.panel.notes",
+            }
+        ],
+    }
+
+
+def _panel_note_schema(pack_id: str, pack_name: str) -> dict[str, Any]:
+    """One note, inside the JSON Schema subset both sides can check."""
+    return {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": f"{pack_name} note",
+        "description": "One note: a title and its items, in the author's order.",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["schema", "title", "items"],
+        "properties": {
+            "schema": {
+                "description": "Content marker: <pack_id>.<format>/v<format_version>, exactly as pack.yaml declares it.",
+                "const": f"{pack_id}.note/v1",
+            },
+            "title": {"type": "string", "minLength": 1, "maxLength": 200},
+            "items": {
+                "description": "The note's items, in the author's order. Ids are the pack's own job, not JSON Schema's.",
+                "type": "array",
+                "maxItems": 500,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["id", "text", "done"],
+                    "properties": {
+                        "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
+                        "text": {"type": "string", "minLength": 1, "maxLength": 2000},
+                        "done": {"type": "boolean"},
+                    },
+                },
+            },
+        },
+    }
+
+
+def _panel_note_example(pack_id: str) -> dict[str, Any]:
+    """A whole note the declared schema accepts, for the agent and the panel to start from."""
+    return {
+        "schema": f"{pack_id}.note/v1",
+        "title": "First note",
+        "items": [{"id": "item-1", "text": "Replace this line", "done": False}],
+    }
 
 
 def _starter_files(
@@ -347,7 +1041,7 @@ def _starter_files(
             action_name = "run" if starter == "nested" else "echo"
             files[f"actions/{action_name}.py"] = '''"""Small runnable action starter."""\n\n\ndef run(value: str) -> str:\n    return value\n'''
     if "ui" in roles:
-        files["ui/editor/extension.tsx"] = '''// Existing editor host contribution. Keep host-specific helpers beside this entry.\nexport default function extension() {\n  return { id: "editor-starter" };\n}\n'''
+        files.update(_panel_starter_files(pack_id, pack_name))
     if "rendering" in roles:
         files["rendering/demo/renderer.yaml"] = f'''id: {pack_id}.demo\nschema_version: 1\nprotocol_version: 1\ncommand:\n  - python3\n  - run.py\n'''
         files["rendering/demo/run.py"] = '''"""Minimal renderer process placeholder for the existing renderer host."""\n\n\ndef render(value):\n    return value\n\n\nif __name__ == "__main__":\n    raise SystemExit(0)\n'''

@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,8 @@ import unittest
 
 import pytest
 
+from astrid.core.pack.cli_basic import cmd_new
+from astrid.core.pack.cli_manage import _editor_build
 from astrid.pack_build import build_pack_assets
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -153,6 +157,51 @@ export default defineExtension({manifest, activate(ctx) {
         (self.root / 'link.ts').symlink_to(other)
         (self.root / 'entry.tsx').write_text("import value from './link'; export default value;")
         self.assertEqual(self.build()['code'], 'unsafe_import')
+
+
+class PanelStarterBuildTests(unittest.TestCase):
+    """The `--role ui` starter, built with the release-pinned toolchain.
+
+    The panel the CLI writes is the file other people copy, so the install route must
+    build it as generated, and the manifest the editor admits must be the sidecar JSON
+    the pack ships: the entry imports that file instead of repeating it.
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'))
+        self.root = Path(self.temp.name).resolve() / 'panel_demo'
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cmd_new(['panel_demo', '--destination', str(self.root), '--role', 'ui']), 0)
+        self.sidecar = self.root / 'ui/editor/astrid-extension.json'
+        self.manifest = json.loads(self.sidecar.read_text(encoding='utf-8'))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def source_digest(self):
+        files = sorted((p for p in self.root.rglob('*') if p.is_file() and '.build' not in p.relative_to(self.root).parts), key=lambda p: p.relative_to(self.root).as_posix().encode())
+        return sha(b''.join(p.relative_to(self.root).as_posix().encode() + b'\0' + sha(p.read_bytes()).encode() + b'\n' for p in files))
+
+    def test_the_generated_panel_builds_to_the_manifest_it_ships(self):
+        build_input = _editor_build(self.root)
+        request = {'version': 1, 'transaction_id': 'test', 'pack_id': 'panel_demo', 'stage_root': str(self.root),
+                   'source_digest': self.source_digest(), 'entry': build_input['entry'],
+                   'extension_manifest': build_input['extension_manifest'], 'toolchain': toolchain()}
+        self.assertEqual(request['entry'], 'ui/editor/extension.tsx')
+
+        result = build_pack_assets(request)
+        self.assertTrue(result['ok'], result)
+
+        artifact = result['artifact_manifest']
+        self.assertEqual([item['path'] for item in artifact['files']], ['index.js'])
+        self.assertEqual(artifact['extensionManifest'], self.manifest)
+        self.assertEqual(artifact['digest'], sha((self.root / artifact['files'][0]['disk']).read_bytes()))
+        # The sidecar is inlined into the one module the editor loads, so the manifest
+        # the loader admits and the manifest the module exports are the same object.
+        bundle = (self.root / artifact['files'][0]['disk']).read_text(encoding='utf-8')
+        self.assertIn('ui/editor/astrid-extension.json', bundle)
+        self.assertIn(self.manifest['description'], bundle)
+        self.assertIn('panel_demo.panel.notes', bundle)
 
 
 if __name__ == '__main__':
