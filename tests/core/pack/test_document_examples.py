@@ -89,6 +89,20 @@ def test_schema_vector(case: dict[str, Any]) -> None:
     assert problem is not None and problem.path == case["path"]
 
 
+def test_only_schema_patterns_get_strict_anchors() -> None:
+    """Data can itself contain a key called pattern, and errors show the author's syntax."""
+    data = {"pattern": "^a$"}
+    schema = {"items": {"properties": {
+        "literal": {"const": data},
+        "id": {"$schema": SUBSET["dialect"], "pattern": "^[0-9]+$"},
+    }}}
+    assert check_document(schema, [{"literal": data, "id": "1"}]) is None
+    issue = check_document(schema, [{"literal": data, "id": "1\n"}])
+    assert issue is not None and issue.path == "[0].id"
+    assert "^[0-9]+$" in issue.expected
+    assert subset_problems(schema) == []
+
+
 def test_every_schema_vector_refuses_a_dialect_or_a_reference_outside_the_pack() -> None:
     """A refused case never rests on a keyword check alone when it names a dialect or a $ref."""
     refused = [case for case in SCHEMA_CASES if case["expect"] == "refused"]

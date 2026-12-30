@@ -23,6 +23,7 @@ from jsonschema.validators import validator_for
 
 from astrid.core.pack._common import PackValidationError
 from astrid.core.pack.definition import PackDefinition
+from astrid.core.pack.document_schema import pattern_problems
 from astrid.core.pack.loader import (
     PackScan,
     QuarantinedPack,
@@ -181,6 +182,8 @@ def _load_declaration(
     where = schema_path or "the inline schema"
     if not isinstance(schema, (bool, Mapping)):
         raise _refused(kind, pack, f"{where} must be a JSON object or boolean")
+    if problem := next(pattern_problems(schema), None):
+        raise _refused(kind, pack, f"outside the supported draft-07 subset at {problem.path}: {problem.expected}")
     try:
         validator_for(schema).check_schema(schema)
     except SchemaError as exc:
