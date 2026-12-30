@@ -15,6 +15,7 @@ import re
 import stat
 import subprocess
 import tempfile
+from dataclasses import replace
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -195,7 +196,7 @@ def _rendering_proof(root: Path) -> list[dict[str, Any]]:
     return results
 
 
-def _install(manifest: dict, root: Path, *, on_prepared=None, boundary=None):
+def _install(manifest: dict, root: Path, *, on_prepared=None, boundary=None, companions=None):
     _load()
     from astrid.core.pack.cli_manage import (
         TOOLCHAIN_ENV,
@@ -227,16 +228,23 @@ def _install(manifest: dict, root: Path, *, on_prepared=None, boundary=None):
 
     result = install_release_manifest(manifest=manifest, packs_root=root, python_packages=_packages(),
                                       builds=builds, toolchain=toolchain, consent=consent,
-                                      on_prepared=on_prepared, boundary=boundary)
+                                      on_prepared=on_prepared, boundary=boundary,
+                                      **({} if companions is None else {"companions": companions}))
     return result, proofs
 
 
-def prepare() -> dict:
+def prepare(companions: dict | None = None) -> dict:
+    """Stage the selected release's defaults; a companion confirmation is staged identically.
+
+    The staging collection is a private proof, not the user's: it has its own
+    group revision, so only the source revision and staged identities bind.
+    """
     folder, manifest = _version()
     if "packs" not in manifest:
         return {"status": "legacy-no-default-list"}
     root = folder / "default-packs-stage" / "packs"
-    result, proofs = _install(manifest, root)
+    staged = None if companions is None else {k: v for k, v in companions.items() if k != "group_revision"}
+    result, proofs = _install(manifest, root, companions=staged)
     record = {"schema": _SCHEMA, "manifest_sha256": _manifest_hash(folder),
               "transaction_id": result.transaction_id, "revision": result.revision, "proofs": proofs}
     _write_record(folder / _PREPARED, record)
@@ -355,7 +363,7 @@ def needs_repair() -> dict:
     return {"needed": "packs" in manifest and not _matches(manifest, _collection())}
 
 
-def apply(*, previous: Path | None = None, boundary=None) -> dict:
+def apply(*, previous: Path | None = None, boundary=None, companions: dict | None = None) -> dict:
     _load()
     folder, manifest = _version()
     if "packs" not in manifest:
@@ -386,20 +394,32 @@ def apply(*, previous: Path | None = None, boundary=None) -> dict:
                 raise PackInstallError("pin_mismatch", "Published defaults changed; preserve them and retry the update explicitly.")
             prior_receipt["status"] = "applied"
             _write_record(receipt_path, prior_receipt)
-            return prior_receipt
+            if companions is None:
+                return prior_receipt
+            # The publication is final; a confirmation still goes to the
+            # transaction to replay its attempt or refuse changed input.
         elif (active.transaction_id, active.revision) != (proposed["previous_transaction_id"], proposed["previous_revision"]):
             raise PackInstallError("rollback_conflict", "The collection advanced outside this interrupted default delivery.")
-    if _matches(manifest, root):
+    # A confirmation always goes to the transaction: it replays an identical
+    # committed attempt, refuses a changed one and records declines on commit.
+    if companions is None and _matches(manifest, root):
         return {"status": "unchanged", "manifest_sha256": _manifest_hash(folder)}
     record = {"schema": _SCHEMA, "status": "prepared", "manifest_sha256": _manifest_hash(folder),
               "collection": str(root), "previous": str(previous) if previous is not None else None,
               "previous_manifest_sha256": _manifest_hash(previous) if previous is not None else None}
+    if companions is not None:
+        record["companions"] = {"confirmed": sorted(companions["confirmed"]), "declined": sorted(companions["declined"])}
 
     def before_publication(value):
         record["publication"] = dict(value)
         _write_record(receipt_path, record)
 
-    result, proofs = _install(manifest, root, on_prepared=before_publication, boundary=boundary)
+    result, proofs = _install(manifest, root, on_prepared=before_publication, boundary=boundary,
+                              companions=companions)
+    if result.replayed:
+        # The identical attempt committed before; its receipt was written then.
+        return {"status": "replayed", "manifest_sha256": _manifest_hash(folder),
+                "transaction_id": result.transaction_id, "revision": result.revision}
     record.update(status="applied", proofs=proofs)
     if (result.transaction_id, result.revision) != (record["publication"]["transaction_id"], record["publication"]["revision"]):
         raise PackInstallError("invalid_state", "Default publication differs from its prepared receipt.")
@@ -413,7 +433,7 @@ def _validate_receipt(record: dict, folder: Path, root: Path, manifest: dict) ->
               "previous_manifest_sha256", "publication"}
     if (record.get("schema") != _SCHEMA or record.get("manifest_sha256") != _manifest_hash(folder)
             or record.get("collection") != str(root) or not fields <= set(record)
-            or set(record) - fields - {"proofs", "rollback"}
+            or set(record) - fields - {"proofs", "rollback", "companions"}
             or record.get("status") not in {"prepared", "applied", "rolled_back"}):
         raise PackInstallError("invalid_state", "Default-delivery receipt disagrees with the installed version or collection.")
     try:
@@ -473,8 +493,19 @@ def _validate_receipt(record: dict, folder: Path, root: Path, manifest: dict) ->
                             candidates = [staged, active]
                             if retained.is_dir():
                                 candidates.append(read_group(retained))
-                            selected_pins = _selected_default_pins(manifest, prior, candidates=candidates)
-                        if not set(selected_pins) <= set(value["pins"]):
+                            # The publication omits what its confirmation declined, and only that.
+                            choices = record.get("companions", {"confirmed": [], "declined": []})
+                            if (not isinstance(choices, dict) or set(choices) != {"confirmed", "declined"}
+                                    or any(not isinstance(choices[name], list) or choices[name] != sorted(set(choices[name]))
+                                           or any(not isinstance(i, str) or i not in manifest.get("packs", {}) for i in choices[name])
+                                           for name in choices)
+                                    or set(choices["declined"]) & set(_requested_pack_ids(manifest, approved))):
+                                raise ValueError("The receipt's companion choices are invalid.")
+                            declined = set(choices["declined"])
+                            selected_pins = _selected_default_pins(
+                                manifest, replace(prior, removals=tuple(sorted(set(prior.removals) | declined))),
+                                candidates=candidates)
+                        if not set(selected_pins) <= set(value["pins"]) or not set(choices["confirmed"]) <= set(selected_pins):
                             raise ValueError("Publication omits a selected default.")
             for pack_id, pin in value["pins"].items():
                 if pin is not None and _validate_pin(pin)["origin"] != "default":
@@ -543,13 +574,20 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=("prepare", "apply", "rollback", "needs-repair"))
     parser.add_argument("--previous", type=Path)
+    parser.add_argument("--companions", type=Path,
+                        help="JSON file: one attempt-bound confirmation of the offered companions")
     args = parser.parse_args()
+    companions = _read_record(args.companions, required=True) if args.companions is not None else None
+    if companions is not None and args.operation not in {"prepare", "apply"}:
+        parser.error("--companions applies to prepare and apply only")
     if args.operation == "prepare":
-        value = prepare()
+        value = prepare(companions)
     elif args.operation == "needs-repair":
         value = needs_repair()
+    elif args.operation == "apply":
+        value = apply(previous=args.previous, companions=companions)
     else:
-        value = (apply if args.operation == "apply" else rollback)(previous=args.previous)
+        value = rollback(previous=args.previous)
     print(json.dumps(value, sort_keys=True))
 
 
