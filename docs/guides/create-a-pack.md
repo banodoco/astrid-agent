@@ -70,15 +70,17 @@ launcher prints:
 
 ```bash
 python3 -m astrid.core.pack.cli validate ./my_notes
-python3 -m astrid.core.pack.cli add ./my_notes --packs-root ~/Astrid/packs \
-  --toolchain <the path the launcher printed> --yes
+python3 -m astrid.core.pack.cli add ./my_notes --pack-id my_notes \
+  --packs-root ~/Astrid/packs --toolchain <the path the launcher printed> --yes
 ```
 
-Run the same `add` again after every edit to reinstall it. `validate` and `add`
-read one rule set, so a pack that validates is never refused by the installer for
-a different reason. [Build and install a local
-pack](../packs/creating-packs.md#build-and-install-a-local-pack) has the whole
-sequence.
+`--pack-id` is the id `pack.yaml` declares. Run the same `add` again after every
+edit to rebuild and reinstall it: the second run builds the edited entry and the
+new build is the one the collection holds. `validate` and `add` read one rule set,
+so a validating pack is never refused for a different entry rule — the build
+itself can still refuse it, and [Build and install a local
+pack](../packs/creating-packs.md#build-and-install-a-local-pack) shows where that
+appears.
 
 [Choosing what to build](creating-tools.md) · [Pack contract](../packs/contract.md) · [Extension point authoring](../packs/workflow-authoring.md)
 

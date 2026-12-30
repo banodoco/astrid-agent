@@ -248,12 +248,23 @@ def _starter_skill(pack_id: str, pack_name: str) -> str:
     return _SKILL_MD_STUB.format(pack_id=pack_id, pack_name=pack_name)
 
 
+# The published documentation root: a pack generated outside this checkout links to the
+# public guide rather than to a path that only exists on the machine that wrote it.
+_PUBLIC_DOCS = "https://github.com/banodoco/astrid-agent/blob/main"
+
+
 def _guide_link_for(target: Path) -> str:
-    """The repo-relative link to the installed workflow guide, from one pack root."""
+    """The link to the workflow guide: relative inside this checkout, else the published one.
+
+    A pack generated anywhere else — a user's own folder, a wheel install — cannot link
+    to a path inside this checkout, so it points at the public documentation instead.
+    """
     from astrid.core.foundation.paths import REPO_ROOT
     from astrid.pack_extensions import GUIDE_ANCHOR, GUIDE_PATH
 
     guide = REPO_ROOT / GUIDE_PATH
+    if not target.resolve().is_relative_to(REPO_ROOT.resolve()):
+        return f"{_PUBLIC_DOCS}/{GUIDE_PATH}#{GUIDE_ANCHOR}"
     return f"{Path(os.path.relpath(guide, target)).as_posix()}#{GUIDE_ANCHOR}"
 
 
@@ -427,12 +438,71 @@ const checker: DocumentSchemaChecker = createDocumentSchemaChecker(noteSchema);
 /** The first field the schema refuses, or null when the note is one this pack accepts. */
 export function noteProblem(note: unknown): string | null {
   const [issue] = checker.check(note);
-  return issue ? `${issue.path}: ${issue.message}` : null;
+  if (!issue) return null;
+  // A note that is not an object at all has no field to name.
+  return issue.path ? `${issue.path}: ${issue.message}` : `note: ${issue.message}`;
 }
 
 /** A new, empty note. Item ids are the pack's own job; keep them stable. */
 export function newNote(title: string): Note {
   return { schema: NOTE_MARKER, title, items: [] };
+}
+
+/**
+ * One note on screen: what the store holds, the version the person's draft was started
+ * from, and the draft itself.
+ *
+ * A draft keeps the version and content it was started from until the person resolves
+ * it, so reading the store again can never turn someone's unsaved text into a write
+ * over the edit that arrived in between.
+ */
+export interface NoteRow {
+  readonly stored: LoadedNote;
+  readonly base: LoadedNote;
+  readonly draft: Note | null;
+}
+
+/** A row showing the store's note, with no draft open. */
+export function noteRow(stored: LoadedNote): NoteRow {
+  return { stored, base: stored, draft: null };
+}
+
+/** The note a row shows: the person's draft where there is one. */
+export function shownNote(row: NoteRow): Note {
+  return row.draft ?? row.stored.content;
+}
+
+/** Whether the store moved on since this row's draft was started. */
+export function movedOn(row: NoteRow): boolean {
+  return row.draft !== null && row.stored.version !== row.base.version;
+}
+
+/** Read the note again: an open draft keeps the version and content it was started from. */
+export function refreshedRow(row: NoteRow | undefined, stored: LoadedNote): NoteRow {
+  if (!row || row.draft === null) return noteRow(stored);
+  return { stored, base: row.base, draft: row.draft };
+}
+
+/** Take the person's text on that version. */
+export function editedRow(row: NoteRow, draft: Note): NoteRow {
+  return { ...row, draft };
+}
+
+/** Drop the draft and show what the store has. */
+export function adoptStoredRow(row: NoteRow): NoteRow {
+  return noteRow(row.stored);
+}
+
+/** After a save: the draft leaves, and text typed since *pending* stays as the next draft. */
+export function savedRow(row: NoteRow | undefined, saved: LoadedNote, pending: Note): NoteRow {
+  const typedSince = row && row.draft !== null && row.draft !== pending ? row.draft : null;
+  return { stored: saved, base: saved, draft: typedSince };
+}
+
+/** Read one note again as a row's newest stored value. */
+export async function reloadNote(documents: ProjectDocumentSurface, id: string): Promise<LoadedNote> {
+  const stored = await documents.get(id);
+  return { id, version: stored.version, content: stored.content as Note };
 }
 
 /** Every note in this project, with the stored documents this pack has to skip. */
@@ -504,15 +574,24 @@ _PANEL_TSX = '''/**
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { ProjectDocumentSurface } from '@astrid/editor-sdk';
 import {
+  adoptStoredRow,
   createNote,
   describe,
+  editedRow,
   isConflict,
   loadNotes,
+  movedOn,
   newNote,
+  noteRow,
+  refreshedRow,
+  reloadNote,
+  savedRow,
+  shownNote,
   updateNote,
   NOTE_KIND,
   type LoadedNote,
   type Note,
+  type NoteRow,
 } from './notes';
 
 export interface NotesPanelProps {
@@ -521,13 +600,7 @@ export interface NotesPanelProps {
   readonly documents: ProjectDocumentSurface;
 }
 
-/** One note on screen: the content the store had, and the person's edit of it. */
-interface Row extends LoadedNote {
-  /** The person's edit, or null while the row is the stored content. */
-  readonly draft: Note | null;
-  /** The stored note moved on while this draft was open, so saving would replace it. */
-  readonly stale: boolean;
-}
+const MOVED_ON = 'This note changed elsewhere while you were editing. Your text is kept: use "Keep mine" to save it over that version, or "Use the stored note" to drop it.';
 
 const colour = {
   surface: 'hsl(var(--background))',
@@ -563,35 +636,37 @@ const item: CSSProperties = { display: 'flex', alignItems: 'baseline', gap: '0.4
 const done: CSSProperties = { color: colour.muted, textDecoration: 'line-through' };
 const note: CSSProperties = { margin: 0, color: colour.muted };
 const status: CSSProperties = { margin: 0, padding: '0.3rem 0.4rem', border: `1px solid ${colour.border}`, borderRadius: '0.375rem', color: colour.muted };
+const choices: CSSProperties = { display: 'flex', gap: '0.4rem', marginTop: '0.4rem' };
 
 export function NotesPanel({ visible, documents }: NotesPanelProps) {
-  const [rows, setRows] = useState<readonly Row[]>([]);
+  const [rows, setRows] = useState<readonly NoteRow[]>([]);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   // Refresh reads the rows through a ref: depending on `rows` would rebuild the
   // callback on every keystroke and re-run the effects below.
-  const open = useRef<readonly Row[]>(rows);
+  const open = useRef<readonly NoteRow[]>(rows);
   open.current = rows;
+  // The draft each row is saving right now, so Enter followed by blur writes once.
+  const saving = useRef(new Map<string, Note>());
 
-  /** Read the project's notes again, keeping every edit that is still open. */
+  const put = useCallback((id: string, change: (row: NoteRow) => NoteRow) => {
+    setRows((current) => current.map((row) => (row.stored.id === id ? change(row) : row)));
+  }, []);
+
+  /** Read the project's notes again, keeping every open draft on the version it was started from. */
   const refresh = useCallback(async () => {
     try {
       const view = await loadNotes(documents);
-      let moved = 0;
-      setRows(view.notes.map((stored) => {
-        const row = open.current.find((item) => item.id === stored.id);
-        const draft = row?.draft ?? null;
-        const stale = draft !== null && row?.version !== stored.version;
-        if (stale) moved += 1;
-        return { ...stored, draft, stale };
-      }));
+      const next = view.notes.map((stored) => refreshedRow(open.current.find((row) => row.stored.id === stored.id), stored));
+      setRows(next);
+      const moved = next.filter(movedOn).length;
       setMessage(moved
-        ? `${moved} note${moved === 1 ? '' : 's'} changed elsewhere; your edit is kept — use "Keep mine" to replace the stored note.`
+        ? MOVED_ON
         : view.refused.length
           ? `${view.refused.length} note${view.refused.length === 1 ? '' : 's'} could not be read: ${view.refused[0].id} ${view.refused[0].problem}`
           : '');
     } catch (error) {
-      setMessage(describe(error, 'Could not read this project’s notes.'));
+      setMessage(describe(error, 'Could not read this project\u2019s notes.'));
     }
   }, [documents]);
 
@@ -610,41 +685,65 @@ export function NotesPanel({ visible, documents }: NotesPanelProps) {
   /**
    * Store the row's draft. The note is read again first — on open, on focus and here,
    * before saving — so the version sent back is the one that is stored now, and a note
-   * that moved on since this row was read is left alone instead of replaced.
+   * that moved on since this draft was started is left for the person to resolve.
    */
-  const write = useCallback(async (row: Row, replace: boolean) => {
-    if (!row.draft) return;
+  const write = useCallback(async (row: NoteRow, replace: boolean) => {
+    const pending = row.draft;
+    const id = row.stored.id;
+    if (!pending || saving.current.get(id) === pending) return;
+    saving.current.set(id, pending);
     setBusy(true);
     try {
-      const stored = await documents.get(row.id);
-      if (!replace && stored.version !== row.version) {
-        setRows((current) => current.map((item) => (item.id === row.id ? { ...item, stale: true } : item)));
-        setMessage('This note changed elsewhere while you were editing. Your edit is kept — use "Keep mine" to replace the stored note.');
+      const latest = await reloadNote(documents, id);
+      if (!replace && latest.version !== row.base.version) {
+        put(id, (current) => refreshedRow(current, latest));
+        setMessage(MOVED_ON);
         return;
       }
-      const saved = await updateNote(documents, row.id, stored.version, row.draft);
-      setRows((current) => current.map((item) => (item.id === saved.id ? { ...saved, draft: null, stale: false } : item)));
+      const saved = await updateNote(documents, id, latest.version, pending);
+      setRows((current) => current.map((row) => (row.stored.id === id ? savedRow(row, saved, pending) : row)));
       setMessage('');
     } catch (error) {
-      // The edit stays on screen: it is the only copy of what the person typed.
-      setMessage(isConflict(error)
-        ? 'This note changed elsewhere while you were editing. Your edit is kept — use "Keep mine" to replace the stored note.'
-        : describe(error, 'Could not save the note.'));
+      // The text stays on screen: it is the only copy of what the person typed.
+      setMessage(isConflict(error) ? MOVED_ON : describe(error, 'Could not save the note.'));
+      if (isConflict(error)) {
+        try {
+          const latest = await reloadNote(documents, id);
+          put(id, (current) => refreshedRow(current, latest));
+        } catch {
+          // The note could not be read back; the message above still says the text is kept.
+        }
+      }
     } finally {
+      saving.current.delete(id);
       setBusy(false);
     }
-  }, [documents]);
+  }, [documents, put]);
 
-  /** Keep the person's text on this row, saved or not. A stale row stays stale. */
-  const edit = useCallback((row: Row, draft: Note) => {
-    setRows((current) => current.map((item) => (item.id === row.id ? { ...item, draft } : item)));
-  }, []);
+  /** Keep the person's text on this row, on the version it was started from. */
+  const edit = useCallback((row: NoteRow, draft: Note) => {
+    put(row.stored.id, () => editedRow(row, draft));
+  }, [put]);
+
+  /** Tick one item: the tick is shown and saved, and stays on screen if the save is refused. */
+  const tick = useCallback((row: NoteRow, at: number) => {
+    const draft = shownNote(row);
+    const next = { ...draft, items: draft.items.map((entry, index) => (index === at ? { ...entry, done: !entry.done } : entry)) };
+    edit(row, next);
+    void write({ ...row, draft: next }, false);
+  }, [edit, write]);
+
+  /** Drop this row's draft and show what the store has. */
+  const useStored = useCallback((row: NoteRow) => {
+    put(row.stored.id, adoptStoredRow);
+    setMessage('');
+  }, [put]);
 
   const add = useCallback(async () => {
     setBusy(true);
     try {
       const created = await createNote(documents, newNote('New note'));
-      setRows((current) => [{ ...created, draft: null, stale: false }, ...current]);
+      setRows((current) => [noteRow(created), ...current]);
       setMessage('');
     } catch (error) {
       setMessage(describe(error, 'Could not add a note.'));
@@ -661,11 +760,15 @@ export function NotesPanel({ visible, documents }: NotesPanelProps) {
         <button type="button" style={button} onClick={() => void add()} disabled={busy}>New note</button>
       </div>
       {message ? <p role="status" aria-live="polite" style={status}>{message}</p> : null}
+      {rows.length === 0 ? (
+        <p style={note}>No notes in this project yet: add one here, or ask your agent to write a {NOTE_KIND} document.</p>
+      ) : null}
       <ul style={list}>
         {rows.map((row) => {
-          const draft = row.draft ?? row.content;
+          const draft = shownNote(row);
+          const moved = movedOn(row);
           return (
-            <li key={row.id} style={card}>
+            <li key={row.stored.id} style={card}>
               <input
                 style={title}
                 aria-label="Note title"
@@ -685,24 +788,18 @@ export function NotesPanel({ visible, documents }: NotesPanelProps) {
                   {draft.items.map((entry, index) => (
                     <li key={entry.id}>
                       <label style={item}>
-                        <input
-                          type="checkbox"
-                          checked={entry.done}
-                          onChange={() => void write({
-                            ...row,
-                            draft: { ...draft, items: draft.items.map((other, at) => (at === index ? { ...other, done: !other.done } : other)) },
-                          }, false)}
-                        />
+                        <input type="checkbox" checked={entry.done} onChange={() => tick(row, index)} />
                         <span style={entry.done ? done : undefined}>{entry.text}</span>
                       </label>
                     </li>
                   ))}
                 </ul>
               )}
-              {row.stale ? (
-                <button type="button" style={{ ...button, marginTop: '0.4rem' }} onClick={() => void write(row, true)}>
-                  Keep mine
-                </button>
+              {moved ? (
+                <div style={choices}>
+                  <button type="button" style={button} onClick={() => void write(row, true)}>Keep mine</button>
+                  <button type="button" style={button} onClick={() => useStored(row)}>Use the stored note</button>
+                </div>
               ) : null}
             </li>
           );
@@ -712,6 +809,7 @@ export function NotesPanel({ visible, documents }: NotesPanelProps) {
   );
 }
 '''
+
 
 _PANEL_SKILL_MD = '''---
 name: __PACK_ID__
@@ -819,7 +917,7 @@ then copy the `--toolchain` path it prints:
 
 ```bash
 astrid packs validate .
-astrid packs add . --packs-root ~/Astrid/packs --toolchain <the printed path> --yes
+astrid packs add . --pack-id __PACK_ID__ --packs-root ~/Astrid/packs --toolchain <the printed path> --yes
 ```
 '''
 

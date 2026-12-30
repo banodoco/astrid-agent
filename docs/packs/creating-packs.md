@@ -923,21 +923,26 @@ python3 -m astrid.core.pack.cli new my_notes --role ui --destination ./my_notes
 python3 -m astrid.core.pack.cli validate ./my_notes
 
 # 3. Start the workspace from source. It prepares the release-pinned Node and
-#    esbuild and prints the toolchain lock to pass on:
+#    esbuild and prints the toolchain lock to pass on. Its own hint line names the
+#    toolchain only; the pack id goes on the command as well:
 #      Pack panel builds: astrid packs add <pack folder> --toolchain <path>
 cd <app checkout> && npm run dev:local
 
-# 4. Install it. Without --yes the source and permission declarations are shown
-#    and you are asked to accept them.
-python3 -m astrid.core.pack.cli add ./my_notes --packs-root ~/Astrid/packs \
-  --toolchain <the printed path> --yes
+# 4. Install it. The pack id must be the one pack.yaml declares; without --yes the
+#    source and permission declarations are shown and you are asked to accept them.
+python3 -m astrid.core.pack.cli add ./my_notes --pack-id my_notes \
+  --packs-root ~/Astrid/packs --toolchain <the printed path> --yes
 
-# 5. Change the pack, then run the same command again to reinstall it.
+# 5. Change the pack, then run the same command again to reinstall it. The second
+#    run builds the edited entry and the new build is the one the collection holds.
 ```
 
-`validate` and `add` read one rule set (`astrid/core/pack/editor_entry.py`), so
-a pack that validates installs and one that does not never starts building. The
-build itself is the release-pinned Node/esbuild lock (`--toolchain`, or
+`validate` and `add` read one rule set (`astrid/core/pack/editor_entry.py`), so a
+pack that validates passes exactly the entry rules the installer applies and is
+never refused for a different reason — but passing them is not a promise it
+installs: the build still compiles the entry and can refuse the pack, and the
+install step shows the source and permission declarations it wants accepted.
+The build itself is the release-pinned Node/esbuild lock (`--toolchain`, or
 `ASTRID_PACK_TOOLCHAIN`); a managed install may already carry its own lock, and
 the command says so when none is selected. The App then reads the built
 manifest, so the `publisher` and SPDX `license` it requires must be in the
