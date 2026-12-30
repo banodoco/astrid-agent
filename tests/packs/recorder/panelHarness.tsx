@@ -82,10 +82,14 @@ export interface MountOptions {
   readonly withDocuments?: boolean;
   /** False to mount the panel hidden, as a closed sidebar is. */
   readonly visible?: boolean;
+  /** The project the editor has open now, read at each call, for a test that changes it. */
+  readonly project?: () => string | null;
 }
 
 export interface Mounted {
   readonly documents: FakeDocuments;
+  /** Every pending-work state the panel reported to the editor, in order. */
+  readonly reports: readonly { readonly writing: boolean; readonly unsaved: boolean }[];
   /** Show or hide the panel without unmounting it, as the dock does. */
   show(visible: boolean): void;
   /** Enter the host's full-screen frame. */
@@ -104,6 +108,7 @@ export function mountPanel(options: MountOptions = {}): Mounted {
   const documents = options.documents ?? fakeDocuments();
   const projectId = options.projectId === undefined ? 'project-1' : options.projectId;
   const renderers = new Map<string, Renderer>();
+  const reports: { writing: boolean; unsaved: boolean }[] = [];
   const ctx = {
     ui: {
       registerRenderer: (renderId: string, renderer: Renderer) => {
@@ -113,7 +118,13 @@ export function mountPanel(options: MountOptions = {}): Mounted {
     },
     ...(options.withDocuments === false
       ? {}
-      : { creative: { documents, reader: { snapshot: () => ({ projectId }) } } }),
+      : {
+          creative: {
+            documents,
+            reader: { snapshot: () => ({ projectId: options.project?.() ?? projectId }) },
+            pendingWork: { report: (state: { writing: boolean; unsaved: boolean }) => reports.push({ ...state }) },
+          },
+        }),
   } as unknown as ExtensionContext;
 
   const activation = recorderExtension.activate?.(ctx);
@@ -156,6 +167,7 @@ export function mountPanel(options: MountOptions = {}): Mounted {
 
   return {
     documents,
+    reports,
     show(visible) {
       state.visible = visible;
       draw();

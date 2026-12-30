@@ -17,6 +17,7 @@ import { useId, useState } from 'react';
 import { openPickups } from '../../pickups';
 import type { PasteNote } from '../../paste';
 import type { Script, ScriptCard, ScriptEdit, ScriptLine, ScriptPoint } from '../../script';
+import { useTyped } from '../../TypedContext';
 import { InPlaceText } from './InPlaceText';
 
 /** What a paste did: the reasons it was refused, and what it left out. */
@@ -48,6 +49,7 @@ export function ScriptView({ script, big, onEdit, onPaste, onPickup }: ScriptVie
     >
       <InPlaceText
         label="Script title"
+        item={{ kind: 'script', id: 'script', field: 'title' }}
         value={script.title}
         placeholder="Untitled script"
         className="text-sm font-medium"
@@ -90,6 +92,7 @@ function Card({
         </span>
         <InPlaceText
           label={`Title of ${name}`}
+          item={{ kind: 'card', id: card.id, field: 'title' }}
           value={card.title}
           placeholder="Untitled card"
           className="text-sm font-medium"
@@ -107,6 +110,7 @@ function Card({
               <InPlaceText
                 multiline
                 label={`Line ${line.label}`}
+                item={{ kind: 'line', id: line.id, field: 'text' }}
                 value={line.text}
                 placeholder="Nothing to read"
                 className="min-w-0 text-sm leading-snug"
@@ -184,7 +188,9 @@ function stressed(point: ScriptPoint) {
 /** Where more of the script is pasted: cards are added at the end, never over what is there. */
 function PasteBox({ onPaste }: { readonly onPaste: (text: string) => Promise<PasteOutcome> }) {
   const field = useId();
-  const [text, setText] = useState('');
+  const { typed, documentId } = useTyped();
+  // The text is kept above this view, so leaving the view or a refresh keeps it.
+  const text = typed.paste(documentId);
   const [busy, setBusy] = useState(false);
   const [problems, setProblems] = useState<readonly string[]>([]);
   const [notes, setNotes] = useState<readonly PasteNote[]>([]);
@@ -193,10 +199,12 @@ function PasteBox({ onPaste }: { readonly onPaste: (text: string) => Promise<Pas
     if (busy) return;
     setBusy(true);
     try {
-      const outcome = await onPaste(text);
+      const sent = text;
+      const outcome = await onPaste(sent);
       setProblems(outcome.problems);
       setNotes(outcome.notes);
-      if (outcome.problems.length === 0) setText('');
+      // Emptied only once it is in the script, and never over what was typed since.
+      if (outcome.problems.length === 0) typed.clearPaste(documentId, sent);
     } finally {
       setBusy(false);
     }
@@ -211,7 +219,7 @@ function PasteBox({ onPaste }: { readonly onPaste: (text: string) => Promise<Pas
         id={field}
         rows={4}
         value={text}
-        onChange={(event) => setText(event.target.value)}
+        onChange={(event) => typed.setPaste(documentId, event.target.value)}
         placeholder={'## 5 Opening shot\nOne line per row.'}
         className="w-full rounded-sm border border-border bg-background p-1.5 text-xs leading-snug focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       />

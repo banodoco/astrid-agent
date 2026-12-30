@@ -10,33 +10,42 @@
  * this panel stays mounted. The open script belongs to the project it was opened
  * in: when the project moves, it is put away rather than written into.
  *
- * Three rules hold the rest together:
+ * Four rules hold the rest together:
  *
  * - a script is only left for another while it has nothing unresolved in it — no
- *   unsaved words and no unanswered conflict — and the panel says why;
+ *   unsaved words and no unanswered conflict — and the panel says why. The rule
+ *   is asked again when a read or a create comes back, not only when it starts,
+ *   and only the newest opening, creating or switching is acted on;
  * - a result that arrives for a script that is no longer open is dropped, so one
  *   script's save is never reported against another;
  * - nothing a person typed or chose is thrown away because a call failed: the
- *   message is shown, and the words and the files stay where they are.
+ *   message is shown, and the words and the files stay where they are. What is
+ *   typed lives here (`typed.ts`), not in the views;
+ * - what is unsaved or being written is reported to the editor, so leaving is
+ *   guarded by the host and not only by this panel.
  */
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
-import { createDocumentSchemaChecker } from '@astrid/editor-sdk';
+import { createDocumentSchemaChecker, type ExtensionPendingWorkService } from '@astrid/editor-sdk';
 import scriptSchema from '../../schemas/script.v1.json';
 import { parseCueFiles, type CueImport } from './cueImport';
 import { openPickups, pickupFromLine } from './pickups';
-import { parseScriptText, pasteEdits, type PasteNote } from './paste';
+import { parseScriptText, pasteEdits, pasteIntoScript, type PasteNote } from './paste';
 import {
   createScript,
   getScript,
   listScripts,
   openScriptStore,
+  scriptDocumentProblems,
+  type ScriptConflict,
   type ScriptDocuments,
   type ScriptRecord,
   type ScriptSchemaCheck,
   type ScriptStore,
   type ScriptSummary,
+  type StoreDecision,
 } from './records';
-import { ScriptEditError, type Script, type ScriptEdit } from './script';
+import { ScriptEditError, applyEdit, emptyScript, type Script, type ScriptEdit } from './script';
+import { createTyped, type FieldDraft, type Typed } from './typed';
 import type { PasteOutcome } from './views/script/ScriptView';
 import type { ImportPreview } from './views/start/StartView';
 
@@ -63,6 +72,8 @@ export interface Conflict {
   readonly mine: Script;
   readonly theirs: Script;
   readonly problems: readonly string[];
+  /** The conflict as the store reported it: what a choice has to name to be about this one. */
+  readonly shown: ScriptConflict;
 }
 
 /** A script that cannot be opened, named and left exactly as it is. */
@@ -86,6 +97,8 @@ export interface RecorderSessionProps {
   readonly documents?: () => ScriptDocuments | undefined;
   /** The project this editor has open, or `null` while it is still starting up. */
   readonly projectId?: () => string | null;
+  /** The editor's service for saying what is being written or unsaved, read now rather than remembered. */
+  readonly pendingWork?: () => ExtensionPendingWorkService | undefined;
   /** False while the host has the panel hidden; nothing is read or ticked then. */
   readonly visible: boolean;
 }
@@ -96,8 +109,15 @@ export interface RecorderSession {
   readonly visible: boolean;
   readonly summaries: readonly ScriptSummary[] | null;
   readonly script: Script | null;
+  /** The open script's document, which the picker selects by. */
+  readonly openId: string | null;
   /** The title of the open script, for offering the way back to it. */
   readonly openTitle: string;
+  /** What is typed and not yet stored, kept above the views. */
+  readonly typed: Typed;
+  /** Words typed for an item that is no longer in the script, to copy or discard. */
+  readonly orphans: readonly FieldDraft[];
+  discardOrphan: (draft: FieldDraft) => void;
   readonly broken: Broken | null;
   readonly view: View;
   readonly spot: RehearseSpot;
@@ -130,9 +150,21 @@ export interface RecorderSession {
   retrySave: () => void;
 }
 
-export function useRecorderSession({ documents: surface, projectId, visible }: RecorderSessionProps): RecorderSession {
+/** What making a script came to. */
+type Made =
+  | { readonly kind: 'refused'; readonly problems: readonly string[] }
+  | { readonly kind: 'failed' }
+  | { readonly kind: 'made'; readonly opened: boolean };
+
+export function useRecorderSession({
+  documents: surface,
+  projectId,
+  pendingWork,
+  visible,
+}: RecorderSessionProps): RecorderSession {
   const [summaries, setSummaries] = useState<readonly ScriptSummary[] | null>(null);
   const [store, setStore] = useState<ScriptStore | null>(null);
+  const [openId, setOpenId] = useState<string | null>(null);
   const [openTitle, setOpenTitle] = useState('');
   const [broken, setBroken] = useState<Broken | null>(null);
   const [view, setView] = useState<View>('script');
@@ -145,16 +177,23 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
   const [creating, setCreating] = useState(false);
   const [starting, setStarting] = useState(false);
   const [focusedPickup, setFocusedPickup] = useState<string | null>(null);
+  const [typed] = useState(createTyped);
   const [, redraw] = useReducer((count: number) => count + 1, 0);
   const open = useRef<ScriptStore | null>(null);
   const openProject = useRef<string | null>(null);
-  const conflicted = useRef(false);
+  const conflicted = useRef<Conflict | null>(null);
   const writes = useRef<Promise<void>>(Promise.resolve());
+  // Opening, creating and leaving are numbered: a read or a create that comes back
+  // after a newer one was asked for is no longer what the person wants.
+  const latest = useRef(0);
+  const making = useRef(false);
+  // A create that was sent and not confirmed: its id and what it carried, so a retry
+  // finds the script that may have landed instead of making a second.
+  const attempt = useRef<{ readonly source: unknown; readonly id: string; readonly content: Script } | null>(null);
 
   // Read now, not when the panel was mounted: the editor can change project, and
   // a panel that remembered its surface would keep writing into the one it left.
   const documents = surface?.();
-  const project = projectId?.() ?? null;
 
   const put = useCallback((next: ScriptStore | null) => {
     open.current = next;
@@ -162,9 +201,34 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
   }, []);
 
   const putConflict = useCallback((next: Conflict | null) => {
-    conflicted.current = next !== null;
+    conflicted.current = next;
     setConflict(next);
   }, []);
+
+  /** The conflict a store reported, as the panel keeps and shows it. */
+  const conflictOf = (result: ScriptConflict): Conflict => ({
+    mine: result.mine.script,
+    theirs: result.theirs.script,
+    problems: result.problems,
+    shown: result,
+  });
+
+  // What is typed lives here, not in a view: anything that changes it draws again.
+  useEffect(() => typed.subscribe(redraw), [typed]);
+
+  /** The reasons a script cannot be left for another, or `null` when it can. */
+  const held = useCallback((): string | null => {
+    if (conflicted.current !== null) {
+      return 'This script has words and stored words to choose between. Choose Keep mine or Use theirs first, so nothing is lost.';
+    }
+    if (open.current !== null && open.current.hasDraft()) {
+      return 'This script has words that have not been saved yet. Try saving again first, so nothing is lost.';
+    }
+    if (open.current !== null && typed.waiting(open.current.documentId, open.current.script()).length > 0) {
+      return 'This script has words you were typing that are not stored yet. Finish them or let them go first, so nothing is lost.';
+    }
+    return null;
+  }, [typed]);
 
   /** Every script in the project, or nothing and the reason it could not be read. */
   const readList = useCallback(
@@ -181,29 +245,13 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
     [],
   );
 
-  /** Open one script, leaving whatever is open alone if it cannot be read. */
-  const openScript = useCallback(
-    async (documentId: string, title: string): Promise<void> => {
-      const visibleSurface = surface?.();
-      if (visibleSurface === undefined) return;
-      let read;
-      try {
-        read = await getScript(visibleSurface, documentId, CHECK);
-      } catch (error) {
-        // The script that was open stays open: a failed read is not a reason to
-        // put the person's words away.
-        setProblems([said(error)]);
-        return;
-      }
-      if (read.status === 'refused') {
-        put(null);
-        setBroken({ title, problems: read.problems });
-        setStarting(false);
-        return;
-      }
-      put(openScriptStore(visibleSurface, read.record, CHECK));
+  /** Put a script in front of the person, with nothing carried over from the one before. */
+  const show = useCallback(
+    (visibleSurface: ScriptDocuments, record: ScriptRecord): void => {
+      put(openScriptStore(visibleSurface, record, CHECK));
       openProject.current = projectId?.() ?? null;
-      setOpenTitle(read.record.script.title);
+      setOpenId(record.documentId);
+      setOpenTitle(record.script.title);
       setBroken(null);
       putConflict(null);
       setNotice(null);
@@ -214,7 +262,41 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
       setSpot({ mode: 'script', index: 0 });
       setFocusedPickup(null);
     },
-    [surface, projectId, put, putConflict],
+    [projectId, put, putConflict],
+  );
+
+  /** Open one script, leaving whatever is open alone if it cannot be read. */
+  const openScript = useCallback(
+    async (documentId: string, title: string): Promise<void> => {
+      const visibleSurface = surface?.();
+      if (visibleSurface === undefined) return;
+      const ticket = ++latest.current;
+      let read;
+      try {
+        read = await getScript(visibleSurface, documentId, CHECK);
+      } catch (error) {
+        // The script that was open stays open: a failed read is not a reason to
+        // put the person's words away.
+        if (latest.current === ticket) setProblems([said(error)]);
+        return;
+      }
+      if (latest.current !== ticket) return;
+      // Words may have been typed into the open script while this was being read.
+      const reason = held();
+      if (reason !== null) {
+        setNotice({ kind: 'held', text: reason });
+        return;
+      }
+      if (read.status === 'refused') {
+        put(null);
+        setOpenId(null);
+        setBroken({ title, problems: read.problems });
+        setStarting(false);
+        return;
+      }
+      show(visibleSurface, read.record);
+    },
+    [surface, held, put, show],
   );
 
   /** The script to show first: the most recently written one that is not put away. */
@@ -231,18 +313,23 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
   const refresh = useCallback(async (): Promise<void> => {
     const visibleSurface = surface?.();
     if (visibleSurface === undefined) return;
+    const asked = latest.current;
     const list = await readList(visibleSurface);
 
     // The person may have changed project without a reload: this script belongs
     // to the project it was opened in, so it is put away rather than written into
     // the one that is open now.
     if (open.current !== null && (projectId?.() ?? null) !== openProject.current) {
+      const unsaved = open.current.hasDraft() || conflicted.current !== null;
       put(null);
+      setOpenId(null);
       putConflict(null);
       setOpenTitle('');
       setNotice({
         kind: 'held',
-        text: 'You are now in a different project. The script that was open belongs to the other one, so it has been put away.',
+        text:
+          'You are now in a different project. The script that was open belongs to the other one, so it has been put away.' +
+          (unsaved ? ' Words in it that had not been saved were not written to this project.' : ''),
       });
       openProject.current = projectId?.() ?? null;
     }
@@ -250,7 +337,8 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
     const active = open.current;
     if (active === null) {
       const first = firstToOpen(list);
-      if (first !== undefined) await openScript(first.documentId, first.title);
+      // Nothing the person asked for in the meantime is overruled by this.
+      if (first !== undefined && latest.current === asked) await openScript(first.documentId, first.title);
       return;
     }
     try {
@@ -278,6 +366,34 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
     }
   }, [surface, projectId, readList, openScript, put, putConflict]);
 
+  /** What a save, or a choice about a conflict, came to. */
+  const settle = useCallback(
+    (active: ScriptStore, result: StoreDecision): void => {
+      if (open.current !== active) return;
+      if (result.status === 'saved' || result.status === 'reloaded') {
+        setSave(result.status === 'saved' ? { kind: 'saved' } : { kind: 'quiet' });
+        putConflict(null);
+        setProblems([]);
+        setNotice((current) => (current?.kind === 'kept-draft' ? null : current));
+        setOpenTitle(result.record.script.title);
+        setSummaries((previous) =>
+          previous?.map((summary) =>
+            summary.documentId === result.record.documentId
+              ? { ...summary, title: result.record.script.title, version: result.record.version }
+              : summary,
+          ) ?? previous,
+        );
+        redraw();
+      } else if (result.status === 'conflict') {
+        setSave({ kind: 'quiet' });
+        putConflict(conflictOf(result));
+      } else {
+        setSave({ kind: 'failed', problems: result.problems });
+      }
+    },
+    [putConflict],
+  );
+
   /** One save at a time, in the order they were asked for, so two edits cannot race. */
   const write = useCallback(
     async (active: ScriptStore): Promise<void> => {
@@ -292,32 +408,13 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
           result = await active.save();
           if (open.current !== active) return;
         }
-        if (open.current !== active) return;
-        if (result.status === 'saved') {
-          setSave({ kind: 'saved' });
-          putConflict(null);
-          setProblems([]);
-          setNotice((current) => (current?.kind === 'kept-draft' ? null : current));
-          setOpenTitle(result.record.script.title);
-          setSummaries((previous) =>
-            previous?.map((summary) =>
-              summary.documentId === result.record.documentId
-                ? { ...summary, title: result.record.script.title, version: result.record.version }
-                : summary,
-            ) ?? previous,
-          );
-        } else if (result.status === 'conflict') {
-          setSave({ kind: 'quiet' });
-          putConflict({ mine: result.mine.script, theirs: result.theirs.script, problems: result.problems });
-        } else {
-          setSave({ kind: 'failed', problems: result.problems });
-        }
+        settle(active, result);
       } catch (error) {
         if (open.current !== active) return;
         setSave({ kind: 'failed', problems: [said(error)] });
       }
     },
-    [putConflict],
+    [settle],
   );
 
   const saveSoon = useCallback(
@@ -327,17 +424,6 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
     },
     [write],
   );
-
-  /** The reasons a script cannot be left for another, or `null` when it can. */
-  const held = useCallback((): string | null => {
-    if (conflicted.current) {
-      return 'This script has words and stored words to choose between. Choose Keep mine or Use theirs first, so nothing is lost.';
-    }
-    if (open.current !== null && open.current.hasDraft()) {
-      return 'This script has words that have not been saved yet. Try saving again first, so nothing is lost.';
-    }
-    return null;
-  }, []);
 
   /** Apply one edit to the open script. The reasons come back, so a field can say them. */
   const edit = useCallback(
@@ -357,128 +443,150 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
     [saveSoon],
   );
 
+  /** Say what a choice came to, and send whatever was typed while it was being made. */
+  const decided = useCallback(
+    async (active: ScriptStore, choose: (shown: ScriptConflict) => Promise<StoreDecision>): Promise<void> => {
+      const shown = conflicted.current;
+      if (shown === null) return;
+      setSave({ kind: 'saving' });
+      try {
+        const result = await choose(shown.shown);
+        settle(active, result);
+        if (open.current === active && result.status !== 'conflict' && active.hasDraft()) void saveSoon(active);
+      } catch (error) {
+        if (open.current !== active) return;
+        setSave({ kind: 'failed', problems: [said(error)] });
+      }
+    },
+    [settle, saveSoon],
+  );
+
   const keepMine = useCallback(async (): Promise<void> => {
     const active = open.current;
-    if (active === null) return;
-    setSave({ kind: 'saving' });
-    try {
-      const result = await active.keepMine();
-      if (open.current !== active) return;
-      if (result.status === 'saved') {
-        putConflict(null);
-        setProblems([]);
-        setNotice(null);
-        setSave({ kind: 'saved' });
-        setOpenTitle(result.record.script.title);
-        redraw();
-      } else if (result.status === 'conflict') {
-        setSave({ kind: 'quiet' });
-        putConflict({ mine: result.mine.script, theirs: result.theirs.script, problems: result.problems });
-      } else {
-        setSave({ kind: 'failed', problems: result.problems });
-      }
-    } catch (error) {
-      if (open.current !== active) return;
-      setSave({ kind: 'failed', problems: [said(error)] });
-    }
-  }, [putConflict]);
+    if (active !== null) await decided(active, (shown) => active.keepMine(shown));
+  }, [decided]);
 
   const useTheirs = useCallback(async (): Promise<void> => {
     const active = open.current;
-    if (active === null) return;
-    active.discard();
-    putConflict(null);
-    setSave({ kind: 'quiet' });
-    try {
-      await active.refresh();
-    } catch (error) {
-      if (open.current !== active) return;
-      setProblems([said(error)]);
-    }
-    if (open.current !== active) return;
-    redraw();
-  }, [putConflict]);
+    if (active !== null) await decided(active, (shown) => active.useTheirs(shown));
+  }, [decided]);
 
-  /** Make a new, empty script. The document id is chosen here so a retry finds the same one. */
-  const newScript = useCallback(
-    async (title = ''): Promise<ScriptStore | null> => {
+  /**
+   * Make one complete script, once. What is sent is checked as a whole first, so
+   * nothing is created that the schema would refuse, and nothing is created empty
+   * and filled in afterwards. The id is kept until the create is confirmed, so a
+   * retry after a lost answer finds the same script.
+   */
+  const makeComplete = useCallback(
+    async (source: unknown, title: string, edits: readonly ScriptEdit[]): Promise<Made> => {
       const visibleSurface = surface?.();
-      if (visibleSurface === undefined) return null;
-      const project = projectId?.() ?? null;
-      if (project === null) {
+      if (visibleSurface === undefined || making.current) return { kind: 'failed' };
+      const subjectId = projectId?.() ?? null;
+      if (subjectId === null) {
         setProblems(['The editor has not said which project this is yet. Try again in a moment.']);
-        return null;
+        return { kind: 'failed' };
       }
+      // A new script never takes the place of one with words not stored yet.
+      const reason = held();
+      if (reason !== null) return { kind: 'refused', problems: [reason] };
+      const earlier = attempt.current;
+      let content: Script;
+      if (earlier !== null && earlier.source === source) {
+        // The same words again: the very script that was sent, ids and all, so a
+        // retry after a lost answer finds it rather than making another.
+        content = earlier.content;
+      } else {
+        try {
+          content = edits.reduce<Script>(
+            (script, target) => applyEdit(script, target),
+            emptyScript({ kind: 'project', id: subjectId }, { title }),
+          );
+        } catch (error) {
+          if (error instanceof ScriptEditError) return { kind: 'refused', problems: error.problems };
+          throw error;
+        }
+        const invalid = scriptDocumentProblems(content, CHECK);
+        if (invalid.length > 0) return { kind: 'refused', problems: invalid };
+      }
+
+      const ticket = ++latest.current;
+      const id = earlier?.id ?? `recorder-script-${crypto.randomUUID()}`;
+      attempt.current = { source, id, content };
+      making.current = true;
       setCreating(true);
       try {
-        const created = await createScript(visibleSurface, { kind: 'project', id: project }, CHECK, {
-          title,
-          documentId: `recorder-script-${crypto.randomUUID()}`,
+        const created = await createScript(visibleSurface, { kind: 'project', id: subjectId }, CHECK, {
+          content,
+          documentId: id,
+          earlier: earlier === null || earlier.source === source ? undefined : earlier.content,
         });
         if (created.status === 'refused') {
-          setProblems(created.problems);
-          return null;
+          attempt.current = null;
+          return { kind: 'refused', problems: created.problems };
         }
-        const next = openScriptStore(visibleSurface, created.record, CHECK);
-        put(next);
-        openProject.current = project;
-        setSummaries((previous) => (previous === null ? previous : [...previous, summaryOf(created.record)]));
-        setOpenTitle(created.record.script.title);
-        setBroken(null);
-        putConflict(null);
-        setNotice(null);
-        setProblems([]);
-        setSave({ kind: 'quiet' });
-        setStarting(false);
-        setView('script');
-        setSpot({ mode: 'script', index: 0 });
-        setFocusedPickup(null);
-        return next;
+        attempt.current = null;
+        setSummaries((previous) =>
+          previous === null || previous.some((summary) => summary.documentId === created.record.documentId)
+            ? previous
+            : [...previous, summaryOf(created.record)],
+        );
+        // It is stored either way. Whether it is shown depends on what was asked
+        // for since, and on whether the script open now has words that need it.
+        if (latest.current !== ticket) return { kind: 'made', opened: false };
+        const now = held();
+        if (now !== null) {
+          setNotice({ kind: 'held', text: `The new script is made and is in the list. ${now}` });
+          return { kind: 'made', opened: false };
+        }
+        show(visibleSurface, created.record);
+        return { kind: 'made', opened: true };
       } catch (error) {
         // The pasted text is still in the start view: only the reason is added.
         setProblems([said(error)]);
-        return null;
+        return { kind: 'failed' };
       } finally {
+        making.current = false;
         setCreating(false);
       }
     },
-    [surface, projectId, put, putConflict],
+    [surface, projectId, held, show],
   );
 
   const makeScript = useCallback(
     async (text: string): Promise<readonly string[]> => {
       const parsed = parseScriptText(text);
       if (parsed.status === 'refused') return parsed.problems;
-      const next = await newScript(parsed.title);
-      if (next === null) return ['The script could not be made just now. Your text is still here — try again.'];
-      for (const target of pasteEdits(parsed.cards, 0)) next.apply(target);
+      const made = await makeComplete(text, parsed.title, pasteEdits(parsed.cards, 0));
+      if (made.kind === 'refused') return made.problems;
+      if (made.kind === 'failed') return ['The script could not be made just now. Your text is still here — try again.'];
       const leftOut = notesLine(parsed.notes);
-      setNotice(leftOut === null ? null : { kind: 'notes', text: leftOut });
-      redraw();
-      void saveSoon(next);
+      if (made.opened && leftOut !== null) setNotice({ kind: 'notes', text: leftOut });
       return [];
     },
-    [newScript, saveSoon],
+    [makeComplete],
   );
 
   const paste = useCallback(
     async (text: string): Promise<PasteOutcome> => {
       const active = open.current;
       if (active === null) return { problems: ['No script is open.'], notes: [] };
-      const parsed = parseScriptText(text);
-      if (parsed.status === 'refused') return { problems: parsed.problems, notes: [] };
-      const edits = pasteEdits(parsed.cards, active.script().cards.length);
-      for (const target of edits) {
-        try {
-          active.apply(target);
-        } catch (error) {
-          if (error instanceof ScriptEditError) return { problems: error.problems, notes: parsed.notes };
-          throw error;
-        }
+      const pasted = pasteIntoScript(active.script(), text);
+      if (pasted.status === 'refused') return { problems: pasted.problems, notes: [] };
+      // The whole script that would result is checked before anything is applied,
+      // so a paste the schema would refuse leaves the script and the box alone.
+      let next = active.script();
+      try {
+        for (const target of pasted.edits) next = applyEdit(next, target);
+      } catch (error) {
+        if (error instanceof ScriptEditError) return { problems: error.problems, notes: pasted.notes };
+        throw error;
       }
+      const invalid = scriptDocumentProblems(next, CHECK);
+      if (invalid.length > 0) return { problems: invalid, notes: pasted.notes };
+      for (const target of pasted.edits) active.apply(target);
       redraw();
       void saveSoon(active);
-      return { problems: [], notes: parsed.notes };
+      return { problems: [], notes: pasted.notes };
     },
     [saveSoon],
   );
@@ -532,13 +640,10 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
   const createImported = useCallback(async (): Promise<void> => {
     const imported = pending;
     if (imported === null) return;
-    const next = await newScript(imported.title);
-    if (next === null) return;
-    for (const target of imported.edits) next.apply(target);
-    setPending(null);
-    redraw();
-    void saveSoon(next);
-  }, [pending, newScript, saveSoon]);
+    const made = await makeComplete(imported, imported.title, imported.edits);
+    if (made.kind === 'refused') setProblems(made.problems);
+    if (made.kind === 'made') setPending(null);
+  }, [pending, makeComplete]);
 
   /** Read when the panel is shown again, and whenever the window comes back. */
   useEffect(() => {
@@ -558,13 +663,32 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
 
   const script = store?.script() ?? null;
   const openCount = script === null ? 0 : openPickups(script).length;
+  const orphans = script === null || openId === null ? [] : typed.orphans(openId, script);
+
+  // Tell the editor, so leaving is guarded there as well: words not stored yet,
+  // a choice not made, or a write that has not come back.
+  const unsaved = (store?.hasDraft() ?? false) || conflict !== null || typed.unsaved();
+  const writing = save.kind === 'saving' || creating;
+  useEffect(() => {
+    pendingWork?.()?.report({ writing, unsaved });
+  }, [pendingWork, writing, unsaved]);
+  useEffect(
+    () => () => {
+      pendingWork?.()?.report({ writing: false, unsaved: false });
+    },
+    [pendingWork],
+  );
 
   return {
     documents,
     visible,
     summaries,
     script,
+    openId,
     openTitle,
+    typed,
+    orphans,
+    discardOrphan: (draft: FieldDraft) => typed.close(draft),
     broken,
     view,
     spot,
@@ -583,6 +707,7 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
     paste,
     pickup: pickupAction,
     openScript: (documentId: string, title: string) => {
+      if (documentId === open.current?.documentId) return;
       const reason = held();
       if (reason !== null) {
         setNotice({ kind: 'held', text: reason });
@@ -597,6 +722,7 @@ export function useRecorderSession({ documents: surface, projectId, visible }: R
       setNotice(null);
     },
     backToScript: () => {
+      latest.current += 1;
       setStarting(false);
       setPending(null);
       setProblems([]);
