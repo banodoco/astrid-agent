@@ -1276,6 +1276,11 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
             (start_action, _), _ = self._start_checked_engine(runner)
             if start_action == "skipped":
                 self._preparing_engine = False
+            else:
+                # The doctor just executed the installed engine. Running it can
+                # change the base it runs from, so the post-align attestation
+                # reads the base again instead of trusting the pass before it.
+                self._note_installation_mutation()
             expected = runner.health.object_info_sha256
             request = {"argv": argv, "endpoint": f"http://127.0.0.1:{self.recipe.start.port}",
                        "expected_schema_sha256": expected,
