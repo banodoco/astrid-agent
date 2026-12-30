@@ -221,6 +221,8 @@ def test_host_lookup_checks_but_never_admits_copy_and_preserves_settlement_refus
     assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
 
 
+# Each managed copy rescans packs and re-renders through the host.
+@pytest.mark.timeout(600)
 def test_preview_and_full_share_trimmed_frames_and_reuse_only_matching_quality(clip_case):
     import shutil
     import subprocess
@@ -299,6 +301,8 @@ def test_preview_and_full_share_trimmed_frames_and_reuse_only_matching_quality(c
         assert frames[-1].getpixel((14, 20))[3] <= 2
 
 
+# Each managed copy rescans packs and re-renders through the host.
+@pytest.mark.timeout(600)
 def test_managed_preview_and_full_publish_distinct_windows_and_reuse_them(clip_case, monkeypatch):
     """The managed copy path publishes one window per quality and then reuses it.
 
