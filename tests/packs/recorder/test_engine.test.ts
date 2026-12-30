@@ -226,6 +226,8 @@ describe('a camera take', () => {
     expect(result?.outcome).toBe('complete');
     expect(result?.take?.marks).toEqual([]);
     expect(result?.cards).toMatch(/card times could not be matched/);
+    // The reason stays with the take, so it is still there after a reload.
+    expect((await tab.takes.get(result!.take!.id))?.cards_note).toBe(result?.cards);
     await settled(tab, 1);
   });
 

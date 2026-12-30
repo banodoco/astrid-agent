@@ -1256,13 +1256,14 @@ class Engine implements RecorderEngine {
     } else {
       const matched = this.matchCards(session, length.seconds, report, endMs);
       cards = matched.cards;
+      // One write: a take that stopped early is never seen as complete, not even for a moment.
       take = await takes.finish(session.id, {
         duration_seconds: length.seconds,
         marks: matched.marks,
         audio: { ...report },
+        partial_reason: cause?.message ?? null,
+        cards_note: cards,
       });
-      // `finish` always says complete; a take that stopped early says what it is.
-      if (cause) take = await takes.markPartial(session.id, cause.message);
     }
     return { outcome: cause ? 'partial' : 'complete', take, reason: cause, cards, lengthNote: length.note };
   }
@@ -1435,8 +1436,12 @@ class Engine implements RecorderEngine {
     }
     const length = await this.repairSaved(take);
     if (length.seconds !== null) {
-      await takes.finish(take.id, { duration_seconds: length.seconds, marks: take.marks, audio: take.audio });
-      take = await takes.markPartial(take.id, INTERRUPTED_REASON);
+      take = await takes.finish(take.id, {
+        duration_seconds: length.seconds,
+        marks: take.marks,
+        audio: take.audio,
+        partial_reason: INTERRUPTED_REASON,
+      });
     }
     return { id: take.id, take, note: length.note };
   }

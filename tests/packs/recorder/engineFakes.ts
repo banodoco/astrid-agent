@@ -153,7 +153,9 @@ export class FakeMediaDevices {
     });
   }
 
-  enumerateDevices = async () => [];
+  /** What the browser lists as inputs; names are empty until a test says permission was given. */
+  devices: Array<{ kind: string; deviceId: string; label: string }> = [];
+  enumerateDevices = async () => this.devices;
 
   /** Every stream any request ever returned has been let go. */
   get released(): boolean {

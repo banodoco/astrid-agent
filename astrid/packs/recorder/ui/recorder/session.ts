@@ -52,7 +52,7 @@ import type { ImportPreview } from './views/start/StartView';
 /** The declared format, compiled once: the panel's own check the runtime agrees with. */
 const CHECK: ScriptSchemaCheck = createDocumentSchemaChecker(scriptSchema).check;
 
-export type View = 'script' | 'rehearse' | 'pickups';
+export type View = 'script' | 'rehearse' | 'record' | 'pickups';
 
 /** Where the reader had got to, which survives leaving the Rehearse view. */
 export interface RehearseSpot {
@@ -75,6 +75,20 @@ export interface Conflict {
   /** The conflict as the store reported it: what a choice has to name to be about this one. */
   readonly shown: ScriptConflict;
 }
+
+/**
+ * Whether the open script is stored exactly as it is shown, which is what a
+ * recording has to start from. `ok` carries the stored script and its version, so
+ * what a take says it read is what the project holds.
+ */
+export type ReadyToRecord =
+  | { readonly ok: true; readonly documentId: string; readonly version: number; readonly script: Script }
+  | { readonly ok: false; readonly problems: readonly string[] };
+
+const HELD_CONFLICT =
+  'This script has words and stored words to choose between. Choose Keep mine or Use theirs first, so nothing is lost.';
+const HELD_TYPED =
+  'This script has words you were typing that are not stored yet. Finish them or let them go first, so nothing is lost.';
 
 /** A script that cannot be opened, named and left exactly as it is. */
 export interface Broken {
@@ -148,6 +162,8 @@ export interface RecorderSession {
   useTheirs: () => Promise<void>;
   refresh: () => Promise<void>;
   retrySave: () => void;
+  /** Store what is unsaved and say which script, at which version, is ready to be recorded. */
+  readyToRecord: () => Promise<ReadyToRecord>;
 }
 
 /** What making a script came to. */
@@ -183,6 +199,8 @@ export function useRecorderSession({
   const openProject = useRef<string | null>(null);
   const conflicted = useRef<Conflict | null>(null);
   const writes = useRef<Promise<void>>(Promise.resolve());
+  // What the newest save came to, for a caller that has to know before it goes on.
+  const lastSave = useRef<StoreDecision | null>(null);
   // Opening, creating and leaving are numbered: a read or a create that comes back
   // after a newer one was asked for is no longer what the person wants.
   const latest = useRef(0);
@@ -218,14 +236,12 @@ export function useRecorderSession({
 
   /** The reasons a script cannot be left for another, or `null` when it can. */
   const held = useCallback((): string | null => {
-    if (conflicted.current !== null) {
-      return 'This script has words and stored words to choose between. Choose Keep mine or Use theirs first, so nothing is lost.';
-    }
+    if (conflicted.current !== null) return HELD_CONFLICT;
     if (open.current !== null && open.current.hasDraft()) {
       return 'This script has words that have not been saved yet. Try saving again first, so nothing is lost.';
     }
     if (open.current !== null && typed.waiting(open.current.documentId, open.current.script()).length > 0) {
-      return 'This script has words you were typing that are not stored yet. Finish them or let them go first, so nothing is lost.';
+      return HELD_TYPED;
     }
     return null;
   }, [typed]);
@@ -369,6 +385,7 @@ export function useRecorderSession({
   /** What a save, or a choice about a conflict, came to. */
   const settle = useCallback(
     (active: ScriptStore, result: StoreDecision): void => {
+      lastSave.current = result;
       if (open.current !== active) return;
       if (result.status === 'saved' || result.status === 'reloaded') {
         setSave(result.status === 'saved' ? { kind: 'saved' } : { kind: 'quiet' });
@@ -411,6 +428,7 @@ export function useRecorderSession({
         settle(active, result);
       } catch (error) {
         if (open.current !== active) return;
+        lastSave.current = { status: 'refused', problems: [said(error)] };
         setSave({ kind: 'failed', problems: [said(error)] });
       }
     },
@@ -424,6 +442,34 @@ export function useRecorderSession({
     },
     [write],
   );
+
+  const readyToRecord = useCallback(async (): Promise<ReadyToRecord> => {
+    const active = open.current;
+    if (active === null) return { ok: false, problems: ['No script is open.'] };
+    // Words waiting on a choice or a refusal are not stored, and recording would
+    // freeze a script that is not the one on screen.
+    if (conflicted.current !== null) return { ok: false, problems: [HELD_CONFLICT] };
+    if (typed.waiting(active.documentId, active.script()).length > 0) return { ok: false, problems: [HELD_TYPED] };
+    lastSave.current = null;
+    await saveSoon(active);
+    const result = lastSave.current as StoreDecision | null;
+    if (open.current !== active || result === null) {
+      return { ok: false, problems: ['The script changed while it was being saved, so nothing was recorded. Try again.'] };
+    }
+    if (result.status === 'saved' || result.status === 'reloaded') {
+      return { ok: true, documentId: active.documentId, version: result.record.version, script: result.record.script };
+    }
+    if (result.status === 'conflict') {
+      return {
+        ok: false,
+        problems: [
+          'This script was changed somewhere else while you were editing it, so nothing was recorded. Choose Keep mine or Use theirs in Script first.',
+          ...result.problems,
+        ],
+      };
+    }
+    return { ok: false, problems: ['The script could not be saved, so nothing was recorded.', ...result.problems] };
+  }, [saveSoon, typed]);
 
   /** Apply one edit to the open script. The reasons come back, so a field can say them. */
   const edit = useCallback(
@@ -741,6 +787,7 @@ export function useRecorderSession({
       const active = open.current;
       if (active !== null) void saveSoon(active);
     },
+    readyToRecord,
   };
 }
 

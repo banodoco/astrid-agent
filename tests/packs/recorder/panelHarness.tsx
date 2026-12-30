@@ -19,10 +19,11 @@
 import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { vi } from 'vitest';
-import type { ExtensionContext, PanelRenderProps } from '@astrid/editor-sdk';
+import type { ExtensionContext, PanelRenderProps, PanelScope } from '@astrid/editor-sdk';
 import { ExtensionPanelHost } from '@/tools/video-editor/runtime/ExtensionPanelHost';
 import type { VideoEditorPanelDescriptor } from '@/tools/video-editor/runtime/extensionSurface';
 import recorderExtension, {
+  createRecorderExtension,
   RECORDER_EXTENSION_ID,
   RECORDER_PANEL_ID,
   RECORDER_PANEL_RENDER_ID,
@@ -34,6 +35,7 @@ import {
   type ScriptCard,
   type ScriptEdit,
 } from '../../../astrid/packs/recorder/ui/recorder/script';
+import type { RecorderOverrides } from '../../../astrid/packs/recorder/ui/recorder/services';
 import { fakeDocuments, type FakeDocuments } from './documentsFake';
 
 export const PANEL_KEY = `${RECORDER_EXTENSION_ID}:${RECORDER_PANEL_ID}`;
@@ -55,6 +57,9 @@ export const NOTICE = '[data-testid="astrid-recorder-notice"]';
 export const TEXT_CONFLICT = '[data-testid="astrid-recorder-text-conflict"]';
 export const POSITION = '[data-testid="rehearse-position"]';
 export const ELAPSED = '[data-testid="rehearse-elapsed"]';
+
+/** Who and where the editor reports when a test says nothing else. */
+const SCOPE: PanelScope = { person: 'person-1', workspace: 'workspace-1', project: 'project-1' };
 
 export type Renderer = (props: PanelRenderProps) => unknown;
 
@@ -82,6 +87,10 @@ export interface MountOptions {
   readonly withDocuments?: boolean;
   /** False to mount the panel hidden, as a closed sidebar is. */
   readonly visible?: boolean;
+  /** Stand-ins for the camera, the disk and the devices list; the pack's own engine is used without them. */
+  readonly recorder?: RecorderOverrides;
+  /** Who the editor says is signed in and which project is open; `null` for an editor that has verified none. */
+  readonly scope?: PanelScope | null;
   /** The project the editor has open now, read at each call, for a test that changes it. */
   readonly project?: () => string | null;
 }
@@ -127,7 +136,8 @@ export function mountPanel(options: MountOptions = {}): Mounted {
         }),
   } as unknown as ExtensionContext;
 
-  const activation = recorderExtension.activate?.(ctx);
+  const extension = options.recorder === undefined ? recorderExtension : createRecorderExtension(options.recorder);
+  const activation = extension.activate?.(ctx);
   const render = (props: PanelRenderProps): ReactElement => {
     const renderer = renderers.get(RECORDER_PANEL_RENDER_ID);
     if (!renderer) throw new Error('the recorder pack registered no panel renderer');
@@ -146,6 +156,8 @@ export function mountPanel(options: MountOptions = {}): Mounted {
   document.body.append(container);
   const root: Root = createRoot(container);
   const state = { visible: options.visible !== false, fullscreen: null as string | null };
+  const scope =
+    options.scope === null ? undefined : (options.scope ?? (options.recorder === undefined ? undefined : SCOPE));
 
   function draw(): void {
     act(() => {
@@ -153,6 +165,7 @@ export function mountPanel(options: MountOptions = {}): Mounted {
         <ExtensionPanelHost
           panels={[panel]}
           visiblePanelKeys={state.visible ? new Set([PANEL_KEY]) : new Set()}
+          scope={scope}
           fullscreenPanelKey={state.fullscreen}
           onFullscreenPanelKeyChange={(key) => {
             state.fullscreen = key;

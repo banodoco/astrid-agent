@@ -103,6 +103,10 @@ export interface TakeFacts {
   readonly duration_seconds: number;
   readonly marks: readonly TakeMark[];
   readonly audio: TakeAudioReport | null;
+  /** Why the take stopped early. Given, the take is finished as `partial` in this one step. */
+  readonly partial_reason?: string | null;
+  /** Why the cards could not be matched to the recording, when they could not. */
+  readonly cards_note?: string | null;
 }
 
 /** The checkpoint: every piece saved so far, added up. */
@@ -150,6 +154,8 @@ export interface LocalTake {
   readonly marks: readonly TakeMark[];
   readonly duration_seconds: number | null;
   readonly audio: TakeAudioReport | null;
+  /** Why the card times could not be matched to the recording, so the take has no marks; `null` otherwise. */
+  readonly cards_note: string | null;
   readonly repaired: TakeRepair | null;
   readonly add_request: TakeAddRequest | null;
 }
@@ -216,6 +222,7 @@ export interface LocalTakes {
    * ones already saved. Repeating a piece that is already saved is harmless.
    */
   append(takeId: string, index: number, blob: Blob, marks?: readonly TakeMark[]): Promise<void>;
+  /** Finish the take with its facts: `complete`, or `partial` in the same write when `partial_reason` is given. */
   finish(takeId: string, facts: TakeFacts): Promise<LocalTake>;
   /**
    * Stop a take that never finished: `partial`, with the interrupted reason, but
@@ -459,6 +466,7 @@ export function openLocalTakes(deps: TakesDeps): LocalTakes {
           marks: [],
           duration_seconds: null,
           audio: null,
+          cards_note: null,
           repaired: null,
           add_request: null,
         };
@@ -518,12 +526,15 @@ export function openLocalTakes(deps: TakesDeps): LocalTakes {
       const stamped = now();
       return updateTake(takeId, (take) => {
         if (take.state === 'complete') throw stoppedTake(takeId);
+        const early = facts.partial_reason ?? null;
         return {
           ...take,
-          state: 'complete',
+          state: early === null ? 'complete' : 'partial',
+          partial_reason: early ?? take.partial_reason,
           duration_seconds: facts.duration_seconds,
           marks: facts.marks,
           audio: facts.audio,
+          cards_note: facts.cards_note ?? null,
           completed_at: stamped,
           updated_at: stamped,
         };

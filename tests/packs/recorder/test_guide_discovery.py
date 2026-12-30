@@ -92,10 +92,15 @@ def test_every_tool_the_guide_names_exists() -> None:
     assert named <= set(tools), f"the guide names tools that do not exist: {sorted(named - set(tools))}"
 
 
-def test_the_guide_says_this_version_does_not_record() -> None:
-    said = guide_text().lower()
+def test_the_guide_says_recording_is_the_persons_and_their_takes_are_on_their_device() -> None:
+    said = " ".join(guide_text().lower().split())
 
-    assert "does not record" in said
-    # The guide's own surface is documents: nothing here offers a camera, a
-    # microphone or a take, which this pack cannot make yet.
-    assert not re.search(r"\b(start|begin) recording\b", said)
+    assert "recording exists" in said
+    assert "takes stay on the person's device" in said
+    assert "you cannot see them yet" in said
+    # The agent starts nothing and claims nothing about a take it cannot see.
+    assert "never start a recording for them" in said
+    assert "never say a take exists" in said
+    # The words it must leave alone while a take is being read.
+    assert "make no changes to the words of the cards being read" in said
+    assert "recording a pickup never marks it recorded" in said
