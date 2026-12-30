@@ -61,8 +61,12 @@ def test_legacy_materialization_has_source_effect_pins_for_inverse():
                    for binding in record['bindings'])
 
 
-@pytest.mark.parametrize('before,after', [(2, 2.0), (1, True), (True, 1)])
-def test_single_inverse_keeps_endpoint_materializations_for_redo(before, after):
+# `_command_state.equal` is "JSON equality, with numeric equivalence but no
+# bool/number coercion", and `_scalar_commands` keeps the stored literal on an
+# equal write: 2 and 2.0 are the same value, so nothing is materialized to
+# invert, while 1 and True are a real change the inverse must pin.
+@pytest.mark.parametrize('before,after,materializations', [(2, 2.0, 0), (1, True, 2), (True, 1, 2)])
+def test_single_inverse_keeps_endpoint_materializations_for_redo(before, after, materializations):
     document = document_fixture(shared=False)
     child = document['internal_timeline_revisions'][0]
     child['payload']['clips'][0]['params'] = {'x': before}
@@ -77,9 +81,9 @@ def test_single_inverse_keeps_endpoint_materializations_for_redo(before, after):
     undone = submit(realm, inverse([changed['receipt']['receipt_id']]), reads=[])
     assert _json(undone['data']['canonical_document']) == _json(document)
     record = realm.entries[-1]['records']['commands'][0]
-    materializations = [binding for binding in record['bindings']
-                        if binding['key'] == 'commit.materialization']
-    assert len(materializations) == 2
+    found = [binding for binding in record['bindings']
+             if binding['key'] == 'commit.materialization']
+    assert len(found) == materializations
     redone = submit(realm, inverse([undone['receipt']['receipt_id']]), reads=[])
     assert _json(redone['data']['canonical_document']) == _json(changed['data']['canonical_document'])
 

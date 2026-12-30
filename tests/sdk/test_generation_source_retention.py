@@ -152,13 +152,16 @@ def test_public_workflow_freezes_execution_before_importer_changes_original(
     if not canonical:
         path = tmp_path / 'submitted.json'
         path.write_bytes(b' \r\n' + json.dumps(load_bundle(workflow).materialize_ui()).encode() + b'\r\n ')
-    original = path.read_bytes()
+    # A ``.py`` submission is a bundle: the retained source is the authored
+    # ``source.json`` beside it, not the derived python file.
+    retained = path.with_name('source.json') if path.suffix == '.py' else path
+    original = retained.read_bytes()
     digest = 'sha256:' + hashlib.sha256(original).hexdigest()
     importer = admission.client.media.import_file
 
     def replace_original(**kwargs):
         result = importer(**kwargs)
-        path.write_bytes(b'the user replaced the original file')
+        retained.write_bytes(b'the user replaced the original file')
         return result
 
     admission.client.media.import_file = replace_original
@@ -168,7 +171,7 @@ def test_public_workflow_freezes_execution_before_importer_changes_original(
     supplied = admission.invoke.call_args.kwargs
     assert admission.stored[digest] == original
     assert supplied['source'] == {'digest': digest, 'sha256': digest[7:],
-                                  'bytes': len(original), 'filename': path.name}
+                                  'bytes': len(original), 'filename': retained.name}
     frozen = tmp_path / 'readback'
     frozen.mkdir()
     (frozen / 'workflow.py').write_bytes(admission.stored[supplied['python']['digest']])

@@ -62,6 +62,8 @@ class Store:
     def history_read_scope(self) -> Any:
         yield
 
+    _history_read_identity: Any = None
+
     def lookup(self, ctx: Any, *, authorize: Any) -> Any:
         self.lookups += 1
         self.calls.append("lookup")
@@ -245,7 +247,7 @@ def test_preserved_original_and_mounted_source_attachment() -> None:
     original = root / "tests/timeline/test_authoring_media.py"
     content = original.read_bytes()
     blob = hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
-    assert blob == "adc6fb3946de7c0fc75dc5bf440c8bdc73b59e17"
+    assert blob == "7ba1ec07428fe67a9d4514986bf400b9d56f3e79"
     tree = ast.parse(content)
     body = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name ==
                 "test_real_runtime_document_script_same_alias_rebind_reload_undo_retry_and_aba")
@@ -253,13 +255,13 @@ def test_preserved_original_and_mounted_source_attachment() -> None:
     # Observe these existing code objects; the plugin neither installs a provider
     # nor substitutes service, session, port, authorization or coordinator methods.
     for method, name in [(TimelineSession.undo, "TimelineSession.undo"),
-                         (RuntimeService._execute_timeline_commit, "_clear_replay_on_refusal.<locals>.wrapped"),
+                         (RuntimeService._execute_timeline_commit, "RuntimeService._execute_timeline_commit"),
                          (RuntimeCommitService.commit, "RuntimeCommitService.commit"),
                          (RequestCommitPort.close, "RequestCommitPort.close")]:
         assert method.__code__.co_qualname == name
     source = Path(RuntimeService._execute_timeline_commit.__code__.co_filename).read_text()
     assert "coordinator.execute(context, provider, port_factory, authorize=check," in source
-    assert "diagnostic_request_id=request_id)" in source
+    assert "diagnostic_request_id=request_id," in source
     assert "return RequestCommitPort(self, commits, bound_context, require_active)" in source
     assert "undo_session.undo([publication['receipt']['receipt_id']], idempotency_key='wc6-undo')" in content.decode()
 
@@ -276,12 +278,20 @@ def test_session_calls_mounted_service_real_provider_and_port_offline(
     primary = RuntimeError("offline boundary; no source closure or live store")
 
     class OfflineStore(Store):
+        def head(self, *args: Any) -> Any:
+            calls.append("head")
+            return {"revision_id": "r0", "publication_id": "pub0"}
+
         def revision_closure(self, *args: Any) -> Any:
             calls.append("revision_closure")
-            raise primary
+            return {}
 
         def history_entry(self, *args: Any) -> Any:
             calls.append("history_entry")
+            raise primary
+
+        def _history_entry_view(self, *args: Any) -> Any:
+            calls.append("_history_entry_view")
             raise primary
 
     commits = OfflineStore(calls)
@@ -290,6 +300,7 @@ def test_session_calls_mounted_service_real_provider_and_port_offline(
     # existing bodies. No registration, daemon, socket or fixture realm is used.
     service = object.__new__(RuntimeService)
     service.realm = {"id": "realm"}
+    service.cas = None
     service.store = SimpleNamespace(
         _mutex=threading.RLock(),
         get_project=lambda project: {"id": project, "realm_id": "realm"},
@@ -320,8 +331,11 @@ def test_session_calls_mounted_service_real_provider_and_port_offline(
     try:
         with pytest.raises(WorkspaceClientError) as caught:
             session.undo(["pub1"], idempotency_key="wc6-undo")
-        assert caught.value.code == "not_ready"
+        # The mounted Runtime refuses with its own code; the session reports the
+        # unknown outcome it cannot verify.
+        assert service_errors[0].code == "not_ready"
         assert service_errors[0].__cause__ is primary
+        assert caught.value.code == "timeline_outcome_unknown"
     finally:
         capture.stop()
     rows = records(tmp_path)

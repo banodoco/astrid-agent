@@ -423,7 +423,12 @@ def test_stale_head_retries_original_plan_and_created_ids_once(monkeypatch):
     attempts = [row for row in realm.prepared
                 if row["records"]["commands"][0]["command"]["op"] == "track.create"]
     assert len(attempts) == 2
-    assert attempts[0]["records"] == attempts[1]["records"]
+    first, second = (row["records"]["commands"][0] for row in attempts)
+    # The retry re-plans against the accepted head, so its bindings re-pin the
+    # rebased boundary; the command and its created ids are minted once.
+    assert first["command"] == second["command"]
+    assert first["created"] == second["created"] == [
+        {"kind": "track", "owner": "parent", "ref": "parent/track:created-track"}]
     assert attempts[0]["id_map"] == attempts[1]["id_map"] == {}
 
 
@@ -894,7 +899,9 @@ def test_legacy_history_undo_and_restore_use_revisions_or_refuse_visibly():
     from astrid.core.timeline.events.schema.types import TimelineEventKind
 
     assert set(LEGACY_KINDS) <= set(get_args(TimelineEventKind))
-    assert importlib.util.find_spec("astrid.core.timeline.inverses") is None
+    # The SDK plans inverses itself; no legacy planner module is on its path.
+    assert importlib.util.find_spec("astrid.sdk.timeline.inverse") is not None
+    assert importlib.util.find_spec("astrid.sdk.timeline.inverses") is None
     realm = DetachedRealm()
     original = detached(realm.documents["parent-1"])
     for on, kind in zip([3.003, 4.004, 5.005, 6.006, 7.007, 8.008, 9.009, 10.01, 11.011, 12.012],

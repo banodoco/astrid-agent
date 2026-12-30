@@ -169,13 +169,21 @@ def test_preparation_errors_do_not_try_another_catalog_candidate(producer, monke
     with pytest.raises(ValueError, match="binding failed"):
         prepare(producer)
     assert bind.call_count == 1
-    assert bind.call_args.args[0].id == "z-image"
+    # The shipped default local image producer, and the only candidate tried.
+    assert bind.call_args.args[0].id == "qwen-image-2.1-turbo"
     generation.GenerationFacade.workflow.assert_not_called()
 
 
 def test_missing_target_schema_fails_closed(producer, monkeypatch):
     from astrid.core.generation.backends.vibecomfy import VibeComfyBackend
 
-    monkeypatch.setattr(VibeComfyBackend, "prepare_catalog_workflow", lambda *a, **k: (None, None, None))
+    bound = VibeComfyBackend.prepare_catalog_workflow
+
+    def unresolved_target(self, *args, **kwargs):
+        # A producer that binds a graph but resolves no target model authority.
+        workflow, _plan, _schema = bound(self, *args, **kwargs)
+        return workflow, None, None
+
+    monkeypatch.setattr(VibeComfyBackend, "prepare_catalog_workflow", unresolved_target)
     with pytest.raises(CapabilityValidationError, match="resolved target model authority"):
         prepare(producer)
