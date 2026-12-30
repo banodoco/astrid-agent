@@ -3684,7 +3684,6 @@ class ProcessCustody:
         started = time.monotonic()
         remaining = deadline - started
         message = "candidate reconciliation deadline expired acquiring custody lock"
-        already_owned = getattr(self._lock, "_is_owned", lambda: False)()
         if remaining <= 0 or not self._lock.acquire(timeout=remaining):
             # A caller without a transaction that holds the lock still fails closed.
             # It has no transaction start to inherit, so only this entry is timed.
@@ -3695,11 +3694,9 @@ class ProcessCustody:
             raise CustodyLockBusy(message)
         if time.monotonic() >= deadline:
             # Nothing was observed or mutated under the lock: busy, not
-            # uncertain. A caller that already owns this RLock fails closed
-            # instead, and keeps the recursion level it already holds.
-            if already_owned:
-                _check_reconciliation_deadline(deadline, started)
-                raise CustodyError(message)
+            # uncertain. Release exactly the level this acquire took, so a
+            # caller that already owns the RLock keeps the recursion it held,
+            # and report busy rather than poisoning custody.
             self._lock.release()
             raise CustodyLockBusy(message)
         try:

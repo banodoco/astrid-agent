@@ -4665,38 +4665,32 @@ def test_guard_acquired_at_deadline_is_busy_and_does_not_poison_custody(observed
     assert live == {100: "root"} and owner._uncertain is None
 
 
-def test_guard_late_acquire_for_reentrant_owner_fails_closed(observed_descendant):
+def test_guard_late_acquire_for_reentrant_owner_releases_and_reports_busy(observed_descendant):
+    """F5: a caller that already owns the RLock and re-acquires at the deadline
+    hands back exactly that level and is busy -- never an uncertain observation."""
     owner, _, initial = _ordinary_census_fixture(observed_descendant)
     real_lock = owner._lock
-    clock = SimpleNamespace(now=10.0)
-    events = []
-
-    class ReentrantLateLock:
-        """The calling thread already owns this RLock and a re-acquire is
-        granted at the deadline; that owner must fail closed, not turn busy."""
-        def acquire(self, *, timeout):
-            events.append(("acquire", timeout))
-            clock.now = 10.5
-            return True
-
-        def release(self):
-            events.append(("release",))
-
-        def _is_owned(self):
-            return True
-
-    owner._lock = ReentrantLateLock()
+    # Probe a real threading.RLock: this thread already holds one level, and the
+    # guard's re-entrant acquire takes a second that it must give back.
+    real_lock.acquire()
+    assert real_lock._is_owned() and real_lock._recursion_count() == 1
     try:
+        def monotonic():
+            # The deadline is still ahead until the guard's re-entrant level is
+            # held; that level is granted exactly at the caller's deadline.
+            return 10.5 if real_lock._recursion_count() > 1 else 10.0
+
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(custody.time, "monotonic", lambda: clock.now)
-            with pytest.raises(custody.CustodyError, match="budget ran out") as caught:
+            patch.setattr(custody.time, "monotonic", monotonic)
+            with pytest.raises(custody.CustodyLockBusy, match="acquiring custody lock"):
                 owner.observe_census({100: "root"}, census=initial,
                                     fresh_census=lambda: {}, deadline=10.5)
-        assert not isinstance(caught.value, custody.CustodyLockBusy)
-        assert events == [("acquire", 0.5)]
+        # Only the guard's own level was released: the caller keeps its hold, no
+        # observation happened under it, and custody is not poisoned.
+        assert real_lock._is_owned() and real_lock._recursion_count() == 1
         assert owner._uncertain is None
     finally:
-        owner._lock = real_lock
+        real_lock.release()
 
 
 @pytest.mark.darwin_native
