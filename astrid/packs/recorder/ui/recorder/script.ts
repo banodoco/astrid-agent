@@ -105,6 +105,8 @@ export interface Script {
 export type ScriptItemKind = 'card' | 'line' | 'pickup';
 export type ScriptIdPrefix = ScriptItemKind | 'point';
 
+/** The script's own fields, which belong to no card and no pickup. */
+export type ScriptPatch = Partial<Pick<Script, 'title'>>;
 export type CardPatch = Partial<
   Pick<ScriptCard, 'label' | 'title' | 'points' | 'direction' | 'target_seconds' | 'visual'>
 >;
@@ -118,6 +120,7 @@ export type PickupPatch = Partial<
  * when a save conflicts, so an edit has to say what it touches.
  */
 export type ScriptEdit =
+  | { readonly op: 'edit-script'; readonly patch: ScriptPatch }
   | { readonly op: 'edit-card'; readonly cardId: string; readonly patch: CardPatch }
   | { readonly op: 'edit-line'; readonly lineId: string; readonly patch: LinePatch }
   | { readonly op: 'edit-pickup'; readonly pickupId: string; readonly patch: PickupPatch }
@@ -153,13 +156,19 @@ export interface ItemLocation {
   readonly value: ScriptCard | ScriptLine | ScriptPickup;
 }
 
-/** What an edit acts on: an item that is there, or an item an insertion adds. */
-export interface EditTarget {
-  readonly kind: ScriptItemKind;
-  readonly id: string;
-  /** `true` when the edit adds this item, `false` when it changes one that exists. */
-  readonly insert: boolean;
-}
+/**
+ * What an edit acts on: the script itself, an item that is there, or an item an
+ * insertion adds. A script-level edit names no item, so the conflict rule reads it
+ * against the script as a whole.
+ */
+export type EditTarget =
+  | { readonly kind: 'script' }
+  | {
+      readonly kind: ScriptItemKind;
+      readonly id: string;
+      /** `true` when the edit adds this item, `false` when it changes one that exists. */
+      readonly insert: boolean;
+    };
 
 let minted = 0;
 const SESSION = Math.random().toString(36).slice(2, 6).padEnd(4, '0');
@@ -245,6 +254,8 @@ export function locateItem(script: Script, id: string): ItemLocation | undefined
 /** The item an edit acts on, and whether it is being added. */
 export function editTarget(edit: ScriptEdit): EditTarget {
   switch (edit.op) {
+    case 'edit-script':
+      return { kind: 'script' };
     case 'edit-card':
     case 'move-card':
     case 'delete-card':
@@ -280,6 +291,8 @@ export function applyEdit(script: Script, edit: ScriptEdit): Script {
 
 function runEdit(script: Script, edit: ScriptEdit): Script {
   switch (edit.op) {
+    case 'edit-script':
+      return merge<Script>(script, edit.patch);
     case 'edit-card': {
       const { card, cardIndex } = requireCard(script, edit.cardId);
       return withCards(script, replaceAt(script.cards, cardIndex, merge<ScriptCard>(card, edit.patch)));
@@ -336,6 +349,11 @@ function runEdit(script: Script, edit: ScriptEdit): Script {
       };
     }
   }
+}
+
+/** Change the script's own fields: today, its title. */
+export function editScript(script: Script, patch: ScriptPatch): Script {
+  return applyEdit(script, { op: 'edit-script', patch });
 }
 
 export function editCard(script: Script, cardId: string, patch: CardPatch): Script {

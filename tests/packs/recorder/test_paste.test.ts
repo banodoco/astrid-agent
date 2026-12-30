@@ -26,15 +26,22 @@ import {
   type PasteOptions,
 } from '../../../astrid/packs/recorder/ui/recorder/paste';
 import {
+  SCRIPT_KIND,
   applyEdit,
   emptyScript,
   scriptProblems,
   type Script,
   type ScriptCard,
+  type ScriptEdit,
   type ScriptRef,
 } from '../../../astrid/packs/recorder/ui/recorder/script';
+import { getScript, openScriptStore } from '../../../astrid/packs/recorder/ui/recorder/records';
+import { fakeDocuments } from './documentsFake';
 
 const SUBJECT: ScriptRef = { kind: 'project', id: 'project-1' };
+const SCRIPT_ID = 'document:script-1';
+/** K-4's compiled schema check is not what is under test here. */
+const noSchemaRules = () => [];
 
 /** Two cards, each with several lines, points, a visual and a direction. */
 const STAGED = [
@@ -67,6 +74,11 @@ function refusal(text: string, options: PasteOptions = {}) {
   const result = parseScriptText(text, options);
   if (result.status !== 'refused') throw new Error('the paste should have been refused');
   return result;
+}
+
+/** The script these edits make, through the pack's own edit, as a caller would. */
+function applied(script: Script, edits: readonly ScriptEdit[]): Script {
+  return edits.reduce((current, edit) => applyEdit(current, edit), script);
 }
 
 /** Every card's words and labels without its ids, for comparing two pastes. */
@@ -327,14 +339,16 @@ describe('nothing is lost', () => {
     const before = emptyScript(SUBJECT, { title: 'Field notes' });
     const once = pasteIntoScript(before, STAGED);
     if (once.status === 'refused') throw new Error(once.problems.join('; '));
-    expect(scriptProblems(once.script)).toEqual([]);
+    const pastedOnce = applied(before, once.edits);
+    expect(scriptProblems(pastedOnce)).toEqual([]);
 
-    const twice = pasteIntoScript(once.script, STAGED);
+    const twice = pasteIntoScript(pastedOnce, STAGED);
     if (twice.status === 'refused') throw new Error(twice.problems.join('; '));
-    expect(twice.script.cards.slice(0, 2)).toEqual(once.script.cards);
-    expect(twice.script.cards.map((card) => card.label)).toEqual(['1', '2', '3', '4']);
-    expect(twice.script.cards[2]!.lines[0]!.label).toBe('3a');
-    expect(scriptProblems(twice.script)).toEqual([]);
+    const pastedTwice = applied(pastedOnce, twice.edits);
+    expect(pastedTwice.cards.slice(0, 2)).toEqual(pastedOnce.cards);
+    expect(pastedTwice.cards.map((card) => card.label)).toEqual(['1', '2', '3', '4']);
+    expect(pastedTwice.cards[2]!.lines[0]!.label).toBe('3a');
+    expect(scriptProblems(pastedTwice)).toEqual([]);
   });
 });
 
@@ -342,23 +356,56 @@ describe('saving a paste', () => {
   it('adds the same cards through the pack\u2019s own insert', () => {
     const script = emptyScript(SUBJECT, { title: 'Field notes' });
     const cards = parsed(STAGED).cards;
-    const folded = pasteEdits(cards, 0).reduce((current, edit) => applyEdit(current, edit), script);
+    const folded = applied(script, pasteEdits(cards, 0));
     const pasted = pasteIntoScript(script, STAGED);
 
     if (pasted.status === 'refused') throw new Error(pasted.problems.join('; '));
-    expect(wordsOf(folded.cards)).toEqual(wordsOf(pasted.script.cards));
+    expect(wordsOf(folded.cards)).toEqual(wordsOf(applied(script, pasted.edits).cards));
     expect(folded.cards.map((card) => card.id)).toEqual(cards.map((card) => card.id));
   });
 
   it('takes the title a script does not have, and keeps the one it does', () => {
-    const untitled = pasteIntoScript(emptyScript(SUBJECT), STAGED);
+    const before = emptyScript(SUBJECT);
+    const untitled = pasteIntoScript(before, STAGED);
     if (untitled.status === 'refused') throw new Error(untitled.problems.join('; '));
-    expect(untitled.script.title).toBe('Field notes');
+
+    expect(untitled.edits[untitled.edits.length - 1]).toEqual({
+      op: 'edit-script',
+      patch: { title: 'Field notes' },
+    });
+    expect(applied(before, untitled.edits).title).toBe('Field notes');
 
     const titled = pasteIntoScript(emptyScript(SUBJECT, { title: 'Kept' }), STAGED);
     if (titled.status === 'refused') throw new Error(titled.problems.join('; '));
-    expect(titled.script.title).toBe('Kept');
+    expect(titled.edits).toHaveLength(untitled.edits.length - 1);
+    expect(titled.edits.every((edit) => edit.op !== 'edit-script')).toBe(true);
     expect(titled.notes.map((note) => note.kind)).toEqual(['title-not-used']);
+  });
+
+  it('saves a pasted title and its cards through the open script', async () => {
+    const documents = fakeDocuments();
+    documents.seed(SCRIPT_ID, SCRIPT_KIND, emptyScript(SUBJECT));
+    const read = await getScript(documents, SCRIPT_ID, noSchemaRules);
+    if (read.status !== 'loaded') throw new Error(read.problems.join('; '));
+    const store = openScriptStore(documents, read.record, noSchemaRules);
+
+    const pasted = pasteIntoScript(store.script(), STAGED);
+    if (pasted.status === 'refused') throw new Error(pasted.problems.join('; '));
+    for (const edit of pasted.edits) store.apply(edit);
+    expect(store.hasDraft()).toBe(true);
+
+    expect((await store.save()).status).toBe('saved');
+    const stored = documents.stored(SCRIPT_ID)!.content as Script;
+    expect(stored.title).toBe('Field notes');
+    expect(stored.cards.map((card) => card.title)).toEqual(['The greenhouse', 'The potting bench']);
+    expect(stored.cards[0]!.lines.map((line) => line.text)).toEqual([
+      'The door sticks in winter.',
+      'I stop counting at thirty pots.',
+    ]);
+    expect(stored.cards[0]!.points.map((point) => point.text)).toEqual([
+      'Sanitiser by the door',
+      'Count the pots out loud',
+    ]);
   });
 
   it('inserts where it is asked to, and refuses to go past the card limit', () => {
@@ -380,8 +427,9 @@ describe('saving a paste', () => {
     const room = { ...script, cards: script.cards.slice(0, PASTE_LIMITS.cards - 1) };
     const pasted = pasteIntoScript(room, 'One more thing.', { at: 0 });
     if (pasted.status === 'refused') throw new Error(pasted.problems.join('; '));
-    expect(pasted.script.cards.map((card) => card.label)[0]).toBe('1');
-    expect(pasted.script.cards[1]!.id).toBe(room.cards[0]!.id);
-    expect(scriptProblems(pasted.script)).toEqual([]);
+    const next = applied(room, pasted.edits);
+    expect(next.cards.map((card) => card.label)[0]).toBe('1');
+    expect(next.cards[1]!.id).toBe(room.cards[0]!.id);
+    expect(scriptProblems(next)).toEqual([]);
   });
 });

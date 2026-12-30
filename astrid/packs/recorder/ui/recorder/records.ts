@@ -13,7 +13,9 @@
  * - After a refusal the script is read again, and the caller's own edits are
  *   replayed onto it **only** while every item they touch is still there, still
  *   unchanged and still in the same place. Two edits to different items both
- *   survive, whatever order they arrive in.
+ *   survive, whatever order they arrive in. A script-level edit (the title) is
+ *   held to the same rule: it is replayed while the stored title is the one it
+ *   was made on, and refused when another writer renamed the script.
  * - Otherwise nothing is written, and both versions come back — the caller's
  *   draft and the stored script, each with its version — so a person chooses.
  *
@@ -245,12 +247,21 @@ export async function saveScript(
  * once per item, so a caller who edited one item twice is not read as a second
  * writer of it. An item the caller inserted has nothing to compare: only its id
  * has to be free.
+ *
+ * A script-level edit — its title — is compared the same way: it is replayed onto
+ * a stored script whose title the caller never saw changed, and refused when the
+ * title moved under it. Anything else the other writer changed is not its
+ * business.
  */
 function reapplyProblems(record: Script, edits: readonly ScriptEdit[], stored: Script): string[] {
   const problems: string[] = [];
   const compared = new Set<string>();
+  if (edits.some((edit) => editTarget(edit).kind === 'script') && record.title !== stored.title) {
+    problems.push(`the script was renamed to "${stored.title}" in the stored script`);
+  }
   for (const edit of edits) {
     const target = editTarget(edit);
+    if (target.kind === 'script') continue;
     if (target.insert) {
       if (locateItem(stored, target.id)) {
         problems.push(`${target.kind} "${target.id}" was added to the stored script too`);

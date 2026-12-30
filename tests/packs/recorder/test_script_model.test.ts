@@ -19,6 +19,7 @@ import {
   editCard,
   editLine,
   editPickup,
+  editScript,
   emptyScript,
   insertCard,
   insertLine,
@@ -156,6 +157,19 @@ describe('editing', () => {
     const withTitle = editCard(withDirection, 'c1', { title: 'The door' });
     expect(withTitle.cards[0]!.direction).toBe('Pause here');
     expect(withTitle.cards[0]!.title).toBe('The door');
+  });
+
+  it('renames the script itself, and leaves the cards and pickups alone', () => {
+    const before = studioTour();
+    const renamed = editScript(before, { title: 'Field notes' });
+
+    expect(renamed.title).toBe('Field notes');
+    expect(renamed.cards).toEqual(before.cards);
+    expect(renamed.pickups).toEqual(before.pickups);
+    expect(before.title).toBe('Studio tour');
+    expect(applyEdit(before, { op: 'edit-script', patch: {} }).title).toBe('Studio tour');
+    expect(applyEdit(before, { op: 'edit-script', patch: { title: undefined } }).title).toBe('Studio tour');
+    expect(scriptProblems(renamed)).toEqual([]);
   });
 
   it('inserts, moves and deletes cards, lines and pickups in their own lists', () => {
