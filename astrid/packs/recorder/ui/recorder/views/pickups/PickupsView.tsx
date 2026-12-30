@@ -130,6 +130,7 @@ function Pickup({
           <div className="mt-2 flex items-baseline gap-2">
             <InPlaceText
               label="Replacement words"
+              item={{ kind: 'pickup', id: pickup.id, field: 'text_override' }}
               value={pickup.text_override ?? ''}
               placeholder="Same as the card"
               className="text-sm leading-snug"
@@ -159,6 +160,7 @@ function Pickup({
               <span className="shrink-0 text-xs text-muted-foreground">Your own words</span>
               <InPlaceText
                 label="Replacement words"
+                item={{ kind: 'pickup', id: pickup.id, field: 'text_override' }}
                 value=""
                 placeholder="Same as the card"
                 className="text-xs"

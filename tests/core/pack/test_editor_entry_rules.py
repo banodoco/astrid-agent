@@ -178,6 +178,31 @@ REFUSALS: list[tuple[str, Callable[[Path], None], str]] = [
     ("blank publisher", lambda root: rewrite_manifest(root, publisher="   "), "publisher is required"),
     ("no license", lambda root: rewrite_manifest(root, license=None), "license is required"),
     ("apiVersion 2", lambda root: rewrite_manifest(root, apiVersion=2), "apiVersion must be 1"),
+    ("apiVersion 1.0", lambda root: rewrite_manifest(root, apiVersion=1.0), "apiVersion must be 1, written as an integer"),
+    (
+        "the same contribution twice",
+        lambda root: rewrite_manifest(
+            root, contributions=[{"id": f"{PACK_ID}.view", "kind": "panel"}] * 2
+        ),
+        "twice for kind 'panel'",
+    ),
+    (
+        "a panel placed in the sidebar",
+        lambda root: rewrite_manifest(
+            root, contributions=[{"id": f"{PACK_ID}.view", "kind": "panel", "placement": "sidebar"}]
+        ),
+        "placement must be one of: asset-panel",
+    ),
+    (
+        "a contribution of an unknown kind",
+        lambda root: rewrite_manifest(root, contributions=[{"id": f"{PACK_ID}.view", "kind": "sidebar"}]),
+        "unknown kind 'sidebar'",
+    ),
+    (
+        "a contribution id with a space",
+        lambda root: rewrite_manifest(root, contributions=[{"id": "two words", "kind": "panel"}]),
+        "contribution 'two words'",
+    ),
     ("blank label", lambda root: rewrite_manifest(root, label="  "), "label must be non-blank"),
     ("id is not a dotted id", lambda root: rewrite_manifest(root, id=f"{PACK_ID} panel"), "manifest id"),
     ("version is not a version", lambda root: rewrite_manifest(root, version="v1"), "manifest version"),
@@ -205,6 +230,34 @@ REFUSALS: list[tuple[str, Callable[[Path], None], str]] = [
         "entry has no default export",
         lambda root: rewrite_entry(root, lambda t: t.replace("export default defineExtension", "export const extension = defineExtension")),
         "must default-export the extension",
+    ),
+    (
+        "entry names the editor SDK only in a comment",
+        lambda root: rewrite_entry(
+            root, lambda t: t.replace("from '@astrid/editor-sdk';", "from './notes'; // '@astrid/editor-sdk'")
+        ),
+        "must import the editor SDK",
+    ),
+    (
+        "entry names its default export only in a comment",
+        lambda root: rewrite_entry(
+            root,
+            lambda t: t.replace(
+                "export default defineExtension", "// export default defineExtension\nexport const extension = defineExtension"
+            ),
+        ),
+        "must default-export the extension",
+    ),
+    (
+        "entry names its manifest only in a comment",
+        lambda root: rewrite_entry(
+            root,
+            lambda t: t.replace(
+                "import extensionManifest from './astrid-extension.json';",
+                "// import extensionManifest from './astrid-extension.json';",
+            ).replace("extensionManifest as unknown as ExtensionManifest", "{} as ExtensionManifest"),
+        ),
+        "must import its manifest from 'astrid-extension.json'",
     ),
     (
         "entry repeats the manifest instead of importing it",

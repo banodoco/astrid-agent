@@ -511,17 +511,15 @@ describe('the open script', () => {
     store.apply(panelEdit);
     documents.write(SCRIPT_ID, editLine(record.script, 'l1', { text: 'l1 by the agent' }));
 
-    expect(await store.save()).toMatchObject({ status: 'conflict' });
+    const conflict = await store.save();
+    if (conflict.status !== 'conflict') throw new Error('expected a conflict');
     expect(store.hasDraft()).toBe(true);
     expect(textOf(store.script(), 'c1', 'l1')).toBe('l1 by the panel');
     expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the agent');
 
-    store.discard();
+    // Choosing theirs takes the stored script and drops the draft that clashed with it.
+    expect(await store.useTheirs(conflict)).toMatchObject({ status: 'reloaded', record: { version: 2 } });
     expect(store.hasDraft()).toBe(false);
-    expect(textOf(store.script(), 'c1', 'l1')).toBe('l1 text');
-
-    // The draft was built on version 1; a refresh is what brings the store to what is stored.
-    expect(await store.refresh()).toMatchObject({ status: 'reloaded', record: { version: 2 } });
     expect(textOf(store.script(), 'c1', 'l1')).toBe('l1 by the agent');
   });
 
@@ -569,21 +567,22 @@ describe('the open script', () => {
     expect(textOf(storedScript(documents), 'c2', 'l3')).toBe('l3, typed while saving');
   });
 
-  it('leaves a consistent script when the draft is discarded while a save is in flight', async () => {
+  it('does not drop words typed after the conflict was shown when theirs is chosen', async () => {
     const { documents, record } = await openStudioTour();
-    const gate = gatedUpdates(documents);
-    const store = openScriptStore(gate.surface, record, noSchemaRules);
+    const store = openScriptStore(documents, record, noSchemaRules);
     store.apply(panelEdit);
+    documents.write(SCRIPT_ID, editLine(record.script, 'l1', { text: 'l1 by the agent' }));
+    const conflict = await store.save();
+    if (conflict.status !== 'conflict') throw new Error('expected a conflict');
 
-    const inFlight = store.save();
-    store.discard();
-    gate.release();
+    store.apply(laterEdit);
+    const answer = await store.useTheirs(conflict);
 
-    expect(await inFlight).toMatchObject({ status: 'saved', record: { version: 2 } });
-    expect(store.hasDraft()).toBe(false);
-    // The store is on what was written, not on the version it was read at.
+    // The choice was about the draft as it stood: it has moved, so it is asked again.
+    expect(answer).toMatchObject({ status: 'conflict', through: 2 });
+    expect(store.hasDraft()).toBe(true);
     expect(textOf(store.script(), 'c1', 'l1')).toBe('l1 by the panel');
-    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
+    expect(textOf(store.script(), 'c2', 'l3')).toBe('l3, typed while saving');
   });
 
   it('lets a refused edit leave the draft exactly as it was', async () => {
@@ -596,15 +595,28 @@ describe('the open script', () => {
   });
 });
 
+/** A store holding the panel's edit of `l1`, and the conflict the agent's own edit of it caused. */
+async function conflictOverL1(otherEdits: readonly ScriptEdit[] = []) {
+  const { documents, record } = await openStudioTour();
+  const store = openScriptStore(documents, record, noSchemaRules);
+  store.apply(panelEdit);
+  documents.write(
+    SCRIPT_ID,
+    [{ op: 'edit-line', lineId: 'l1', patch: { text: 'l1 by the agent' } } as ScriptEdit, ...otherEdits].reduce(
+      (script, edit) => applyEdit(script, edit),
+      storedScript(documents),
+    ),
+  );
+  const shown = await store.save();
+  if (shown.status !== 'conflict') throw new Error('expected a conflict');
+  return { documents, store, shown };
+}
+
 describe('keeping my words', () => {
   it("writes the draft over the stored script, keeping what the draft never touched", async () => {
-    const { documents, record } = await openStudioTour();
-    const store = openScriptStore(documents, record, noSchemaRules);
-    // The agent moves the script on, in a place the person is not editing.
-    documents.write(SCRIPT_ID, applyEdit(storedScript(documents), agentEdit));
-    store.apply(panelEdit);
+    const { documents, store, shown } = await conflictOverL1([agentEdit]);
 
-    expect(await store.keepMine()).toMatchObject({ status: 'saved' });
+    expect(await store.keepMine(shown)).toMatchObject({ status: 'saved' });
 
     expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
     expect(textOf(storedScript(documents), 'c2', 'l3')).toBe('l3 by the agent');
@@ -612,12 +624,9 @@ describe('keeping my words', () => {
   });
 
   it("writes over the other writer's version of the very line the person changed", async () => {
-    const { documents, record } = await openStudioTour();
-    const store = openScriptStore(documents, record, noSchemaRules);
-    documents.write(SCRIPT_ID, applyEdit(storedScript(documents), { op: 'edit-line', lineId: 'l1', patch: { text: 'l1 by the agent' } }));
-    store.apply(panelEdit);
+    const { documents, store, shown } = await conflictOverL1();
 
-    expect(await store.keepMine()).toMatchObject({ status: 'saved' });
+    expect(await store.keepMine(shown)).toMatchObject({ status: 'saved' });
 
     expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
     // The rest of the agent's version is left as it stands.
@@ -629,8 +638,10 @@ describe('keeping my words', () => {
     const store = openScriptStore(documents, record, noSchemaRules);
     documents.write(SCRIPT_ID, applyEdit(storedScript(documents), { op: 'delete-card', cardId: 'c1' }));
     store.apply(panelEdit);
+    const shown = await store.save();
+    if (shown.status !== 'conflict') throw new Error('expected a conflict');
 
-    const result = await store.keepMine();
+    const result = await store.keepMine(shown);
 
     expect(result.status).toBe('conflict');
     if (result.status !== 'conflict') throw new Error('expected a conflict');
@@ -648,11 +659,207 @@ describe('keeping my words', () => {
     const store = openScriptStore(documents, record, () => [{ path: 'cards', message: 'is not accepted' }]);
     store.apply(panelEdit);
 
-    const result = await store.keepMine();
+    const result = await store.save();
 
     expect(result).toMatchObject({ status: 'refused' });
     expect(documents.updates).toHaveLength(0);
     expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 text');
+  });
+
+  it('does not overwrite a version it was never shown: the choice is asked again', async () => {
+    const { documents, store, shown } = await conflictOverL1();
+    // Another change to the same line lands after the conflict was shown.
+    documents.write(SCRIPT_ID, editLine(storedScript(documents), 'l1', { text: 'l1 by a third writer' }));
+    const accepted = documents.updates.filter((update) => update.accepted).length;
+
+    const answer = await store.keepMine(shown);
+
+    expect(answer).toMatchObject({ status: 'conflict', theirs: { version: 3 } });
+    expect(documents.updates.filter((update) => update.accepted)).toHaveLength(accepted);
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by a third writer');
+    expect(store.hasDraft()).toBe(true);
+
+    // Choosing again, now about version 3, is what writes.
+    if (answer.status !== 'conflict') throw new Error('expected a conflict');
+    expect(await store.keepMine(answer)).toMatchObject({ status: 'saved' });
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
+  });
+
+  it('does not repeat an overriding write that meets a newer version while it is sent', async () => {
+    const { documents, record } = await openStudioTour();
+    const surface: ScriptDocuments = {
+      ...documents,
+      async update(documentId, content, expectedVersion) {
+        // A third writer gets in just before the override reaches the store.
+        documents.write(documentId, editLine(storedScript(documents), 'l1', { text: 'l1 by a third writer' }));
+        return documents.update(documentId, content, expectedVersion);
+      },
+    };
+    const store = openScriptStore(documents, record, noSchemaRules);
+    store.apply(panelEdit);
+    documents.write(SCRIPT_ID, editLine(record.script, 'l1', { text: 'l1 by the agent' }));
+    const shown = await store.save();
+    if (shown.status !== 'conflict') throw new Error('expected a conflict');
+    const raced = openScriptStore(surface, await readRecord(documents), noSchemaRules);
+    raced.apply(panelEdit);
+
+    const answer = await raced.keepMine({ ...shown, theirs: { ...shown.theirs, version: 2 } });
+
+    expect(answer.status).toBe('conflict');
+    expect(documents.updates.filter((update) => update.accepted)).toHaveLength(0);
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by a third writer');
+  });
+});
+
+describe('what was typed after another writer changed an item', () => {
+  /** The panel edits `l1`; the agent edits `l3` while that save waits; then the person edits `l3`. */
+  async function typedWhileSaving(later: ScriptEdit) {
+    const { documents, record } = await openStudioTour();
+    const gate = gatedUpdates(documents);
+    const store = openScriptStore(gate.surface, record, noSchemaRules);
+    store.apply(panelEdit);
+    const inFlight = store.save();
+    documents.write(SCRIPT_ID, applyEdit(storedScript(documents), agentEdit));
+    store.apply(later);
+    gate.release();
+    return { documents, store, first: await inFlight };
+  }
+
+  it('never writes a later edit of an item over the version the agent stored meanwhile', async () => {
+    const { documents, store, first } = await typedWhileSaving(laterEdit);
+
+    expect(first).toMatchObject({ status: 'saved' });
+    const second = await store.save();
+
+    expect(second.status).toBe('conflict');
+    if (second.status !== 'conflict') throw new Error('expected a conflict');
+    expect(second.problems).toEqual(['Line a was changed by someone else']);
+    expect(textOf(second.mine.script, 'c2', 'l3')).toBe('l3, typed while saving');
+    expect(textOf(second.theirs.script, 'c2', 'l3')).toBe('l3 by the agent');
+    // Only the first write was made; the agent's words are what is stored.
+    expect(documents.updates.filter((update) => update.accepted)).toHaveLength(1);
+    expect(textOf(storedScript(documents), 'c2', 'l3')).toBe('l3 by the agent');
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
+  });
+
+  it('treats an item deleted after the agent changed it as a conflict, not a failure', async () => {
+    const { documents, store } = await typedWhileSaving({ op: 'delete-line', lineId: 'l3' });
+
+    const second = await store.save();
+
+    expect(second.status).toBe('conflict');
+    expect(documents.updates.filter((update) => update.accepted)).toHaveLength(1);
+    expect(textOf(storedScript(documents), 'c2', 'l3')).toBe('l3 by the agent');
+  });
+
+  it('treats an item moved after the agent changed it as a conflict', async () => {
+    const { documents, store } = await typedWhileSaving({ op: 'move-line', lineId: 'l3', to: 0 });
+
+    expect((await store.save()).status).toBe('conflict');
+    expect(documents.updates.filter((update) => update.accepted)).toHaveLength(1);
+  });
+
+  it('still saves an edit of an item nobody else touched', async () => {
+    const { documents, store } = await typedWhileSaving({ op: 'edit-line', lineId: 'l2', patch: { text: 'l2 by the panel' } });
+
+    expect(await store.save()).toMatchObject({ status: 'saved' });
+
+    const stored = storedScript(documents);
+    expect(textOf(stored, 'c1', 'l1')).toBe('l1 by the panel');
+    expect(textOf(stored, 'c1', 'l2')).toBe('l2 by the panel');
+    expect(textOf(stored, 'c2', 'l3')).toBe('l3 by the agent');
+  });
+});
+
+/** Stands in for the schema's own `maxItems`: the shape both writers passed on their own. */
+const atMostThreeCards: ScriptSchemaCheck = (content) =>
+  (content as Script).cards.length > 3 ? [{ path: 'cards', message: 'must have at most 3 items' }] : [];
+
+describe('two valid scripts that are not valid together', () => {
+  const addCard = (id: string): ScriptEdit => ({ op: 'insert-card', at: 2, card: card(id, [`${id}-l`]) });
+
+  it('issues no write for a retry the schema would refuse, and keeps both versions', async () => {
+    const { documents, record } = await openStudioTour();
+
+    expect(await saveScript(documents, record, [addCard('c3')], atMostThreeCards)).toMatchObject({ status: 'saved' });
+    const second = await saveScript(documents, record, [addCard('c4')], atMostThreeCards);
+
+    expect(second.status).toBe('conflict');
+    if (second.status !== 'conflict') throw new Error('expected a conflict');
+    expect(second.problems[0]).toMatch(/cannot be saved together.*at most 3/);
+    expect(second.mine.script.cards.map((item) => item.id)).toEqual(['c1', 'c2', 'c4']);
+    expect(second.theirs.script.cards.map((item) => item.id)).toEqual(['c1', 'c2', 'c3']);
+    expect(documents.updates.filter((update) => update.accepted)).toHaveLength(1);
+    expect(storedScript(documents).cards.map((item) => item.id)).toEqual(['c1', 'c2', 'c3']);
+  });
+
+  it('refuses "keep mine" for it too, rather than storing four cards', async () => {
+    const { documents, record } = await openStudioTour();
+    const store = openScriptStore(documents, record, atMostThreeCards);
+    store.apply(addCard('c4'));
+    await saveScript(documents, record, [addCard('c3')], atMostThreeCards);
+    const shown = await store.save();
+    if (shown.status !== 'conflict') throw new Error('expected a conflict');
+
+    expect((await store.keepMine(shown)).status).toBe('conflict');
+
+    expect(documents.updates.filter((update) => update.accepted)).toHaveLength(1);
+    expect(storedScript(documents).cards).toHaveLength(3);
+    expect(store.hasDraft()).toBe(true);
+  });
+});
+
+describe('creating a script once', () => {
+  const content = (): Script => ({ ...studioTour(), title: 'Made once' });
+
+  it('stores the whole script in one write, not an empty one filled in after', async () => {
+    const documents = fakeDocuments();
+
+    const made = await createScript(documents, SUBJECT, noSchemaRules, { documentId: 'document:new', content: content() });
+
+    expect(made).toMatchObject({ status: 'loaded', record: { version: 1 } });
+    expect(storedScript(documents, 'document:new')).toEqual(content());
+    expect(documents.updates).toEqual([]);
+  });
+
+  it('recognises its own create when the answer was lost, and makes no second script', async () => {
+    const documents = fakeDocuments();
+    documents.seed('document:new', SCRIPT_KIND, content());
+
+    const retried = await createScript(documents, SUBJECT, noSchemaRules, { documentId: 'document:new', content: content() });
+
+    expect(retried).toMatchObject({ status: 'loaded', record: { documentId: 'document:new', version: 1 } });
+    expect((await documents.list(SCRIPT_KIND, {})).items).toHaveLength(1);
+  });
+
+  it('brings its own earlier create up to date when the retry carries other words', async () => {
+    const documents = fakeDocuments();
+    documents.seed('document:new', SCRIPT_KIND, content());
+    const changed = { ...content(), title: 'Changed before retrying' };
+
+    const retried = await createScript(documents, SUBJECT, noSchemaRules, {
+      documentId: 'document:new',
+      content: changed,
+      earlier: content(),
+    });
+
+    expect(retried).toMatchObject({ status: 'loaded', record: { version: 2 } });
+    expect(storedScript(documents, 'document:new')).toEqual(changed);
+    expect((await documents.list(SCRIPT_KIND, {})).items).toHaveLength(1);
+  });
+
+  it('never takes over a script that is somebody else’s', async () => {
+    const documents = fakeDocuments();
+    documents.seed('document:new', SCRIPT_KIND, { ...content(), title: 'Not ours' });
+
+    const refused = await createScript(documents, SUBJECT, noSchemaRules, {
+      documentId: 'document:new',
+      content: content(),
+      earlier: content(),
+    });
+
+    expect(refused).toMatchObject({ status: 'refused' });
+    expect(storedScript(documents, 'document:new').title).toBe('Not ours');
   });
 });
 

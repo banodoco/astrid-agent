@@ -22,6 +22,7 @@
  */
 import { useId, useState } from 'react';
 import type { CueDrop, CueDropKind } from '../../cueImport';
+import { useTyped } from '../../TypedContext';
 
 /** What an import will make, card by card, before any of it is created. */
 export interface ImportPreview {
@@ -66,7 +67,9 @@ const LOSS_ORDER: readonly CueDropKind[] = ['cuts', 'order', 'section', 'stage',
 
 export function StartView({ busy, preview, back, onBack, onMakeScript, onFiles, onCreate, onCancel }: StartViewProps) {
   const pasteField = useId();
-  const [text, setText] = useState('');
+  const { typed } = useTyped();
+  // Kept above this view: leaving it, or a refusal, never takes the words away.
+  const text = typed.paste(null);
   const [refused, setRefused] = useState<readonly string[]>([]);
   const [cues, setCues] = useState<string | null>(null);
   const [pickups, setPickups] = useState<string | null>(null);
@@ -77,9 +80,11 @@ export function StartView({ busy, preview, back, onBack, onMakeScript, onFiles, 
 
   async function make(): Promise<void> {
     if (busy) return;
-    const outcome = await onMakeScript(text);
+    const sent = text;
+    const outcome = await onMakeScript(sent);
     setRefused(outcome);
-    if (outcome.length === 0) setText('');
+    // Emptied only once the script is stored, and never over what was typed since.
+    if (outcome.length === 0) typed.clearPaste(null, sent);
   }
 
   async function choseCues(file: File | undefined): Promise<void> {
@@ -125,7 +130,7 @@ export function StartView({ busy, preview, back, onBack, onMakeScript, onFiles, 
             id={pasteField}
             rows={7}
             value={text}
-            onChange={(event) => setText(event.target.value)}
+            onChange={(event) => typed.setPaste(null, event.target.value)}
             placeholder={'## 1 Open on the bench\nOne line per row under the heading.'}
             className="w-full rounded-sm border border-border bg-background p-1.5 text-xs leading-snug focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           />

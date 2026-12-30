@@ -189,7 +189,8 @@ def _scan_packs_locked(source_root: Path, *, include_hidden: bool, strict: bool,
                     raise
                 raise PackValidationError(f"{child}: {exc}") from exc
             record = QuarantinedPack(
-                pack_id=child.name,
+                # A managed root is a revision directory: its identity is the expected id.
+                pack_id=expected_pack_id if child == source_root and expected_pack_id else child.name,
                 pack_dir=child,
                 manifest_path=(child / "pack.yaml") if (child / "pack.yaml").is_file() else None,
                 error=" ".join(str(exc).split()),
@@ -217,11 +218,15 @@ def scan_pack_roots(
     _validate: bool = True, source_records: dict[str, Any] | None = None,
     personal_packs_root: str | Path | None = None,
     named_roots: dict[Path, str] | None = None,
+    candidate: str | Path | None = None,
 ) -> PackScan:
     """Collect and collision-check all roots before resolving dependencies.
 
     ``named_roots`` maps a root that is itself one pack, in a folder not
-    named after it, to the pack id its manifest declares.
+    named after it, to the pack id its manifest declares. ``candidate`` is a
+    pack folder being checked before it is installed again: the copy installed
+    from that same folder is left out of this one scan, so the two do not
+    collide. A copy that came from anywhere else still does.
     """
     if source_records is None:
         from astrid.core.pack.source_setup import active_source_inventory
@@ -236,6 +241,8 @@ def scan_pack_roots(
                         expected_pack_id=managed_ids.get(path))
              for path in dict.fromkeys(Path(root).expanduser().resolve() for root in roots)]
     packs = list({pack.root.resolve(): pack for scan in scans for pack in scan.packs}.values())
+    if candidate is not None:
+        packs = _without_installed_copy(packs, Path(candidate).resolve())
     quarantined = [record for scan in scans for record in scan.quarantined]
     if _validate:
         packs, rejected = _isolate_incompatible_packs(
@@ -246,11 +253,36 @@ def scan_pack_roots(
     return PackScan(tuple(packs), tuple(quarantined))
 
 
+def _without_installed_copy(packs: list[PackDefinition], candidate: Path) -> list[PackDefinition]:
+    """Drop the installed copy that ``packs add`` made from the *candidate* folder."""
+    from astrid.core.pack.identity import read_pin
+
+    mine = next((pack for pack in packs if pack.root.resolve() == candidate), None)
+    if mine is None:
+        return packs
+    source = candidate.as_uri()
+
+    def installed_from_candidate(pack: PackDefinition) -> bool:
+        if pack.id != mine.id or pack.root.resolve() == candidate:
+            return False
+        try:
+            pin = read_pin(pack.root / "PIN")
+        except (OSError, ValueError):
+            return False
+        return pin["origin"] == "folder" and pin["source"] == source
+
+    return [pack for pack in packs if not installed_from_candidate(pack)]
+
+
 def scan_configured_packs(
     extra_roots: tuple[str | Path, ...] = (), *, include_hidden: bool = False,
     named_roots: dict[Path, str] | None = None,
+    candidate: str | Path | None = None,
 ) -> PackScan:
-    """Scan configured and managed roots together with optional caller roots."""
+    """Scan configured and managed roots together with optional caller roots.
+
+    ``candidate`` names the pack folder being validated; see :func:`scan_pack_roots`.
+    """
     from astrid.core.pack.source_setup import active_source_inventory
 
     inventory = active_source_inventory()
@@ -258,7 +290,7 @@ def scan_configured_packs(
     return scan_pack_roots(
         (*_default_pack_roots(), *(source.pack_root for source in sources), *extra_roots),
         include_hidden=include_hidden, source_records={source.pack_id: source for source in sources},
-        named_roots=named_roots,
+        named_roots=named_roots, candidate=candidate,
     )
 
 def _legacy_schema_refusal(manifest_path: Path | None) -> int | None:
@@ -266,7 +298,7 @@ def _legacy_schema_refusal(manifest_path: Path | None) -> int | None:
         return None
     try:
         raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return None
     if not isinstance(raw, dict):
         return None
@@ -470,7 +502,7 @@ def _raw_declared_capabilities(manifest_path: Path | None) -> tuple[str, ...]:
         return ()
     try:
         raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return ()
     labels = raw.get("capabilities") if isinstance(raw, dict) else None
     if not isinstance(labels, list):

@@ -353,6 +353,46 @@ def _record_from_mapping(value: Mapping[str, Any]) -> InstalledSource:
     )
 
 
+def _verified_source(source: InstalledSource) -> InstalledSource | None:
+    """Verify one active managed root; ``None`` when its folder is missing."""
+    pack_id = source.pack_id
+    declaration = SourceDeclaration(
+        source.pack_id, source.repository, source.revision,
+        source.pack_subpath, source.manifest_sha256, source.tree_sha256,
+    )
+    checkout = next_parent_checkout(source.pack_root, declaration)
+    if not source.pack_root.exists() and not source.pack_root.is_symlink():
+        if checkout.exists():
+            # A missing nested pack must not conceal other checkout
+            # changes or a different revision. Only tracked deletions
+            # inside the missing subtree are expected here.
+            if not checkout.is_dir() or checkout.is_symlink():
+                raise SourceSetupError(f"managed source checkout is unavailable: {checkout}")
+            revision = _run_git("", "-C", str(checkout), "rev-parse", "HEAD")
+            if revision != declaration.revision:
+                raise SourceSetupError(f"managed source revision mismatch for {pack_id!r}: {revision} != {declaration.revision}")
+            status = _run_git("", "-C", str(checkout), "status", "--porcelain=v1")
+            prefix = declaration.pack_subpath + "/"
+            if not status or any(not line.startswith(" D " + prefix) for line in (" " + status).splitlines()):
+                raise SourceSetupError(f"managed source checkout is dirty: {checkout}")
+        _LOGGER.warning(
+            "managed pack %r is unavailable because its folder is missing: %s; reinstall the pack to restore it",
+            pack_id,
+            source.pack_root,
+        )
+        return None
+    return _validate_checkout(checkout, declaration)
+
+
+def source_problem(source: InstalledSource) -> str | None:
+    """Why one active managed root cannot be trusted, or ``None`` when it checks out."""
+    try:
+        _verified_source(source)
+    except SourceSetupError as exc:
+        return str(exc)
+    return None
+
+
 def active_sources(
     *, state_path: str | Path | None = None, verify: bool = True, include_superseded: bool = False,
 ) -> tuple[InstalledSource, ...]:
@@ -375,32 +415,10 @@ def active_sources(
         if source.pack_id != pack_id:
             raise SourceSetupError(f"source state key does not match pack id {pack_id!r}")
         if verify:
-            declaration = SourceDeclaration(
-                source.pack_id, source.repository, source.revision,
-                source.pack_subpath, source.manifest_sha256, source.tree_sha256,
-            )
-            checkout = next_parent_checkout(source.pack_root, declaration)
-            if not source.pack_root.exists() and not source.pack_root.is_symlink():
-                if checkout.exists():
-                    # A missing nested pack must not conceal other checkout
-                    # changes or a different revision. Only tracked deletions
-                    # inside the missing subtree are expected here.
-                    if not checkout.is_dir() or checkout.is_symlink():
-                        raise SourceSetupError(f"managed source checkout is unavailable: {checkout}")
-                    revision = _run_git("", "-C", str(checkout), "rev-parse", "HEAD")
-                    if revision != declaration.revision:
-                        raise SourceSetupError(f"managed source revision mismatch for {pack_id!r}: {revision} != {declaration.revision}")
-                    status = _run_git("", "-C", str(checkout), "status", "--porcelain=v1")
-                    prefix = declaration.pack_subpath + "/"
-                    if not status or any(not line.startswith(" D " + prefix) for line in (" " + status).splitlines()):
-                        raise SourceSetupError(f"managed source checkout is dirty: {checkout}")
-                _LOGGER.warning(
-                    "managed pack %r is unavailable because its folder is missing: %s; reinstall the pack to restore it",
-                    pack_id,
-                    source.pack_root,
-                )
+            verified = _verified_source(source)
+            if verified is None:
                 continue
-            source = _validate_checkout(checkout, declaration)
+            source = verified
         result.append(source)
     return tuple(result)
 
@@ -561,7 +579,7 @@ __all__ = [
     "active_source_inventory", "active_sources",
     "declarations_from_json",
     "inventory_report", "provision", "source_data_root",
-    "source_inventory_identity", "source_state_path",
+    "source_inventory_identity", "source_problem", "source_state_path",
 ]
 
 

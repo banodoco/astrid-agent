@@ -7,7 +7,10 @@ Only manifests and schema files are read: no pack code runs and nothing is fetch
 
 A kind whose declaration cannot produce exactly one usable schema is refused
 rather than reported as undeclared, because a silent ``None`` would let an
-unchecked write through.
+unchecked write through. A pack that cannot be read refuses only the kinds it
+authoritatively owns: the namespace of its own folder, or of its managed
+identity. When no owner can be known at all, the kind is refused and the reason
+said.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from jsonschema.validators import validator_for
 
 from astrid.core.pack._common import PackValidationError
 from astrid.core.pack.definition import PackDefinition
+from astrid.core.pack.document_schema import pattern_problems
 from astrid.core.pack.loader import (
     PackScan,
     QuarantinedPack,
@@ -31,6 +35,7 @@ from astrid.core.pack.loader import (
     scan_configured_packs,
 )
 from astrid.core.pack.manifest import ManifestParseError, load_manifest_payload
+from astrid.core.pack.source_setup import SourceSetupError
 
 __all__ = ["DeclaredDocumentKind", "DocumentKindError", "find_document_kind"]
 
@@ -69,33 +74,52 @@ def find_document_kind(
     roots = tuple(str(Path(root).expanduser().resolve()) for root in extra_pack_roots)
     try:
         return _resolve_document_kind(kind, _configured_scan(roots))
-    except PackValidationError:
-        # One duplicated or unreadable pack refuses the whole collection at once, which
-        # would refuse writes to kinds that have nothing to do with it. Read the same
-        # roots one manifest at a time instead: a pack that cannot be read is
-        # quarantined, so only a kind in that pack's own namespace is refused.
-        return _resolve_document_kind(kind, _readable_scan(roots))
+    except (PackValidationError, SourceSetupError):
+        # One duplicated or unreadable pack, or a managed checkout that fails its check,
+        # refuses the whole collection at once, which would refuse writes to kinds that
+        # have nothing to do with it. Read the same roots one manifest at a time
+        # instead: a pack that cannot be read is quarantined, so only a kind in that
+        # pack's own namespace is refused.
+        scan, unknown_owner = _readable_scan(roots)
+        return _resolve_document_kind(kind, scan, unknown_owner=unknown_owner)
 
 
-def _readable_scan(extra_pack_roots: tuple[str, ...]) -> PackScan:
+def _readable_scan(extra_pack_roots: tuple[str, ...]) -> tuple[PackScan, str | None]:
     """Read each configured root one directory at a time, refusing nothing.
 
-    A pack that cannot be read becomes a quarantined record, which still refuses a
-    write to a kind in its namespace. Managed installs are read like the configured
-    scan reads them; an inventory that cannot be read at all contributes no packs.
+    A pack that cannot be read becomes a quarantined record named for its folder, or
+    for its managed identity, which still refuses a write to a kind in its namespace.
+    A managed install whose checkout fails its own check is quarantined the same way.
+    When the managed inventory cannot be read at all, no managed pack can be named:
+    the second value then says why, and a kind nobody else declares is refused.
     """
     from astrid.core.pack.loader import _default_pack_roots
-    from astrid.core.pack.source_setup import active_source_inventory
+    from astrid.core.pack.source_setup import active_source_inventory, source_problem
 
+    unknown_owner: str | None = None
     try:
-        sources = active_source_inventory().sources
-    except PackValidationError:
+        sources = active_source_inventory(verify=False).sources
+    except SourceSetupError as exc:
         sources = ()
+        unknown_owner = f"the managed pack inventory cannot be read ({exc})"
     managed = {Path(source.pack_root).resolve(): source.pack_id for source in sources}
-    roots = (*_default_pack_roots(), *(Path(source.pack_root) for source in sources),
-             *(Path(root) for root in extra_pack_roots))
     packs: list[PackDefinition] = []
     quarantined: list[QuarantinedPack] = []
+    trusted: list[Path] = []
+    for source in sources:
+        problem = source_problem(source)
+        if problem is None:
+            trusted.append(Path(source.pack_root))
+        else:
+            quarantined.append(
+                QuarantinedPack(
+                    pack_id=source.pack_id,
+                    pack_dir=Path(source.pack_root),
+                    manifest_path=Path(source.pack_root) / "pack.yaml",
+                    error=problem,
+                )
+            )
+    roots = (*_default_pack_roots(), *trusted, *(Path(root) for root in extra_pack_roots))
     for root in dict.fromkeys(Path(root).expanduser().resolve() for root in roots):
         try:
             children = (root,) if (root / "pack.yaml").is_file() else tuple(sorted(root.iterdir()))
@@ -110,16 +134,16 @@ def _readable_scan(extra_pack_roots: tuple[str, ...]) -> PackScan:
                 if manifest_path is None:
                     continue
                 packs.append(load_pack_manifest(manifest_path, expected_pack_id=managed.get(child.resolve())))
-            except PackValidationError as exc:
+            except Exception as exc:  # noqa: BLE001 - optional scan boundary, as the loader's
                 quarantined.append(
                     QuarantinedPack(
-                        pack_id=child.name,
+                        pack_id=managed.get(child.resolve(), child.name),
                         pack_dir=child,
                         manifest_path=manifest_path or (child / "pack.yaml"),
                         error=" ".join(str(exc).split()),
                     )
                 )
-    return PackScan(tuple(packs), tuple(quarantined))
+    return PackScan(tuple(packs), tuple(quarantined)), unknown_owner
 
 
 def _configured_scan(extra_pack_roots: tuple[str, ...]) -> PackScan:
@@ -135,7 +159,9 @@ def _configured_scan(extra_pack_roots: tuple[str, ...]) -> PackScan:
     )
 
 
-def _resolve_document_kind(kind: str, scan: PackScan) -> DeclaredDocumentKind | None:
+def _resolve_document_kind(
+    kind: str, scan: PackScan, *, unknown_owner: str | None = None
+) -> DeclaredDocumentKind | None:
     declarations = [
         (pack, declaration)
         for pack in scan.packs
@@ -162,6 +188,12 @@ def _resolve_document_kind(kind: str, scan: PackScan) -> DeclaredDocumentKind | 
             packs=tuple(pack.id for pack, _ in declarations),
         )
     if not declarations:
+        if unknown_owner is not None:
+            raise DocumentKindError(
+                f"kind {kind!r} cannot be checked: {unknown_owner}, so the pack that owns it "
+                "is not known. Fix the managed packs, then write again.",
+                kind=kind,
+            )
         return None
     pack, declaration = declarations[0]
     return _load_declaration(kind, pack, declaration)
@@ -181,6 +213,8 @@ def _load_declaration(
     where = schema_path or "the inline schema"
     if not isinstance(schema, (bool, Mapping)):
         raise _refused(kind, pack, f"{where} must be a JSON object or boolean")
+    if problem := next(pattern_problems(schema), None):
+        raise _refused(kind, pack, f"outside the supported draft-07 subset at {problem.path}: {problem.expected}")
     try:
         validator_for(schema).check_schema(schema)
     except SchemaError as exc:
@@ -205,22 +239,25 @@ def _schema_path(kind: str, pack: PackDefinition, relative: str) -> Path:
 
 
 def _quarantined_declares(record: QuarantinedPack, kind: str) -> bool:
-    """Whether a quarantined pack declares *kind*.
+    """Whether a quarantined pack authoritatively owns *kind*.
 
-    A manifest that still parses is read for its declared ``documents``; when it
-    cannot be read at all, its own namespace counts as its own so that a kind in
-    it refuses instead of passing unchecked.
+    The pack is known by the identity the quarantine gives it, its folder or its
+    managed identity, never by the id its rejected manifest claims: a broken copy
+    cannot take another pack's kinds. A manifest that still parses is read for its
+    declared ``documents``; one that cannot be read, or whose ``documents`` cannot
+    be read, owns its whole namespace so that a kind in it refuses instead of
+    passing unchecked.
     """
+    namespace = f"{record.pack_id}."
     manifest = _raw_manifest(record.manifest_path)
     if manifest is None:
-        return kind.startswith(f"{record.pack_id}.")
-    pack_id = manifest.get("id")
-    if not isinstance(pack_id, str) or not pack_id:
-        pack_id = record.pack_id
+        return kind.startswith(namespace)
     documents = manifest.get("documents")
-    if not isinstance(documents, Mapping):
+    if documents is None:
         return False
-    return any(f"{pack_id}.{key}" == kind for key in documents)
+    if not isinstance(documents, Mapping):
+        return kind.startswith(namespace)
+    return any(f"{record.pack_id}.{key}" == kind for key in documents)
 
 
 def _raw_manifest(path: Path | None) -> Mapping[str, Any] | None:
@@ -228,7 +265,7 @@ def _raw_manifest(path: Path | None) -> Mapping[str, Any] | None:
         return None
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return None
     return data if isinstance(data, Mapping) else None
 
