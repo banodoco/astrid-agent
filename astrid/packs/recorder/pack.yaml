@@ -56,6 +56,8 @@ ui:
       path: ui/recorder/audioSettings.ts
     - kind: support
       path: ui/recorder/clock.ts
+    - kind: support
+      path: ui/recorder/localTakes.ts
     # The three views of one script, and the pieces they are built from.
     - kind: support
       path: ui/recorder/views/start/StartView.tsx
