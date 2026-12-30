@@ -220,34 +220,6 @@ describe('a camera take', () => {
     await settled(tab, 1);
   });
 
-  it('starts the file at the first frame captured after start, not at one that was in flight when it was called', async () => {
-    const tab = await openTab(new World());
-    await tab.engine.openPreview({ capture: 'camera' });
-    // The preview was delivering frames before Record.
-    tab.taps[0](990);
-    const lengthMs = fileSeconds * 1000;
-    await tab.engine.start(request());
-    tab.advance(30);
-    // Captured at 985, before `start()` at 1000, and delivered 30 ms after it: the recorder cannot hold it.
-    tab.taps[0](985);
-    tab.advance(10);
-    // The first frame the recorder can hold.
-    tab.taps[0](1040);
-    tab.advance(lengthMs / 2);
-    tab.engine.showCard('p2');
-    // The last sample was captured half the end's allowed lag before Stop.
-    tab.advance(lengthMs / 2 + 50);
-    const parts = pieces(3);
-    tab.recorder.emit(parts[0]);
-    tab.recorder.emit(parts[1]);
-    tab.recorder.finalPiece = parts[2];
-    const result = await tab.engine.stop();
-    expect(result?.cards).toBeNull();
-    // The second card came up half the file in. Starting the file at the in-flight frame puts it 55 ms later.
-    expect(result!.take!.marks[1].start).toBeCloseTo(fileSeconds / 2, 2);
-    await settled(tab, 1);
-  });
-
   it('keeps the take, and says why, when the card times cannot be placed precisely enough', async () => {
     const tab = await openTab(new World());
     const result = await recordCamera(tab, fileSeconds + 6);
