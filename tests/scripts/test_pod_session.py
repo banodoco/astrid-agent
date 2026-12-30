@@ -882,6 +882,13 @@ def test_container_disk_is_sized_from_the_recipe():
         ps.container_disk_gb(footprint, footprint)
 
 
+def test_container_disk_default_keeps_the_120_gb_floor_for_a_small_footprint():
+    # 60 GB * 1.5 = 90 GB is below the floor, so the default stays at 120 GB.
+    assert ps.container_disk_gb(None, 60) == 120
+    assert ps.container_disk_gb(None, 80) == 120
+    assert ps.container_disk_gb(None, 81) == 122
+
+
 def test_bundle_contents_and_size_check(tmp_path, video):
     session, pod, code, _ = run_session(tmp_path, video)
     assert code == 0
@@ -1695,7 +1702,7 @@ def test_reused_workdir_cannot_retain_stale_storage_observation(tmp_path, video,
     monkeypatch.setattr(pod, "execute_command", execute)
     session = ps.Session(args, cli=pod.cli, transport_factory=pod.factory, http_status=pod.http_status,
                          agent_root=agent, sleep=lambda _: None, say=lambda _: None)
-    assert artifact.exists()  # constructing a Session leaves a reused workdir alone; run() clears it under the workdir lock
+    assert not artifact.exists()
     assert session.run() == 1 and session.released
     assert not artifact.exists()
     assert json.loads((workdir / "pod-session-progress.json").read_text())["storage_diagnostic"] is None
