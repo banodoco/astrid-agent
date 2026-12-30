@@ -921,25 +921,34 @@ regenerate the capability catalog after a manifest change with
 also compiles that entry, because the App loads a built module:
 
 ```bash
-# 1. Write the pack. Everything a panel needs is under pack.yaml and ui/.
-python3 -m astrid.core.pack.cli new my_notes --role ui --destination ./my_notes
+# 1. Write the pack, naming its full path. Everything a panel needs is under
+#    pack.yaml and ui/.
+python3 -m astrid.core.pack.cli new my_notes --role ui --destination ~/my_notes
 
 # 2. Change it, then check it the way the installer will.
-python3 -m astrid.core.pack.cli validate ./my_notes
+python3 -m astrid.core.pack.cli validate ~/my_notes
 
-# 3. Start the workspace from source. It prepares the release-pinned Node and
-#    esbuild and prints the install command with the toolchain lock to pass on:
-#      Pack panel builds: astrid packs add <pack folder> --pack-id <pack id> --toolchain <path>
-cd <app checkout> && npm run dev:local
+# 3. Install it, with the same full path. The pack id must be the one pack.yaml
+#    declares. This shows the source, the permission declarations and every default
+#    companion that would be installed with it, and waits for you to answer y:
+python3 -m astrid.core.pack.cli add ~/my_notes --pack-id my_notes \
+  --packs-root ~/Astrid/packs --toolchain <the path the launcher printed>
 
-# 4. Install it. The pack id must be the one pack.yaml declares; without --yes the
-#    source and permission declarations are shown and you are asked to accept them.
-python3 -m astrid.core.pack.cli add ./my_notes --pack-id my_notes \
-  --packs-root ~/Astrid/packs --toolchain <the printed path> --yes
-
-# 5. Change the pack, then run the same command again to reinstall it. The second
+# 4. Change the pack, then run the same command again to reinstall it. The second
 #    run builds the edited entry and the new build is the one the collection holds.
 ```
+
+The `--toolchain` path comes from the workspace launcher. Run it **in its own
+terminal** and leave it running, because it is the server: from the App checkout,
+`npm run dev:local` prepares the release-pinned Node and esbuild and prints
+`Pack panel builds: astrid packs add <pack folder> --pack-id <pack id> --toolchain <path>`.
+Keep installing from the terminal that has the pack's folder, using the pack's full
+path as above.
+
+Answer the review yourself. `--yes` accepts everything the review shows, including
+default companions, so use it only in automation the owner has already approved for
+exactly that pack and group; an agent that is helping a person shows them the review
+and waits for their answer instead.
 
 `validate` and `add` read one rule set (`astrid/core/pack/editor_entry.py`), so a
 pack that validates passes exactly the entry rules the installer applies and is

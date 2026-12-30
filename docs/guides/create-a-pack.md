@@ -65,14 +65,19 @@ Validation checks the pack’s structure; it does not install dependencies or pr
 A pack with a browser panel (`--role ui`) is compiled before it is installed, so
 its path has one more step. `new --role ui` writes a working notes panel and the
 `documents.note` format its data lives in; validate it, start the workspace from
-source (`npm run dev:local`), and install it with the toolchain lock that
+source (`npm run dev:local`, in its own terminal, left running), and install it
+from the first terminal with the pack's full path and the toolchain lock that
 launcher prints:
 
 ```bash
-python3 -m astrid.core.pack.cli validate ./my_notes
-python3 -m astrid.core.pack.cli add ./my_notes --pack-id my_notes \
-  --packs-root ~/Astrid/packs --toolchain <the path the launcher printed> --yes
+python3 -m astrid.core.pack.cli validate ~/my_notes
+python3 -m astrid.core.pack.cli add ~/my_notes --pack-id my_notes \
+  --packs-root ~/Astrid/packs --toolchain <the path the launcher printed>
 ```
+
+`add` shows the source, the permissions and any default companions, and installs
+only after you answer `y`. `--yes` skips that review: use it only in automation the
+owner has already approved for exactly that pack and group.
 
 `--pack-id` is the id `pack.yaml` declares. Run the same `add` again after every
 edit to rebuild and reinstall it: the second run builds the edited entry and the
