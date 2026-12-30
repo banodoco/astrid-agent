@@ -22,9 +22,7 @@ import yaml
 from jsonschema import validate as jsonschema_validate
 
 from astrid.core.extensions.model import parse_point
-from astrid.core.pack import cli_basic
-from astrid.core.pack.cli_inspect import _inspect_point
-from astrid.core.pack.point_help import (
+from astrid.core.extensions.point_help import (
     GUIDE_ANCHOR,
     GUIDE_LINK,
     GUIDE_PATH,
@@ -37,6 +35,8 @@ from astrid.core.pack.point_help import (
     validate_pack_extensions,
     validate_root_extensions,
 )
+from astrid.core.pack import cli_basic
+from astrid.core.pack.cli_inspect import _inspect_point
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 

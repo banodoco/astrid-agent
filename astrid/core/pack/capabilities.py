@@ -626,8 +626,7 @@ def _run_host(parsed: CapabilityQuery, entry: Mapping[str, Any], registry: Any,
             f"{where} is no longer the admitted contribution: {exc}",
             getattr(exc, "fix", "") or f"re-resolve {where} before preflighting it")
     try:
-        from astrid.core.extensions.refs import parse_ref
-        from astrid.core.extensions.registry import _import_ref
+        from astrid.pack_extensions import _import_ref, parse_ref
 
         ref = parse_ref(reference, base_dir=contribution.path.parent,
                         pack_root=Path(str(entry.get("pack_root") or contribution.path.parents[2])),

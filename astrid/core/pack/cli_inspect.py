@@ -187,9 +187,9 @@ def _print_relationship_row(row: Mapping[str, Any]) -> None:
 
 def _inspect_relationships(*, pack_id: str, json_output: bool) -> int:
     """Show one pack's declared relationships; loads the registry, never pack code."""
-    from astrid.core.extensions.registry import ExtensionRegistry
     from astrid.core.pack.relationships import build_relationship_view
     from astrid.core.pack.transaction import read_group
+    from astrid.pack_extensions import ExtensionRegistry
 
     root = _personal_collection_root()
     group = read_group(root) if root is not None else None
@@ -223,8 +223,14 @@ def _inspect_relationships(*, pack_id: str, json_output: bool) -> int:
 
 def _inspect_point(pack: PackDefinition, point_id: str, *, json_output: bool) -> int:
     """Read one point's author contract; imports no contribution code."""
-    from astrid.core.extensions.model import Contribution, ManifestError, parse_contribution, parse_point
-    from astrid.core.pack.point_help import describe_point, render_point_help
+    from astrid.pack_extensions import (
+        Contribution,
+        ManifestError,
+        describe_point,
+        parse_contribution,
+        parse_point,
+        render_point_help,
+    )
 
     owner, _, name = point_id.partition(".")
     manifest = pack.root / "extensions" / "points" / f"{name}.yaml"

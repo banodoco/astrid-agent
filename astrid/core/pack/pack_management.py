@@ -196,7 +196,7 @@ def _packages() -> dict[str, str]:
 def _registry(registry: Any) -> Any:
     if registry is not None:
         return registry
-    from astrid.core.extensions.registry import ExtensionRegistry
+    from astrid.pack_extensions import ExtensionRegistry
     return ExtensionRegistry().load()
 
 

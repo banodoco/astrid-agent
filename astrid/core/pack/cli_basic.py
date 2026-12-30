@@ -34,14 +34,14 @@ from astrid.core.pack.validate import (
     validate_pack,
     validate_pack_roots,
 )
-
-from ._cli_shared import _TAXONOMY_FIELDS, _pack_payload
-from .point_help import (
+from astrid.pack_extensions import (
     extension_problem_lines,
     resolve_point,
     scaffold_contribution,
     validate_root_extensions,
 )
+
+from ._cli_shared import _TAXONOMY_FIELDS, _pack_payload
 
 # Must match the pack_id pattern in _defs.json: lowercase, digits, underscore
 _PACK_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -235,8 +235,7 @@ def _starter_skill(pack_id: str, pack_name: str) -> str:
 def _guide_link_for(target: Path) -> str:
     """The repo-relative link to the installed workflow guide, from one pack root."""
     from astrid.core.foundation.paths import REPO_ROOT
-
-    from .point_help import GUIDE_ANCHOR, GUIDE_PATH
+    from astrid.pack_extensions import GUIDE_ANCHOR, GUIDE_PATH
 
     guide = REPO_ROOT / GUIDE_PATH
     return f"{Path(os.path.relpath(guide, target)).as_posix()}#{GUIDE_ANCHOR}"
