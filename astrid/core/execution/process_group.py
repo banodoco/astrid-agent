@@ -524,9 +524,18 @@ def _can_refresh_reaped_root(process, snapshot) -> bool:
     entry = custody._handles.get(pid)
     if (entry is None or entry[0] != birth or entry[1] is None
             or snapshot.unknown.get(pid) != "process disappeared during census"
-            or pid in snapshot or pid in snapshot.topology or pid in snapshot.unverified_parents
+            or pid in snapshot or pid in snapshot.unverified_parents
             or snapshot.exited.get(pid) not in (None, birth)):
         return False
+    if pid in snapshot.topology:
+        # Runtime may retain corroborated history even when wait() raced
+        # enumeration. It must describe our child, not a current or reused PID.
+        row = _classified_row(snapshot, pid)
+        history = snapshot.topology[pid]
+        if (row is None or history.get("observation") != "before-disappearance"
+                or history["start_ticks"] != linux_birth_scope(birth)[0]
+                or row["parent_pid"] != os.getpid()):
+            return False
     # The retained original child's wait is independent of the census.
     # All other unresolved rows must already meet the existing scoped rule.
     # The original sample remains partial; the caller must validate a fresh one.
@@ -1004,11 +1013,19 @@ def _tree_members(
                     snapshot.declined_edges.add(info.pid)
                     continue  # Keep the first row for broker reconciliation; do not traverse it.
             pending.append(info.pid)
-    return {
+    live = {
         pid: birth
         for pid, birth in known.items()
         if (info := snapshot.get(pid)) is not None and info.birth == birth
     }
+    if sys.platform.startswith("linux"):
+        for pid in live:
+            row = snapshot[pid]
+            if row.pgid == pid:
+                process._astrid_owned_groups = getattr(process, "_astrid_owned_groups", set()) | {pid}
+            if row.session == pid:
+                process._astrid_owned_sessions = getattr(process, "_astrid_owned_sessions", set()) | {pid}
+    return live
 
 
 def _ordinary_command_custody(custody) -> bool:
@@ -1075,6 +1092,7 @@ _RACED_ROW_REASONS = frozenset({
     "process appeared during census",
     "process disappeared during census",
     "Linux process incarnation or topology changed across census",
+    "Linux process incarnation, effective UID or topology changed during observation",
 })
 
 
@@ -1195,13 +1213,6 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
         ):
             raise CleanupUncertainError("unverified child of missing owned parent")
     live = _tree_members(process, known, snapshot)
-    if sys.platform.startswith("linux"):
-        for pid, birth in live.items():
-            row = snapshot[pid]
-            if row.pgid == pid:
-                process._astrid_owned_groups = getattr(process, "_astrid_owned_groups", set()) | {pid}
-            if row.session == pid:
-                process._astrid_owned_sessions = getattr(process, "_astrid_owned_sessions", set()) | {pid}
     if (witness := getattr(snapshot, "exited", {}).get(process.pid)) is not None:
         # Only the retained child itself; other zombies are no one's evidence.
         process._astrid_census_exited = {process.pid: witness}  # type: ignore[attr-defined]

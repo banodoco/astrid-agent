@@ -544,8 +544,9 @@ def _linux_leaderless_members_proven(snapshot, pgid: int, leader_birth: str, mem
 
 def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> None:
     from .process_group import (
-        _census_complete,
+        _census_complete_for,
         _process_snapshot,
+        _resampled,
         adopt_release17_linux_birth,
         release17_refusal_hint,
         scoped_linux_identity,
@@ -558,10 +559,12 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> N
         raise OSError("legacy or unscoped process group journal cannot authorize signalling"
                       + release17_refusal_hint(leader_birth, pgid))
     leader_birth = adopted
-    snapshot = _process_snapshot()
-    from .process_group import _census_complete_for
-    if not (_census_complete(snapshot)
-            or _census_complete_for(snapshot, anchor_birth=leader_birth, group=pgid)):
+
+    def answered(sample):
+        return _census_complete_for(sample, anchor_birth=leader_birth, group=pgid)
+
+    snapshot = _resampled(_process_snapshot(), answered, None)
+    if not answered(snapshot):
         raise OSError("process group census incomplete")
     members = {pid: row for pid, row in snapshot.items() if row.pgid == pgid}
     if not members:

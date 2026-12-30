@@ -3796,7 +3796,12 @@ class ProcessCustody:
             _linux_private_selectors,
             _validate_linux_zombies,
         )
-        from astrid.core.execution.process_group import _remember_linux_birth, _tree_census_complete
+        from astrid.core.execution.process_group import (
+            _census_evidence,
+            _remember_linux_birth,
+            _tree_census_complete,
+            _tree_members,
+        )
         with self._lock:
             if self._uncertain is not None:
                 raise CustodyError("custody registration or observation is unresolved") from self._uncertain
@@ -3863,6 +3868,8 @@ class ProcessCustody:
                         raise CustodyError("initial terminal candidate descendant coverage is unresolved")
                     _validate_linux_zombies(self.process, original, self, observed_members=members,
                                             exited=getattr(census, "exited", None))
+                    if fresh_census is None:
+                        raise CustodyError("new terminal candidate during terminal reconciliation")
                     fresh = fresh_census()
                     if not fresh:
                         raise CustodyError("terminal candidate descendant census unavailable")
@@ -3872,8 +3879,15 @@ class ProcessCustody:
                         if (row is not None and row.get("birth_id") != birth
                                 and not self.retained_incarnation_exited(pid, birth)):
                             raise CustodyError("retained identity changed during terminal reconciliation")
-                    # A fresh sample cannot erase the initial obligations or
-                    # silently discard a newly observed owned child.
+                    # A sibling can start while a short-lived child exits.
+                    # Admit it through the normal birth-fenced walk, never by
+                    # group/session alone. No second reconciliation round.
+                    if any(row.get("parent_pid") in self._handles and child not in self._handles
+                           for child, row in fresh.items()):
+                        current = _tree_members(self.process, self.process._astrid_tree_members, fresh.snapshot)
+                        admitted.update(self._observe_linux_census(
+                            current, _census_evidence(fresh.snapshot), None))
+                    # An orphan or a member without retained ancestry still blocks.
                     groups, sessions = _linux_private_selectors(self.process)
                     for child, row in fresh.items():
                         if ((row.get("parent_pid") in self._handles

@@ -2998,7 +2998,9 @@ def ensure_pack_host(
                 support_root=runtime_support, runtime_instance_id=str(runtime_instance_id))
         current = _read_object(state_path)
         ready = _read_object(ready_path)
-        if current and not _same_support_root(current, runtime_support):
+        # Foreground retirement must validate the locked registration before
+        # touching either marker, even if it names a different support root.
+        if current and not _foreground and not _same_support_root(current, runtime_support):
             # A registration copied from another root (e.g. the R0->R1 workspace adoption) is not
             # this root's host: never signal its pid. Drop only the stale markers inside our own
             # support dir and launch a fresh host.
