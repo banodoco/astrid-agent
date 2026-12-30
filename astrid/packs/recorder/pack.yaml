@@ -30,6 +30,22 @@ documents:
       path: samples/script-empty.json
     - kind: example
       path: samples/script-studio-tour.json
+  # A take is a format of its own, so saving one can never clash with an edit to
+  # the script it was read from: the kind is `recorder.take` and the content
+  # marker is `recorder.take/v1`, exactly as the schema's `schema` constant says.
+  take:
+    format_version: 1
+    schema: schemas/take.v1.json
+    resources:
+    # One take, checked against the declared schema by the pack's own tests.
+    - kind: example
+      path: examples/take-studio-tour.json
+# The reference a timeline clip keeps back to the take it was cut from. It is
+# not a document of this pack, so it is declared here rather than under
+# `documents`; one example, read by the pack's own test and the agent's.
+resources:
+- kind: example
+  path: examples/clip-app-recorder.json
 ui:
   recorder:
     type: editor
@@ -48,6 +64,8 @@ ui:
       path: ui/recorder/paste.ts
     - kind: support
       path: ui/recorder/pickups.ts
+    - kind: support
+      path: ui/recorder/takes.ts
     - kind: support
       path: ui/recorder/cueImport.ts
     # What a take asks the camera and microphone for, and what the browser
