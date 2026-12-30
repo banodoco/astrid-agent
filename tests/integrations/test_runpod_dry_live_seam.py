@@ -195,7 +195,9 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
         assert retained is not None
         inputs = _prepare_build_execution(retained, inputs)
     transport, owner = FileTransport(), LeaseOwner()
+    started = []
     def job_start(command, *, job_id):
+        started.append(command)
         return {'id': job_id, 'dir': str(tmp_path / 'pod-agent' / job_id)}
     adapter = SimpleNamespace(placement=transport, lease_owner=owner)
     # cause 9e5a1963a; ruling: machines 11:35 Sat
@@ -211,13 +213,22 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
                      inputs=inputs, invocation_id='task:attempt', task_id='task', attempt_id='attempt',
                      scratch=scratch, progress_path=scratch / 'progress.json', align=align)
     remote = machine.RunPodMachine(adapter).start(lease, job)
-    # The job ships as one handoff archive; the detached start command extracts it on the pod
-    # (`tar -xf job-inputs.tar -C <run root>`), which this test's pod filesystem does the same way.
+    # The job ships as one handoff archive; the product's own detached start command extracts it
+    # on the pod (`tar -xf job-inputs.tar -C <run root> || exit 3`). Run that command's
+    # handoff rows (its extraction, then removal of the archive) as the pod would, so
+    # every file read below was produced by the product's command and not by this test.
+    # Source: CT-11a a21fa799e3 (extraction moved into the existing detached start).
+    assert len(started) == 1
+    handoff = str(Path(remote.remote_root) / 'job-inputs.tar')
     job_path = Path(remote.remote_root) / 'job.json'
-    with tarfile.open(fileobj=io.BytesIO(transport.uploads[str(Path(remote.remote_root) / 'job-inputs.tar')])) as handoff_archive:
-        uploaded_job = handoff_archive.extractfile('job.json').read()
-        handoff_archive.extractall(remote.remote_root, filter='data')
-    assert job_path.read_bytes() == uploaded_job
+    assert not job_path.exists() and Path(handoff).is_file()
+    uploaded = transport.uploads[handoff]
+    rows = [row for row in started[0].splitlines() if row.startswith(('tar -xf ', 'rm -f '))]
+    pod = subprocess.run(['bash', '-c', 'set -e\n' + '\n'.join(rows)], capture_output=True, text=True, timeout=60)
+    assert pod.returncode == 0, pod.stderr
+    assert job_path.is_file() and not Path(handoff).exists()
+    with tarfile.open(fileobj=io.BytesIO(uploaded)) as handoff_archive:
+        assert job_path.read_bytes() == handoff_archive.extractfile('job.json').read()
     shipped = json.loads(job_path.read_bytes())
     dry_values = json.loads(dry_bindings)
     media_bindings = {}
