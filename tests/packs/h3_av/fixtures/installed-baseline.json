@@ -2,6 +2,21 @@
   "schema": "astrid.installed-stock-baseline/v1",
   "digest_rule": "pack-tree-v1",
   "group_tree": "ee5b8b02e0aef42f06aa22ef899eac2d27d00c42",
+  "distribution": {
+    "schema": "astrid.stock-distribution/v1",
+    "commit": "f21d8bc1bb88109a1c18d2d6762c09c528b84b93",
+    "tree": "ee5b8b02e0aef42f06aa22ef899eac2d27d00c42",
+    "layout": "flat: steerable_motion/, nkd/ and dials/ at the repository root, one root commit, no other path",
+    "author": {
+      "name": "Astrid Stock Distribution",
+      "email": "stock-distribution@astrid.invalid"
+    },
+    "date": "2026-12-30T00:00:00+0000",
+    "message": "Astrid stock distribution: steerable_motion, nkd and dials as flat packs",
+    "retrieve": "python -m tests.packs.h3_av.stock_bundle DEST writes DEST as a bare repository and prints this commit; stock_bundle.materialize does the same in tests",
+    "install": "Every consumer manifest row pins repo=<that repository>, commit=this commit and the row's digest; no row names the reviewed source commit, which has no flat pack directories.",
+    "publication": "Not yet published to a hosted repository. The commit id is immutable and reproducible from the committed bundle at any Agent revision that carries this file; hosting the same commit under a name is a separate cutover step that must reproduce this id."
+  },
   "packs": {
     "steerable_motion": {
       "digest": "3c09a0485b953f9a21208bcc3d2f9e29074d1b087f64b0a74912c5819a9714a1",
@@ -25,6 +40,7 @@
     "host": "repository root without subpacks/ and tests/",
     "base": {
       "commit": "eb478967fc9dc7b07663528009fccac3b03641da",
+      "role": "Reviewed source, not the install source: the host sits at the repository root and the children under subpacks/, so this commit has no flat pack directories. The admitted flat distribution is `distribution.commit`.",
       "note": "The host snapshot is the extracted pack at this commit: the repository root without subpacks/ and tests/. Every blob below is that commit's, except the declared overlays; the canonical revision 0a9f98e5 also changes providers/contributions.py and docs/provider-example.md, which the host snapshot does not carry.",
       "blobs": {
         "LICENSE.txt": "d645695673349e3947e8e5ae42332d0ac3164cd7",

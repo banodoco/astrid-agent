@@ -5,10 +5,44 @@
     "nkd": "f8ea78702a1ef97feb098185ab070ae8e271158b",
     "dials": "3f029d0d23af394c5cf00282ccb76767dec653e7"
   },
-  "note": "Upstream subpacks/nkd and subpacks/dials at this commit are byte-identical to the EX-4 copies in tests/fixtures/steerable_motion, minus their pack-local tests. The host refuses both whole at admission; these two copies carry only the changes admission requires.",
+  "upstream_blobs": {
+    "nkd": {
+      "NOTICE": "91fbe0cc603fbb4f51bc973a71fa14058e6e5e8a",
+      "README.md": "c2dd2f48ae344d0310f3e4adf3cfe1c5ada02791",
+      "conftest.py": "df48716ad1c75d3522db64bad6c788597b160047",
+      "docs/SKILL.md": "90096d1ab73f6d38680bbe8829ec3345135e72aa",
+      "docs/recipes/curve-guided-action.json": "ae3e3adf8492babd1ec7df82b47b5dbe32910514",
+      "docs/templates/nkd-availability.md": "48c4c2edda827827b0237eb8e4ecf0ec45a17aaf",
+      "extensions/steerable_motion.provider/nkd.yaml": "2ba9390fd4a26a593a98c11b530a2e386606645f",
+      "media_curve.py": "e412f134b24c476ce498f8f10abe2aafcc37c04f",
+      "node-source.json": "d195f52ba112419ed1f5506b893b471929857909",
+      "pack.yaml": "3bc23088f7f2a1a45f84d5d0a1cd2bbdbd0ef065",
+      "test_media_curve.py": "58fc25f8cb0bbd1b0db6616e6245de4a7005dabd"
+    },
+    "dials": {
+      "comfy_nodes/__init__.py": "c156d06cc53c0df3d3cc93c1483dc21baa007eab",
+      "conftest.py": "1962e98560b1ecddc9e285f08f1a7a1f00548938",
+      "docs/SKILL.md": "97dfb52629aaa988058c5143115bb32a784f3dae",
+      "docs/templates/steer-a-shot-with-a-dial.md": "3a4a1d51770b1a747433181f08bbebad2b3d14bc",
+      "extensions/steerable_motion.provider/rack.yaml": "646a05c1c8ac00ce9e8ac6a773c8b5442bbcb6be",
+      "node-source.json": "741470b8dcbfdcba542f63c736a8808ef27b57d1",
+      "pack.yaml": "c8264fde95ddf1e20bc3988246b29aa7ecfe44c5",
+      "source-contract.json": "96dc8cbbfe30a15c50fb2c518dcee821b2c07100",
+      "test_dial_loader.py": "ee3c5523076f15076c3afd590ff37b7b9ea4cae6",
+      "test_source_package.py": "48777ab4af83d5e88ebe205162def064229b40f8"
+    }
+  },
+  "note": "Upstream subpacks/nkd and subpacks/dials at this commit, minus the pack-local tests named under `omitted`, with only the changes named under `changes`. Every other file is byte-identical to its blob in `upstream_blobs`; the conformance test refuses any path that differs, is missing or is added without being named here. The host refuses both upstream children whole at admission; these two copies carry only the changes admission requires.",
   "changes": {
     "nkd/extensions/steerable_motion.provider/nkd.yaml": "Dropped the undeclared top-level `id`; added the required `version`, `summary`, `example` and `effects`.",
     "dials/pack.yaml": "Dropped the `comfy_nodes/__init__.py` implementation resource.",
     "dials/comfy_nodes/__init__.py": "Removed. It imports torch, which pack admission refuses; the loader stays sourced from the pinned poms_packs blob named in node-source.json."
+  },
+  "omitted": {
+    "nkd/conftest.py": "Pack-local test scaffolding; not part of the installed pack.",
+    "nkd/test_media_curve.py": "Pack-local test; not part of the installed pack.",
+    "dials/conftest.py": "Pack-local test scaffolding; not part of the installed pack.",
+    "dials/test_dial_loader.py": "Pack-local test; not part of the installed pack.",
+    "dials/test_source_package.py": "Pack-local test; not part of the installed pack."
   }
 }

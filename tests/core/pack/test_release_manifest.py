@@ -14,6 +14,7 @@ from astrid.core.pack.release_manifest import install_release_manifest, load_rel
 from astrid.core.pack.transaction import install_group, read_group, rollback_group
 
 from tests.core.pack.test_transaction import Repository, accepted_refresh
+from tests.packs.h3_av.stock_bundle import CONSUMERS
 
 
 def release(repo: Repository, *pack_ids: str) -> dict:
@@ -615,3 +616,93 @@ def test_stock_group_is_repinned_to_one_commit_as_a_whole(tmp_path: Path) -> Non
     assert pack_digest(root / "steerable_motion") != sb.baseline()["packs"]["steerable_motion"]["digest"]
     assert pack_digest(root / "user_owned") == user
     assert read_pin(root / "user_owned" / "PIN")["origin"] == "user"
+
+
+@pytest.mark.parametrize("consumer", CONSUMERS)
+def test_every_consumer_installs_the_recorded_flat_distribution_without_a_scratch_commit(tmp_path: Path, consumer: str) -> None:
+    """Each consumer row and the CP-8 stage resolve one retrievable flat commit and install exactly it."""
+    from astrid.core.pack.release_manifest import verify_release_default
+    from tests.packs.h3_av import stock_bundle as sb
+
+    recorded = sb.baseline()["distribution"]
+    distribution = sb.Distribution(tmp_path)
+    # The revision is the recorded one: flat, three packs, no reviewed-source layout, the baseline's tree.
+    assert distribution.commit == recorded["commit"] and recorded["tree"] == sb.baseline()["group_tree"]
+    assert sb._git(distribution.bare, "rev-parse", f"{distribution.commit}^{{tree}}") == recorded["tree"]
+    assert {path.split("/")[0] for path in distribution.listing()} == set(sb.STOCK)
+    assert not any(path.startswith("subpacks/") for path in distribution.listing())
+    assert recorded["commit"] != sb.baseline()["source"]["base"]["commit"]
+
+    manifest = sb.distribution_manifest(distribution, consumer)
+    assert {pin["commit"] for pin in manifest["packs"].values()} == {recorded["commit"]}
+    assert {pin["repo"] for pin in manifest["packs"].values()} == {str(distribution.bare)}
+    root = tmp_path / "Astrid" / "packs"
+    sb.install(manifest, root)
+
+    published = sb.baseline()["packs"]
+    assert set(read_group(root).paths) == set(sb.STOCK)
+    for pack_id in sb.STOCK:
+        assert pack_digest(root / pack_id) == published[pack_id]["digest"]
+        assert verify_release_default(root / pack_id, manifest["packs"][pack_id])["origin"] == "default"
+        pin = read_pin(root / pack_id / "PIN")
+        assert (pin["commit"], pin["origin"]) == (recorded["commit"], "default")
+    assert sb.measure(tmp_path / "again")["group_tree"] == recorded["tree"]
+
+
+def test_a_mixed_or_unretrievable_distribution_revision_is_refused_untouched(tmp_path: Path) -> None:
+    """One pack at another revision, a wrong digest, or the reviewed source commit installs nothing."""
+    from tests.packs.h3_av import stock_bundle as sb
+
+    distribution = sb.Distribution(tmp_path)
+    consumer = sb.CONSUMERS[0]
+    manifest = sb.distribution_manifest(distribution, consumer)
+    # A later flat revision of the same repository: only nkd's README differs.
+    work = tmp_path / "later"
+    sb._git(tmp_path, "clone", "-q", str(distribution.bare), str(work))
+    readme = work / "nkd" / "README.md"
+    readme.write_text(readme.read_text(encoding="utf-8") + "\nlater\n", encoding="utf-8")
+    sb._git(work, "-c", "user.name=Later", "-c", "user.email=later@example.invalid", "commit", "-q", "-am", "later")
+    later = sb._git(work, "rev-parse", "HEAD")
+    sb._git(work, "push", "-q", "origin", "HEAD:refs/heads/main")
+    assert later != distribution.commit
+
+    mixed = {**manifest, "packs": {**manifest["packs"], "nkd": {**manifest["packs"]["nkd"], "commit": later,
+                                                                 "digest": pack_digest(work / "nkd")}}}
+    wrong = {**manifest, "packs": {**manifest["packs"], "dials": {**manifest["packs"]["dials"], "digest": "0" * 64}}}
+    source = sb.baseline()["source"]["base"]["commit"]
+    reviewed = {**manifest, "packs": {pack_id: {**pin, "commit": source} for pack_id, pin in manifest["packs"].items()}}
+    for index, (refused, code) in enumerate(((mixed, "invalid_release_manifest"), (wrong, "pin_mismatch"),
+                                             (reviewed, "unreachable_revision"))):
+        root = tmp_path / f"refused-{index}" / "packs"
+        with pytest.raises(PackInstallError) as refusal:
+            sb.install(refused, root)
+        assert refusal.value.code == code
+        assert not root.exists() or not read_group(root).paths
+
+    # The same manifest at the one recorded commit installs, so the refusals above were about the pins alone.
+    root = tmp_path / "ok" / "packs"
+    sb.install(manifest, root)
+    assert set(read_group(root).paths) == set(sb.STOCK)
+
+
+def test_the_stock_children_differ_from_the_reviewed_source_only_by_recorded_edits() -> None:
+    """Every difference between a flat child and its upstream subpack is named in source.json; nothing else."""
+    from tests.packs.h3_av import stock_bundle as sb
+
+    record = sb.source_record()
+    seen: set[str] = set()
+    for child in sb.CHILDREN:
+        upstream = record["upstream_blobs"][child]
+        actual = {path.relative_to(sb.BUNDLE / child).as_posix(): sb.blob_id(path.read_bytes())
+                  for path in (sb.BUNDLE / child).rglob("*") if path.is_file() and "__pycache__" not in path.parts}
+        differing = {path for path in upstream.keys() | actual.keys() if upstream.get(path) != actual.get(path)}
+        declared = {key.split("/", 1)[1] for key in (*record["changes"], *record["omitted"]) if key.split("/", 1)[0] == child}
+        assert differing == declared, (child, sorted(differing ^ declared))
+        seen |= {f"{child}/{path}" for path in declared}
+        # The recorded upstream blobs are the recorded upstream tree.
+        assert sb.tree_id(upstream) == record["trees"][child]
+    assert seen == {*record["changes"], *record["omitted"]}
+    # Edits to content are the two admission changes; the rest of the difference is dropped pack-local tests.
+    assert all(Path(key).name.startswith(("test_", "conftest")) for key in record["omitted"])
+    assert {key for key in record["changes"]} == {
+        "nkd/extensions/steerable_motion.provider/nkd.yaml", "dials/pack.yaml", "dials/comfy_nodes/__init__.py"}

@@ -242,6 +242,42 @@ def test_h3_nkd_candidate_reconcile_and_explicit_readd(venue):
     assert tree_snapshot(root / "user_owned") == user_before
 
 
+def test_stock_group_candidate_delivers_the_recorded_distribution_and_rolls_back(venue, tmp_path):
+    """The adapter installs the recorded flat revision as published: its commit, its digests, no scratch commit."""
+    from tests.core.pack.test_transaction import tree_snapshot
+    from tests.packs.h3_av import stock_bundle as sb
+
+    _, root, candidate = venue
+    distribution = sb.Distribution(tmp_path / "distribution")
+    published = sb.baseline()
+    old = candidate("old-empty", {"agent": {"sha": "fixture"}, "packs": {}})
+    delivery.prepare()
+    delivery.apply()
+    before = tree_snapshot(root)
+
+    for consumer in sb.CONSUMERS:
+        manifest = sb.distribution_manifest(distribution, consumer)
+        assert {pin["commit"] for pin in manifest["packs"].values()} == {published["distribution"]["commit"]}
+        assert set(manifest["packs"]) == set(published["consumers"][consumer]["packs"]) == set(sb.STOCK)
+    new = candidate("new-stock", manifest)
+    prepared = delivery.prepare()
+    assert tree_snapshot(root) == before
+    assert set(prepared["proofs"]) >= set(sb.STOCK)
+
+    applied = delivery.apply(previous=old)
+    assert applied["status"] == "applied"
+    for pack_id in sb.STOCK:
+        assert applied["proofs"][pack_id]["permissions"]["digest"] == published["packs"][pack_id]["digest"]
+        assert pack_digest(root / pack_id) == published["packs"][pack_id]["digest"]
+        assert verify_release_default(root / pack_id, manifest["packs"][pack_id])["origin"] == "default"
+        assert read_pin(root / pack_id / "PIN")["commit"] == published["distribution"]["commit"]
+    assert delivery.needs_repair() == {"needed": False}
+    assert delivery.apply(previous=new)["status"] == "unchanged"
+
+    delivery.rollback(previous=old)
+    assert not any((root / pack_id).exists() for pack_id in sb.STOCK)
+
+
 def test_stock_group_candidate_delivers_the_published_baseline_and_rolls_back(venue):
     """The adapter delivers host, nkd and dials at the published pins; rollback returns the prior pair."""
     from tests.core.pack.test_transaction import tree_snapshot

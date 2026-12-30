@@ -7,16 +7,26 @@ none embedding another, pinned together at one commit.
 
 * The host is ``tests/fixtures/steerable_motion/steerable_motion``, the EX-4 snapshot.
 * ``nkd`` and ``dials`` are ``fixtures/stock_bundle``. They are the Steerable-Motion
-  ``subpacks`` at the snapshot commit with the two changes the host's admission requires
-  (``fixtures/stock_bundle/source.json``). The EX-4 copies under ``tests/fixtures``
-  stay as frozen, and refused, evidence of what upstream ships.
+  ``subpacks`` at the reviewed commit with the two changes the host's admission requires
+  and without their pack-local tests (``fixtures/stock_bundle/source.json`` names every
+  difference by blob). The EX-4 copies under ``tests/fixtures`` stay as frozen, and
+  refused, evidence of what upstream ships.
+
+Two revisions are kept apart. The *reviewed source* is ``banodoco/Steerable-Motion`` at
+``source.base.commit``: it holds the host at its root and the children under ``subpacks/``,
+so it has no flat pack directories and cannot be installed as a group. The *admitted flat
+distribution* is the one commit ``distribution.commit`` of ``installed-baseline.json``: the
+three flat packs and nothing else, built here deterministically from the committed bundle
+(:func:`materialize`), so any consumer reproduces the same immutable commit id and installs
+from it without a commit of their own.
 
 ``installed-baseline.json`` is the one published baseline: what a clean install of this
 bundle must reproduce, byte for byte. The four Release 18 consumers resolve their pins
-from it and from nothing a test built in scratch.
+(digests *and* the distribution commit) from it and from nothing a test built in scratch.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -44,6 +54,32 @@ _IGNORE = shutil.ignore_patterns("__pycache__")
 
 def baseline() -> dict[str, Any]:
     return json.loads(BASELINE.read_text(encoding="utf-8"))
+
+
+def source_record() -> dict[str, Any]:
+    """The conformance record of the two children against the reviewed source."""
+    return json.loads((BUNDLE / "source.json").read_text(encoding="utf-8"))
+
+
+def blob_id(data: bytes) -> str:
+    """The git blob id of a file's bytes, computed without git."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def tree_id(blobs: dict[str, str]) -> str:
+    """The git tree id of a tree of regular files given as ``{path: blob id}``, computed without git."""
+    entries: dict[str, Any] = {}
+    for path, blob in blobs.items():
+        head, _, rest = path.partition("/")
+        if rest:
+            entries.setdefault(head, {})[rest] = blob
+        else:
+            entries[head] = blob
+    body = b""
+    for name, entry in sorted(entries.items(), key=lambda item: item[0] + ("/" if isinstance(item[1], dict) else "")):
+        mode, target = ("40000", tree_id(entry)) if isinstance(entry, dict) else ("100644", entry)
+        body += f"{mode} {name}".encode() + b"\0" + bytes.fromhex(target)
+    return hashlib.sha1(b"tree %d\0" % len(body) + body).hexdigest()
 
 
 def stage(work: Path, ids: tuple[str, ...] = STOCK) -> None:
@@ -75,16 +111,79 @@ def measure(scratch: Path) -> dict[str, Any]:
     return {"packs": packs, "group_tree": group_tree}
 
 
+def materialize(destination: Path) -> str:
+    """Build the recorded flat distribution as a bare git repository and return its commit id.
+
+    The commit is a pure function of the committed bundle and the identity recorded in
+    ``installed-baseline.json`` (``distribution``): one root commit over a tree holding
+    exactly ``steerable_motion/``, ``nkd/`` and ``dials/``, with fixed author, date and
+    message. Nothing in it comes from the machine, the clock or the caller, so the id is the
+    one the baseline records on every machine and in every checkout.
+    """
+    record = baseline()["distribution"]
+    work = destination.parent / f".{destination.name}-work"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    stage(work)
+    _git(work, "init", "-q", "-b", "main")
+    _git(work, "-c", "core.autocrlf=false", "add", "-A")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": record["author"]["name"], "GIT_AUTHOR_EMAIL": record["author"]["email"],
+           "GIT_COMMITTER_NAME": record["author"]["name"], "GIT_COMMITTER_EMAIL": record["author"]["email"],
+           "GIT_AUTHOR_DATE": record["date"], "GIT_COMMITTER_DATE": record["date"]}
+    tree = _git(work, "write-tree")
+    commit = subprocess.run(["git", "-C", str(work), "commit-tree", tree, "-m", record["message"]], check=True,
+                            text=True, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
+    _git(work, "update-ref", "refs/heads/main", commit)
+    shutil.rmtree(destination, ignore_errors=True)
+    _git(work.parent, "clone", "-q", "--bare", str(work), str(destination))
+    shutil.rmtree(work)
+    return commit
+
+
+class Distribution:
+    """The recorded flat distribution, retrieved: a bare repository holding exactly the baseline's commit.
+
+    ``commit`` is read from the baseline, not from the repository this built, and the
+    constructor refuses a build that does not reproduce it. A manifest made from this
+    object therefore names the published revision, whatever machine built the repository.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.bare = root / "distribution.git"
+        self.commit = baseline()["distribution"]["commit"]
+        built = materialize(self.bare)
+        assert built == self.commit, f"the committed bundle no longer builds the recorded distribution: {built}"
+
+    def listing(self) -> list[str]:
+        """Every path in the distribution's commit, as ``git ls-tree -r --name-only`` reads it."""
+        return _git(self.bare, "ls-tree", "-r", "--name-only", self.commit).splitlines()
+
+
 def resolve(consumer: str) -> dict[str, dict[str, Any]]:
-    """The pins one consumer installs: the published baseline's rows, never a measurement."""
+    """The pins one consumer installs: the published baseline's rows and distribution commit, never a measurement."""
     data = baseline()
     assert consumer in data["consumers"], consumer
-    return {pack_id: {"digest_rule": data["digest_rule"], **data["packs"][pack_id]}
+    return {pack_id: {"digest_rule": data["digest_rule"], "commit": data["distribution"]["commit"],
+                      **data["packs"][pack_id]}
             for pack_id in data["consumers"][consumer]["packs"]}
 
 
+def distribution_manifest(source: Distribution, consumer: str) -> dict[str, Any]:
+    """The default manifest one consumer installs: published digests at the one recorded distribution commit."""
+    return {"agent": {"sha": "fixture"}, "packs": {
+        pack_id: {"repo": str(source.bare), "commit": pin["commit"], "digest_rule": pin["digest_rule"],
+                  "digest": pin["digest"]} for pack_id, pin in resolve(consumer).items()}}
+
+
 def pinned_manifest(source: "StockSource", consumer: str) -> dict[str, Any]:
-    """The default manifest one consumer installs: the published digests, the source's one commit."""
+    """The upgrade-scenario manifest: published digests, re-pinned to the scratch source's own commit.
+
+    This substitutes ``StockSource.commit`` for the recorded one, so it is only for scenarios
+    that need a scratch repository beside the stock group (a retired child, an unrelated user
+    pack, a second commit). It never stands for how a consumer installs; that is
+    :func:`distribution_manifest`.
+    """
     pins = resolve(consumer)
     return {"agent": {"sha": "fixture"}, "packs": {
         pack_id: {"repo": str(source.bare), "commit": source.commit, "digest_rule": pin["digest_rule"],
@@ -195,3 +294,13 @@ def run_stock_fixture(root: Path, project: Path) -> dict[str, dict[str, Any]]:
     done = subprocess.run([sys.executable, "-c", _RUN, str(root / HOST), str(project)], check=True, env=env,
                           text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     return json.loads(done.stdout)
+
+
+if __name__ == "__main__":
+    # Retrieve the recorded flat distribution: ``python -m tests.packs.h3_av.stock_bundle DEST``
+    # writes ``DEST`` as a bare repository and prints the commit the baseline records.
+    target = Path(sys.argv[1]).resolve()
+    commit = materialize(target)
+    recorded = baseline()["distribution"]["commit"]
+    print(commit)
+    sys.exit(0 if commit == recorded else f"does not reproduce the recorded distribution {recorded}")
