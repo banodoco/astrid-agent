@@ -87,10 +87,15 @@ def test_empty_bootstrap_first_clip_client_commit_exact_reload_inverse_redo(
     assert opened.ok, opened.as_dict()
     assert opened.data['bundle']['parent']['clips'] == []
     track = capture_track_create(opened.data['bundle'], 'parent', {
-        'id': 'first-track', 'kind': 'visual', 'role': 'output', 'opaque': [None, False]})
+        'id': 'first-track', 'kind': 'visual', 'role': 'output'})
     tracked = commit([track], 'create-track')
     before = reload_document(tracked)
     row = literal_row(**({'speed': None} if nullable_speed else {}))
+    # The renderer reads a text clip's payload from ``clip.text`` and ignores
+    # the retired ``params.text`` spelling, so the recipe's literal row is
+    # committed with the structured payload the readers open.
+    row.pop('params')
+    row['text'] = {'content': 'First'}
     add = capture_clip_add(bundle_from_document(before), 'parent', row)
     created = commit([add], 'create-first-clip')
     document = reload_document(created)

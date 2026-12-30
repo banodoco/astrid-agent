@@ -476,7 +476,14 @@ def _normalize_clip_for_validation(clip: dict[str, Any]) -> dict[str, Any]:
         normalized["from"] = normalized.pop("from_")
     for key in _CLIP_EDITOR_METADATA_KEYS:
         normalized.pop(key, None)
-    return normalized
+    # Main writes an explicit ``null`` for a clip default it has not set
+    # (``from``/``speed``, and any editor key it keeps verbatim on the row).
+    # Both readers already read that as absence: the renderer defaults it
+    # (``clip.from ?? 0``, ``clip.speed ?? 1``) and Runtime's timeline
+    # inspection does the same.  The validation view drops null-valued keys
+    # rather than asking the strict shared schema to accept a value no reader
+    # reads; the persisted timeline keeps them unchanged.
+    return {key: value for key, value in normalized.items() if value is not None}
 
 def _known_timeline_payload(config: Mapping[str, Any]) -> dict[str, Any]:
     """Build the shared-schema view without editor-owned opaque metadata.
