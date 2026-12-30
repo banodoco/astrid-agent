@@ -13,6 +13,7 @@ touching a real stack.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -157,6 +158,47 @@ def test_a_failing_file_is_recorded_and_the_walk_keeps_going(tmp_path: Path) -> 
     ]
     assert rows["notes.txt"]["skipped"] is True
     json.dumps(result.data)
+
+
+class _CloneRuntime:
+    """A clone-capable Runtime: it refuses a source that is not absolute."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.paths: list[str] = []
+
+    def clone_project_media(self, project_id, path, identity, media_type, **kwargs):
+        self.calls.append(("media-imports/clones", kwargs["filename"]))
+        self.paths.append(path)
+        if not os.path.isabs(path):
+            raise WorkspaceClientError(422, "validation_error", "clone source must be an absolute path")
+        return {
+            "data": {
+                "status": "completed",
+                "asset_id": "sha256:" + kwargs["filename"],
+                "object_id": "obj-" + kwargs["filename"],
+                "generation_id": "gen-" + kwargs["filename"],
+                "variant_id": "var-" + kwargs["filename"],
+                "filename": kwargs["filename"],
+                "transfer": "cloned",
+            },
+            "receipt": None,
+        }
+
+
+def test_a_relative_folder_imports_every_file_from_an_absolute_path(tmp_path: Path, monkeypatch) -> None:
+    source = _video(tmp_path / "shots" / "clip.mp4")
+    runtime = _CloneRuntime()
+    monkeypatch.chdir(tmp_path)
+
+    result = RemoteMedia(runtime).import_directory(project="demo", directory=Path("shots"))
+
+    rows = _rows(result)
+    assert list(rows) == ["clip.mp4"]
+    assert runtime.calls == [("media-imports/clones", "clip.mp4")]
+    assert all(os.path.isabs(path) for path in runtime.paths)
+    assert os.path.samefile(runtime.paths[0], source)
+    assert rows["clip.mp4"]["placeable"] is True
 
 
 def test_dry_run_lists_planned_keys_and_skips_without_importing(tmp_path: Path) -> None:

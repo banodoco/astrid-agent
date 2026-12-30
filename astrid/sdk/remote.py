@@ -102,12 +102,22 @@ def clone_first_media_import(
     read back, else the clone is retried, because the Runtime may have cloned
     already and a second write under one key is not safe.  Returns the Runtime
     response and ``"cloned"`` or ``"streamed"``.
+
+    The route opens this path itself and refuses a relative one with a
+    ``validation_error`` before it clones anything, so the caller's path is
+    made absolute here — ``astrid media import ./shot.png`` is the documented
+    spelling.  An absolute path is passed through unchanged, so the file the
+    Runtime is told about, its ``os.stat`` identity and the key built from them
+    stay exactly what the caller named.
     """
     clone = getattr(client, "clone_project_media", None)
     if clone is None:
         # A client with no clone call cannot have cloned anything: nothing was
         # written, so streaming under this key is unambiguous.
         return stream(), "streamed"
+    path = Path(path).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
 
     def send() -> Any:
         return clone(str(project), str(path), dict(identity), media_type, idempotency_key=key,
@@ -2007,7 +2017,8 @@ class RemoteMedia(_RemoteFamily):
         placeable.  The result names the ``generation_id`` and ``variant_id`` it
         may be placed by and says whether it was ``cloned`` or ``streamed``; the
         default idempotency key comes from the file's identity and path, so
-        re-importing one path replays to the same generation.
+        re-importing one path replays to the same generation.  ``path`` may be
+        relative (``./shot.png``), read from the working directory.
         """
         realm_error = self._managed_realm_error(realm, idempotency_key=idempotency_key)
         if realm_error is not None:
