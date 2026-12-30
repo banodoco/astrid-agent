@@ -46,15 +46,26 @@ The same four come over MCP as `documents_list`, `documents_show`, `documents_cr
 Rules that keep your edits and the panel's from fighting:
 
 - Keep every existing `id` exactly as it is. A new card, line, point or pickup gets a new id of its own; two items sharing one id make the script unreadable and the panel will refuse to open it.
-- Send the whole document, never a fragment, and pass back the `--expected-version` you read. A write refused for a stale version means someone else wrote first: read the document again, reapply your change to what is there now, and write again.
+- Send the whole document, never a fragment, and pass back the `--expected-version` you read.
+- A write refused for a stale version means someone else wrote first. Read the document again and compare each item you changed, by its `id`, with what you read before: if every one of them is still where it was and says what it said, reapply your change to what is there now and write again. If one of them was changed, moved or removed, stop: tell the person what is different now, and ask which to keep. Check the pickups again before any removal, because the other write may have added one.
 - Leave `schema` and `subject` alone, and `archived_at` as `null` unless the script is being put away.
 
 ## Cards and pickups
 
-To add a card, append one to `cards`; to move it, reorder `cards`; to take it out, leave it out and keep the rest in order — the same for `lines` inside a card, and for `points`.
+To add a card, append one to `cards`; to move it, reorder `cards`; the same for `lines` inside a card, and for `points`.
+
+**Check the pickups before you remove a line, or a card that holds lines.** A pickup's `line_id` must name a line that is still in the script, whatever its `status` — `open`, `recorded` or `dismissed` — and the panel refuses to open a script where one does not. List the pickups that point at what you are about to remove:
+
+```bash
+jq '[.pickups[] | select(.line_id == "l2") | {id, status, title}]' script.json   # once per line id you would remove
+```
+
+- None point at it: leave the line (or the card) out and keep the rest in order.
+- Some do: do not remove it yet, and do not touch the pickups. Tell the person which pickups are on it and what each one is (its `title` and `status`), and ask: keep the line, retarget the pickups to a line that stays (say which), or delete the pickups. A `recorded` or `dismissed` pickup is the record of what they did, so deleting it loses that record — say so. Making a pickup `dismissed` does not free its line; it stays in the document and still points at the line.
+- Only after they answer, make exactly that change in the same write as the removal, and say what you did.
 
 A pickup is one line said differently: `line_id` names the line it replaces, `text_override` is the replacement wording (`null` reads the card's line as it stands, which is what the panel shows), and `points`, `direction` and `target_seconds` override the card's when they are set. Make a new one `open`, and reword it by writing its `text_override`.
 
-`status` belongs to the person. `recorded` and `dismissed` say what they did with the words, and only they know that, so **change `status` only when they ask you to** — never to tidy up, and never to close a pickup you think has been dealt with. Two things follow. When you are asked to set it, set exactly the one asked for and say what you set. And when a pickup is not needed any more, ask: a pickup that is wrong as words is reworded or deleted, while one that was read or set aside is left as it is, because that is the record of what happened.
+`status` belongs to the person. `recorded` and `dismissed` say what they did with the words, and only they know that, so **change `status` only when they ask you to** — never to tidy up, and never to close a pickup you think has been dealt with. Two things follow. When you are asked to set it, set exactly the one asked for and say what you set. And when a pickup is not needed any more, ask: a pickup that is wrong as words is reworded, or deleted once they agree, while one that was read or set aside is left as it is, because that is the record of what happened.
 
 The panel reads again when it is shown and when the window comes back, so after a write, say in one line what changed.
