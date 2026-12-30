@@ -185,8 +185,12 @@ def _release_manifest(manifest: Mapping[str, Any] | None) -> Mapping[str, Any]:
 
 def _packages() -> dict[str, str]:
     import importlib.metadata
-    return {dist.metadata.get("Name", "").lower().replace("_", "-").replace(".", "-"): dist.version
-            for dist in importlib.metadata.distributions() if dist.metadata.get("Name")}
+    packages: dict[str, str] = {}
+    for dist in importlib.metadata.distributions():
+        name = dist.metadata["Name"]
+        if name:
+            packages[name.lower().replace("_", "-").replace(".", "-")] = dist.version
+    return packages
 
 
 def _registry(registry: Any) -> Any:

@@ -738,9 +738,10 @@ def _provider_rows(parsed: CapabilityQuery, points: Sequence[Any], registry: Any
     for problem in registry.problems():
         if getattr(problem, "point", None) not in {point.id for point in points}:
             continue
-        declared = _manifest_operations(getattr(problem, "path", ""), where=str(getattr(problem, "id", "")))
+        declared_operations = _manifest_operations(getattr(problem, "path", ""),
+                                                   where=str(getattr(problem, "id", "")))
         if not any(item.operation == parsed.operation and item.version == parsed.version
-                   for item in declared):
+                   for item in declared_operations):
             continue
         limitations.append(_remedy(*_problem_reason_fix(problem)))
     choices.sort(key=lambda row: row["provider"])
