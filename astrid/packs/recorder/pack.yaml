@@ -48,6 +48,8 @@ ui:
       path: ui/recorder/paste.ts
     - kind: support
       path: ui/recorder/pickups.ts
+    - kind: support
+      path: ui/recorder/cueImport.ts
 extensions:
   astrid:
     skills:
