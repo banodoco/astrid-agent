@@ -1185,7 +1185,9 @@ class TimelineSession:
             _claim_flight({'flight': copy.deepcopy(flight)})
             body = json.loads(flight['body'])
             logical_key = flight.get('logical_key', flight['key'] if flight.get('explicit_key') else None)
-            if (flight['path'] != self.path or logical_key != key
+            if logical_key != key:
+                raise TimelineEditError('in-flight request is immutable; retry its original payload and key')
+            if (flight['path'] != self.path
                     or body['project_id'] != self.project_id or body['timeline_id'] != self.timeline_id
                     or body.get('dry_run', False) != dry_run or body['source'] != {'via': via}
                     or not matches(body)):
