@@ -8,20 +8,8 @@ import { useEffect, useRef, useState } from 'react';
 import type { LocalTake, LocalTakes } from '../../localTakes';
 import type { Script } from '../../script';
 import type { FileSink } from '../../services';
-import { parsePcmMime, wavFile } from '../../voiceCapture';
+import { playable } from '../../playable';
 import { length, visitName } from './run';
-
-/**
- * The bytes to play or download: the repaired copy when there is one, otherwise
- * what was saved. Voice pieces are headerless sound, so they are given a WAV header.
- */
-export async function playable(takes: LocalTakes, take: LocalTake): Promise<Blob> {
-  const repaired = await takes.readRepaired(take.id);
-  if (repaired !== null) return repaired;
-  const raw = await takes.read(take.id);
-  const pcm = parsePcmMime(take.mime);
-  return pcm === null ? raw : wavFile(pcm, raw);
-}
 
 const JUMP =
   'rounded-sm border border-border px-1.5 py-0.5 text-xs text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';

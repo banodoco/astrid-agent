@@ -92,12 +92,17 @@ def test_every_tool_the_guide_names_exists() -> None:
     assert named <= set(tools), f"the guide names tools that do not exist: {sorted(named - set(tools))}"
 
 
-def test_the_guide_says_recording_is_the_persons_and_their_takes_are_on_their_device() -> None:
+def test_the_guide_says_recording_is_the_persons_and_where_their_takes_live() -> None:
     said = " ".join(guide_text().lower().split())
 
     assert "recording exists" in said
-    assert "takes stay on the person's device" in said
-    assert "you cannot see them yet" in said
+    # A take on the device is invisible; one added to Astrid is a recorder.take document the agent may read.
+    assert "a take that is only on their device is invisible to you" in said
+    assert "add to astrid" in said
+    assert "--kind recorder.take" in said
+    # What a clip's app.recorder reference means, and that the agent does not place takes.
+    assert "app.recorder.take_id" in said
+    assert "you do not place takes" in said
     # The agent starts nothing and claims nothing about a take it cannot see.
     assert "never start a recording for them" in said
     assert "never say a take exists" in said

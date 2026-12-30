@@ -1,6 +1,6 @@
 ---
 name: recorder
-description: Write and edit the Recorder's scripts, cards and pickups as project data, so the panel in the video editor reads what you wrote. The person records takes in the panel; they stay on their device and you cannot see them yet.
+description: Write and edit the Recorder's scripts, cards and pickups as project data, so the panel in the video editor reads what you wrote. The person records takes in the panel and adds them to Astrid; a take in Astrid is a `recorder.take` document you can read, and a take still on their device is invisible to you.
 ---
 
 # Recorder
@@ -9,7 +9,18 @@ The Recorder is a panel in the video editor with four views of one document: **S
 
 **Recording exists, and it is the person's.** In Record they turn on the camera or microphone, press Record, read the cards, and Stop. A card's `target_seconds` is how long the card should take to say; it is not a take. Never start a recording for them or offer to.
 
-**Takes stay on the person's device, and you cannot see them yet.** A take is kept in their browser until they add it to Astrid, and adding is not something you can do or check from here. You have no way to list, play, count or place a take, so never say a take exists, was kept, or is on the timeline. If they ask, send them to the Takes list under Record.
+**Where takes live.** A take is recorded into the person's browser and stays on their device until they press **Add to Astrid** in Record. Nothing is sent before that, and you cannot add one, start one or press it for them. A take that is only on their device is invisible to you: you cannot list, play, count or place it, so never say a take exists, was kept or is on the timeline unless you have read its document. If they say they recorded one, ask them to add it to Astrid.
+
+Adding stores the recording in the project's gallery and writes one `recorder.take` document for it, then clears the copy on the device. Once it is in Astrid you can read it, and the person sees it under Takes as **In Astrid**:
+
+```bash
+astrid documents list --project <project> --kind recorder.take --json
+astrid documents show --project <project> --json <document-id>
+```
+
+A take document belongs to the script in its `subject.id` and is never a copy of it: `prompts` holds the exact words that were on screen, `marks` the seconds of the take's own media each card covers (empty when the card times could not be matched, with `cards_note` saying why), `completion` is `partial` when recording stopped early (`partial_reason` says why), `audio` is what the browser reported about the sound, and `media` and `generation` name the stored recording. Read a take; do not write one or change one. Archiving is the only edit, and it is `archived_at`.
+
+**What `app.recorder` means.** A timeline clip made from a take carries `app.recorder.take_id`, the document id of that take, and sometimes `mark_id`, one mark of it. It is how you get from a clip back to the words that were read for it: read the take document by that id. Nothing else is stored under `app.recorder`; the words and the media stay in the take. The person puts a take on the timeline with **Add to timeline** (at the playhead, undone with one undo); you do not place takes.
 
 **Words to leave alone while they record.** You cannot tell when a recording is under way, so when the person says they are about to record or are recording, make no changes to the words of the cards being read until they say they have stopped: a card's `title`, `lines` `text`, `points`, `direction` and `target_seconds`, and a pickup's `text_override`, `points` and `direction`. The panel freezes the words when they press Record, so a change made during the take is not what they read, and the take keeps the words it showed. For the same reason, keep every existing card, line, point and pickup `id` as it is: a take names the cards it read by their ids. Other changes, such as adding a card at the end, can be made as normal; say in one line what you changed.
 

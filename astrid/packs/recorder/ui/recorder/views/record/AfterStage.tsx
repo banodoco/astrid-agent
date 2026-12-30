@@ -6,14 +6,20 @@
  * take whose cards could not be matched to the recording says that too. Nothing
  * recorded says nothing was kept. "Record again" and "Done" are the two ways on.
  *
+ * Add to Astrid is the one way the take leaves this device. Once it is in Astrid and the copy here is
+ * cleared, the player goes with it and the take is found under Takes, in Astrid.
+ *
  * Recording a pickup never marks it recorded: the person listens, and then each
  * pickup the take read offers "Mark recorded", which is the pack's own edit like
  * any other and can be undone from Pickups.
  */
 import { useState } from 'react';
+import { canAdd, type AstridHost } from '../../addToAstrid';
 import type { TakeResult } from '../../engine';
 import { openPickups } from '../../pickups';
 import type { RecorderSession } from '../../session';
+import { AddToAstrid } from '../add/AddToAstrid';
+import { useAdder } from '../add/useAdder';
 import { TakePlayer } from './TakePlayer';
 import { length } from './run';
 import type { RecorderState } from './useRecorder';
@@ -25,12 +31,14 @@ const PRIMARY =
 
 export function AfterStage({
   recorder,
+  host,
   result,
   session,
   onAgain,
   onDone,
 }: {
   readonly recorder: RecorderState;
+  readonly host: AstridHost;
   readonly result: TakeResult;
   readonly session: RecorderSession;
   readonly onAgain: () => void;
@@ -39,6 +47,9 @@ export function AfterStage({
   const { services } = recorder;
   const { take } = result;
   const run = recorder.flow.run;
+  const added = useAdder(services.adder).adds.get(take?.id ?? '');
+  // In Astrid and cleared from this device: there is nothing left here to play.
+  const gone = added?.kind === 'added' && added.cleared;
   const [marked, setMarked] = useState<ReadonlySet<string>>(new Set());
   const [refused, setRefused] = useState<readonly string[]>([]);
 
@@ -65,6 +76,8 @@ export function AfterStage({
         <p className="text-sm" role="status">
           Nothing was recorded, so no take was kept.
         </p>
+      ) : gone ? (
+        <p className="text-sm font-medium" role="status">{`Your take is in Astrid (${length(take.duration_seconds)}). You will find it under Takes.`}</p>
       ) : result.outcome === 'complete' ? (
         <p className="text-sm font-medium">{`Your take is saved on this device (${length(take.duration_seconds)}).`}</p>
       ) : (
@@ -85,7 +98,7 @@ export function AfterStage({
         <p className="text-xs leading-relaxed text-muted-foreground">{result.lengthNote}</p>
       )}
 
-      {take === null ? null : (
+      {take === null || gone ? null : (
         <TakePlayer take={take} takes={services.takes} files={services.files} script={session.script} />
       )}
 
@@ -123,8 +136,9 @@ export function AfterStage({
         </div>
       )}
 
-      <div className="flex items-center gap-2">
-        <button type="button" className={PRIMARY} onClick={onAgain}>
+      <div className="flex flex-wrap items-center gap-2">
+        {take === null || gone ? null : <AddToAstrid services={services} host={host} take={take} primary />}
+        <button type="button" className={take === null || gone || !canAdd(host) ? PRIMARY : BUTTON} onClick={onAgain}>
           Record again
         </button>
         <button type="button" className={BUTTON} onClick={onDone}>

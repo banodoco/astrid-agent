@@ -48,7 +48,7 @@
       }
     },
     "generation": {
-      "description": "The generation this take was made from, when the agent made it rather than the creator. `null` for a recording.",
+      "description": "The gallery generation that holds this take's media: the one the recording was imported as, with the variant the project stores. With `media` it is what the timeline needs to place the take. `null` only for a take whose media has no gallery generation.",
       "type": ["object", "null"],
       "additionalProperties": false,
       "required": ["kind", "id", "variant"],
@@ -160,6 +160,16 @@
           "end": { "type": "number" }
         }
       }
+    },
+    "partial_reason": {
+      "description": "Why a `partial` take stopped early, in the words the panel showed. Left out when the take did not stop early.",
+      "type": "string",
+      "maxLength": 600
+    },
+    "cards_note": {
+      "description": "Why the card visits could not be matched to the recording, so `marks` is empty. Left out when they were matched.",
+      "type": "string",
+      "maxLength": 600
     },
     "archived_at": {
       "description": "Null while the take is in use; otherwise when it was archived. Archiving never removes the take or its media.",

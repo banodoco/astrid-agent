@@ -8,7 +8,8 @@ stability: experimental
 support: core
 description: Write a script card by card in the editor, rehearse it aloud, record it
   on camera or voice only, and keep pickups — the lines read differently — beside it.
-  Takes stay on this device until you add them to Astrid.
+  Takes stay on this device until you add them to Astrid, and from there they go on
+  the timeline.
 keywords:
 - recorder
 - script
@@ -93,6 +94,13 @@ ui:
       path: ui/recorder/engineDeps.ts
     - kind: support
       path: ui/recorder/captureLocks.ts
+    # The one file a take is played, downloaded and added as.
+    - kind: support
+      path: ui/recorder/playable.ts
+    # Adding a take to Astrid — import, take document, read-back, then clearing the copy on
+    # the device — and putting a take that is in Astrid on the timeline.
+    - kind: support
+      path: ui/recorder/addToAstrid.ts
     - kind: support
       path: ui/recorder/voiceCapture.ts
     # What the panel takes from the editor session and the browser, and the keys
@@ -136,6 +144,18 @@ ui:
       path: ui/recorder/views/record/run.ts
     - kind: support
       path: ui/recorder/views/record/useRecorder.ts
+    # Add to Astrid: the button, and the takes the project already holds.
+    - kind: support
+      path: ui/recorder/views/add/AddToAstrid.tsx
+    - kind: support
+      path: ui/recorder/views/add/useAdder.ts
+    - kind: support
+      path: ui/recorder/views/add/useAstridTakes.ts
+    # Add to timeline: a take that is in Astrid, and the button that places it.
+    - kind: support
+      path: ui/recorder/views/timeline/AstridTakeRow.tsx
+    - kind: support
+      path: ui/recorder/views/timeline/AddToTimeline.tsx
 extensions:
   astrid:
     skills:

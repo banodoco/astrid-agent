@@ -70,6 +70,7 @@ const RECORDING = {
   capture: 'camera',
   completion: 'complete',
   media: MEDIA,
+  generation: { kind: 'generation', id: 'gen-1', variant: 'var-1' },
   durationSeconds: 11.4,
   audio: AUDIO,
 } as const;
@@ -185,7 +186,7 @@ describe('building and checking a take', () => {
       capture: 'camera',
       completion: 'complete',
       media: MEDIA,
-      generation: null,
+      generation: { kind: 'generation', id: 'gen-1', variant: 'var-1' },
       duration_seconds: 11.4,
       archived_at: null,
     });
