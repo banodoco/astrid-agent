@@ -543,20 +543,40 @@ def test_real_owned_probe_timeout_with_verified_cleanup_degrades(parent_installe
     assert not runtime._UNRESOLVED_PROBE_CUSTODY
 
 def test_missing_home_preserves_windows_probe_environment(parent_installed_runtime, monkeypatch):
+    # Simulate win32 only inside the probe-environment projection: the launch
+    # artefact pins the recording platform, so a global platform mock would
+    # leak into the launch-bound checks. HOME is dropped for the projection
+    # alone, as on a Windows host that never set it. Admission itself runs for
+    # real through the public status call.
     world = parent_installed_runtime
-    monkeypatch.delenv("HOME", raising=False)
-    monkeypatch.setenv("USERPROFILE", str(world.project.parent))
-    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
-    monkeypatch.setenv("NODE_OPTIONS", "--require task-controlled.js")
-    monkeypatch.setenv("PYTHONPATH", "/task-controlled")
-    monkeypatch.setattr(runtime.sys, "platform", "win32")
-    version, reason = runtime._probe_node(world.node, cwd=world.project)
-    assert (version, reason) == ("v20.19.4", None)
+    original_projection = runtime._probe_environment
+
+    def win32_projection(environment=None):
+        with monkeypatch.context() as scoped:
+            scoped.delenv("HOME", raising=False)
+            scoped.setenv("USERPROFILE", str(world.project.parent))
+            scoped.setenv("SYSTEMROOT", r"C:\Windows")
+            scoped.setenv("NODE_OPTIONS", "--require task-controlled.js")
+            scoped.setenv("PYTHONPATH", "/task-controlled")
+            scoped.setattr(runtime.sys, "platform", "win32")
+            return original_projection(environment)
+
+    monkeypatch.setattr(runtime, "_probe_environment", win32_projection)
+    status = runtime.remotion_runtime_status(require_explicit_project=True)
+    assert status.available, status.reason
+    assert len(world.calls) == 1
     probe_env = world.calls[0][1]["env"]
     assert "HOME" not in probe_env
     assert probe_env["USERPROFILE"] == str(world.project.parent)
     assert probe_env["SYSTEMROOT"] == r"C:\Windows"
     assert "NODE_OPTIONS" not in probe_env and "PYTHONPATH" not in probe_env
+    # Admission's HOME->USERPROFILE fallback is what the projection preserves.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(runtime.sys, "platform", "win32")
+        home = str(world.project.parent)
+        runtime.probe_context(environment={"USERPROFILE": home}, python_executable=sys.executable)
+        with pytest.raises(runtime.RemotionValidationError, match="absolute HOME"):
+            runtime.probe_context(environment={"USERPROFILE": "relative"}, python_executable=sys.executable)
 
 def test_windows_stat_fstat_mode_divergence_cannot_block_status(parent_installed_runtime, monkeypatch):
     original = os.fstat
