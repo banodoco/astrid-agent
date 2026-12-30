@@ -24,6 +24,7 @@ from astrid.sdk.timeline._preexisting import PREEXISTING
 from astrid.sdk.timeline.units import LIVE_SCENE
 from astrid.sdk.timeline_checkout import Checkout, TimelineEditError
 from astrid.sdk.timeline_editing import add_authoring_shot
+from astrid.sdk.timeline_live_scenes import live_scene_clip_type
 from astrid.sdk.timeline_opaque import is_opaque
 from astrid.sdk.timeline_restructure import STRUCTURE_KEY, flatten
 
@@ -224,7 +225,7 @@ def _remap_values(value: Any, mapping: Mapping[str, str], parent_key: str = "") 
     if isinstance(value, list):
         return [_remap_values(v, mapping, parent_key) for v in value]
     if isinstance(value, dict):
-        sealed = value.get("clipType") == LIVE_SCENE and isinstance(value.get("app"), dict)
+        sealed = live_scene_clip_type(value) == LIVE_SCENE and isinstance(value.get("app"), dict)
         return {k: copy.deepcopy(child) if is_opaque(parent_key, k)
                 else _remap_app(child, mapping) if sealed and k == "app" else _remap_values(child, mapping, k)
                 for k, child in value.items()}

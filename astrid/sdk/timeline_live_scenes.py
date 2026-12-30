@@ -118,7 +118,7 @@ def _child_clips(body: object) -> list[Any]:
     return clips if isinstance(clips, list) else []
 
 
-def _clip_type(clip: Mapping[str, Any]) -> object:
+def live_scene_clip_type(clip: Mapping[str, Any]) -> object:
     """Runtime's occurrence expansion: ``clipType``, else its ``clip_type`` spelling."""
     return clip["clipType"] if "clipType" in clip else clip.get("clip_type")
 
@@ -127,7 +127,7 @@ def _collect(sources: Iterable[tuple[str, list[Any]]]) -> dict[str, LiveSceneObj
     found: dict[str, LiveSceneObject] = {}
     for path, clips in sources:
         for index, clip in enumerate(clips):
-            if not isinstance(clip, Mapping) or _clip_type(clip) != LIVE_SCENE:
+            if not isinstance(clip, Mapping) or live_scene_clip_type(clip) != LIVE_SCENE:
                 continue
             app = clip.get("app")
             scene = app.get("liveScene") if isinstance(app, Mapping) else None
@@ -182,4 +182,4 @@ def publication_scene_objects(publication: object) -> dict[str, LiveSceneObject]
     return _collect(sources)
 
 
-__all__ = ["LiveSceneObject", "child_authority", "live_scene_objects", "publication_scene_objects", "scene_objects"]
+__all__ = ["LiveSceneObject", "child_authority", "live_scene_clip_type", "live_scene_objects", "publication_scene_objects", "scene_objects"]

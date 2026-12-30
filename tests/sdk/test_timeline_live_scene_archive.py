@@ -591,6 +591,24 @@ def test_ids_that_collide_with_scene_strings_are_not_remapped_inside_the_scene()
     assert {row["shot_id"] for row in prepared["publication"]["shot_revisions"]}.isdisjoint({scene["revision"]})
 
 
+@pytest.mark.parametrize("alias", [False, True], ids=["clipType", "clip_type"])
+def test_a_scene_in_a_shot_named_by_its_revision_is_sealed_under_either_clip_type_spelling(alias):
+    scene = _scene()
+    # the shot's id is the scene's revision string, and the child spells its clip type either way
+    bundle = _placed_scene_bundle(scene, shot_id=scene["revision"], alias=alias)
+    bundle["placements"][0]["occurrence_id"] = HTML
+    bundle["base_placements"] = {HTML: bundle["placements"][0]}
+    bundle["source_mapping"]["placements"] = {HTML: bundle["placements"][0]}
+    internal = bundle["shots"][scene["revision"]]["internal_timeline"]
+    assert ("local_clips" in internal) is alias
+    assert len(live_scene_objects(bundle)) == 2
+    prepared = _prepare(bundle)
+    (revision,) = prepared["publication"]["internal_timeline_revisions"]
+    (clip,) = revision["payload"].get("clips") or revision["payload"]["local_clips"]
+    assert clip["app"]["liveScene"] == scene
+    assert {row["shot_id"] for row in prepared["publication"]["shot_revisions"]}.isdisjoint({scene["revision"]})
+
+
 def test_preparation_that_alters_a_scene_is_refused(monkeypatch):
     from astrid.sdk import timeline_import_prepare
 
