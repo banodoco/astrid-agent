@@ -371,8 +371,9 @@ def test_foreign_schema_origin_is_unavailable(parent_installed_runtime, monkeypa
     assert runtime.remotion_runtime_status(require_explicit_project=True).available
     monkeypatch.setenv(runtime.TIMELINE_SCHEMA_PYTHONPATH_ENV, origin)
     status = runtime.remotion_runtime_status(require_explicit_project=True)
-    assert not status.available
-    assert runtime.TIMELINE_SCHEMA_PYTHONPATH_ENV in status.reason or "timeline schema" in status.reason
+    expected = {"relative/__init__.py": "must be an absolute path",
+                "/foreign/banodoco_timeline_schema/__init__.py": "schema origin differs"}[origin]
+    assert not status.available and expected in status.reason
 
 def test_filmstrip_backend_requires_schema_origin_before_registry_or_render(
     parent_installed_runtime, monkeypatch, tmp_path
@@ -389,7 +390,7 @@ def test_filmstrip_backend_requires_schema_origin_before_registry_or_render(
         lambda *args: launched.append("registry regeneration"),
     )
 
-    with pytest.raises(FileNotFoundError, match="timeline schema"):
+    with pytest.raises(FileNotFoundError, match="schema origin differs"):
         remotion_run.capture_remotion_frames(
             tmp_path / "timeline.json",
             tmp_path / "assets.json",
@@ -480,14 +481,16 @@ def test_real_owned_probe_cleanup_failure_is_fatal_through_host_preflight(
         host.preflight()
     assert caught.value.__cause__.process is child
     assert "simulated live child" in str(caught.value.__cause__.cleanup_error)
-    with pytest.raises(runtime.RemotionProbeCleanupError, match="cleanup is unproved") as repeated:
+    with pytest.raises(runtime.RemotionProbeCleanupError, match="trusted Remotion probe cleanup is unproved") as repeated:
         original_status(require_explicit_project=True)
+    assert repeated.value is probe_error.value
     assert repeated.value.process is child
 
-def test_schema_probe_preserves_real_owned_cleanup_failure(parent_installed_runtime, monkeypatch):
+def test_schema_probe_preserves_real_owned_cleanup_failure(parent_installed_runtime, monkeypatch, tmp_path):
     from astrid.core.execution import process_group
 
     monkeypatch.setattr(runtime, "_UNRESOLVED_PROBE_CUSTODY", [], raising=False)
+    monkeypatch.setattr(runtime, "_UNRESOLVED_VALIDATION_PROBES", [], raising=False)
     child = SimpleNamespace(pid=12347, returncode=None)
     monkeypatch.setattr(process_group, "popen_owned_group", lambda *_args, **_kwargs: child)
     monkeypatch.setattr(child, "communicate", lambda **_kwargs: (_ for _ in ()).throw(
@@ -497,16 +500,25 @@ def test_schema_probe_preserves_real_owned_cleanup_failure(parent_installed_runt
     monkeypatch.setattr(
         process_group, "terminate_group", lambda *_args, **_kwargs: (_ for _ in ()).throw(cleanup)
     )
-    monkeypatch.setattr(runtime, "_owned_probe", parent_installed_runtime.original_probe)
-    schema = Path(parent_installed_runtime.schema)
+    # The schema probe is no longer a direct seam: it runs inside launch
+    # validation, so drive the cleanup failure through that transaction. The
+    # Node version probe is answered normally so the failure is the schema
+    # probe's own custody failure.
+    real_probe, seen = parent_installed_runtime.original_probe, []
 
+    def owned(argv, **kwargs):
+        seen.append(argv)
+        if argv[-1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "v20.19.4\n", ""), {}
+        return real_probe(argv, **kwargs)
+
+    monkeypatch.setattr(runtime, "_owned_probe", owned)
+    env = dict(parent_installed_runtime.environment)
     with pytest.raises(runtime.RemotionProbeCleanupError, match="cleanup is unproved") as caught:
-        # The exact command the launch transaction runs for the schema proof.
-        runtime._owned_probe(
-            [sys.executable, "-X", "utf8", "-I", "-c", runtime._schema_probe_source(),
-             str(schema), str(runtime.REPO_ROOT), "source"],
-            cwd=schema.parent, env={"PATH": os.defpath}, timeout=5,
-        )
+        runtime.prepare_remotion_validation(
+            artifact_directory=tmp_path / "validation", host_environment=env,
+            python_executable=sys.executable, launch_id="e" * 32, contexts={"host": env})
+    assert seen[-1][:5] == [sys.executable, "-X", "utf8", "-I", "-c"]
     assert caught.value.process is child
     assert caught.value.cleanup_error is cleanup
 
@@ -585,7 +597,7 @@ def test_real_isolated_schema_probe_uses_configured_origin(tmp_path):
     result = subprocess.run(
         [sys.executable, "-X", "utf8", "-I", "-c", runtime._schema_probe_source(), str(schema),
          str(source), "source"],
-        cwd=schema.parent, env={"PATH": os.defpath}, capture_output=True, text=True, timeout=120,
+        cwd=schema.parent, env={"PATH": os.defpath}, capture_output=True, text=True, timeout=5,
     )
     assert result.returncode == 0, result.stderr
     assert Path(json.loads(result.stdout)["origin"]) == schema
