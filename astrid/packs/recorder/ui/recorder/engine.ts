@@ -806,14 +806,16 @@ class Engine implements RecorderEngine {
   }
 
   private frameSeen(capture: Capture, captureMs: number): void {
-    const deliveredMs = this.d.now();
     const session = this.session;
     if (!session || session.capture !== capture) {
       capture.framesBeforeStart = true;
       return;
     }
     // Only a tap that was already delivering before `start()` can say which frame the file begins with.
-    if (session.firstSampleMs === undefined && capture.framesBeforeStart && deliveredMs >= session.startedMs) {
+    // It is the first frame CAPTURED after `start()` was called. A frame that was captured before it and
+    // delivered after it was already in flight: the recorder cannot hold it, and taking it as the first
+    // would put the file's start a frame early, and every mark a frame late.
+    if (session.firstSampleMs === undefined && capture.framesBeforeStart && captureMs >= session.startedMs) {
       session.firstSampleMs = captureMs;
       capture.stopTap?.();
       capture.stopTap = null;

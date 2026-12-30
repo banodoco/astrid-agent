@@ -31,7 +31,7 @@ import {
   type MediaMark,
   type WallMark,
 } from '../../../astrid/packs/recorder/ui/recorder/clock';
-import { simulateCamera, simulateVoice, visits, type Scenario, type Simulation } from './clockSim';
+import { random, simulateCamera, simulateVoice, visits, type Scenario, type Simulation } from './clockSim';
 
 const FRAME = 1 / 30;
 const TWENTY_MINUTES = 1200;
@@ -264,6 +264,109 @@ describe('a voice take counted in samples', () => {
     const slow = sim.obs.readings.map((r) => ({ atMs: r.atMs * 1.01, samples: r.samples }));
     expect(mapWavMarks({ ...sim.obs, readings: slow }, marks)).toMatchObject({ reason: 'clocks-disagree' });
     expect(mapWavMarks({ ...sim.obs, totalSamples: 0 }, marks)).toMatchObject({ reason: 'no-length' });
+  });
+});
+
+/** Windows either side of the ones a rate can and cannot be measured over. */
+const WINDOWS = [1.5, 5, 9.9, 10.1, 60];
+/** The first frame is only known to a frame: the one seen can be the neighbour of the one the file starts with. */
+const START_ERRORS = [-FRAME, 0, FRAME];
+
+/** The recording as seen with the first frame exactly `startError` seconds from the one the file starts with. */
+function firstFrameOut(sim: Simulation, startError: number) {
+  return { ...sim.obs, firstSampleMs: sim.fileStartMs + startError * 1000 };
+}
+
+describe('a short take, where a rate cannot be measured', () => {
+  const marksFor = (sim: Simulation) => visits(sim, 2, 17);
+
+  it.each(WINDOWS.flatMap((windowS) => START_ERRORS.map((startError) => [windowS, startError] as const)))(
+    'puts both cards within two frames in a %f s take with the first frame %f s out',
+    (lengthS, startError) => {
+      const sim = simulateCamera({ startedMs: 50_000, startOffsetMs: 300, driftPpm: 150, lengthS, seed: Math.round(lengthS * 100), fps: 30 });
+      const marks = marksFor(sim);
+      const result = accepted(mapWebmMarks(firstFrameOut(sim, startError), marks));
+      const worst = worstError(result.marks, marks, sim.mediaAt, lengthS);
+      expect(worst).toBeLessThanOrEqual(2 * FRAME);
+      // What it claims is never less than what it got wrong.
+      expect(worst).toBeLessThanOrEqual(result.errorS + 1e-9);
+      expect(result.errorS).toBeLessThanOrEqual(DEFAULT_MAX_ERROR_S);
+      expectOrderedInsideFile(result.marks, lengthS);
+      // Too short to measure a rate: the clock is taken to keep time, and no drift is made up.
+      if (lengthS < 10) expect(result.fit).toMatchObject({ rateBasis: 'nominal', driftPpm: 0 });
+    },
+  );
+
+  it('does the same with the browser giving no piece timecodes at all', () => {
+    for (const lengthS of WINDOWS) {
+      const sim = simulateCamera({ startedMs: 50_000, startOffsetMs: 200, driftPpm: -120, lengthS, seed: 41 });
+      const obs = { ...sim.obs, chunks: sim.obs.chunks.map(({ arrivedMs }) => ({ arrivedMs })) };
+      const marks = marksFor(sim);
+      const result = accepted(mapWebmMarks(obs, marks));
+      expect(worstError(result.marks, marks, sim.mediaAt, lengthS)).toBeLessThanOrEqual(2 * FRAME);
+    }
+  });
+
+  it.each([1.5, 5, 9.9])('still refuses a second missing from a %f s take, in seconds and not in ppm', (lengthS) => {
+    const sim = simulateCamera({ startedMs: 50_000, startOffsetMs: 100, driftPpm: 0, lengthS: lengthS + 1, seed: 52 });
+    const marks = marksFor(sim);
+    const result = mapWebmMarks({ ...sim.obs, lengthS }, marks);
+    expect(result).toMatchObject({ ok: false, reason: 'clocks-disagree' });
+    expect(result.ok ? '' : result.detail).toMatch(/file measures .* s, and the time from its first sample to the stop is/);
+  });
+
+  it('refuses a file longer than the time it was recorded for, by the same rule', () => {
+    const sim = simulateCamera({ startedMs: 50_000, startOffsetMs: 100, driftPpm: 0, lengthS: 5, seed: 53 });
+    expect(mapWebmMarks({ ...sim.obs, lengthS: 6 }, marksFor(sim))).toMatchObject({ ok: false, reason: 'clocks-disagree' });
+  });
+
+  it('does not turn the start’s error into drift: a frame out over five seconds is not 6,000 ppm', () => {
+    const sim = simulateCamera({ startedMs: 50_000, startOffsetMs: 250, driftPpm: 0, lengthS: 5, seed: 54 });
+    const result = accepted(mapWebmMarks({ ...firstFrameOut(sim, FRAME), chunks: [] }, marksFor(sim)));
+    expect(result.fit).toMatchObject({ rateBasis: 'nominal', driftPpm: 0 });
+  });
+});
+
+describe('a short voice take, where the readings are too few and too loose to give a slope', () => {
+  /** What the engine reads in a take: a reading every few hundred milliseconds, each as late as the page was busy. */
+  function sparse(lengthS: number, driftPpm: number, seed: number) {
+    const sim = simulateVoice({ driftPpm, lengthS, latencyS: 0.02, seed, firstCapturedMs: 40_000 });
+    const next = random(seed);
+    const readings = sim.obs.readings
+      .filter((_, i) => i % 5 === 4)
+      .map((reading) => ({ ...reading, atMs: reading.atMs + (next() * 2 - 1) * 9 }));
+    return { sim, obs: { ...sim.obs, readings } };
+  }
+
+  it.each(WINDOWS)('puts both cards within two frames in a %f s take', (lengthS) => {
+    for (const [seed, driftPpm] of [[61, 120], [62, -120], [63, 0]] as const) {
+      const { sim, obs } = sparse(lengthS, driftPpm, seed + Math.round(lengthS));
+      const marks: WallMark[] = [
+        { id: 'a', startMs: sim.wallAt(0.05), endMs: sim.wallAt(lengthS / 2) },
+        { id: 'b', startMs: sim.wallAt(lengthS / 2), endMs: sim.wallAt(lengthS - 0.05) },
+      ];
+      const result = accepted(mapWavMarks(obs, marks));
+      const worst = worstError(result.marks, marks, sim.mediaAt, lengthS);
+      expect(worst).toBeLessThanOrEqual(2 * FRAME);
+      expect(worst).toBeLessThanOrEqual(result.errorS + 1e-9);
+      // Few seconds of loose readings cannot tell a slope from a steady clock, so none is made up.
+      if (lengthS < 10) expect(result.fit).toMatchObject({ rateBasis: 'nominal', driftPpm: 0 });
+    }
+  });
+
+  it('measures the rate once the readings span enough seconds to beat a steady clock', () => {
+    const sim = simulateVoice({ driftPpm: 200, lengthS: 60, latencyS: 0.02, seed: 71, firstCapturedMs: 40_000 });
+    const result = accepted(mapWavMarks(sim.obs, [{ id: 'a', startMs: sim.wallAt(1), endMs: sim.wallAt(59) }]));
+    expect(result.fit.rateBasis).toBe('sample-counts');
+    expect(Math.abs(result.fit.driftPpm - 200)).toBeLessThan(50);
+  });
+
+  it('does not refuse a clock that is within bounds because its slope was measured a little high', () => {
+    // 450 ppm is inside the bound; the slope read off a few seconds of readings can be a hundred more.
+    const sim = simulateVoice({ driftPpm: 450, lengthS: 12, latencyS: 0.02, seed: 72, firstCapturedMs: 40_000 });
+    const marks = [{ id: 'a', startMs: sim.wallAt(1), endMs: sim.wallAt(11) }];
+    const result = accepted(mapWavMarks(sim.obs, marks));
+    expect(worstError(result.marks, marks, sim.mediaAt, 12)).toBeLessThanOrEqual(2 * FRAME);
   });
 });
 
