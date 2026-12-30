@@ -34,9 +34,42 @@ HOST_REQUIREMENTS = ("vibecomfy", "pillow", "jsonschema", "referencing", "pyyaml
 
 def host_packages() -> dict[str, str]:
     """The installed versions of the host's declared distributions."""
-    from importlib.metadata import version
+    return {name: _distribution_version(name) for name in HOST_REQUIREMENTS}
 
-    return {name: version(name) for name in HOST_REQUIREMENTS}
+
+def _distribution_version(name: str) -> str:
+    """The version of *name*, from its installed metadata or its importable checkout.
+
+    The engine-deps lane puts the VibeComfy checkout on ``sys.path`` without
+    installing its dist-info, so ``importlib.metadata`` cannot see it. Fall back
+    to the importable package's own checkout so the host's declared requirement
+    is checked against the code that will actually run.
+    """
+    import importlib.metadata
+
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return _checkout_version(name)
+
+
+def _checkout_version(name: str) -> str:
+    """Read ``[project].version`` from a package present only as an importable checkout."""
+    import importlib.metadata
+    import importlib.util
+    import tomllib
+
+    spec = importlib.util.find_spec(name)
+    origin = getattr(spec, "origin", None)
+    if origin is None:
+        raise importlib.metadata.PackageNotFoundError(name)
+    root = Path(origin).resolve().parent.parent
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")).get("project") or {}
+    canonical = name.lower().replace("_", "-").replace(".", "-")
+    distribution = str(project.get("name") or "").lower().replace("_", "-").replace(".", "-")
+    if distribution != canonical:
+        raise importlib.metadata.PackageNotFoundError(name)
+    return str(project["version"])
 
 
 def host_dependency(collection: Path) -> dict[str, Any]:

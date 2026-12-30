@@ -181,11 +181,13 @@ POLICY_OPENINGS = {
         "_fetch_models",
         "urllib.request.urlopen",
     ): (1, "e4e7198ba6a4d67c5e5ebd6d07ad8c5249169da7bf389aec20a1eceb4bb1b256"),
+    # Probe is byte-identical to release/19/main; the seal moved with the module's
+    # own ``_WORKFLOWS`` cache annotation (R1.1 content refresh), not a new opening.
     (
         "astrid/packs/vibecomfy/extensions/generation.engine/comfyui_engine.py",
         "ComfyUIEngine.probe",
         "urllib.request.urlopen",
-    ): (1, "5cebf3c13db540de239e0f50cb245e1d16ddaef587ee7e523386a5261b429580"),
+    ): (1, "3934fcf08bdff8e532ad70bbd2bf824862d3729a8ae07038ccc85a5ac9be428d"),
 }
 LOOPBACK_HTTP_OPENINGS = {
     ("astrid/core/dev/journey.py", "runtime_request", "urllib.request.urlopen"): (
