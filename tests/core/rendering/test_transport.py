@@ -1297,3 +1297,56 @@ def test_l4_owned_launch_records_its_adopters_before_the_tree_exists(monkeypatch
     finally:
         process.wait(timeout=10)
         process._astrid_custody.release_pidfds()
+
+
+# --- 38-LR5: every owned launch path records its adopters before its tree exists ---
+
+def test_l5_engine_launch_records_adopters_before_its_spawn():
+    import inspect
+    from astrid.core.execution import generic_host
+
+    source = inspect.getsource(generic_host)
+    start = source.index("custody_module.custody_wrapper_argv(profile")
+    source = source[source.rindex("\n    def ", 0, start):source.index("\n    def ", start)]
+    record = source.index("launch_ancestors = _record_launch_ancestors()")
+    assert record < source.index("self.process = platform.spawn_tree(") < source.index(
+        "self.process._astrid_launch_ancestors = launch_ancestors")
+
+
+def test_l5_task_scope_launch_records_adopters_before_its_spawn(monkeypatch):
+    from astrid.core.execution import task_scope
+
+    events = []
+    monkeypatch.setattr(process_group, "_record_launch_ancestors",
+                        lambda: events.append("recorded") or L4_RECORDED)
+    spawn = task_scope.platform.spawn_tree
+
+    def spawning(*args, **kwargs):
+        events.append("spawned")
+        return spawn(*args, **kwargs)
+
+    monkeypatch.setattr(task_scope.platform, "spawn_tree", spawning)
+    process = task_scope.spawn([sys.executable, "-c", "pass"])
+    try:
+        assert events == ["recorded", "spawned"]
+        assert process._astrid_launch_ancestors is L4_RECORDED
+    finally:
+        process.wait(timeout=10)
+
+
+def test_l5_launcher_chain_accepts_a_same_tick_parent_only_on_a_verified_edge(l4):
+    from astrid.core.execution import platform_helpers
+
+    # CI: a step shell forks pytest in the same tick; both live rows, edge verified.
+    shell = (200, 1, 200, 200, 500)
+    census = _l4_census(live=[L4_LAUNCHER, L4_ROOT, shell], classified=[L4_INIT])
+    assert platform_helpers._linux_ancestor_chain(census, LAUNCHER) == [(LAUNCHER, 500), (200, 500), (1, 2)]
+    flagged = _l4_census(live=[L4_LAUNCHER, L4_ROOT, shell], classified=[L4_INIT], edges=[LAUNCHER])
+    assert platform_helpers._linux_ancestor_chain(flagged, LAUNCHER) is None  # the producer did not verify it
+    classified = _l4_census(live=[L4_LAUNCHER, L4_ROOT], classified=[L4_INIT, shell])
+    assert platform_helpers._linux_ancestor_chain(classified, LAUNCHER) is None  # parent not a live identity
+    younger = _l4_census(live=[L4_LAUNCHER, L4_ROOT, (200, 1, 200, 200, 501)], classified=[L4_INIT])
+    assert platform_helpers._linux_ancestor_chain(younger, LAUNCHER) is None  # a younger parent never
+    via_classified = _l4_census(live=[(LAUNCHER, 210, LAUNCHER, LAUNCHER, 500), L4_ROOT, (220, 1, 220, 220, 400)],
+                                classified=[L4_INIT, (210, 220, 210, 210, 400)])
+    assert platform_helpers._linux_ancestor_chain(via_classified, LAUNCHER) is None  # child not a live identity

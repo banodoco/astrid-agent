@@ -57,9 +57,19 @@ from runtime_protocol import platform
 from runtime_protocol.dirfd import filesystem as filesystem
 from runtime_protocol.errors import ConflictError
 
+from astrid.core.execution import (
+    attempt_reclaim,
+    managed_step_support,
+    measured_hivemind_custody,
+    rented_render,
+    retained_scratch,
+)
 from astrid.core.execution import execution_contract_helpers as _contract_helpers
 from astrid.core.execution import machine_host_custody as _machine_host_custody
 from astrid.core.execution import optional_packages as _optional_packages
+from astrid.core.execution import (
+    terminal_publication as _terminal_publication,
+)
 from astrid.core.execution.execution_contract_helpers import (
     _admitted_spec_envelope,
     _assert_verified_placement_binding,
@@ -69,12 +79,16 @@ from astrid.core.execution.generation_session import (
     GenerationSessionMixin,
     RuntimeTaskWaitMixin,
     _ManagedGenerationChildAdapter,
+)
+from astrid.core.execution.generation_session import (
     _generation_job_frame as _generation_job_frame,
 )
 from astrid.core.execution.host_errors import HostError
 from astrid.core.execution.host_matrix import load_matrix as _load_host_matrix
 from astrid.core.execution.host_pack_admission import (
     capture_render_packs as _capture_render_packs,
+)
+from astrid.core.execution.host_pack_admission import (
     selected_pack_map as _admission_selected_pack_map,
 )
 from astrid.core.execution.host_render_support import (
@@ -96,14 +110,6 @@ from astrid.core.execution.platform_helpers import (
     configure_process_control,
     owned_by_current_user,
     process_control_support,
-)
-from astrid.core.execution import (
-    attempt_reclaim,
-    managed_step_support,
-    measured_hivemind_custody,
-    rented_render,
-    retained_scratch,
-    terminal_publication as _terminal_publication,
 )
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
 from astrid.core.execution.storage_envelope import (
@@ -258,6 +264,7 @@ from astrid.core.execution.process_group import (
     CLEANUP_LATCH_NAME,
     CleanupUncertainError,
     _process_snapshot,
+    _record_launch_ancestors,
     observe_tree,
     popen_owned_group,
     terminate_tree,
@@ -277,13 +284,10 @@ from astrid.core.execution.provider_route_grant import (
 from astrid.core.execution.task_scope import TaskScopeUnresolved
 from astrid.core.execution.task_scope import spawn_for_host as spawn_task_scope
 from astrid.core.execution.terminal_result import serialize_terminal_result
-from astrid.core.execution.thumbnails import (
-    THUMBNAIL_RECIPE_VERSION,
-    ThumbnailError,
-    extract_thumbnail,
-    is_visual_media_type,
+from astrid.core.execution.thumbnail_settlement import generation_thumbnail_outputs
+from astrid.core.execution.vibecomfy_engine_adapter import (
+    selected_birth_matches as _selected_birth_matches,
 )
-from astrid.core.execution.vibecomfy_engine_adapter import selected_birth_matches as _selected_birth_matches
 from astrid.core.execution.warm_hold import DEFAULT_IDLE_SECONDS, WarmHolds, WarmLease, idle_seconds
 from astrid.core.foundation.hash import sha256_file
 from astrid.core.generation.engine_local_endpoint import LOCAL_ENGINE_HOST_ENV
@@ -7910,15 +7914,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             required_packages = record.matrix.get("required_packages") or record.definition.metadata.get(
                 "required_packages", adapter.required_packages
             )
-            missing_packages = []
-            for package in required_packages or ():
-                try:
-                    package_spec = importlib.util.find_spec(str(package))
-                except ModuleNotFoundError:
-                    # Closed import maps raise for packages outside their mapping.
-                    package_spec = None
-                if package_spec is None:
-                    missing_packages.append(package)
+            missing_packages = _optional_packages.unavailable_packages(required_packages or ())
             checks["packages"] = {"ok": not missing_packages, "missing": missing_packages}
             # Only the final Remotion compositor needs the JavaScript render
             # tree. Other rendering-pack executors are offline Python/FFmpeg
@@ -17130,6 +17126,8 @@ class _NativeEngineGraph:
         argv = [profile["engine_executable"], str(adapter_path), json.dumps(payload, sort_keys=True, separators=(",", ":"))]
         env = {key: value for key, value in filesystem.environ.items() if key in {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "PYTHONPATH", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "COMFYUI_PATH"}}
         env.update(self.engine.child_environment(argv, start_new_session=True))
+        # Before the tree exists no orphan of it can exist: record who can adopt one.
+        launch_ancestors = _record_launch_ancestors()
         with (root / "daemon.log").open("xb") as log:
             self._engine_spawn_started = True
             self.process = platform.spawn_tree(
@@ -17138,6 +17136,7 @@ class _NativeEngineGraph:
                 stdout=subprocess.DEVNULL, stderr=log, close_fds=True,
             )
         self.process._astrid_custody = self.custody
+        self.process._astrid_launch_ancestors = launch_ancestors
         self.process._astrid_process_group_id = self.process.pid
         self.custody._launch_broker = self.engine
         self.custody.bind_launch(self.process)

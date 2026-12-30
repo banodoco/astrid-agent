@@ -2177,7 +2177,9 @@ class GenerationFacade:
             from .invocation import _refuse_per_call_lease
 
             _refuse_per_call_lease(placement_policy, execution_request)
-        from astrid.core.generation.availability import require_bundled_workflow_available  # noqa: E405
+        from astrid.core.generation.availability import (
+            require_bundled_workflow_available,  # noqa: E405
+        )
         for member in (workflow, python):
             if isinstance(member, (str, Path)):
                 require_bundled_workflow_available(member)
@@ -3109,9 +3111,10 @@ class GenerationFacade:
         """
         from astrid.core.contracts.errors import AstridError
         from astrid.core.generation import listing
-        from astrid.core.generation.backends.registry import load_default_generation_backend_registry
+        from astrid.core.generation.backends.registry import (
+            load_default_generation_backend_registry,
+        )
         from astrid.core.util.credentials_scope import CredentialsScope
-
         from astrid.sdk.exceptions import CapabilityPreconditionError
 
         discovery_kwargs: dict[str, Any] = {"extra_pack_roots": tuple(extra_pack_roots)}

@@ -201,7 +201,12 @@ def spawn_for_host(argv: Sequence[str], **kwargs: Any) -> subprocess.Popen:
 
 def spawn(argv: Sequence[str], **popen_kwargs: Any) -> subprocess.Popen:
     """Start ``argv`` as the leader of a new session and group."""
+    from astrid.core.execution.process_group import _record_launch_ancestors
+
+    # Before the tree exists no orphan of it can exist: record who can adopt one.
+    launch_ancestors = _record_launch_ancestors()
     process = platform.spawn_tree(list(argv), **{**popen_kwargs, "start_new_session": True})
+    setattr(process, "_astrid_launch_ancestors", launch_ancestors)
     setattr(process, "_astrid_task_scope", True)
     birth = _birth(process.pid)
     setattr(process, "_astrid_scope_birth", birth)

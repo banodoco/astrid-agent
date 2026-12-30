@@ -1712,14 +1712,21 @@ def test_native_engine_graph_listener_commands_keep_platform_timeout_and_parsing
     monkeypatch.setattr(gh.sys, "platform", platform)
     if platform == "win32":
         monkeypatch.setattr(gh, "_is_posix", lambda: False, raising=False)
+    # On Linux the registry's parent edge is re-read from the real /proc; this
+    # fixture's synthetic pids are not processes, so model that observation.
+    from astrid.core.execution import process_group
+    monkeypatch.setattr(process_group, "_linux_parent_edge", lambda *_a, **_k: None)
     root = tmp_path / "engine"; root.mkdir()
     birth = "ps-lstart:Mon Oct 12 20:00:00 2026"
+    registry_birth = birth
+    if platform == "linux":  # A Linux registry holds the start ticks of a scoped birth.
+        birth, registry_birth = "proc-start-ticks:100;boot:fixture;pidns:1", "100"
     config = b"{}"; digest = "sha256:" + hashlib.sha256(config).hexdigest()
-    for name, value in [("pid", "910001"), ("comfy_pid", "910002"), ("comfy_process_start_identity", birth),
+    for name, value in [("pid", "910001"), ("comfy_pid", "910002"), ("comfy_process_start_identity", registry_birth),
             ("url", "http://127.0.0.1:8188"), ("source_revision", "revision"), ("source_content_digest", "content")]:
         (root / name).write_text(value)
     (root / "config.json").write_bytes(config)
-    (root / "launch.json").write_text(json.dumps({"launch_token":"nonce", "pid":910001, "url":"http://127.0.0.1:8188", "process_start_identity":birth}))
+    (root / "launch.json").write_text(json.dumps({"launch_token":"nonce", "pid":910001, "url":"http://127.0.0.1:8188", "process_start_identity":registry_birth}))
     reference = {"generation":1,"target":{"pid":910001}}
     broker = SimpleNamespace(state="ready-bound", channel=None, role_authority=SimpleNamespace(reference=lambda:reference))
     graph = gh._NativeEngineGraph.__new__(gh._NativeEngineGraph)

@@ -851,3 +851,41 @@ def test_linux_root_only_cleanup_avoids_empty_descendant_signal_sweeps(tmp_path,
     assert len(calls) >= 5 and all(result == 0 for result in calls[3:])
     assert owner._linux_final_dispositions == {(100, _BOUND)}
     assert not getattr(process, "_astrid_tree_uncertain", None)
+
+
+@pytest.mark.parametrize("persist", [False, True])
+def test_reaped_root_resamples_a_raced_row_within_the_bounded_budget(tmp_path, monkeypatch, persist):
+    # A row that raced the census beside the reaped root carries no evidence
+    # either way; a fresh sample settles it. Persisting, it is refused after
+    # exactly the bounded re-samples, with no signal or admission.
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch, reaped=True)
+    process._astrid_tree_members = {100: _BOUND}
+
+    def raced():
+        snapshot = _scoped_snapshot()
+        snapshot.unknown = {100: "process disappeared during census",
+                            103: "process appeared during census"}
+        return snapshot
+
+    calls = []
+    samples = [raced()] + [raced() if persist else _scoped_snapshot()] * (groups._CENSUS_RESAMPLES + 1)
+
+    def sample():
+        calls.append(1)
+        return samples[len(calls) - 1] if len(calls) <= len(samples) else _scoped_snapshot()
+
+    monkeypatch.setattr(groups, "_process_snapshot", sample)
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("observation authorized signal"))
+    monkeypatch.setattr(groups.platform, "pidfd_open", lambda *_: pytest.fail("observation authorized admission"))
+    if persist:
+        samples[1:] = [raced()] * (groups._CENSUS_RESAMPLES + 1)
+        with pytest.raises(groups.CleanupUncertainError):
+            groups.verify_tree_absent(process)
+        assert len(calls) == 1 + groups._CENSUS_RESAMPLES
+        assert process._astrid_tree_uncertain
+        assert not owner._linux_final_dispositions
+    else:
+        groups.verify_tree_absent(process)
+        assert len(calls) == 3  # raced sample, one fresh sample, final verification.
+        assert not getattr(process, "_astrid_tree_uncertain", None)
+        assert owner._linux_final_dispositions == {(100, _BOUND)}

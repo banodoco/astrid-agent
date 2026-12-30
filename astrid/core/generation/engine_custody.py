@@ -6,15 +6,11 @@ The session marker fences owner loss. It never authorizes PID adoption.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-from concurrent.futures import CancelledError
-from dataclasses import asdict, replace
 import hashlib
-import logging
 import json
+import logging
 import math
 import os
-from pathlib import Path
 import re
 import select
 import signal
@@ -27,26 +23,42 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import CancelledError
+from contextlib import contextmanager
+from dataclasses import asdict, replace
+from pathlib import Path
 from typing import Callable
 
 from runtime_protocol import platform as native
 
 from astrid.core.execution.process_group import (
-    process_birth_identity, held_child_birth_identity, _zombie_birth_identity,
+    _zombie_birth_identity,
+    held_child_birth_identity,
     linux_birth_scope,
+    process_birth_identity,
 )
 
 from . import engine_recipe as recipes
 from ._engine_python_bootstrap import engine_child_env, engine_process_env
 from ._engine_target_files import _TargetFiles
 from .engine_contracts import (
-    CommandRequest, CommandResult, CustodyUnresolved, DeadlineExceeded,
-    EndpointHealthError, EndpointOwnershipError, EngineError, IntegrityError,
-    RecipeValidationError, UnsafePathError, UnsupportedPlatform, effective_models_root,
-    custody_message, engine_reason,
+    CommandRequest,
+    CommandResult,
+    CustodyUnresolved,
+    DeadlineExceeded,
+    EndpointHealthError,
+    EndpointOwnershipError,
+    EngineError,
+    IntegrityError,
+    RecipeValidationError,
+    UnsafePathError,
+    UnsupportedPlatform,
+    custody_message,
+    effective_models_root,
+    engine_reason,
 )
-from .engine_runner import _json, _object_info_sha256, _root, _sha, helper_manifest
 from .engine_platforms import LinuxPlatformAdapter
+from .engine_runner import _json, _object_info_sha256, _root, _sha, helper_manifest
 
 _SCHEMA = "astrid.engine-service.v1"
 _FRAME_LIMIT = 16 * 1024 * 1024
@@ -667,7 +679,6 @@ def _flock_reliable(fd):
 
 def _owner_process_state(marker):
     """Return positive scoped incarnation evidence; legacy markers are diagnostic."""
-    from astrid.core.execution.process_group import linux_birth_scope
 
     pod_id = marker.get("pod_id")
     current_pod = os.environ.get("RUNPOD_POD_ID")

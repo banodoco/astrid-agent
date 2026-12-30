@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import os
 import re
 import select
-import signal
 import subprocess
 import sys
 import time
@@ -33,8 +31,12 @@ from astrid.core.execution.custody_broker import (
     _ps_lstart_birth,
 )
 from astrid.core.execution.platform_helpers import (
-    _eligible_linux_clock, _linux_private_selectors, _read_linux_clock,
-    _linux_record_launch_ancestors, _scoped_linux_census_complete, _scoped_linux_rows_excludable,
+    _eligible_linux_clock,
+    _linux_private_selectors,
+    _linux_record_launch_ancestors,
+    _read_linux_clock,
+    _scoped_linux_census_complete,
+    _scoped_linux_rows_excludable,
 )
 
 
@@ -533,6 +535,7 @@ def _can_refresh_reaped_root(process, snapshot) -> bool:
     return _scoped_linux_rows_excludable(
         snapshot, births, getattr(custody, "_linux_birth_clocks", {}), unresolved,
         groups=groups, sessions=sessions,
+        ancestry=getattr(process, "_astrid_launch_ancestors", None),
     )
 
 
@@ -720,6 +723,8 @@ def launch_exit_witnessed(process: subprocess.Popen, birth: str) -> bool:
 
 def _record_launch_ancestors() -> dict | None:
     """The launcher's validated ancestor chain, or None (young rows then refuse)."""
+    if not sys.platform.startswith("linux"):
+        return None
     try:
         snapshot = _resampled(
             _process_snapshot(),
@@ -746,7 +751,7 @@ def popen_owned_process(argv: list[str], **kwargs: Any) -> subprocess.Popen:
     else:
         options["start_new_session"] = new_session
     # Before the tree exists no orphan of it can exist: record who can adopt one.
-    launch_ancestors = _record_launch_ancestors() if sys.platform.startswith("linux") else None
+    launch_ancestors = _record_launch_ancestors()
     try:
         process = platform.spawn_tree(wrapped, detached=detached, **options)
     except BaseException:
@@ -1065,6 +1070,36 @@ def _may_resample(snapshot, deadline: float | None) -> bool:
             and (deadline is None or time.monotonic() + _CENSUS_RESAMPLE_DELAY_SECONDS < deadline))
 
 
+# Reasons the census producer gives a row that raced its two reads.
+_RACED_ROW_REASONS = frozenset({
+    "process appeared during census",
+    "process disappeared during census",
+    "Linux process incarnation or topology changed across census",
+})
+
+
+def _only_raced_rows_beside(process, snapshot) -> bool:
+    """True when every unresolved row is a census race that a fresh sample settles.
+
+    The reaped root's own row is the reaped-root refresh's question: it is
+    raced evidence here only when the census itself shows that incarnation
+    exited (a zombie witness, or its own topology row), or reports another
+    race than the refresh's one disappearance.
+    """
+    unknown, root = getattr(snapshot, "unknown", {}), process.pid
+    birth = getattr(process, "_astrid_process_birth", None)
+    scope = linux_birth_scope(birth)
+    row = getattr(snapshot, "topology", {}).get(root)
+    witnessed = scope is not None and (
+        getattr(snapshot, "exited", {}).get(root) == birth
+        or (isinstance(row, Mapping) and row.get("kind") == "exited" and row.get("start_ticks") == scope[0]))
+    if (not unknown or getattr(snapshot, "unverified_parents", ())
+            or any(why not in _RACED_ROW_REASONS for why in unknown.values())):
+        return False
+    return bool(witnessed or set(unknown) != {root}
+                or unknown[root] != "process disappeared during census")
+
+
 def _resampled(snapshot, settled, deadline: float | None):
     for _ in range(_CENSUS_RESAMPLES):
         if settled(snapshot) or not _may_resample(snapshot, deadline):
@@ -1205,12 +1240,15 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
                 # inside the same custody guard before recording uncertainty.
                 _validate_linux_private_live(process, snapshot)
                 return _observe_tree(process, deadline=deadline, _transaction=_transaction,
-                                     _refresh_reaped_root=False)
+                                     _refresh_reaped_root=False, _resample=_resample)
             if (_resample > 0 and _may_resample(snapshot, deadline)
-                    and not (root_previously_observed and process.returncode is not None)):
+                    and (not (root_previously_observed and process.returncode is not None)
+                         or _only_raced_rows_beside(process, snapshot))):
                 # A reaped root already observed is governed by the reaped-root
                 # refresh above (one fresh read, only after every other row
-                # qualifies); never stack another re-sample on it.
+                # qualifies); the bounded re-sample joins it only when every
+                # other unresolved row is a census race, which carries no
+                # evidence either way and which a fresh sample settles.
                 # Keep this sample's ownership checks before a fresh one.
                 _validate_linux_private_live(process, snapshot)
                 time.sleep(_CENSUS_RESAMPLE_DELAY_SECONDS)

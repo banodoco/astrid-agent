@@ -150,7 +150,8 @@ def _inspection(backend, data):
 
 def execution_inputs():
     import importlib
-    from . import backend, core, service, systemd_stop, launcher, choices, tools
+
+    from . import backend, choices, core, launcher, service, systemd_stop, tools
     bootstrap = importlib.import_module("astrid_runtime.bootstrap")
     import runtime_protocol.lifecycle as lifecycle
 
@@ -198,7 +199,14 @@ def prepare(installer, old, manifest):
     inputs and normal launchers remain unchanged.
     """
     from astrid_runtime.bootstrap import admit_deferred_upgrade
-    from .core import RuntimeOperationError, current, install_release, pending_transaction, read_json
+
+    from .core import (
+        RuntimeOperationError,
+        current,
+        install_release,
+        pending_transaction,
+        read_json,
+    )
     from .launcher import publish_continuation
     from .service import LABEL
     from .tools import validate_manifest
@@ -344,6 +352,7 @@ class Request:
 def resume_locked(backend, transaction):
     """Consume under the caller's existing installer then app-update locks."""
     from astrid_runtime.bootstrap import admit_deferred_upgrade
+
     from .core import Installer
 
     if transaction.get("step") != "deferred":
@@ -379,6 +388,7 @@ def close_staged(backend, transaction, close):
 
 def main(argv=None):
     from runtime_protocol import platform
+
     from astrid.installer.app_update import locked
     from astrid.installer.backend import Backend
     from astrid.installer.core import Installer, absolute, read_json

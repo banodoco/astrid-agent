@@ -29,7 +29,6 @@ from typing import Any, Mapping, Sequence
 
 from .execution_request import ExecutionRequest, normalize_execution_request
 
-
 EXECUTION_RECEIPT_SCHEMA = "astrid.execution-receipt.v1"
 EXECUTION_RECEIPT_SCHEMA_VERSION = 1
 

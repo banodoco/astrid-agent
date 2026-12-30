@@ -420,6 +420,11 @@ def test_fresh_normal_launcher_executes_real_retained_controller_and_refuses_bus
     library = candidate.root / "py" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
     for package in (astrid, astrid_runtime, runtime_protocol):
         shutil.copytree(Path(package.__file__).parent, library / package.__name__, ignore=shutil.ignore_patterns("__pycache__"))
+    # An installer stages a candidate privately; a checkout made under a
+    # group-writable umask (as on CI runners) must not leak that mode into it.
+    for copied in library.rglob("*"):
+        if not copied.is_symlink():
+            copied.chmod(copied.stat().st_mode & ~0o022)
     (library / "fixture-dependencies.pth").write_text(sysconfig.get_path("purelib") + "\n")
     monkeypatch.setattr(backend, "run", Backend.run.__get__(backend))
     # Match the real child's ordinary per-user Service path; no manager/unit is
