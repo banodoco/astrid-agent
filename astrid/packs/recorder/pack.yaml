@@ -50,6 +50,17 @@ ui:
       path: ui/recorder/pickups.ts
     - kind: support
       path: ui/recorder/cueImport.ts
+    # The three views of one script, and the pieces they are built from.
+    - kind: support
+      path: ui/recorder/views/start/StartView.tsx
+    - kind: support
+      path: ui/recorder/views/script/ScriptView.tsx
+    - kind: support
+      path: ui/recorder/views/script/InPlaceText.tsx
+    - kind: support
+      path: ui/recorder/views/rehearse/RehearseView.tsx
+    - kind: support
+      path: ui/recorder/views/pickups/PickupsView.tsx
 extensions:
   astrid:
     skills:

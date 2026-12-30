@@ -7,6 +7,7 @@ import {
   type PanelRenderProps,
 } from '@astrid/editor-sdk';
 import { RecorderPanel } from './RecorderPanel';
+import type { ScriptDocuments } from './records';
 
 /** Stable release identity; the bundled pack owner is `recorder`. */
 export const RECORDER_EXTENSION_ID = 'haus.astrid.recorder';
@@ -19,7 +20,7 @@ export const recorderExtension = defineExtension({
     version: '1.0.0',
     apiVersion: 1,
     label: 'Recorder',
-    description: 'Script, rehearsal, take and pickup panel for the Astrid editor.',
+    description: 'Script, rehearsal and pickup panel for the Astrid editor.',
     contributions: [{
       id: RECORDER_PANEL_ID as ContributionId,
       kind: 'panel',
@@ -29,12 +30,22 @@ export const recorderExtension = defineExtension({
   },
 
   activate(ctx: ExtensionContext) {
+    // Panel render props carry no documents surface and no project, so the panel
+    // is handed two accessors instead, and calls them when it needs them: the
+    // project is what a new script is stamped with, so it has to be the project
+    // the editor has open at that moment, not the one it had at activation.
+    // `recorder.script` documents are project-scoped, and the reader's snapshot
+    // is `null` until the editor has a project — the panel says so rather than
+    // guessing.
+    const documents = (): ScriptDocuments | undefined => ctx.creative?.documents;
+    const projectId = (): string | null => ctx.creative?.reader?.snapshot().projectId ?? null;
+
     // Return a React element rather than invoking the component: hooks and
     // local drafts belong to the host-retained panel instance, not activation.
     // Registration disposal is host-owned and removes this renderer on unload.
     const panelRegistration = ctx.ui.registerRenderer<PanelRenderProps>(
       RECORDER_PANEL_RENDER_ID,
-      (props) => createElement(RecorderPanel, props),
+      (props) => createElement(RecorderPanel, { ...props, documents, projectId }),
     );
     return {
       dispose() {

@@ -196,40 +196,73 @@ export function emptyScript(subject: ScriptRef, options: { title?: string } = {}
 }
 
 /**
- * The rules the schema cannot express, as field paths. Empty means the script
- * keeps the pack's own promises; the schema check runs beside this one.
+ * The rules the schema cannot express. Empty means the script keeps the pack's
+ * own promises; the schema check runs beside this one.
+ *
+ * Every reason is a sentence about items by the names a person sees — "Card 4",
+ * "Line 4b", the card's title — never an id or a field path: these are read in
+ * the panel, where an id means nothing.
  */
 export function scriptProblems(script: Script): string[] {
   const problems: string[] = [];
-  const ids = new Map<string, string>();
-  const claim = (id: string, path: string): void => {
-    const first = ids.get(id);
-    if (first) problems.push(`${path}.id "${id}" is already used by ${first}`);
-    else ids.set(id, path);
+  const named = new Map<string, string>();
+  const claim = (id: string, name: string): void => {
+    const first = named.get(id);
+    if (first) problems.push(`${name} is recorded as the same item as ${first}, so the script cannot be read safely`);
+    else named.set(id, name);
   };
 
-  script.cards.forEach((card, cardIndex) => {
-    const here = `cards[${cardIndex}]`;
-    claim(card.id, here);
-    card.lines.forEach((line, lineIndex) => claim(line.id, `${here}.lines[${lineIndex}]`));
-    card.points.forEach((point, pointIndex) => claim(point.id, `${here}.points[${pointIndex}]`));
-    const seconds = secondsProblem(card.target_seconds, `${here}.target_seconds`, MAX_TARGET_SECONDS);
+  script.cards.forEach((card) => {
+    const name = cardName(card);
+    claim(card.id, name);
+    card.lines.forEach((line) => claim(line.id, lineName(line)));
+    card.points.forEach((point) => claim(point.id, `A point on ${name}`));
+    const seconds = secondsProblem(card.target_seconds, `The target on ${name}`, MAX_TARGET_SECONDS);
     if (seconds) problems.push(seconds);
-    if (card.visual) problems.push(...visualProblems(card.visual, `${here}.visual`));
+    if (card.visual) problems.push(...visualProblems(card.visual, `The media on ${name}`));
   });
 
-  script.pickups.forEach((pickup, pickupIndex) => {
-    const here = `pickups[${pickupIndex}]`;
-    claim(pickup.id, here);
-    if (!ids.has(pickup.line_id)) {
-      problems.push(`${here}.line_id "${pickup.line_id}" does not name a line in this script`);
+  script.pickups.forEach((pickup) => {
+    const name = pickupName(pickup);
+    claim(pickup.id, name);
+    if (!script.cards.some((card) => card.lines.some((line) => line.id === pickup.line_id))) {
+      problems.push(`${name} reads a line that is not in the script`);
     }
-    (pickup.points ?? []).forEach((point, pointIndex) => claim(point.id, `${here}.points[${pointIndex}]`));
-    const seconds = secondsProblem(pickup.target_seconds, `${here}.target_seconds`, MAX_TARGET_SECONDS);
+    (pickup.points ?? []).forEach((point) => claim(point.id, `A point on ${name}`));
+    const seconds = secondsProblem(pickup.target_seconds, `The target on ${name}`, MAX_TARGET_SECONDS);
     if (seconds) problems.push(seconds);
   });
 
   return problems;
+}
+
+/** What a card is called in a sentence a person reads: never its id. */
+function cardName(card: ScriptCard): string {
+  return card.label === '' ? 'The card with no label' : `Card ${card.label}`;
+}
+
+/** What a line is called, with its card only when the line itself has no label. */
+function lineName(line: ScriptLine): string {
+  return line.label === '' ? 'A line with no label' : `Line ${line.label}`;
+}
+
+/** What a pickup is called, by the title the panel shows it under. */
+function pickupName(pickup: ScriptPickup): string {
+  return pickup.title === '' ? 'A pickup with no title' : `Pickup “${pickup.title}”`;
+}
+
+/**
+ * What to call one item by id, for a sentence a person reads: "Line 4b", "Card 4",
+ * "The pickup “Softer read”". `That item` when the script has no such id.
+ */
+export function nameOfItem(script: Script, id: string): string {
+  for (const card of script.cards) {
+    if (card.id === id) return cardName(card);
+    for (const line of card.lines) if (line.id === id) return lineName(line);
+    for (const point of card.points) if (point.id === id) return `A point on ${cardName(card)}`;
+  }
+  for (const pickup of script.pickups) if (pickup.id === id) return pickupName(pickup);
+  return 'That item';
 }
 
 /** Where an item sits and what it is, or `undefined` when the script has no such id. */
@@ -310,17 +343,17 @@ function runEdit(script: Script, edit: ScriptEdit): Script {
       };
     }
     case 'insert-card': {
-      if (locateItem(script, edit.card.id)) throw new ScriptEditError([`card id "${edit.card.id}" is already used in this script`]);
+      if (locateItem(script, edit.card.id)) throw new ScriptEditError([`${cardName(edit.card)} is already in the script, so this one cannot be added`]);
       return withCards(script, insertAt(script.cards, edit.at, edit.card, 'card'));
     }
     case 'insert-line': {
-      if (locateItem(script, edit.line.id)) throw new ScriptEditError([`line id "${edit.line.id}" is already used in this script`]);
+      if (locateItem(script, edit.line.id)) throw new ScriptEditError([`${lineName(edit.line)} is already in the script, so this one cannot be added`]);
       const { card, cardIndex } = requireCard(script, edit.cardId);
       const lines = insertAt(card.lines, edit.at, edit.line, 'line');
       return withCards(script, replaceAt(script.cards, cardIndex, { ...card, lines }));
     }
     case 'insert-pickup': {
-      if (locateItem(script, edit.pickup.id)) throw new ScriptEditError([`pickup id "${edit.pickup.id}" is already used in this script`]);
+      if (locateItem(script, edit.pickup.id)) throw new ScriptEditError([`${pickupName(edit.pickup)} is already in the script, so this one cannot be added`]);
       return { ...script, pickups: insertAt(script.pickups, edit.at, edit.pickup, 'pickup') };
     }
     case 'move-card':
@@ -403,17 +436,19 @@ export function deleteCard(script: Script, cardId: string): Script {
   const named = script.pickups.filter((pickup) => card.lines.some((line) => line.id === pickup.line_id));
   if (named.length > 0) {
     throw new ScriptEditError(
-      named.map((pickup) => `pickup "${pickup.id}" replaces a line of card "${cardId}"; delete or dismiss it first`),
+      named.map((pickup) => `${pickupName(pickup)} replaces a line of ${cardName(card)}; take it out or dismiss it first`),
     );
   }
   return applyEdit(script, { op: 'delete-card', cardId });
 }
 
 export function deleteLine(script: Script, lineId: string): Script {
+  const { card: holder, lineIndex } = requireLine(script, lineId);
+  const line = holder.lines[lineIndex]!;
   const named = script.pickups.filter((pickup) => pickup.line_id === lineId);
   if (named.length > 0) {
     throw new ScriptEditError(
-      named.map((pickup) => `pickup "${pickup.id}" replaces line "${lineId}"; delete or dismiss it first`),
+      named.map((pickup) => `${pickupName(pickup)} replaces ${lineName(line)}; take it out or dismiss it first`),
     );
   }
   return applyEdit(script, { op: 'delete-line', lineId });
@@ -446,14 +481,14 @@ function replaceAt<T>(list: readonly T[], index: number, value: T): T[] {
 }
 
 function insertAt<T>(list: readonly T[], index: number, value: T, what: string): T[] {
-  requireIndex(index, list.length, `insert ${what} at`);
+  requireIndex(index, list.length, what);
   return [...list.slice(0, index), value, ...list.slice(index)];
 }
 
 function moveTo<T>(list: readonly T[], from: number, to: number, what: string): T[] {
   const next = list.slice();
   const [value] = next.splice(from, 1);
-  requireIndex(to, next.length, `move ${what} to`);
+  requireIndex(to, next.length, what);
   next.splice(to, 0, value!);
   return next;
 }
@@ -464,13 +499,13 @@ function removeAt<T>(list: readonly T[], index: number): T[] {
 
 function requireIndex(index: number, length: number, what: string): void {
   if (!Number.isInteger(index) || index < 0 || index > length) {
-    throw new ScriptEditError([`${what} ${index} is outside 0..${length}`]);
+    throw new ScriptEditError([`There is nothing at position ${index + 1} for a ${what}`]);
   }
 }
 
 function requireCard(script: Script, cardId: string): { card: ScriptCard; cardIndex: number } {
   const cardIndex = script.cards.findIndex((card) => card.id === cardId);
-  if (cardIndex < 0) throw new ScriptEditError([`card "${cardId}" is not in this script`]);
+  if (cardIndex < 0) throw new ScriptEditError(['That card is no longer in the script']);
   return { card: script.cards[cardIndex]!, cardIndex };
 }
 
@@ -479,31 +514,31 @@ function requireLine(script: Script, lineId: string): { card: ScriptCard; cardIn
     const lineIndex = card.lines.findIndex((line) => line.id === lineId);
     if (lineIndex >= 0) return { card, cardIndex, lineIndex };
   }
-  throw new ScriptEditError([`line "${lineId}" is not in this script`]);
+  throw new ScriptEditError(['That line is no longer in the script']);
 }
 
 function requirePickup(script: Script, pickupId: string): { pickup: ScriptPickup; index: number } {
   const index = script.pickups.findIndex((pickup) => pickup.id === pickupId);
-  if (index < 0) throw new ScriptEditError([`pickup "${pickupId}" is not in this script`]);
+  if (index < 0) throw new ScriptEditError(['That pickup is no longer in the script']);
   return { pickup: script.pickups[index]!, index };
 }
 
-function secondsProblem(value: number | null, path: string, max: number): string | null {
+function secondsProblem(value: number | null, what: string, max: number): string | null {
   if (value === null) return null;
   if (!Number.isFinite(value) || value < 0 || value > max) {
-    return `${path} must be between 0 and ${max} seconds`;
+    return `${what} is ${value} seconds, outside the 0 to ${max} a card allows`;
   }
   return null;
 }
 
-function visualProblems(visual: ScriptVisual, path: string): string[] {
+function visualProblems(visual: ScriptVisual, what: string): string[] {
   const given = [visual.media, visual.from, visual.to].filter((part) => part !== null && part !== undefined);
   if (given.length === 0) return [];
-  if (given.length < 3) return [`${path} must give media, from and to together, or none of them`];
+  if (given.length < 3) return [`${what} must give a file, a start and an end together, or none of them`];
   const problems: string[] = [];
-  if (!(visual.from! < visual.to!)) problems.push(`${path}.from must be before ${path}.to`);
+  if (!(visual.from! < visual.to!)) problems.push(`${what} starts at ${visual.from} and ends at ${visual.to}, so it shows nothing`);
   if (visual.from! < 0 || visual.to! > MAX_VISUAL_SECONDS) {
-    problems.push(`${path} must sit between 0 and ${MAX_VISUAL_SECONDS} seconds`);
+    problems.push(`${what} sits outside the 0 to ${MAX_VISUAL_SECONDS} seconds a card can hold`);
   }
   return problems;
 }

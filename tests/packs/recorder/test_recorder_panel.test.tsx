@@ -1,117 +1,63 @@
 // @vitest-environment jsdom
 /**
- * Recorder pack panel tests.
+ * The Recorder pack's panel contribution, as the editor mounts it.
  *
  * Astrid has no JavaScript runner, so this pack's tests run through astrid-app's
  * checkout lane wrapper (`src/tools/video-editor/runtime/recorderPack.test.ts`)
  * with `ASTRID_CHECKOUT` set to this checkout. The pack is driven the way the
  * host drives it: activation against an extension context, the renderer its
- * manifest declares, and the editor's panel host for full screen.
+ * manifest declares, and the editor's panel host for the docked slot, full
+ * screen and hiding the panel.
  *
- * Imports are the app's aliases and the runner only: this file lives outside the
- * app tree, where bare packages other than those two do not resolve. Tests may
- * deep-import host internals (extension-author-contract §12.9); the pack's own
- * code may not, and does not.
+ * What is proved here is the shell: one declared panel, a start view that offers
+ * what the pack can actually do, the host's full-screen frame, and an editor that
+ * gives the panel no documents surface being told so in one sentence. There is no
+ * recording in this version, and nothing on screen offers or promises any.
  */
-import { act, useState, type ReactElement } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ExtensionContext, PanelRenderProps } from '@astrid/editor-sdk';
-import { ExtensionPanelHost } from '@/tools/video-editor/runtime/ExtensionPanelHost';
-import type { VideoEditorPanelDescriptor } from '@/tools/video-editor/runtime/extensionSurface';
 import recorderExtension, {
   RECORDER_EXTENSION_ID,
   RECORDER_PANEL_ID,
   RECORDER_PANEL_RENDER_ID,
 } from '../../../astrid/packs/recorder/ui/recorder/extension';
+import {
+  FULLSCREEN_BUTTON,
+  EXIT_BUTTON,
+  NOTICE,
+  PANEL,
+  PANEL_KEY,
+  PROBLEM,
+  SCRIPT_VIEW,
+  START,
+  activateRecorder,
+  blur,
+  byText,
+  choose,
+  click,
+  edited,
+  field,
+  find,
+  mountPanel,
+  sampleScript,
+  seedScript,
+  settle,
+  storedScript,
+  typeInto,
+  words,
+  type Mounted,
+} from './panelHarness';
+import { fakeDocuments } from './documentsFake';
 
 vi.mock('@/tools/video-editor/contexts/VideoEditorRuntimeContext.tsx', () => ({
   useOptionalVideoEditorRuntime: () => null,
 }));
 
-type Renderer = (props: PanelRenderProps) => unknown;
-
-const PANEL_KEY = `${RECORDER_EXTENSION_ID}:${RECORDER_PANEL_ID}`;
-const FULLSCREEN_BUTTON = '[aria-label="Full screen Recorder"]';
-const EXIT_BUTTON = '[aria-label="Back to sidebar"]';
-
-/** Latest props the panel rendered with, for the host-owned parts of the contract. */
-let seen: PanelRenderProps | undefined;
-let mounted: { container: HTMLElement; root: Root } | null = null;
-
-/** Mount into the document, as the dock does: panel content is portalled, not local. */
-function mount(element: ReactElement): void {
-  const container = document.createElement('div');
-  document.body.append(container);
-  const root = createRoot(container);
-  mounted = { container, root };
-  act(() => { root.render(element); });
-}
-
-function find(selector: string): HTMLElement {
-  const element = document.querySelector<HTMLElement>(selector);
-  if (!element) throw new Error(`no ${selector} in the rendered panel`);
-  return element;
-}
-
-function click(selector: string): void {
-  const element = find(selector);
-  act(() => { element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); });
-}
+let mounted: Mounted | null = null;
 
 afterEach(() => {
-  if (mounted) act(() => mounted!.root.unmount());
-  mounted?.container.remove();
+  mounted?.unmount();
   mounted = null;
-  seen = undefined;
 });
-
-/** The host context the pack may use, recording what it registers. */
-function activateRecorder() {
-  const renderers = new Map<string, Renderer>();
-  const ctx = {
-    ui: {
-      registerRenderer: (renderId: string, renderer: Renderer) => {
-        renderers.set(renderId, renderer);
-        return { dispose: () => renderers.delete(renderId) };
-      },
-    },
-  } as unknown as ExtensionContext;
-  const handle = recorderExtension.activate?.(ctx);
-  const panelRenderer = () => {
-    const renderer = renderers.get(RECORDER_PANEL_RENDER_ID);
-    if (!renderer) throw new Error('the recorder pack registered no panel renderer');
-    return renderer;
-  };
-  return { renderers, panelRenderer, dispose: () => handle?.dispose() };
-}
-
-function panelDescriptor(renderer: Renderer): VideoEditorPanelDescriptor {
-  return {
-    id: RECORDER_PANEL_ID,
-    extensionId: RECORDER_EXTENSION_ID,
-    renderId: RECORDER_PANEL_RENDER_ID,
-    label: 'Recorder',
-    placement: 'asset-panel',
-    render: (props) => {
-      seen = props;
-      return renderer(props) as ReactElement;
-    },
-  };
-}
-
-/** Owns the full-screen key the way the dock does, so enter and exit are real state. */
-function Host({ panel }: { panel: VideoEditorPanelDescriptor }) {
-  const [active, setActive] = useState<string | null>(null);
-  return (
-    <ExtensionPanelHost
-      panels={[panel]}
-      visiblePanelKeys={new Set([PANEL_KEY])}
-      fullscreenPanelKey={active}
-      onFullscreenPanelKeyChange={setActive}
-    />
-  );
-}
 
 describe('recorder pack panel', () => {
   it('declares one Recorder panel and registers its renderer while active', () => {
@@ -132,47 +78,168 @@ describe('recorder pack panel', () => {
     expect(activation.renderers.size).toBe(0);
   });
 
-  it('renders its quiet empty state in the docked slot', () => {
-    const activation = activateRecorder();
-    mount(<Host panel={panelDescriptor(activation.panelRenderer())} />);
+  it('starts a project with no script on the two ways to write one', async () => {
+    mounted = mountPanel();
+    await settle();
 
-    const panel = find('[data-testid="astrid-recorder-panel"]');
+    const panel = find(PANEL);
     expect(panel).not.toHaveAttribute('data-fullscreen');
-    expect(find('[data-testid="astrid-recorder-empty-state"]').textContent)
-      .toContain('Nothing recorded yet');
-    expect(find('[data-testid="astrid-recorder-panel"]').textContent).toMatch(/script tool/i);
-    expect(seen?.visible).toBe(true);
-    expect(seen?.fullscreen?.active).toBe(false);
     expect(find('[data-panel-key]')).toHaveAttribute('data-panel-key', PANEL_KEY);
     expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    const start = words(START);
+    expect(start).toContain('Paste a script');
+    expect(start).toContain('Make script');
+    expect(start).toContain('Import cue files');
+    expect(start).toMatch(/pickups/i);
+    expect(start).toMatch(/your agent can write this script too/i);
+    expect(words(PANEL)).toContain('New script');
   });
 
-  it('enters full screen from the panel and exits back to its own slot', () => {
-    const activation = activateRecorder();
-    mount(<Host panel={panelDescriptor(activation.panelRenderer())} />);
+  it('enters full screen from the panel and exits back to its own slot', async () => {
+    mounted = mountPanel();
+    await settle();
     const node = find('[data-panel-node]');
     expect(document.querySelector('[role="dialog"]')).toBeNull();
 
-    click(FULLSCREEN_BUTTON);
+    mounted.fullscreen();
 
     // Full screen is the host's state: the panel's node moves into the frame and
     // the panel is told, so it does not offer its own control twice.
     const dialog = find('[role="dialog"]');
     expect(dialog).toHaveAttribute('aria-label', 'Recorder');
     expect(dialog.contains(node)).toBe(true);
-    expect(seen?.fullscreen?.active).toBe(true);
-    expect(find('[data-testid="astrid-recorder-panel"]')).not.toBeNull();
+    expect(find(PANEL)).not.toBeNull();
     expect(document.querySelector(FULLSCREEN_BUTTON)).toBeNull();
-    expect(find('[data-testid="astrid-recorder-empty-state"]').textContent)
-      .toContain('Nothing recorded yet');
     expect(find('[data-panel-key]')).toHaveAttribute('data-fullscreen', 'true');
+    expect(words(START)).toContain('Paste a script');
 
-    click(EXIT_BUTTON);
+    mounted.exitFullscreen();
 
     expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(seen?.fullscreen?.active).toBe(false);
     expect(find('[data-panel-node]')).toBe(node);
     expect(find('[data-panel-key]')).toHaveAttribute('data-panel-key', PANEL_KEY);
     expect(document.querySelector(FULLSCREEN_BUTTON)).not.toBeNull();
+  });
+
+  it('says in one sentence when the editor hands it nowhere to keep scripts', async () => {
+    mounted = mountPanel({ withDocuments: false });
+    await settle();
+
+    expect(words(PANEL)).toContain('has not given the Recorder anywhere to keep scripts');
+    expect(document.querySelector(START)).toBeNull();
+    expect(words(PANEL)).not.toContain('New script');
+  });
+
+  it('offers no camera, microphone or take, and no button that does nothing', async () => {
+    mounted = mountPanel();
+    await settle();
+
+    // The words a recording promise would use. "Recorded" and "Reopen" belong to
+    // pickups — a decision about one line — and are not that promise.
+    const promise = /\b(camera|webcam|microphone|mic|takes?|timeline|recording|start recording)\b/i;
+    expect(words(PANEL)).not.toMatch(promise);
+    for (const button of document.querySelectorAll<HTMLButtonElement>('button')) {
+      expect(button.disabled).toBe(false);
+    }
+  });
+});
+
+describe('starting another script', () => {
+  it('opens the start view on New script, creates nothing until asked, and goes back', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, { ...sampleScript(), title: 'Bench build' });
+    mounted = mountPanel({ documents });
+    await settle();
+    expect(find(SCRIPT_VIEW)).not.toBeNull();
+
+    click(byText('button', 'New script'));
+    await settle();
+
+    expect(find(START)).not.toBeNull();
+    // Asking for a new script is not making one.
+    expect((await documents.list('recorder.script', {})).items).toHaveLength(1);
+
+    click(byText('button', 'Back to “Bench build”'));
+    await settle();
+
+    expect(find(SCRIPT_VIEW)).not.toBeNull();
+    expect(words(SCRIPT_VIEW)).toContain('The bench');
+    expect((await documents.list('recorder.script', {})).items).toHaveLength(1);
+  });
+
+  it('shows why a script could not be made, and keeps the pasted text', async () => {
+    const documents = fakeDocuments();
+    vi.spyOn(documents, 'create').mockRejectedValue(new Error('the server is not answering'));
+    mounted = mountPanel({ documents });
+    await settle();
+
+    typeInto(field('Paste a script'), '# Bench\n\nOne line.');
+    click(byText('button', 'Make script'));
+    await settle();
+
+    expect(words(PROBLEM)).toContain('the server is not answering');
+    expect(field('Paste a script').value).toBe('# Bench\n\nOne line.');
+    expect(byText('button', 'Try again')).not.toBeNull();
+  });
+});
+
+describe('choosing which script is open', () => {
+  it('opens the most recently written script, and hides the ones put away', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, { ...sampleScript(), title: 'The older one' }, 'document:older');
+    seedScript(documents, { ...sampleScript(), title: 'The newer one' }, 'document:newer');
+    seedScript(
+      documents,
+      { ...sampleScript(), title: 'Put away', archived_at: '2026-12-30T00:00:00.000Z' },
+      'document:archived',
+    );
+    mounted = mountPanel({ documents });
+    await settle();
+
+    expect(words(SCRIPT_VIEW)).toContain('The newer one');
+    const picker = field('Script') as unknown as HTMLSelectElement;
+    const offered = [...picker.options].map((option) => option.textContent);
+    expect(offered).toEqual(['The newer one', 'The older one']);
+  });
+
+  it('keeps the person on a script with words that are not saved yet, and says why', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, { ...sampleScript(), title: 'The older one' }, 'document:older');
+    seedScript(documents, { ...sampleScript(), title: 'The newer one' }, 'document:newer');
+    mounted = mountPanel({ documents });
+    await settle();
+
+    vi.spyOn(documents, 'update').mockRejectedValue(new Error('the connection went away'));
+    click(field('Line 1a'));
+    typeInto(field('Line 1a'), 'The person wrote this.');
+    blur(field('Line 1a'));
+    await settle();
+
+    choose(field('Script'), 'The older one');
+    await settle();
+
+    expect(words(NOTICE)).toMatch(/not been saved yet/i);
+    expect(words(SCRIPT_VIEW)).toContain('The person wrote this.');
+  });
+});
+
+describe('reading again', () => {
+  it('reads the stored script when the panel is shown again', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, sampleScript());
+    mounted = mountPanel({ documents });
+    await settle();
+
+    mounted.show(false);
+    const read = await storedScript(documents);
+    documents.write(
+      'document:script-1',
+      edited(read, { op: 'edit-line', lineId: 'l1', patch: { text: 'The agent wrote this while it was closed.' } }),
+    );
+    mounted.show(true);
+    await settle();
+
+    expect(words(SCRIPT_VIEW)).toContain('The agent wrote this while it was closed.');
   });
 });

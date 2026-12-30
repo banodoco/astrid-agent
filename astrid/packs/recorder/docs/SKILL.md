@@ -1,18 +1,60 @@
 ---
 name: recorder
-description: Script, rehearse and record takes and pickups in the video editor's Recorder panel.
+description: Write and edit the Recorder's scripts, cards and pickups as project data, so the panel in the video editor reads what you wrote.
 ---
 
 # Recorder
 
-The Recorder is a sidebar panel in the video editor. It has a full screen mode like World Explorer, and it is where a script and the takes made from it live.
+The Recorder is a panel in the video editor with three views of one document: **Script** (the whole script as cards), **Rehearse** (one card at a time, large, with a timer) and **Pickups** (the single lines said differently). A person reads and fixes words in the panel; you own the same document, so what you write turns up there and what they write is what you read next.
 
-## The panel
+**This version does not record.** There is no camera, no microphone, no takes, and nothing goes on the timeline. A card's `target_seconds` is how long the card should take to say — it is not a take and it is not attached to any media. Never offer to record, and never tell the person a take was kept.
 
-The pack declares one panel, `Recorder` (`ui/recorder/extension.tsx`), which renders `ui/recorder/RecorderPanel.tsx`. Open it from the editor's panel list; the panel's own full screen control fills the editor window, and the frame's exit control returns it to its slot.
+## The document
 
-With nothing recorded yet the panel is deliberately quiet: it says so, and says where the script goes. Later Recorder cards add the script, rehearsal, pickup and placement views as folders beside the panel, each declared as a resource of this same contribution.
+One script is one `recorder.script` document, format version 1, scoped to the project:
 
-## Where the data lives
+```json
+{
+  "schema": "recorder.script/v1",
+  "subject": { "kind": "project", "id": "project-1" },
+  "title": "Bench build",
+  "cards": [
+    {
+      "id": "c1", "label": "1", "title": "The bench",
+      "lines": [ { "id": "l1", "label": "1a", "text": "This bench has been here for years." } ],
+      "points": [], "direction": null, "target_seconds": 5, "visual": null
+    }
+  ],
+  "pickups": [],
+  "archived_at": null
+}
+```
 
-A script, its lines and their takes are project data, not panel state: the panel and the agent edit the same records, in either order. This pack keeps its schemas and storage beside the panel (`ui/recorder/`), so an agent can do the data work while a person keeps the panel open.
+Cards are read in the order they appear, and a card's lines in theirs. `label` is the short name shown beside the card (`"1"`, `"4b"`), `title` is what the card is called, `points` are what to land, `direction` is how to say it, and `visual` is what is on screen (a note, and optionally media with a `from`/`to` range).
+
+## Reading and writing it
+
+```bash
+astrid documents list --project <project> --kind recorder.script --json
+astrid documents show --project <project> --json <document-id>
+astrid documents create --project <project> --kind recorder.script --format json --file script.json
+astrid documents update --project <project> --format json --expected-version <version> --file script.json <document-id>
+```
+
+The same four come over MCP as `documents_list`, `documents_show`, `documents_create` and `documents_update`. Every write sends the whole document back; read it first and change what you mean to change.
+
+Rules that keep your edits and the panel's from fighting:
+
+- Keep every existing `id` exactly as it is. A new card, line, point or pickup gets a new id of its own; two items sharing one id make the script unreadable and the panel will refuse to open it.
+- Send the whole document, never a fragment, and pass back the `--expected-version` you read. A write refused for a stale version means someone else wrote first: read the document again, reapply your change to what is there now, and write again.
+- Leave `schema` and `subject` alone, and `archived_at` as `null` unless the script is being put away.
+
+## Cards and pickups
+
+To add a card, append one to `cards`; to move it, reorder `cards`; to take it out, leave it out and keep the rest in order — the same for `lines` inside a card, and for `points`.
+
+A pickup is one line said differently: `line_id` names the line it replaces, `text_override` is the replacement wording (`null` reads the card's line as it stands, which is what the panel shows), and `points`, `direction` and `target_seconds` override the card's when they are set. Make a new one `open`, and reword it by writing its `text_override`.
+
+`status` belongs to the person. `recorded` and `dismissed` say what they did with the words, and only they know that, so **change `status` only when they ask you to** — never to tidy up, and never to close a pickup you think has been dealt with. Two things follow. When you are asked to set it, set exactly the one asked for and say what you set. And when a pickup is not needed any more, ask: a pickup that is wrong as words is reworded or deleted, while one that was read or set aside is left as it is, because that is the record of what happened.
+
+The panel reads again when it is shown and when the window comes back, so after a write, say in one line what changed.
