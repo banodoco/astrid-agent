@@ -1273,15 +1273,13 @@ def _validation_errors(pack_root: Path, schema_errors: list[str]) -> list[str]:
         candidate = pack_root
         named_roots = {pack_root.resolve(): declared_id}
     try:
-        compatibility_scan = scan_configured_packs((candidate,), include_hidden=True, named_roots=named_roots)
-    except PackValidationError:
-        # A folder whose id is already installed collides with that copy and
-        # refuses the whole scan. The pack being checked is this folder, so read
-        # it on its own: an author must be able to validate their own edit.
+        # The folder being checked replaces the copy installed from it, for
+        # this check only; any other pack with its id is still a clash.
         compatibility_scan = scan_configured_packs(
-            (pack_root,), include_hidden=True,
-            named_roots={pack_root.resolve(): declared_id} if declared_id else None,
-        )
+            (candidate,), include_hidden=True, named_roots=named_roots, candidate=pack_root)
+    except PackValidationError as exc:
+        errors.append(str(exc))
+        return errors
     incompatible = next(
         (record for record in compatibility_scan.quarantined if record.pack_dir.resolve() == pack_root.resolve()),
         None,
