@@ -173,6 +173,10 @@ export async function createScript(
  * and in the same place; a moved, edited or deleted item stops the save and
  * comes back as a conflict with both versions. The document is never left
  * half-written: either the whole set of edits lands or nothing does.
+ *
+ * A refusal whose storage already holds what this call sent is not a conflict:
+ * the write landed and only its answer was lost, so the caller is told it is
+ * saved rather than shown its own text as somebody else's change.
  */
 export async function saveScript(
   documents: ScriptDocuments,
@@ -182,12 +186,10 @@ export async function saveScript(
 ): Promise<ScriptSave> {
   if (edits.length === 0) return { status: 'saved', record };
 
-  // The script as the caller built it, one edit at a time. `states[i]` is the
-  // script edit `i` was made on, which is what decides whether it can be replayed.
-  const states: Script[] = [record.script];
-  for (const edit of edits) states.push(applyEdit(states[states.length - 1]!, edit));
-
-  const mine: ScriptVersioned = { version: record.version, script: states[states.length - 1]! };
+  const mine: ScriptVersioned = {
+    version: record.version,
+    script: edits.reduce<Script>((script, edit) => applyEdit(script, edit), record.script),
+  };
   const problems = scriptDocumentProblems(mine.script, check);
   if (problems.length > 0) return { status: 'refused', problems };
 
@@ -212,7 +214,11 @@ export async function saveScript(
     if (read.status === 'refused') return read;
     const theirs: ScriptVersioned = { version: read.record.version, script: read.record.script };
 
-    const blocked = reapplyProblems(states, edits, theirs.script);
+    // The stored script is the one being sent: this call's own write landed and
+    // only its answer was lost, so there is nothing left to write.
+    if (sameJson(theirs.script, base.script)) return { status: 'saved', record: read.record };
+
+    const blocked = reapplyProblems(record.script, edits, theirs.script);
     if (blocked.length > 0) return { status: 'conflict', mine, theirs, problems: blocked };
 
     let rebuilt: Script;
@@ -234,33 +240,40 @@ export async function saveScript(
 /**
  * The reasons the caller's edits cannot be replayed onto what is stored now.
  * Empty means every touched item is still there, unchanged, in the same place.
+ *
+ * The comparison is between the script the caller read and what is stored now,
+ * once per item, so a caller who edited one item twice is not read as a second
+ * writer of it. An item the caller inserted has nothing to compare: only its id
+ * has to be free.
  */
-function reapplyProblems(states: readonly Script[], edits: readonly ScriptEdit[], stored: Script): string[] {
+function reapplyProblems(record: Script, edits: readonly ScriptEdit[], stored: Script): string[] {
   const problems: string[] = [];
-  edits.forEach((edit, index) => {
-    const was = states[index]!;
+  const compared = new Set<string>();
+  for (const edit of edits) {
     const target = editTarget(edit);
     if (target.insert) {
       if (locateItem(stored, target.id)) {
         problems.push(`${target.kind} "${target.id}" was added to the stored script too`);
       }
-      return;
+      continue;
     }
-    const before = locateItem(was, target.id);
-    if (!before) return;
+    if (compared.has(target.id)) continue;
+    compared.add(target.id);
+    const before = locateItem(record, target.id);
+    if (!before) continue;
     const now = locateItem(stored, target.id);
     if (!now || now.kind !== before.kind) {
       problems.push(`${target.kind} "${target.id}" was deleted from the stored script`);
-      return;
+      continue;
     }
     if (before.index !== now.index || before.parentId !== now.parentId) {
       problems.push(`${target.kind} "${target.id}" was moved in the stored script`);
-      return;
+      continue;
     }
     if (!sameJson(before.value, now.value)) {
       problems.push(`${target.kind} "${target.id}" was edited in the stored script`);
     }
-  });
+  }
   return problems;
 }
 
@@ -302,7 +315,15 @@ export interface ScriptStore {
   discard(): void;
   /** Re-read on open, on focus and before saving. Never replaces an unsaved draft. */
   refresh(): Promise<ScriptRefresh>;
-  /** Save the draft, sending the version it was read at. */
+  /**
+   * Save the draft, sending the version it was read at.
+   *
+   * One write runs at a time: a save asked for while another is in flight joins
+   * that one instead of sending the same draft twice. An edit made while the
+   * write was in flight stays unsaved — `hasDraft()` is still true for it — and
+   * is rebased on what was written, so nothing typed is lost. A `discard()` in
+   * the meantime drops it, and the store then shows the saved script.
+   */
   save(): Promise<ScriptSave>;
 }
 
@@ -314,7 +335,11 @@ export function openScriptStore(
 ): ScriptStore {
   let base = record;
   let draft: Script | null = null;
-  let edits: ScriptEdit[] = [];
+  // The edits the draft holds, each stamped with the order it was applied in, so
+  // a save that is in flight can tell the edits it sent from the ones made since.
+  let pending: { readonly edit: ScriptEdit; readonly seq: number }[] = [];
+  let seq = 0;
+  let saving: Promise<ScriptSave> | null = null;
 
   return {
     documentId: record.documentId,
@@ -330,13 +355,14 @@ export function openScriptStore(
     apply(edit: ScriptEdit): Script {
       const next = applyEdit(draft ?? base.script, edit);
       draft = next;
-      edits.push(edit);
+      seq += 1;
+      pending.push({ edit, seq });
       return next;
     },
 
     discard(): void {
       draft = null;
-      edits = [];
+      pending = [];
     },
 
     async refresh(): Promise<ScriptRefresh> {
@@ -359,15 +385,28 @@ export function openScriptStore(
       return { status: 'reloaded', record: fresh };
     },
 
-    async save(): Promise<ScriptSave> {
-      if (draft === null) return { status: 'saved', record: base };
-      const result = await saveScript(documents, base, edits, check);
-      if (result.status === 'saved') {
-        base = result.record;
-        draft = null;
-        edits = [];
-      }
-      return result;
+    save(): Promise<ScriptSave> {
+      if (saving !== null) return saving;
+      if (draft === null) return Promise.resolve({ status: 'saved', record: base });
+      const sent = { base, edits: pending.map((entry) => entry.edit), upTo: seq };
+      saving = saveScript(documents, sent.base, sent.edits, check)
+        .then((result) => {
+          if (result.status !== 'saved') return result;
+          base = result.record;
+          // Whatever was applied while the write was in flight is not in the
+          // document yet: rebuild the draft on the saved script so it is kept.
+          const later = pending.filter((entry) => entry.seq > sent.upTo);
+          pending = later;
+          draft =
+            later.length === 0
+              ? null
+              : later.reduce<Script>((script, entry) => applyEdit(script, entry.edit), result.record.script);
+          return result;
+        })
+        .finally(() => {
+          saving = null;
+        });
+      return saving;
     },
   };
 }
