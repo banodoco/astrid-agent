@@ -303,7 +303,11 @@ def _inputs(root: Path) -> dict[str, str]:
     import subprocess
     request, assets = folder / "request.json", folder / "assets.json"
     template = Path(__file__).resolve().parents[2] / "fixtures" / "h3_cpu" / "request.v2.json"
-    request.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
+    # The v2 request schema refuses the retired `continuation` switch
+    # (astrid/packs/h3_av/README.md:68); a frame-zero prefix is the continuation.
+    document = json.loads(template.read_text(encoding="utf-8"))
+    document.pop("continuation", None)
+    request.write_text(json.dumps(document), encoding="utf-8")
     source = folder / "h3-source.mp4"
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
                     "color=c=blue:s=1024x576:r=24", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",

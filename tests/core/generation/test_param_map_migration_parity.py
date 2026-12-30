@@ -74,6 +74,28 @@ _CATALOG_ALIAS_MAPS = {
 }
 
 
+# Local routes whose manifest ``param_map`` is the one owner and names template
+# inputs the mode-wide ``VibeComfyBackend.DEFAULT_PARAM_MAP`` does not carry or
+# names differently. Execution uses the manifest map for these
+# (astrid/core/generation/backends/vibecomfy.py:545) and the mode default only
+# when an entry declares none, so the parity test asserts the reverse for them;
+# pin each manifest map exactly instead (astrid-dev#610, plans/55-local-speed
+# LS-19).
+_ROUTE_SPECIFIC_LOCAL_MAPS: dict[tuple[str, str, str], dict[str, str]] = {
+    ("hunyuan-foley-local", "sfx", "local"): {
+        "video_ref": "video_ref", "prompt": "prompt", "seed": "seed",
+    },
+    ("qwen-image-2.1-turbo-edit", "edit", "local"): {
+        "prompt": "prompt", "negative_prompt": "negative_prompt", "seed": "seed",
+        "count": "count", "image_ref": "image",
+    },
+    ("z-image", "i2i", "local"): {
+        "prompt": "prompt", "seed": "seed", "image_ref": "image", "size": "size",
+        "strength": "strength", "guidance_scale": "guidance", "steps": "steps",
+    },
+}
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -200,6 +222,11 @@ def test_param_map_parity(
     alias_contract = _CATALOG_ALIAS_MAPS.get((model_id, mode, backend_id))
     if alias_contract is not None:
         assert manifest_map == alias_contract
+        return
+
+    local_contract = _ROUTE_SPECIFIC_LOCAL_MAPS.get((model_id, mode, backend_id))
+    if local_contract is not None:
+        assert manifest_map == local_contract
         return
 
     # 1. Every canonical key in the manifest map MUST exist in the default map

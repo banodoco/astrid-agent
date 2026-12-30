@@ -152,8 +152,11 @@ def test_qwen_edit_image_requires_a_string_reference(invalid):
 
 def test_public_lock_matches_workflow_assets():
     lock = json.loads((Path(__file__).parents[4] / 'astrid/packs/vibecomfy/models.lock.json').read_text())
-    assert len(lock['models']) == len(ASSETS)
-    for row in lock['models']:
+    # The pack lock also carries the transcription row the managed engine
+    # installs (4a89391f81); these routes ship the Qwen 2.1 Turbo rows.
+    qwen = [row for row in lock['models'] if row['repository'] == 'Comfy-Org/Qwen-Image-2.1']
+    assert len(qwen) == len(ASSETS)
+    for row in qwen:
         size, sha = ASSETS[row['path']]
         assert (row['repository'], row['revision'], row['bytes'], row['sha256']) == ('Comfy-Org/Qwen-Image-2.1', REVISION, size, sha)
         assert row['destination'] == row['path'] and row['url'] is None
@@ -169,7 +172,9 @@ def test_public_lock_matches_workflow_assets():
 def test_shipped_windows_recipe_accepts_updated_lock():
     from astrid.core.generation.engine_recipe import load_recipe_model_lock
     lock = load_recipe_model_lock('comfyui', 'windows-x86_64-cu130')
-    assert {model.path for model in lock.models} == set(ASSETS)
+    # The lock also carries the transcription row (4a89391f81).
+    assert {model.path for model in lock.models
+            if model.repository == 'Comfy-Org/Qwen-Image-2.1'} == set(ASSETS)
 
 
 @pytest.mark.parametrize('model,mode,template', ROUTES)
@@ -179,7 +184,10 @@ def test_shipped_graph_assets_match_indexed_recipe_lock(model, mode, template):
 
     recipe = load_recipe('comfyui', 'windows-x86_64-cu130')
     lock = load_recipe_model_lock(recipe.engine, recipe.platform)
-    rows = {row.destination: row for row in lock.models}
+    # The lock also carries the transcription row (4a89391f81); the graph's
+    # assets are the Qwen 2.1 Turbo rows.
+    rows = {row.destination: row for row in lock.models
+            if row.repository == 'Comfy-Org/Qwen-Image-2.1'}
     workflow = workflow_from_ready(template)
     assets = {f"{a['subdir']}/{a['name']}": a for a in workflow.metadata['model_assets']}
     assert set(rows) == set(assets)
@@ -209,8 +217,12 @@ def test_generate_and_h3_share_vibecomfy_pin():
         'https://github.com/banodoco/VibeComfy.git', VIBECOMFY_ENGINE_REVISION)
     assert h3_sources['vibecomfy'] == (
         'https://github.com/banodoco/VibeComfy.git', VIBECOMFY_ENGINE_REVISION)
-    assert {k: v for k, v in generate_sources.items() if k not in {'comfyui', 'vibecomfy'}} == {
-        k: v for k, v in h3_sources.items() if k not in {'comfyui', 'vibecomfy'}}
+    # The Linux RunPod recipe adds the Foley and QwenTTS custom nodes
+    # (4ce4e651f1); every source the two recipes share is pinned identically.
+    shared = set(generate_sources) & set(h3_sources)
+    assert shared == {'comfyui', 'vibecomfy', 'h3-motion-context', 'videohelpersuite', 'comfyui-whisper'}
+    assert {name: generate_sources[name] for name in shared} == {
+        name: h3_sources[name] for name in shared}
 
     root = Path(__file__).parents[4] / 'astrid/packs/vibecomfy'
     env = json.loads((root / 'environment.windows-nvidia.json').read_text())
