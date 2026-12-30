@@ -15,8 +15,7 @@ import type { Script } from './script';
 export const KEEP_MINE_LABEL = 'Keep mine';
 export const USE_THEIRS_LABEL = 'Use theirs';
 
-const PRIMARY_BUTTON = 'rounded-sm bg-primary px-1.5 py-0.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
-const QUIET_BUTTON = 'rounded-sm px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+const PRIMARY_BUTTON = 'rounded-sm bg-primary px-1.5 py-0.5 text-xs font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
 
 export interface ConflictBoxProps {
   readonly conflict: Conflict;
@@ -30,7 +29,7 @@ export function ConflictBox({ conflict, onKeepMine, onUseTheirs }: ConflictBoxPr
     <section className="m-3 rounded-md border border-border bg-card p-2" data-testid="astrid-recorder-conflict">
       <p className="text-xs">This script changed while you were editing it. Nothing has been written.</p>
       {conflict.problems.length > 0 ? (
-        <ul className="mt-1 list-disc pl-4 text-[11px] text-muted-foreground">
+        <ul className="mt-1 list-disc pl-4 text-xs text-muted-foreground">
           {conflict.problems.map((problem) => (
             <li key={problem}>{problem}</li>
           ))}
@@ -39,7 +38,7 @@ export function ConflictBox({ conflict, onKeepMine, onUseTheirs }: ConflictBoxPr
       {pairs.length === 0 ? null : (
         <ul className="mt-2 flex flex-col gap-1.5">
           {pairs.map((pair) => (
-            <li key={pair.what} className="text-[11px]">
+            <li key={pair.what} className="text-xs">
               <span className="text-muted-foreground">{pair.what}</span>
               <p>Yours: {pair.mine}</p>
               <p>Stored: {pair.theirs}</p>
@@ -51,7 +50,11 @@ export function ConflictBox({ conflict, onKeepMine, onUseTheirs }: ConflictBoxPr
         <button type="button" className={PRIMARY_BUTTON} onClick={onKeepMine}>
           {KEEP_MINE_LABEL}
         </button>
-        <button type="button" className={`${QUIET_BUTTON} border border-border`} onClick={onUseTheirs}>
+        <button
+          type="button"
+          className="rounded-sm border border-border px-1.5 py-0.5 text-xs text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onClick={onUseTheirs}
+        >
           {USE_THEIRS_LABEL}
         </button>
       </div>

@@ -112,7 +112,12 @@ describe('the pickups view', () => {
     expect(stored.pickups.find((pickup) => pickup.id === 'pu2')!.text_override).toBe(
       'This bench is older than the room.',
     );
-    expect(words(find('[data-pickup="pu2"]'))).toContain('This bench is older than the room.');
+    // The person's own words are shown once — the words to read and the words to
+    // edit are the same field — with the card's line quietly underneath them.
+    const own = find('[data-pickup="pu2"]');
+    expect(words(own)).toContain('This bench is older than the room.');
+    expect(words(own).split('This bench is older than the room.').length - 1).toBe(1);
+    expect(words(own)).toContain('The card says: This bench has been here for years.');
 
     // The line it replaces is untouched: a pickup never rewrites the script.
     expect(stored.cards[0]!.lines[0]!.text).toBe('This bench has been here for years.');
@@ -123,6 +128,9 @@ describe('the pickups view', () => {
     expect((await storedScript(mounted.documents)).pickups.find((pickup) => pickup.id === 'pu2')!.text_override).toBeNull();
     expect(words(find('[data-pickup="pu2"]'))).toContain('This bench has been here for years.');
     expect(words(find('[data-pickup="pu2"]'))).not.toContain('Use the card’s words');
+    // With no words of its own the pickup reads the card's line, and the card's line
+    // is not repeated a second time below it.
+    expect(words(find('[data-pickup="pu2"]'))).not.toContain('The card says:');
   });
 
   it('marks a pickup recorded, dismisses it and reopens it, storing each decision', async () => {
@@ -163,7 +171,7 @@ describe('the pickups view', () => {
     document.body.append(container);
     const root = createRoot(container);
     act(() => {
-      root.render(createElement(PickupsView, { script: gone, onEdit: () => [] }) as ReactElement);
+      root.render(createElement(PickupsView, { script: gone, big: false, onEdit: () => [] }) as ReactElement);
     });
 
     const pickup = container.querySelector<HTMLElement>('[data-pickup="pu1"]')!;

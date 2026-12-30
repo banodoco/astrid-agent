@@ -27,6 +27,8 @@ export interface PasteOutcome {
 
 export interface ScriptViewProps {
   readonly script: Script;
+  /** True when the panel fills the editor: the page is wide, the script is not. */
+  readonly big: boolean;
   /** Apply one edit. Empty means it landed; anything else is why it did not. */
   readonly onEdit: (edit: ScriptEdit) => readonly string[];
   /** Add pasted text as cards at the end of the script. */
@@ -35,10 +37,15 @@ export interface ScriptViewProps {
   readonly onPickup: (lineId: string) => void;
 }
 
-export function ScriptView({ script, onEdit, onPaste, onPickup }: ScriptViewProps) {
+export function ScriptView({ script, big, onEdit, onPaste, onPickup }: ScriptViewProps) {
   const withPickup = new Set(openPickups(script).map((pickup) => pickup.line_id));
   return (
-    <div className="flex flex-col gap-3 px-3 py-3" data-testid="astrid-recorder-script">
+    // In full screen the page is wide and the script is not: the words keep a
+    // readable measure and sit in the middle, the way a page of script does.
+    <div
+      className={`mx-auto flex w-full flex-col gap-3 px-3 py-3 ${big ? 'max-w-[48rem] py-6' : ''}`}
+      data-testid="astrid-recorder-script"
+    >
       <InPlaceText
         label="Script title"
         value={script.title}
@@ -78,7 +85,7 @@ function Card({
   return (
     <article className="rounded-md border border-border bg-card p-2">
       <div className="flex items-baseline gap-2">
-        <span className="shrink-0 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+        <span className="shrink-0 text-xs font-medium uppercase tracking-wide text-muted-foreground">
           {card.label}
         </span>
         <InPlaceText
@@ -93,18 +100,18 @@ function Card({
       {card.lines.length > 0 ? (
         <ul className="mt-2 flex flex-col gap-2">
           {card.lines.map((line) => (
-            <li key={line.id} className="flex flex-col gap-0.5">
-              <div className="flex items-start gap-2">
-                <span className="w-5 shrink-0 pt-0.5 text-[11px] text-muted-foreground">{line.label}</span>
-                <InPlaceText
-                  multiline
-                  label={`Line ${line.label}`}
-                  value={line.text}
-                  placeholder="Nothing to read"
-                  className="text-sm leading-snug"
-                  onCommit={(text) => onEdit({ op: 'edit-line', lineId: line.id, patch: { text } })}
-                />
-              </div>
+            // The action rides at the end of the line's own row rather than taking
+            // a row of its own, so a card is its words and not its buttons.
+            <li key={line.id} className="flex items-start gap-1">
+              <span className="w-5 shrink-0 pt-0.5 text-xs text-muted-foreground">{line.label}</span>
+              <InPlaceText
+                multiline
+                label={`Line ${line.label}`}
+                value={line.text}
+                placeholder="Nothing to read"
+                className="min-w-0 text-sm leading-snug"
+                onCommit={(text) => onEdit({ op: 'edit-line', lineId: line.id, patch: { text } })}
+              />
               <PickupAction line={line} open={withPickup.has(line.id)} onPickup={onPickup} />
             </li>
           ))}
@@ -128,7 +135,7 @@ function Card({
         <p className="mt-1 text-xs leading-snug text-muted-foreground">On screen: {card.visual.note}</p>
       )}
       {card.target_seconds === null ? null : (
-        <p className="mt-1 text-[11px] text-muted-foreground">Target {Math.round(card.target_seconds)}s</p>
+        <p className="mt-1 text-xs text-muted-foreground">Target {Math.round(card.target_seconds)}s</p>
       )}
     </article>
   );
@@ -152,7 +159,7 @@ function PickupAction({
     <button
       type="button"
       aria-label={open ? `Open pickup ${line.label}` : `Pickup ${line.label}`}
-      className="ml-7 self-start rounded-sm px-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="mt-0.5 shrink-0 self-start rounded-sm px-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       onClick={() => onPickup(line.id)}
     >
       {open ? 'Pickup open' : 'Pickup'}
@@ -197,7 +204,7 @@ function PasteBox({ onPaste }: { readonly onPaste: (text: string) => Promise<Pas
 
   return (
     <div className="flex flex-col gap-2 border-t border-border pt-3">
-      <label className="text-[11px] text-muted-foreground" htmlFor={field}>
+      <label className="text-xs text-muted-foreground" htmlFor={field}>
         Paste more script
       </label>
       <textarea
@@ -211,19 +218,19 @@ function PasteBox({ onPaste }: { readonly onPaste: (text: string) => Promise<Pas
       <button
         type="button"
         onClick={() => void add()}
-        className="self-start rounded-sm bg-primary px-2 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="self-start rounded-sm bg-primary px-2 py-1 text-xs font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         Add cards
       </button>
       {problems.length > 0 ? (
-        <ul className="list-disc pl-4 text-[11px] text-destructive">
+        <ul className="list-disc pl-4 text-xs text-destructive">
           {problems.map((problem) => (
             <li key={problem}>{problem}</li>
           ))}
         </ul>
       ) : null}
       {notes.length > 0 ? (
-        <div className="text-[11px] text-muted-foreground">
+        <div className="text-xs text-muted-foreground">
           <p>Left out of the paste:</p>
           <ul className="mt-0.5 list-disc pl-4">
             {notes.map((note) => (
