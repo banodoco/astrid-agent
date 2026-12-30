@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import mimetypes
 import re
@@ -14,6 +15,7 @@ from urllib.parse import quote
 
 from astrid.sdk.pagination import paged_rows
 from astrid.sdk.timeline_import_prepare import check_import_manifest, import_differences, prepare_import
+from astrid.sdk.timeline_live_scenes import live_scene_objects
 
 _HEX = re.compile(r"^[0-9a-f]{64}$")
 _TRANSCRIPT = re.compile(r"^transcripts/([0-9a-f]{64})\.([A-Za-z0-9_.%~-]+)\.json$")
@@ -261,6 +263,9 @@ def import_timeline(client: Any, path: str | Path, project: str | None = None, n
             raise ValueError("timeline archive timeline.json must contain an object")
         transcripts = _source_document_rows(archive, transcript_names)
 
+        # Embedded live scenes must carry exactly the bytes their managed objects
+        # will hold; a tampered or malformed envelope refuses the import here.
+        scene_objects = live_scene_objects(timeline)
         # Compatibility and all pure copy/compiler checks happen before uploads.
         differences = import_differences(timeline, manifest)
         project_id = _project_id(client, project)
@@ -269,9 +274,20 @@ def import_timeline(client: Any, path: str | Path, project: str | None = None, n
                     for row in prepared["publication"].get("dependency_manifest", {}).get("media", [])
                     if isinstance(row, Mapping)}
         declared = {row["sha256"] for row in media_rows}
-        if required != declared:
-            missing = sorted(required - declared)
-            extra = sorted(declared - required)
+        # Live-scene objects are not publication media. A new archive declares
+        # them; an older one carries them only inline in timeline.json. Either
+        # way their bytes must agree with the inline, digest-verified ones.
+        for row in media_rows:
+            scene = scene_objects.get(row["sha256"])
+            if scene is None:
+                continue
+            with archive.open(f"media/{row['sha256']}", "r") as stream:
+                if row["size"] != len(scene.data) or stream.read(len(scene.data) + 1) != scene.data:
+                    raise ValueError(f"timeline archive media/{row['sha256']} disagrees with the live scene embedded in timeline.json")
+        expected, archived = required | set(scene_objects), declared | set(scene_objects)
+        if expected != archived:
+            missing = sorted(expected - archived)
+            extra = sorted(archived - expected)
             details = []
             if missing:
                 details.append("missing " + ", ".join(missing))
@@ -297,7 +313,7 @@ def import_timeline(client: Any, path: str | Path, project: str | None = None, n
         uploaded_count = uploaded_bytes = 0
         for item in media_rows:
             digest = item["sha256"]
-            if digest in existing:
+            if digest in existing or digest in scene_objects:
                 continue
             entry = f"media/{digest}"
             filename = str(item.get("original_name") or digest).replace("\\", "/").rsplit("/", 1)[-1] or digest
@@ -307,11 +323,20 @@ def import_timeline(client: Any, path: str | Path, project: str | None = None, n
                         filename=filename, digest=digest, key=_derived_key(key, "media", digest))
             uploaded_count += 1
             uploaded_bytes += item["size"]
+        # Both scene objects land as managed project objects, with the exact
+        # media type and filename the Runtime checks at render admission, before
+        # the restored head can reference them.
+        for digest, scene in sorted(scene_objects.items()):
+            if digest in existing:
+                continue
+            _upload(client, project_id, io.BytesIO(scene.data), size=len(scene.data), media_type=scene.media_type,
+                    filename=scene.filename, digest=digest, key=_derived_key(key, "media", digest))
+            uploaded_count += 1
+            uploaded_bytes += len(scene.data)
 
         body: Mapping[str, Any] = {**prepared, "source": {"via": "cli"}}
         if len(prepared_bytes) > _INLINE_COMMIT_LIMIT:
             digest = hashlib.sha256(prepared_bytes).hexdigest()
-            import io
             body = {"prepared_object_id": "sha256:" + digest, "source": {"via": "cli"}}
             _upload(client, project_id, io.BytesIO(prepared_bytes), size=len(prepared_bytes),
                     media_type="application/json", filename="prepared-timeline-import.json",
@@ -325,7 +350,9 @@ def import_timeline(client: Any, path: str | Path, project: str | None = None, n
             result["receipt"] = receipt.as_dict() if hasattr(receipt, "as_dict") else _plain(receipt)
         media_receipt = result.get("media")
         if not isinstance(media_receipt, Mapping):
-            media_receipt = {"count": len(media_rows), "bytes": sum(item["size"] for item in media_rows)}
+            inline_only = [scene for digest, scene in scene_objects.items() if digest not in declared]
+            media_receipt = {"count": len(media_rows) + len(inline_only),
+                             "bytes": sum(item["size"] for item in media_rows) + sum(len(scene.data) for scene in inline_only)}
         result["media"] = {**dict(media_receipt), "uploaded": uploaded_count, "uploaded_bytes": uploaded_bytes}
         result.setdefault("missing_effects", differences["missing_effects"])
         result.setdefault("different_effects", differences["different_effects"])

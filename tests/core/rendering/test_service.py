@@ -1771,3 +1771,67 @@ def test_support_and_render_share_one_discovery_scope(tmp_path: Path, monkeypatc
     for expected_count in (1, 2):
         service.render_request(_request(tmp_path), selector="rendering.ffmpeg", out_path=tmp_path / "scoped.mp4")
         assert len(loaded) == expected_count
+
+
+def _audio_clip(**fields: Any) -> dict[str, Any]:
+    return {"id": "bed", "track": "a1", "clipType": "audio", "asset": "bed", "at": 0, **fields}
+
+
+def _window_audio(clip: dict[str, Any], *, start: int, end: int) -> dict[str, Any]:
+    timeline = {"tracks": [{"id": "a1", "kind": "audio"}], "clips": [clip]}
+    sliced = RenderService._window_timeline(timeline, _window(start=start, end=end))["clips"]
+    assert len(sliced) == 1
+    return sliced[0]
+
+
+def test_window_slice_advances_audio_clip_source_offset() -> None:
+    """A held audio clip cut to [25, 26) plays source 25..26, not 0..1."""
+    clip = _audio_clip(**{"from": 0, "to": 176.5, "hold": 176.5, "speed": 1})
+    sliced = _window_audio(clip, start=250, end=260)
+
+    assert (sliced["at"], sliced["from"], sliced["to"], sliced["hold"]) == (0.0, 25.0, 26.0, 1.0)
+    assert clip["from"] == 0  # the authored clip is never mutated
+
+
+def test_window_slice_audio_honours_nonzero_from_speed_and_clip_start() -> None:
+    # Starts at t=4, source offset 10, double speed: at t=25 it has played 21 s * 2 of source.
+    clip = _audio_clip(at=4, **{"from": 10, "to": 110, "hold": 100, "speed": 2})
+    sliced = _window_audio(clip, start=250, end=260)
+
+    assert sliced["at"] == 0.0
+    assert (sliced["from"], sliced["to"], sliced["hold"]) == (52.0, 54.0, 2.0)
+
+
+def test_window_slice_audio_without_hold_keeps_hold_absent() -> None:
+    clip = _audio_clip(at=4, **{"from": 10, "to": 20})
+    sliced = _window_audio(clip, start=30, end=60)  # window opens before the clip starts
+
+    assert (sliced["at"], sliced["from"], sliced["to"]) == (1.0, 10.0, 12.0)
+    later = _window_audio(clip, start=50, end=70)
+
+    assert (later["at"], later["from"], later["to"]) == (0.0, 11.0, 13.0)
+    assert "hold" not in sliced
+
+
+def test_audio_clip_end_agrees_with_and_without_hold() -> None:
+    held = _audio_clip(at=3, **{"from": 10, "to": 20, "hold": 6, "speed": 2})
+    unheld = _audio_clip(at=3, **{"from": 10, "to": 16, "speed": 2})
+    start = RenderService._timeline_number(3, "at")
+
+    assert RenderService._clip_end(held, clip_start=start) == 6  # hold wins: 3 + 6/2
+    assert RenderService._clip_end(unheld, clip_start=start) == 6  # 3 + (16-10)/2
+    assert RenderService._clip_end(_audio_clip(at=3, hold=6), clip_start=start) == 9
+
+
+def test_sliced_audio_clip_trims_the_source_at_the_window_offset() -> None:
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import _audio_filter
+
+    clip = _audio_clip(**{"from": 0, "to": 176.5, "hold": 176.5, "speed": 1})
+    sliced = _window_audio(clip, start=250, end=260)
+    track = {"id": "a1", "kind": "audio"}
+    rate, fps = 48000, 10
+
+    cut = _audio_filter(sliced, track, 0, fps, rate, "a")
+    assert f"atrim=start_sample={25 * rate}:end_sample={26 * rate}" in cut
+    whole = _audio_filter(clip, track, 0, fps, rate, "a")
+    assert "atrim=start_sample=0:" in whole

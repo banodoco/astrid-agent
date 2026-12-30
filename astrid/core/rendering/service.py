@@ -1237,9 +1237,7 @@ class RenderService:
         result["id"] = (
             f"{clip.get('id', 'clip')}_{window.start_frame}_{window.end_frame}"
         )
-        if clip.get("clipType", "media") == "media" or (
-            isinstance(clip.get("app"), Mapping) and "liveScene" in clip["app"]
-        ):
+        if cls._plays_source_window(clip):
             speed = cls._timeline_number(clip.get("speed", 1), "clip.speed")
             if speed <= 0:
                 raise ValueError("clip.speed must be positive")
@@ -1257,13 +1255,22 @@ class RenderService:
             result["hold"] = float(visible_end - visible_start)
         return result
 
+    @staticmethod
+    def _plays_source_window(clip: Mapping[str, Any]) -> bool:
+        """Whether ``from``/``to`` select a source window that a timeline slice must advance.
+
+        Media, SDK ``audio`` clips and embedded live scenes all play a source
+        from ``from``; a numeric ``hold`` is the source span they play.
+        """
+        return clip.get("clipType", "media") in ("media", "audio") or (
+            isinstance(clip.get("app"), Mapping) and "liveScene" in clip["app"]
+        )
+
     @classmethod
     def _clip_end(
         cls, clip: Mapping[str, Any], *, clip_start: Fraction
     ) -> Fraction:
-        if clip.get("clipType", "media") == "media" or (
-            isinstance(clip.get("app"), Mapping) and "liveScene" in clip["app"]
-        ):
+        if cls._plays_source_window(clip):
             if clip.get("clipType", "media") != "media" and isinstance(clip.get("hold"), (int, float)):
                 speed = cls._timeline_number(clip.get("speed", 1), "clip.speed")
                 if speed <= 0:

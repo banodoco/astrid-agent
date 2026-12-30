@@ -17,6 +17,7 @@ from astrid.core.timeline.authoring_bundle import compile_authoring_candidate
 from astrid.core.timeline.banodoco_schema import BUILTIN_CLIP_TYPES
 from astrid.sdk.client import SCHEMA_DIGEST
 from astrid.sdk.pagination import paged_rows
+from astrid.sdk.timeline_live_scenes import live_scene_objects
 from astrid.version import ASTRID_VERSION
 
 __all__ = ["export_plan", "export_timeline", "inventory_elements"]
@@ -451,6 +452,13 @@ def export_plan(client: Any, project: str | None, timeline: str, *, selection: A
     known_media |= {item if item.startswith("sha256:") else "sha256:" + item for item in list(known_media)}
     for media_id in sorted(_text_binding_media(bundle) - known_media):
         media_rows.append({"media_id": media_id})
+    # A live scene renders from two managed objects (package JSON and HTML entry)
+    # whose exact bytes are also carried inline in the clip. They are not part of
+    # the Runtime publication closure above, so the archive adds them here from
+    # the verified inline bytes: a malformed or tampered envelope refuses the export.
+    scene_objects = live_scene_objects(bundle)
+    media_rows = [row for row in media_rows
+                  if str(row.get("media_id") or row.get("content_digest") or "").removeprefix("sha256:") not in scene_objects]
     media: list[dict[str, Any]] = []
     transport = _transport(client)
     for row in media_rows:
@@ -474,6 +482,8 @@ def export_plan(client: Any, project: str | None, timeline: str, *, selection: A
         original_name = str(metadata.get("filename") or metadata.get("original_name") or metadata.get("name") or digest)
         original_name = original_name.replace("\\", "/").rsplit("/", 1)[-1] or digest
         media.append({"sha256": digest, "size": size, "media_type": str(media_type), "original_name": str(original_name)})
+    media.extend({"sha256": item.digest, "size": len(item.data), "media_type": item.media_type,
+                  "original_name": item.filename} for _, item in sorted(scene_objects.items()))
 
     project_id = export_project_id
     rows = paged_rows(_transport(client).list_timelines, project_id, limit=50)
@@ -594,6 +604,7 @@ def export_timeline(client: Any, project: str, timeline: str, out_path: str | os
     fd, temp_name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
     os.close(fd)
     total_bytes = 0
+    scene_objects = live_scene_objects(plan["timeline"])
     try:
         with ZipFile(temp_name, "w", compression=ZIP_STORED, allowZip64=True) as archive:
             for name, value in (("manifest.json", plan["manifest"]), ("timeline.json", plan["timeline"])):
@@ -607,7 +618,11 @@ def export_timeline(client: Any, project: str, timeline: str, out_path: str | os
                 info.compress_type = ZIP_STORED
                 entry = archive.open(info, "w", force_zip64=True)
                 try:
-                    _write_object_stream(client, object_id, entry, item["size"], digest)
+                    scene_object = scene_objects.get(digest)
+                    if scene_object is not None:
+                        entry.write(scene_object.data)
+                    else:
+                        _write_object_stream(client, object_id, entry, item["size"], digest)
                 except Exception as exc:
                     raise ValueError(f"cannot export media {item.get('original_name') or object_id}: {exc}") from exc
                 finally:
