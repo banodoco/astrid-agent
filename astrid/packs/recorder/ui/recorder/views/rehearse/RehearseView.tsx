@@ -59,7 +59,11 @@ interface Prompt {
 /** Every size the view uses, in one place, since full screen changes all of them. */
 const TYPE = {
   big: {
-    column: 'mx-auto w-full max-w-[28ch] gap-5',
+    // The column is wide enough for a spoken line — a thirteen-word line breaks
+    // into two rows — and is never wider than the page it is on. It is sized in
+    // pixels rather than in `ch`, because a measure in characters would be
+    // measured against the small type around it, not the words being read.
+    column: 'mx-auto w-full max-w-[62rem] gap-5',
     words: 'text-[2.75rem] leading-[1.3]',
     title: 'text-xl',
     points: 'text-base',
@@ -136,7 +140,10 @@ export function RehearseView({ script, visible, big, spot, onSpot }: RehearseVie
       data-size={big ? 'full' : 'sidebar'}
       onKeyDown={onKeyDown}
       data-testid="astrid-recorder-rehearse"
-      className={`flex min-h-0 flex-col px-3 py-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+      // The area takes the keyboard, but it does not wear a ring for it: in the
+      // sidebar a ring around the whole scroll area is clipped into a line across
+      // the panel, and the keys are already spelled out beside the buttons.
+      className={`flex min-h-0 flex-col px-3 py-3 focus:outline-none focus-visible:outline-none ${
         big ? 'gap-6 px-4 py-6' : ''
       }`}
     >

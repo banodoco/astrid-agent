@@ -56,6 +56,23 @@ afterEach(() => {
 });
 
 describe('the script view', () => {
+  it('grows the line field to the words in it rather than cutting the end off', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, sampleScript(), 'document:one');
+    mounted = mountPanel({ documents });
+    await settle();
+
+    click(field('Line 1a'));
+    const area = field('Line 1a') as HTMLTextAreaElement;
+    // A viewer that can measure the wrapped text reports what the words need; the
+    // field takes exactly that, so the last row is not below its own bottom edge.
+    Object.defineProperty(area, 'scrollHeight', { value: 96, configurable: true });
+    typeInto(area, 'This bench has been here for years, and the vice came with it.');
+
+    expect(area.style.height).toBe('96px');
+    expect(area.value).toBe('This bench has been here for years, and the vice came with it.');
+  });
+
   it('pastes a script into an empty project and keeps it as cards', async () => {
     mounted = mountPanel();
     await settle();

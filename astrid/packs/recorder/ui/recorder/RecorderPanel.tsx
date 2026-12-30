@@ -151,8 +151,9 @@ function Header({
           </select>
         ) : inFullscreen ? null : (
           // The editor's full-screen frame already names the panel, so the panel's own
-          // title is not repeated there.
-          <h2 className="min-w-0 truncate text-xs font-medium">Recorder</h2>
+          // title is not repeated there. It is a paragraph and not a heading because
+          // the editor styles its headings in a reading face; this is interface text.
+          <p className="min-w-0 truncate font-sans text-xs font-medium">Recorder</p>
         )}
         {session.documents === undefined || session.starting ? null : (
           <button type="button" className={`${QUIET_BUTTON} shrink-0`} onClick={session.startScript}>
