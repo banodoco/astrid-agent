@@ -22,8 +22,12 @@ Static pack defaults belong with the pack as declared resources. When a
 project needs an editable copy, initialize a Runtime document explicitly from
 those defaults and validate the document on every read and write. Do not
 rewrite pack source or preference prose to persist typed project settings.
-If `pack.yaml` declares a V3 document format/schema, that is pack contract
-metadata; it does not install a Runtime validator or storage backend.
+A format declared under `documents` in `pack.yaml` **is** enforced for agent
+writes: `astrid documents create` and `astrid documents update` find the pack
+that declares the kind and check the content against its schema before
+anything is written. Runtime still stores arbitrary JSON, so this is Astrid's
+own check in front of the generic route, not a Runtime validator or a second
+storage backend; see [Declared formats are checked](#declared-formats-are-checked).
 
 Pack code must explicitly read the settings it needs; the host does not
 automatically inject project documents into every invocation. Keep secret
@@ -75,8 +79,10 @@ separate from the version of the content your pack understands:
 - Put a schema marker such as `editorial.config/v1` in the JSON content.
 - Runtime `version` is the compare-and-swap (CAS) version for writes. It is
   not the payload schema version.
-- The owning pack validates content and performs any explicit schema
-  migration. It must reject an unknown newer schema without overwriting it.
+- Astrid checks a declared schema on every `documents create` and `documents
+  update` ([below](#declared-formats-are-checked)). The owning pack still
+  performs any explicit schema migration, and must reject an unknown newer
+  schema without overwriting it.
 - Create defaults only during an explicit initialization action. Inspecting or
   running a pack must not create a document or seed over an existing one.
 - Update with the version you just read and an idempotency key. If Runtime
@@ -158,15 +164,21 @@ with AstridClient.open_from_launcher(start_pack_host=False) as client:
     print("Saved Runtime document version", saved.data["version"])
 ```
 
+`client.documents.create` and `client.documents.update` run the same check the
+CLI does when `pack.yaml` declares the kind; `client.documents.checkin` does
+not.
+
 For a retry of the same logical write after an uncertain network result, reuse
 that operation's idempotency key. Use a new key for a new write. A concurrent
 create conflict is safe to accept only after the winning record's project,
 kind, stable identity, and content schema are checked. Do not treat the
-Runtime's generic JSON acceptance as validation of your pack schema.
+Runtime's generic JSON acceptance as validation of your pack schema: for a
+declared kind the check is Astrid's, in front of the write, and the Runtime
+itself stores whatever it is given.
 
 The `documents` CLI family can create, inspect, and edit the same records.
-Compute the ID from the SDK helper, then use checkout/check-in for a
-conflict-safe manual edit:
+Compute the ID from the SDK helper, write the whole document back at the
+version you read, or use checkout/check-in for a conflict-safe manual edit:
 
 ```bash
 PROJECT_ID="<canonical-runtime-project-id>"
@@ -175,16 +187,96 @@ DOCUMENT_ID="$(python3 -c 'import sys; from astrid.sdk.documents import stable_d
 astrid documents create --project "$PROJECT_ID" --kind my_pack.config --format json \
   --file ./my_pack.config.json --document-id "$DOCUMENT_ID" --idempotency-key "$INIT_KEY"
 astrid documents show "$DOCUMENT_ID" --project "$PROJECT_ID" --json
+# Edit ./my_pack.config.json, then send the whole document back at that version.
+astrid documents update "$DOCUMENT_ID" --project "$PROJECT_ID" --expected-version 1 \
+  --format json --file ./my_pack.config.json
+# Or edit it by hand through the older route, which does not check the schema.
 astrid documents checkout "$DOCUMENT_ID" --project "$PROJECT_ID" --file ./my_pack.config.json
 # Edit and validate the JSON with the owning pack.
 astrid documents checkin ./my_pack.config.json
 ```
 
-The CLI's generic document commands do not validate `<pack_id>.config/v1`;
-validation and migration belong to the owning pack. Check-in preserves the
-local file on a version conflict. Fetch the latest version to a different
-path, inspect and reconcile both versions, then submit a new update against
-the observed Runtime version.
+`create` and `update` check the content when `pack.yaml` declares the kind,
+and store a kind no pack declares exactly as given. `checkout` and `checkin`
+are unchanged: they write the whole file through the same generic route and do
+not check a declared schema. Check-in preserves the local file on a version
+conflict. Fetch the latest version to a different path, inspect and reconcile
+both versions, then submit a new update against the observed Runtime version.
+
+## Declared formats are checked
+
+A pack that declares a `documents` entry gets its data checked on every write
+an agent makes, with no extra code in the pack:
+
+```yaml
+# pack.yaml
+documents:
+  note:
+    format_version: 1
+    schema: schemas/note.schema.json
+```
+
+This is kind `my_pack.note` at format version 1 with the content marker
+`my_pack.note/v1`. Both write routes find the declaring pack, refuse a schema
+it cannot check, and then check the content:
+
+```bash
+astrid documents create --kind my_pack.note --format json --file ./note.json
+astrid documents update <document-id> --expected-version <version you read> \
+  --format json --file ./note.json
+```
+
+The same two commands are the MCP tools `documents_create` and
+`documents_update`, generated from the CLI, so a panel and an agent refuse bad
+data the same way.
+
+- **The subset is published.** A schema outside the
+  [supported subset](../../examples/packs/field_notes/schemas/draft7-subset.json)
+  is refused, never skipped, so a keyword Astrid cannot check is never
+  mistaken for one that passed. The subset is draft-07 with `$schema`,
+  `title`, `description`, `type`, `enum`, `const`, `properties`, `required`,
+  `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`,
+  `maxLength` and `pattern`. `$ref`, the composition and conditional
+  keywords, and every keyword this list omits are refused; a refused schema
+  names the keyword.
+- **A bad value names its field.** The refusal reports the failing value by
+  the shared field-path convention (`items[0].id`, or the property itself for
+  a missing or unexpected one) and says what was expected there.
+- **The stored kind decides the schema.** The kind is read from the document
+  being replaced, never from a marker inside the submitted content, so a
+  caller cannot choose which pack's schema its write is checked against.
+- **A stale write names the current version.** The write is refused, the
+  version to read is in the message, and the caller's file is untouched.
+  Reading the document again and resending it at that version is the retry.
+- **A declaration Astrid cannot trust refuses the write.** A schema that is
+  missing, unreadable, broken, or declared by two packs refuses with the pack
+  named; a kind whose pack was set aside during discovery refuses the same
+  way. It never reads as an undeclared kind, because a silent pass would write
+  unchecked data.
+- **Everything else is unchanged.** A kind no pack declares — including
+  Astrid's own kinds — is written exactly as before, with no schema and no
+  extra check.
+
+The worked example is the field-notes pack in
+[`examples/packs/field_notes`](../../examples/packs/field_notes): its manifest,
+its schema, the subset, and `vectors.json` with the good and bad data and
+schemas shared with the App, each refusal naming its field path.
+
+## Limits
+
+- A document belongs to one project. The same pack in two projects has two
+  documents, and a document cannot be shared or moved between projects.
+- Keep one document under 256 KiB and one format to hundreds of documents. The
+  Runtime refuses a JSON request body over 1 MiB, so a document that grows
+  without a bound stops saving long before it stops being wrong.
+- A panel refreshing its view does it on open, on focus, and before saving:
+  the version it read is the version it must send back.
+- There is no history. A version is the compare-and-swap stamp for a
+  whole-document write, not a revision to return to, and a write that is
+  replaced is gone.
+
+The raw document routes stay generic, so the check above catches mistakes, not
+misuse: it knows nothing about your pack beyond the schema it declares.
 
 ## Astrid project-pack binding record
 

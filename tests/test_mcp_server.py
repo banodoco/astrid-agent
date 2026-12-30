@@ -133,6 +133,62 @@ def test_file_arguments_travel_as_text(monkeypatch, tmp_path):
     assert outputs == {"file": tmp_path / "file.out"} and not outputs["file"].exists()
 
 
+def test_documents_update_follows_the_cli(tmp_path):
+    """The checked whole-document write is a tool of its own, taken from the CLI."""
+    tool = mcp_server.build_tools()["documents_update"]
+    schema = tool["definition"]["inputSchema"]
+    assert schema["required"] == ["document", "expected_version", "file"]
+    assert schema["properties"]["expected_version"]["type"] == "integer"
+    assert schema["properties"]["format"]["enum"] == ["markdown", "json"]
+
+    argv = mcp_server.argv_for(tool, {"document": "document:brief", "expected_version": 2,
+                                      "file": '{"title": "second"}', "project": "demo"}, tmp_path)
+    assert argv[:3] == ["documents", "update", "document:brief"]
+    assert argv[argv.index("--expected-version") + 1] == "2"
+    assert argv[argv.index("--project") + 1] == "demo"
+    assert Path(argv[argv.index("--file") + 1]).read_text() == '{"title": "second"}'
+    assert argv[-1] == "--json"
+
+
+def test_documents_update_over_mcp_names_the_current_version(monkeypatch, tmp_path):
+    """A caller who still has its text is told the version to send, and can retry."""
+    from astrid.core.cli.domain_product import run_product_family
+    from astrid.sdk.client import AstridClient
+    from astrid.sdk.remote import RemoteAstridClient
+    from tests.helpers.cli_runner import run_cli
+    from tests.test_preferences_documents import Runtime
+
+    client = AstridClient(remote=RemoteAstridClient(Runtime()))
+    document = {"schema": "pack.brief/v1", "title": "first"}
+    created = client.documents.create(kind="pack.brief", content=document, project="project-a",
+                                      document_id="document:brief")
+    assert created.ok and created.data["version"] == 1
+
+    def run_the_cli(argv, cwd):
+        args = argv[argv.index("documents"):]
+        result = run_cli(lambda args: run_product_family(args[0], args[1:], client=client), args)
+        return subprocess.CompletedProcess(argv, result.exit_code, stdout=result.stdout, stderr=result.stderr)
+
+    monkeypatch.setattr(mcp_server, "_run", run_the_cli)
+    tool = mcp_server.build_tools()["documents_update"]
+    submitted = {"schema": "pack.brief/v1", "title": "second"}
+
+    call = {"document": "document:brief", "file": json.dumps(submitted), "format": "json", "project": "project-a"}
+    saved = mcp_server.call_tool(tool, {**call, "expected_version": 1})
+    assert saved["isError"] is False
+    assert saved["structuredContent"]["data"]["version"] == 2
+    assert client.documents.show("document:brief", project="project-a").data["content"] == submitted
+
+    conflict = mcp_server.call_tool(tool, {**call, "expected_version": 1})
+    assert conflict["isError"] is True
+    error = conflict["structuredContent"]["error"]
+    assert "is at version 2" in error["message"]
+    assert (error["details"]["expected_version"], error["details"]["actual_version"]) == (1, 2)
+
+    retried = mcp_server.call_tool(tool, {**call, "expected_version": 2})
+    assert retried["isError"] is False and retried["structuredContent"]["data"]["version"] == 3
+
+
 def test_skills_are_tools_too():
     state = {"prompts": {"vibecomfy": {"definition": {"name": "vibecomfy", "description": "ComfyUI"}, "text": "Body"}}}
     tools = mcp_server._extra_tools()

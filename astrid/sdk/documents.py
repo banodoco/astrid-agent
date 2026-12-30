@@ -69,6 +69,50 @@ def _failure(code: str, message: str, **details: Any) -> DomainResult:
     return DomainResult.failure(ErrorObject(code, message, details))
 
 
+# The Runtime code for a version that is not the current one, and the code this SDK
+# already gives the same refusal when a checked-out base goes stale.
+_VERSION_CONFLICT_CODES = frozenset({"conflict", "version_conflict"})
+
+
+def _content_refusal(kind: str, content: Any) -> DomainResult | None:
+    """Refuse *content* unless the pack that declares *kind* accepts it.
+
+    ``None`` means the write may proceed: either no pack declares the kind (leaving
+    it exactly as it was) or the declaring pack's schema accepts the content. A
+    declaration that cannot produce exactly one usable schema, or a pack scan that
+    fails, refuses the write rather than letting unchecked data land.
+    """
+    from astrid.core.pack import PackValidationError
+    from astrid.core.pack.document_kinds import DocumentKindError, find_document_kind
+    from astrid.core.pack.document_schema import content_problem, schema_problem
+
+    try:
+        declared = find_document_kind(kind)
+    except (DocumentKindError, PackValidationError) as exc:
+        return _failure("validation_error", str(exc), document_kind=kind)
+    if declared is None:
+        return None
+    details = {"document_kind": kind, "pack": declared.pack.id}
+    unsupported = schema_problem(declared.schema)
+    if unsupported is not None:
+        return _failure(
+            "validation_error",
+            f"pack {declared.pack.id!r} declares kind {kind!r} with a schema outside the "
+            f"supported draft-07 subset at {unsupported.path}: {unsupported.expected}",
+            **details,
+        )
+    problem = content_problem(declared.schema, content)
+    if problem is None:
+        return None
+    return _failure(
+        "validation_error",
+        f"content for kind {kind!r} does not match the schema pack {declared.pack.id!r} "
+        f"declares, at {problem.path}: {problem.expected}",
+        **details,
+        path=problem.path,
+    )
+
+
 def _split_windows_command_line(command: str) -> list[str]:
     """Split an EDITOR command using the Microsoft C runtime quote rules."""
     args: list[str] = []
@@ -316,9 +360,13 @@ class Documents(_DocumentFamily):
         return self._typed("get_document", resolved.data, document) if resolved.ok else resolved
 
     def create(self, *, kind: str, content: Any, project: str | None = None, document_id: str | None = None, idempotency_key: str | None = None) -> DomainResult:
+        """Create one document, checked against the schema its kind's pack declares."""
         resolved = self._project(project)
         if not resolved.ok:
             return resolved
+        refused = _content_refusal(kind, content)
+        if refused is not None:
+            return refused
         if kind == "media.transcript" and document_id is None:
             if not isinstance(content, Mapping) or not all(isinstance(content.get(name), str) and content[name]
                                                            for name in ("media_id", "source_id")):
@@ -333,11 +381,49 @@ class Documents(_DocumentFamily):
         return self._typed("create_document", resolved.data, document_id or "document:" + str(uuid.uuid5(uuid.NAMESPACE_URL, key)), kind, content, key=key, idempotency_key=key)
 
     def update(self, document: str, *, content: Any, expected_version: int, project: str | None = None, idempotency_key: str | None = None) -> DomainResult:
+        """Replace one whole document with the content the caller read at *expected_version*.
+
+        The kind is read from the stored document, never from a marker inside
+        *content*, so a caller cannot choose which pack schema its write is checked
+        against. A stale write is refused and names the version to re-read.
+        """
         resolved = self._project(project)
         if not resolved.ok:
             return resolved
+        stored = self._typed("get_document", resolved.data, document)
+        if not stored.ok:
+            return stored
+        kind = stored.data.get("kind") if isinstance(stored.data, Mapping) else None
+        if isinstance(kind, str):
+            refused = _content_refusal(kind, content)
+            if refused is not None:
+                return refused
         key = idempotency_key or uuid.uuid4().hex
-        return self._typed("update_document", resolved.data, document, content=content, expected_version=expected_version, key=key, idempotency_key=key)
+        result = self._typed("update_document", resolved.data, document, content=content, expected_version=expected_version, key=key, idempotency_key=key)
+        return result if result.ok else self._stale_write(result, resolved.data, document, expected_version)
+
+    def _stale_write(self, result: DomainResult, project_id: str, document: str, expected_version: int) -> DomainResult:
+        """Name the version to send instead when the runtime refuses a stale write.
+
+        The write is only attempted, never pre-checked: replaying the exact request
+        of an update whose reply was lost must still reach the runtime's record of
+        it. Nothing is written to the caller's file here.
+        """
+        if result.error.code not in _VERSION_CONFLICT_CODES:
+            return result
+        current = self._typed("get_document", project_id, document)
+        actual = current.data.get("version") if current.ok and isinstance(current.data, Mapping) else None
+        if not isinstance(actual, int):
+            return result
+        return DomainResult.failure(
+            ErrorObject(
+                result.error.code,
+                f"{result.error.message}: document {document} is at version {actual}, not the "
+                f"{expected_version} you sent. Read it again and retry with that version.",
+                {**result.error.details, "document_id": document, "expected_version": expected_version, "actual_version": actual},
+            ),
+            idempotency_key=result.idempotency_key,
+        )
 
     def checkout(self, document: str, *, file: str | Path, project: str | None = None) -> DomainResult:
         resolved = self._project(project)
