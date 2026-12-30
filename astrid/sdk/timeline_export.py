@@ -23,6 +23,9 @@ from astrid.version import ASTRID_VERSION
 __all__ = ["export_plan", "export_timeline", "inventory_elements"]
 
 _HEX = re.compile(r"^[0-9a-f]{64}$")
+# Import reads manifest, timeline and transcript entries within this total; an
+# archive the exporter writes beyond it could never be imported again.
+MAX_METADATA_BYTES = 64 * 1024 * 1024
 _OBJECT_URL = re.compile(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/(?:api/runtime/)?v1/objects/([^/?#]+)(?:[?#].*)?$")
 _DEFAULT_MEDIA = set(BUILTIN_CLIP_TYPES) | {"video", "audio", "image", "shot", "solid", "group"}
 _KIND_MAP = {"effects": "effect", "effect": "effect", "animations": "animation", "animation": "animation", "transitions": "transition", "transition": "transition"}
@@ -531,6 +534,12 @@ def export_plan(client: Any, project: str | None, timeline: str, *, selection: A
         "elements": elements,
         "transcripts": sorted(transcript_docs),
     }
+    metadata_bytes = sum(len(_canonical(value)) for value in (manifest, clean_bundle)) + sum(
+        len(_canonical(row["content"])) for row in transcript_docs.values())
+    if metadata_bytes > MAX_METADATA_BYTES:
+        raise ValueError(
+            f"this timeline's archive metadata is {metadata_bytes} bytes, over the {MAX_METADATA_BYTES}-byte limit "
+            "import enforces (embedded live scenes are mirrored inside the timeline); export would not be reimportable")
     referenced = sorted(refs)
     snapshot = _dependency_snapshot(clean_bundle, referenced, transcript_docs)
     carried = selection.get("snapshot") if isinstance(selection, Mapping) else None

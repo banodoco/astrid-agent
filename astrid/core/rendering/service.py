@@ -1231,6 +1231,10 @@ class RenderService:
                     "at": clip.get("at", 0),
                     "from": clip.get("from", 0),
                     "to": clip.get("to"),
+                    # A held clip's length is its hold, not ``to``; the original
+                    # span is needed to place the fade-out.
+                    **({"hold": clip["hold"]} if isinstance(clip.get("hold"), (int, float))
+                       and not isinstance(clip.get("hold"), bool) else {}),
                 },
             }
         result["at"] = float(visible_start - start)

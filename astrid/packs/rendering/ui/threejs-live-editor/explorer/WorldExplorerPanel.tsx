@@ -151,6 +151,9 @@ export function WorldExplorerPanel(props: PanelRenderProps & { context: Extensio
   const [selected, setSelected] = useState<Row | null>(null);
   const [loaded, setLoaded] = useState<{ key: string; liveScene: Record<string, unknown> } | null>(null);
   const [loadError, setLoadError] = useState<{ key: string; message: string } | null>(null);
+  // Every explicit open (choosing a world, Try again) starts a fresh scene host. An inline world is the same
+  // key and the same source on a retry, so without this a failed host would be handed the same props and stay failed.
+  const [openGeneration, setOpenGeneration] = useState(0);
   const [revealed, setRevealed] = useState(false);
   const [sceneError, setSceneError] = useState<string | null>(null);
   const [declared, setDeclared] = useState<Declared | null>(null);
@@ -709,6 +712,7 @@ export function WorldExplorerPanel(props: PanelRenderProps & { context: Extensio
     const first = startMode === 'explore' ? world : travel;
     sentKey.current = `${first.time}|-1`;
     setSelected(row);
+    setOpenGeneration((generation) => generation + 1);
     setFollowedClipId(options.clipId ?? null);
     setModeChoice(startMode);
     setShotIndex(index);
@@ -1546,7 +1550,7 @@ export function WorldExplorerPanel(props: PanelRenderProps & { context: Extensio
             {liveScene && selected ? (
               <Suspense fallback={null}>
                 <LazySceneSurface
-                  key={selected.key}
+                  key={`${selected.key}#${openGeneration}`}
                   source={liveScene}
                   sourceTime={frame.time}
                   worldTime={frame.worldTime}

@@ -106,28 +106,73 @@ def test_action_client_requires_the_explicit_host_runtime_context(monkeypatch):
     assert calls == []
 
 
-def test_action_client_uses_the_host_worker_connection_for_runtime_reads(monkeypatch):
+class _FakeWorkspaceClient:
+    """A worker connection whose Runtime answers health and the worker handshake."""
+
+    handshake_reply: dict = {}
+    calls: list = []
+
+    def __init__(self, endpoint, token):
+        self.endpoint, self.token = endpoint, token
+        self._health = self._handshake = None
+
+    def health(self):
+        from astrid.sdk.client import SCHEMA_DIGEST
+
+        self.calls.append(("health",))
+        self._health = {"schema_digest": SCHEMA_DIGEST, "runtime_instance_id": "instance", "runtime_session_id": "boot"}
+        return self._health
+
+    def handshake(self, name, version, scopes):
+        from astrid.sdk.client import SCHEMA_DIGEST
+
+        self.calls.append(("handshake", tuple(scopes)))
+        self._handshake = {"protocol": "workspace.v1", "schema_digest": SCHEMA_DIGEST, "scopes": list(scopes),
+                           "actor_id": "worker-1", "realm_id": "realm-1", **self.handshake_reply}
+        return self._handshake
+
+    def expected_authority(self):
+        if self._health is None or self._handshake is None:
+            return None
+        return {"actor_id": self._handshake["actor_id"], "realm_id": self._handshake["realm_id"],
+                "runtime_instance_id": self._health["runtime_instance_id"],
+                "runtime_session_id": self._health["runtime_session_id"]}
+
+    def list_projects(self, *, cursor=None, limit=50):
+        self.calls.append(("list_projects", cursor, limit))
+        return {"items": [{"project_id": "target-project"}], "next_cursor": None}
+
+
+def _use_fake_worker(monkeypatch, **handshake_reply):
     import astrid.sdk.workspace_client as workspace_client
 
     monkeypatch.setenv("ASTRID_RUNTIME_ENDPOINT", "http://127.0.0.1:17341")
     monkeypatch.setenv("ASTRID_RUNTIME_CREDENTIAL", "host-issued-worker-token")
-    calls = []
+    fake = type("Fake", (_FakeWorkspaceClient,), {"handshake_reply": handshake_reply, "calls": []})
+    monkeypatch.setattr(workspace_client, "WorkspaceClient", fake)
+    return fake
 
-    class FakeWorkspaceClient:
-        def __init__(self, endpoint, token):
-            self.endpoint, self.token = endpoint, token
 
-        def list_projects(self, *, cursor=None, limit=50):
-            calls.append(("list_projects", cursor, limit))
-            return {"items": [{"project_id": "target-project"}], "next_cursor": None}
-
-    monkeypatch.setattr(workspace_client, "WorkspaceClient", FakeWorkspaceClient)
+def test_action_client_uses_the_host_worker_connection_for_runtime_reads(monkeypatch):
+    fake = _use_fake_worker(monkeypatch)
     client = open_worker_runtime_client()
     result = client.projects.list()
     assert result.ok and result.data["items"] == [{"project_id": "target-project"}]
     assert client._transport.endpoint == "http://127.0.0.1:17341"
     assert client._transport.token == "host-issued-worker-token"
-    assert calls == [("list_projects", None, 50)]
+    # health, then the worker-scoped handshake, on this connection, before any read
+    assert fake.calls == [("health",), ("handshake", ("worker:execute",)), ("list_projects", None, 50)]
+    # the verified identity the bound timeline enumeration must carry
+    assert client._transport.expected_authority() == {
+        "actor_id": "worker-1", "realm_id": "realm-1", "runtime_instance_id": "instance", "runtime_session_id": "boot"}
+
+
+@pytest.mark.parametrize("reply", [{"scopes": ["projects:read"]}, {"protocol": "other"}, {"schema_digest": "sha256:0"}],
+                         ids=["wrong-scopes", "wrong-protocol", "wrong-schema"])
+def test_action_client_refuses_a_connection_that_cannot_prove_the_worker_scope(monkeypatch, reply):
+    _use_fake_worker(monkeypatch, **reply)
+    with pytest.raises(ValueError, match="worker scope"):
+        open_worker_runtime_client()
 
 
 def test_transfer_action_receipts_harvest_every_staged_json_output(tmp_path, monkeypatch):

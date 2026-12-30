@@ -21,6 +21,7 @@ from typing import Any
 
 from astrid.core.timeline.astrid_ns import migrate_bundle
 from astrid.sdk.timeline._preexisting import PREEXISTING
+from astrid.sdk.timeline.units import LIVE_SCENE
 from astrid.sdk.timeline_checkout import Checkout, TimelineEditError
 from astrid.sdk.timeline_editing import add_authoring_shot
 from astrid.sdk.timeline_restructure import STRUCTURE_KEY, flatten
@@ -208,14 +209,28 @@ def id_map(old_ids: Iterable[str], new_slug: str) -> dict[str, str]:
 
 
 def _remap_values(value: Any, mapping: Mapping[str, str]) -> Any:
-    """Replace every string that is exactly a mapped id (values only, never substrings)."""
+    """Replace every string that is exactly a mapped id (values only, never substrings).
+
+    An embedded live scene (``app.liveScene`` of a live-scene clip) is an
+    immutable envelope: its revision, source, package JSON and HTML are
+    content-addressed bytes, so a string there that happens to equal a shot or
+    occurrence id is data, never a reference. It is carried verbatim.
+    """
     if isinstance(value, str):
         return mapping.get(value, value)
     if isinstance(value, list):
         return [_remap_values(v, mapping) for v in value]
     if isinstance(value, dict):
-        return {k: _remap_values(v, mapping) for k, v in value.items()}
+        sealed = value.get("clipType") == LIVE_SCENE and isinstance(value.get("app"), dict)
+        return {k: _remap_app(child, mapping) if sealed and k == "app" else _remap_values(child, mapping)
+                for k, child in value.items()}
     return value
+
+
+def _remap_app(app: Mapping[str, Any], mapping: Mapping[str, str]) -> dict[str, Any]:
+    """Remap a live-scene clip's ``app`` object, keeping its ``liveScene`` envelope verbatim."""
+    return {k: copy.deepcopy(child) if k == "liveScene" else _remap_values(child, mapping)
+            for k, child in app.items()}
 
 
 def _copy_source(source: Mapping[str, Any] | str | Path) -> dict[str, Any]:

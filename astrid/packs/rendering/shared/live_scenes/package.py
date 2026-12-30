@@ -29,8 +29,7 @@ def _metadata(value: object, label: str) -> Mapping[str, Any]:
         or not _SHA256_DIGEST.fullmatch(digest)
         or not isinstance(media_type, str)
         or not media_type
-        or isinstance(size, bool)
-        or not isinstance(size, int)
+        or type(size) is not int
         or size < 0
         or (filename is not None and (not isinstance(filename, str) or not filename))
     ):
@@ -83,7 +82,9 @@ def validate_package(package: object) -> None:
         raise ValueError("scene packageBody must be an object")
 
     manifest = body.get("manifest")
-    if not isinstance(manifest, Mapping) or manifest.get("formatVersion") != 1:
+    # Runtime reads the package JSON with real integer types: ``true``, ``1.0``
+    # and ``1e0`` are not format version 1, whatever Python equality says.
+    if not isinstance(manifest, Mapping) or type(manifest.get("formatVersion")) is not int or manifest["formatVersion"] != 1:
         raise ValueError("unsupported scene format")
     entry_name = manifest.get("entry")
     if (

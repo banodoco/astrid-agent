@@ -13,15 +13,18 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from astrid.sdk.timeline.units import LIVE_SCENE
+from astrid.sdk.timeline_restructure import STRUCTURE_KEY
 
 PACKAGE_MEDIA_TYPE = "application/json"
 PACKAGE_FILENAME = "scene.package.json"
 ENTRY_MEDIA_TYPE = "text/html"
+# Runtime's ``_managed_render_object_bytes`` refuses any scene object above this size.
+MAX_OBJECT_BYTES = 64 * 1024 * 1024
 
 _OBJECT_ID = re.compile(r"sha256:([0-9a-f]{64})\Z")
 
@@ -34,6 +37,7 @@ class LiveSceneObject:
     data: bytes
     media_type: str
     filename: str
+    role: str  # "package" or "entry"
 
 
 def _fail(path: str, message: str) -> ValueError:
@@ -44,8 +48,9 @@ def scene_objects(scene: object, path: str = "app.liveScene") -> tuple[LiveScene
     """Validate one inline scene envelope; return its package and HTML objects.
 
     Applies the renderer's package validation plus the extra identity rules the
-    Runtime freeze enforces, so a scene accepted here is one the Runtime will
-    admit once both objects are managed in the project.
+    Runtime freeze enforces (``_freeze_prepared_scene_objects``), on the package
+    bytes exactly as stored and without rewriting them, so a scene accepted here
+    is one the Runtime will admit once both objects are managed in the project.
     """
     from astrid.packs.rendering.shared.live_scenes.package import validate_package
 
@@ -61,6 +66,7 @@ def scene_objects(scene: object, path: str = "app.liveScene") -> tuple[LiveScene
     package_body, html = scene["packageBody"], scene["html"]
     body = json.loads(package_body)
     entry = body["entry"]
+    package_bytes = package_body.encode("utf-8")
     html_bytes = html.encode("utf-8")
     html_digest = hashlib.sha256(html_bytes).hexdigest()
     if entry["object_id"] != "sha256:" + html_digest or entry["digest"] != entry["object_id"]:
@@ -69,36 +75,87 @@ def scene_objects(scene: object, path: str = "app.liveScene") -> tuple[LiveScene
         raise _fail(path, f"entry.media_type must be {ENTRY_MEDIA_TYPE!r}")
     if entry["size"] < 1:
         raise _fail(path, "entry.size must be positive")
+    for label, data in (("packageBody", package_bytes), ("html", html_bytes)):
+        if len(data) > MAX_OBJECT_BYTES:
+            raise _fail(path, f"{label} exceeds the {MAX_OBJECT_BYTES}-byte managed object limit")
     return (
-        LiveSceneObject(package_match.group(1), package_body.encode("utf-8"), PACKAGE_MEDIA_TYPE, PACKAGE_FILENAME),
-        LiveSceneObject(html_digest, html_bytes, ENTRY_MEDIA_TYPE, entry.get("filename") or body["manifest"]["entry"]),
+        LiveSceneObject(package_match.group(1), package_bytes, PACKAGE_MEDIA_TYPE, PACKAGE_FILENAME, "package"),
+        LiveSceneObject(html_digest, html_bytes, ENTRY_MEDIA_TYPE,
+                        entry.get("filename") or body["manifest"]["entry"], "entry"),
     )
 
 
-def live_scene_objects(timeline: object) -> dict[str, LiveSceneObject]:
-    """Every managed object the live-scene clips anywhere in ``timeline`` need, keyed by bare digest.
+def _agreed(clips: object, configured: object, path: str) -> list[Any]:
+    """The canonical clip list of one composition, as the Runtime's ``agreed_clips`` reads it."""
+    clips = clips if isinstance(clips, list) else []
+    configured = configured if isinstance(configured, list) else []
+    if clips and configured and clips != configured:
+        raise ValueError(f"{path}: clips and config.clips disagree")
+    return clips or configured
 
-    Raises ``ValueError`` for a live-scene clip whose inline envelope is missing,
-    malformed or tampered; such a clip is never skipped. Clips repeating one
-    scene share its two objects.
-    """
+
+def _composition_clips(composition: object, path: str) -> list[Any]:
+    if not isinstance(composition, Mapping):
+        return []
+    config = composition.get("config")
+    return _agreed(composition.get("clips"), config.get("clips") if isinstance(config, Mapping) else None, path)
+
+
+def _collect(sources: Iterable[tuple[str, list[Any]]]) -> dict[str, LiveSceneObject]:
     found: dict[str, LiveSceneObject] = {}
-
-    def walk(value: Any, path: str) -> None:
-        if isinstance(value, Mapping):
-            if value.get("clipType") == LIVE_SCENE:
-                app = value.get("app")
-                scene = app.get("liveScene") if isinstance(app, Mapping) else None
-                for item in scene_objects(scene, f"{path}.app.liveScene"):
-                    found.setdefault(item.digest, item)
-            for key, child in value.items():
-                walk(child, f"{path}.{key}")
-        elif isinstance(value, list):
-            for index, child in enumerate(value):
-                walk(child, f"{path}[{index}]")
-
-    walk(timeline, "$")
+    for path, clips in sources:
+        for index, clip in enumerate(clips):
+            if not isinstance(clip, Mapping) or clip.get("clipType") != LIVE_SCENE:
+                continue
+            app = clip.get("app")
+            scene = app.get("liveScene") if isinstance(app, Mapping) else None
+            for item in scene_objects(scene, f"{path}[{index}].app.liveScene"):
+                previous = found.setdefault(item.digest, item)
+                if previous != item:
+                    differing = [name for name in ("role", "media_type", "filename")
+                                 if getattr(previous, name) != getattr(item, name)]
+                    raise _fail(f"{path}[{index}].app.liveScene",
+                                f"object sha256:{item.digest} is claimed with contradictory "
+                                + "/".join(differing or ["bytes"]))
     return found
 
 
-__all__ = ["LiveSceneObject", "live_scene_objects", "scene_objects"]
+def live_scene_objects(timeline: object) -> dict[str, LiveSceneObject]:
+    """Every managed object the *reachable* live-scene clips of ``timeline`` need, keyed by bare digest.
+
+    Reachable means the authored parent clips and the internal-timeline clips
+    of the shots the parent actually places. Opaque extension data, stale
+    ``base_*`` baselines and unplaced shots are never searched, so an object
+    shaped like a scene there neither authorizes an upload nor refuses an import.
+
+    Raises ``ValueError`` for a live-scene clip whose inline envelope is missing,
+    malformed or tampered, or when one digest is claimed in two roles; such a
+    clip is never skipped. Clips repeating one scene share its two objects.
+    """
+    root = timeline.get(STRUCTURE_KEY) or timeline if isinstance(timeline, Mapping) else None
+    if not isinstance(root, Mapping):
+        return {}
+    shots = root.get("shots") if isinstance(root.get("shots"), Mapping) else {}
+    placements = root.get("placements") if isinstance(root.get("placements"), list) else []
+    sources: list[tuple[str, list[Any]]] = [("parent.clips", _composition_clips(root.get("parent"), "parent"))]
+    for shot_id in dict.fromkeys(str(row.get("shot_id")) for row in placements if isinstance(row, Mapping)):
+        shot = shots.get(shot_id)
+        internal = shot.get("internal_timeline") if isinstance(shot, Mapping) else None
+        if isinstance(internal, Mapping):
+            sources.append((f"shots[{shot_id}].internal_timeline.clips", _composition_clips(internal, f"shots[{shot_id}].internal_timeline")))
+    return _collect(sources)
+
+
+def publication_scene_objects(publication: object) -> dict[str, LiveSceneObject]:
+    """The same set, read back from a compiled publication (parent composition and its child revisions)."""
+    if not isinstance(publication, Mapping):
+        return {}
+    sources = [("publication.parent_composition.clips", _composition_clips(publication.get("parent_composition"), "publication.parent_composition"))]
+    for revision in publication.get("internal_timeline_revisions") or []:
+        if isinstance(revision, Mapping):
+            label = f"publication.internal_timeline_revisions[{revision.get('revision_id')}].payload"
+            sources.append((f"{label}.clips", _composition_clips(revision.get("payload"), label)))
+    return _collect(sources)
+
+
+__all__ = ["LiveSceneObject", "live_scene_objects", "publication_scene_objects", "scene_objects"]

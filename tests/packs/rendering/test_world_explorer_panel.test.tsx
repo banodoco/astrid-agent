@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { createElement } from 'react';
+import { createElement, useEffect } from 'react';
 import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorldExplorerPanel } from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/WorldExplorerPanel';
@@ -14,6 +14,8 @@ const scene = vi.hoisted(() => ({
   renders: [] as Array<{ sourceTime: number; worldTime?: number; view?: { position: [number, number, number] }; width: number; height: number }>,
   onStatus: null as null | ((status: unknown) => void),
   onReady: null as null | ((info: unknown) => void),
+  mounts: 0,
+  unmounts: 0,
 }));
 
 // The hidden still renderer draws through its own SceneSurface; keep it out of the viewer's recorded renders.
@@ -27,6 +29,10 @@ vi.mock('../../../astrid/packs/rendering/ui/threejs-live-editor/SceneSurface', (
     scene.renders.push({ sourceTime: props.sourceTime, worldTime: props.worldTime, view: props.view, width: props.width, height: props.height });
     scene.onStatus = props.onStatus;
     scene.onReady = props.onReady;
+    useEffect(() => {
+      scene.mounts += 1;
+      return () => { scene.unmounts += 1; };
+    }, []);
     return null;
   },
 }));
@@ -54,6 +60,8 @@ beforeEach(() => {
   scene.renders.length = 0;
   scene.onStatus = null;
   scene.onReady = null;
+  scene.mounts = 0;
+  scene.unmounts = 0;
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
     const id = nextFrame++;
     pending.set(id, callback);
@@ -564,6 +572,28 @@ describe('World Explorer panel', () => {
     await waitFor(() => expect(scene.renders.length).toBeGreaterThan(renders));
     expect(view.queryByText("This world couldn't start")).toBeNull();
     expect(view.getByRole('button', { name: 'Choose world' })).toHaveTextContent('Lantern Valley');
+  });
+
+  it('Try again mounts a fresh scene host for an inline world, while mode changes keep the running one', async () => {
+    // a world placed on the timeline carries its scene inline: a retry has the same key and the same source
+    const harness = makeHarness({ clips: [liveClip()] });
+    const view = mount(harness);
+    await waitFor(() => expect(scene.mounts).toBe(1));
+    await readyWorld();
+
+    // Ordinary mode transitions never restart the scene host.
+    fireEvent.click(view.getByRole('button', { name: 'Shots' }));
+    fireEvent.click(view.getByRole('button', { name: 'Explore' }));
+    expect(scene.mounts).toBe(1);
+    expect(scene.unmounts).toBe(0);
+
+    sceneStatus({ phase: 'error', error: 'Shader failed to compile' });
+    fireEvent.click(view.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(scene.mounts).toBe(2));
+    expect(scene.unmounts).toBe(1);
+    // the fresh host starts clean and its first acknowledgement reveals the world again
+    await readyWorld();
+    expect(view.queryByText("This world couldn't start")).toBeNull();
   });
 
   it('disables Add to video with the reason when the timeline has no project id', () => {

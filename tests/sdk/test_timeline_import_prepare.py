@@ -305,9 +305,18 @@ def test_embedded_live_scene_import_is_not_reported_missing():
     from astrid.core.element.catalog import list_element_descriptors
     from astrid.sdk.timeline_export import inventory_elements
 
+    import hashlib
+
+    html = "<canvas></canvas>"
+    html_digest = "sha256:" + hashlib.sha256(html.encode()).hexdigest()
+    package = json.dumps({"manifest": {"formatVersion": 1, "entry": "scene.html", "duration": 1, "authoredFps": 30},
+                          "entry": {"object_id": html_digest, "digest": html_digest, "media_type": "text/html",
+                                    "size": len(html.encode()), "filename": "scene.html"}, "assets": []})
+    revision = "sha256:" + hashlib.sha256(package.encode()).hexdigest()
     source = _source_bundle()
     clip = {"id": "scene", "clipType": "haus.astrid.liveScene", "track": "V1", "at": 0, "hold": 1,
-            "app": {"liveScene": {"html": "<canvas></canvas>"}}}
+            "app": {"liveScene": {"revision": revision, "source": {"objectId": revision, "revision": revision},
+                                  "packageBody": package, "html": html}}}
     source["parent"]["clips"] = [clip]
     source["parent"]["config"]["clips"] = [copy.deepcopy(clip)]
     catalog = list_element_descriptors()
