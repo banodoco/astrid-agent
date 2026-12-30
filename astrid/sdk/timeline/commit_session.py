@@ -16,6 +16,19 @@ from .checkout import Checkout
 from .sync import CommitConflict, CommitRefused, TimelineSession, _OutboxChanged, _enrich_pending_diff, _pending_clash, _part_identity, _pin
 
 
+def _registered_row(verified):
+    """The verified-media row one selection pin is registered by.
+
+    ``transfer`` says how a single import moved its bytes (``cloned`` or
+    ``streamed``).  Only the path that performed the import can know it: a cache
+    hit, or a reuse of media this project already holds, has nothing to report,
+    and the row it rebuilds would then differ from the first add by this one key.
+    ``_media_inputs._verified`` requires every row for one selection pin to be
+    identical, so the marker belongs to the import, never to the row.
+    """
+    return {key: value for key, value in copy.deepcopy(verified).items() if key != "transfer"}
+
+
 def _retain_clip_rows(before, after):
     """Keep live clip and parameter references when staging replaces a bundle."""
     def merge(old, new):
@@ -507,7 +520,7 @@ class Timeline(Checkout):
         if not isinstance(object_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", object_id):
             raise TimelineEditError("invalid local media object digest")
         if not any(row.get("selection") == verified.get("selection") for row in self._verified_media):
-            self._verified_media.append({**copy.deepcopy(verified), "object_id": object_id,
+            self._verified_media.append({**_registered_row(verified), "object_id": object_id,
                                          "pin": {"media_id": object_id, "content_digest": object_id}})
         media_entry = {"key": pin["asset"], "media_id": object_id,
                        "content_sha256": object_id[7:], "type": verified.get("media_type"),
@@ -803,7 +816,7 @@ class Timeline(Checkout):
                     self._place_new_shot_track_on_top(shot.shot_id, lane)
                     # The reorder edits the bundle in memory; record it so the next step's selection check still matches.
                     self._capture_free_edits()
-            verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],
+            verified = {**_registered_row(verified), "object_id": pin["object_id"],
                         "pin": {"media_id": pin["object_id"], "content_digest": pin["object_id"]}}
             media_inputs = [*self._verified_media]
             if verified not in media_inputs:
@@ -824,7 +837,7 @@ class Timeline(Checkout):
                     row['label'] = label
                 command = capture_occurrence_add_media(self.bundle, owner, row, pin, verified_media=media_inputs)
             commands = [command]
-        verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],
+        verified = {**_registered_row(verified), "object_id": pin["object_id"],
                     "pin": {"media_id": pin["object_id"], "content_digest": pin["object_id"]}}
         verified_media = [*self._verified_media]
         if verified not in verified_media:
@@ -1029,7 +1042,7 @@ class Timeline(Checkout):
                     if "selection" in item:
                         _, verified = _verified(self.session.client._remote._transport,
                                                 self.session.project_id, item["selection"])
-                        row = {**copy.deepcopy(verified), "object_id": item["pin"]["media_id"],
+                        row = {**_registered_row(verified), "object_id": item["pin"]["media_id"],
                                "pin": copy.deepcopy(item["pin"])}
                     else:
                         row = next((row for row in self._verified_media if row.get("pin") == item["pin"]), None)
