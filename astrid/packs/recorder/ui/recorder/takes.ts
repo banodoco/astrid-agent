@@ -93,7 +93,11 @@ export interface TakeAudio {
   readonly sample_rate: Reported<number>;
 }
 
-/** The generation a take was made from, when the agent made it rather than the creator. */
+/**
+ * The gallery generation that holds the take's media: the one an import made, or the one an
+ * agent made the take from. With `media` it is everything the timeline needs to place the
+ * take, so a take is placeable for as long as the project keeps that generation.
+ */
 export interface TakeGeneration {
   readonly kind: 'generation';
   readonly id: string;
@@ -117,6 +121,10 @@ export interface Take {
   readonly audio: TakeAudio;
   readonly prompts: readonly TakePrompt[];
   readonly marks: readonly TakeMark[];
+  /** Why a partial take stopped early, in the words the panel showed. Absent when it did not. */
+  readonly partial_reason?: string;
+  /** Why the card marks could not be matched to the recording, when they could not. Absent otherwise. */
+  readonly cards_note?: string;
   readonly archived_at: string | null;
 }
 
@@ -197,6 +205,10 @@ export interface TakeRecording {
   readonly generation?: TakeGeneration | null;
   readonly durationSeconds: number;
   readonly audio: TakeAudio;
+  /** Why the take stopped early, kept with a partial take. */
+  readonly partialReason?: string | null;
+  /** Why the cards could not be matched to the recording, kept with a take that has no marks. */
+  readonly cardsNote?: string | null;
 }
 
 /**
@@ -222,6 +234,8 @@ export function buildTake(
     audio: recording.audio,
     prompts,
     marks,
+    ...(recording.partialReason ? { partial_reason: recording.partialReason } : {}),
+    ...(recording.cardsNote ? { cards_note: recording.cardsNote } : {}),
     archived_at: null,
   };
 }

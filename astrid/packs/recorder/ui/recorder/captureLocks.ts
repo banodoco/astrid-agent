@@ -40,6 +40,15 @@ export function takeLockName(takeId: string): string {
 }
 
 /**
+ * The lock name of adding one take to Astrid. Held for the whole of an add, so a
+ * second tab that tries the same take is told it is being added elsewhere. A tab
+ * that closes mid-add releases it, and the next tab continues from what was stored.
+ */
+export function addLockName(takeId: string): string {
+  return `astrid.recorder.add/${encodeURIComponent(takeId)}`;
+}
+
+/**
  * Take `name` if nobody holds it, and hold it until {@link HeldLock.release};
  * otherwise `null`, at once.
  */

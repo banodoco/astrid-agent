@@ -12,8 +12,9 @@
  * only view: the other three are closed, the script picker is held, and nothing
  * can be edited. Everything about recording itself lives in `views/record/`.
  */
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import type { ExtensionPendingWorkService, PanelRenderProps } from '@astrid/editor-sdk';
+import type { AstridHost } from './addToAstrid';
 import { ConflictBox } from './ConflictBox';
 import { TypedContext } from './TypedContext';
 import { useRecorderSession, type RecorderSession, type View } from './session';
@@ -55,9 +56,24 @@ export interface RecorderPanelProps extends PanelRenderProps {
   readonly services: () => RecorderServices;
 }
 
-export function RecorderPanel({ documents, projectId, pendingWork, services, scope, fullscreen, visible }: RecorderPanelProps) {
+export function RecorderPanel({ documents, projectId, pendingWork, services, scope, fullscreen, visible, video }: RecorderPanelProps) {
   const session = useRecorderSession({ documents, projectId, pendingWork, visible });
   const recorder = useRecorder(services(), scope, visible);
+  // What adding a take to Astrid and placing it needs. The surfaces are read when they are used and the
+  // video adapter is the newest one the editor gave this panel, so the host itself stays the same object
+  // and what is listed in Astrid is not read again every time the adapter is rebuilt.
+  const latestVideo = useRef(video);
+  latestVideo.current = video;
+  const host = useMemo<AstridHost>(
+    () => ({
+      documents: () => documents?.(),
+      projectId: () => projectId?.() ?? null,
+      get video() {
+        return latestVideo.current;
+      },
+    }),
+    [documents, projectId],
+  );
   const inFullscreen = fullscreen?.active === true;
   const panel = useRef<HTMLDivElement | null>(null);
   // Where the keyboard was before full screen. The host fills the page with this
@@ -145,7 +161,7 @@ export function RecorderPanel({ documents, projectId, pendingWork, services, sco
             )}
             <TypedContext.Provider value={{ typed: session.typed, documentId: session.openId }}>
               {recorder.busy ? null : <Orphans session={session} />}
-              <Content session={session} recorder={recorder} scope={scope} big={inFullscreen} />
+              <Content session={session} recorder={recorder} scope={scope} host={host} big={inFullscreen} />
             </TypedContext.Provider>
           </>
         )}
@@ -334,18 +350,20 @@ function Content({
   session,
   recorder,
   scope,
+  host,
   big,
 }: {
   readonly session: RecorderSession;
   readonly recorder: RecorderState;
   readonly scope: PanelRenderProps['scope'];
+  readonly host: AstridHost;
   readonly big: boolean;
 }): ReactNode {
   // A take under way, or one just stopped and not yet put away with Done, is on screen whatever
   // else the panel was showing, even if the panel was drawn again and has not found its script
   // yet: the words and the result are the run's own. Going anywhere else is Done.
   if (recorder.holding) {
-    return <RecordView recorder={recorder} session={session} scope={scope} big={big} visible={session.visible} />;
+    return <RecordView recorder={recorder} session={session} scope={scope} host={host} big={big} visible={session.visible} />;
   }
   if (session.starting || session.script === null) {
     return (
@@ -373,7 +391,7 @@ function Content({
     );
   }
   if (session.view === 'record') {
-    return <RecordView recorder={recorder} session={session} scope={scope} big={big} visible={session.visible} />;
+    return <RecordView recorder={recorder} session={session} scope={scope} host={host} big={big} visible={session.visible} />;
   }
   if (session.view === 'pickups') {
     return (

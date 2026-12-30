@@ -19,6 +19,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { CaptureKind, ChosenInputs } from '../../audioSettings';
 import type { RecorderSession } from '../../session';
 import type { PanelScope } from '@astrid/editor-sdk';
+import type { AstridHost } from '../../addToAstrid';
 import { AfterStage } from './AfterStage';
 import { LiveStage, type LiveKind } from './LiveStage';
 import { SetupStage } from './SetupStage';
@@ -30,11 +31,13 @@ export interface RecordViewProps {
   readonly recorder: RecorderState;
   readonly session: RecorderSession;
   readonly scope: PanelScope | undefined;
+  /** What the editor offers for adding takes to Astrid and placing them. */
+  readonly host: AstridHost;
   readonly big: boolean;
   readonly visible: boolean;
 }
 
-export function RecordView({ recorder, session, scope, big, visible }: RecordViewProps) {
+export function RecordView({ recorder, session, scope, host, big, visible }: RecordViewProps) {
   const { services, engine, flow } = recorder;
   const script = session.script;
   const [capture, setCapture] = useState<CaptureKind>('camera');
@@ -105,6 +108,7 @@ export function RecordView({ recorder, session, scope, big, visible }: RecordVie
       ) : done && engine.result !== null ? (
         <AfterStage
           recorder={recorder}
+          host={host}
           result={engine.result}
           session={session}
           onDone={() => services.flow.finish()}
@@ -143,6 +147,7 @@ export function RecordView({ recorder, session, scope, big, visible }: RecordVie
       {kind === null && scopeIds !== null ? (
         <TakesList
           services={services}
+          host={host}
           scope={scopeIds}
           scriptId={session.openId}
           script={script}

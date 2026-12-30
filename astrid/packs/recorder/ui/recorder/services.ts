@@ -9,7 +9,9 @@
  * in stand-ins for exactly these parts and the rest of the pack runs as it does
  * in a browser.
  */
-import type { ExtensionContext } from '@astrid/editor-sdk';
+import { createDocumentSchemaChecker, type ExtensionContext } from '@astrid/editor-sdk';
+import takeSchema from '../../schemas/take.v1.json';
+import { createAdder, type TakeAdder } from './addToAstrid';
 import { listInputDevices, type ChosenInputs, type InputDeviceList } from './audioSettings';
 import { browserDeps } from './engineDeps';
 import { createRecorderEngine, type RecorderEngine } from './engine';
@@ -39,6 +41,8 @@ export interface FileSink {
 export interface RecorderServices {
   readonly engine: RecorderEngine;
   readonly takes: LocalTakes;
+  /** Adding takes to Astrid and putting them on the timeline; outside any view, like the engine. */
+  readonly adder: TakeAdder;
   readonly flow: RecordFlow;
   readonly devices: DeviceSource;
   readonly prefs: InputPrefs;
@@ -46,7 +50,7 @@ export interface RecorderServices {
 }
 
 /** What a test supplies in place of the browser's own. Anything left out is the real one. */
-export type RecorderOverrides = Partial<Pick<RecorderServices, 'engine' | 'takes' | 'devices' | 'prefs' | 'files'>>;
+export type RecorderOverrides = Partial<Pick<RecorderServices, 'engine' | 'takes' | 'adder' | 'devices' | 'prefs' | 'files'>>;
 
 const PREFS_KEY = 'astrid.recorder.inputs.v1';
 
@@ -107,9 +111,18 @@ export function createServices(ctx: ExtensionContext, overrides: RecorderOverrid
   const engine =
     overrides.engine ??
     createRecorderEngine({ takes, pendingWork: { begin: (work) => ctx.creative.pendingWork.begin(work) } });
+  const adder =
+    overrides.adder ??
+    createAdder({
+      takes,
+      locks: browserDeps().locks,
+      pendingWork: { begin: (work) => ctx.creative.pendingWork.begin(work) },
+      check: createDocumentSchemaChecker(takeSchema).check,
+    });
   return {
     engine,
     takes,
+    adder,
     flow: createRecordFlow(engine),
     devices: overrides.devices ?? browserDevices,
     prefs: overrides.prefs ?? browserPrefs,

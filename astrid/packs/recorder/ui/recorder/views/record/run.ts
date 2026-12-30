@@ -188,7 +188,7 @@ export function visitName(prompt: TakePrompt, script: Script | null): string {
 }
 
 /** Which cards or pickups a take covers, in a few words. */
-export function coverage(take: LocalTake, script: Script | null): string {
+export function coverage(take: Pick<LocalTake, 'prompts'>, script: Script | null): string {
   const prompts = take.prompts;
   if (prompts.length === 0) return 'No cards';
   const pickups = prompts.filter((prompt) => prompt.pickup_id !== null);

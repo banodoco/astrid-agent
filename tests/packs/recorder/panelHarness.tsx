@@ -19,7 +19,7 @@
 import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { vi } from 'vitest';
-import type { ExtensionContext, PanelRenderProps, PanelScope } from '@astrid/editor-sdk';
+import type { ExtensionContext, PanelRenderProps, PanelScope, PanelVideoAdapter } from '@astrid/editor-sdk';
 import { ExtensionPanelHost } from '@/tools/video-editor/runtime/ExtensionPanelHost';
 import type { VideoEditorPanelDescriptor } from '@/tools/video-editor/runtime/extensionSurface';
 import recorderExtension, {
@@ -93,6 +93,8 @@ export interface MountOptions {
   readonly scope?: PanelScope | null;
   /** The project the editor has open now, read at each call, for a test that changes it. */
   readonly project?: () => string | null;
+  /** What the editor's video adapter offers the panel: `importMedia` and `placeMedia`, each optional. */
+  readonly video?: Pick<PanelVideoAdapter, 'importMedia' | 'placeMedia'>;
 }
 
 export interface Mounted {
@@ -169,6 +171,7 @@ export function mountPanel(options: MountOptions = {}): Mounted {
           panels={[panel]}
           visiblePanelKeys={state.visible ? new Set([PANEL_KEY]) : new Set()}
           scope={scope}
+          {...(options.video === undefined ? {} : { video: options.video as PanelVideoAdapter })}
           fullscreenPanelKey={state.fullscreen}
           onFullscreenPanelKeyChange={(key) => {
             state.fullscreen = key;
