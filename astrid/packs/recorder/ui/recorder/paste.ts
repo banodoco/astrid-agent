@@ -39,13 +39,7 @@
  * replaces a card that is already in the script.
  */
 
-import {
-  applyEdit,
-  newId,
-  type Script,
-  type ScriptCard,
-  type ScriptEdit,
-} from './script';
+import { newId, type Script, type ScriptCard, type ScriptEdit } from './script';
 
 /** The schema's own limits, so a paste that will not fit is refused by name. */
 export const PASTE_LIMITS = {
@@ -122,8 +116,13 @@ export type PasteResult =
 export type PasteIntoResult =
   | {
       readonly status: 'pasted';
-      /** The script with the new cards in it; every card that was there is still there. */
-      readonly script: Script;
+      /**
+       * The edits a paste makes, in order: one `insert-card` per new card, then
+       * the `edit-script` that names the script, when it has no title yet. Apply
+       * them through the open script (`store.apply`) or write them in one
+       * `saveScript`, so a paste is stored like any other change.
+       */
+      readonly edits: readonly ScriptEdit[];
       readonly notes: readonly PasteNote[];
     }
   | { readonly status: 'refused'; readonly problems: readonly string[] };
@@ -163,13 +162,14 @@ export function pasteEdits(cards: readonly ScriptCard[], at: number): readonly S
 }
 
 /**
- * Paste `text` into `script` at `at` (the end by default), through the pack's own
- * `insert-card`, so every rule `script.ts` keeps is kept here too. A script that
- * has no title takes the one the text names. A paste that would take the script
- * past the schema's card limit is refused and nothing is inserted.
+ * Paste `text` into `script` at `at` (the end by default), as the edits that do
+ * it: the new cards, and the title the text names when the script has none. The
+ * caller applies them through the open script or writes them in one `saveScript`,
+ * so a paste is stored like any other change and never replaces a card that is
+ * there.
  *
- * An `at` outside `0..script.cards.length` throws {@link ScriptEditError}, as the
- * pack's other edits do.
+ * Nothing here shortens a paste: a text that would take the script past the
+ * schema's card limit is refused, with the limit named, and no edits come back.
  */
 export function pasteIntoScript(
   script: Script,
@@ -188,13 +188,12 @@ export function pasteIntoScript(
       ],
     };
   }
-  const next = pasteEdits(parsed.cards, at).reduce(
-    (current, edit) => applyEdit(current, edit),
-    script,
-  );
   return {
     status: 'pasted',
-    script: script.title === '' && parsed.title !== '' ? { ...next, title: parsed.title } : next,
+    edits:
+      script.title === '' && parsed.title !== ''
+        ? [...pasteEdits(parsed.cards, at), { op: 'edit-script', patch: { title: parsed.title } }]
+        : pasteEdits(parsed.cards, at),
     notes: parsed.notes,
   };
 }

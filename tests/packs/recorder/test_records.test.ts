@@ -28,6 +28,7 @@ import {
   deleteLine,
   editCard,
   editLine,
+  editScript,
   emptyScript,
   moveLine,
   type Script,
@@ -131,6 +132,7 @@ function gatedUpdates(documents: FakeDocuments): {
 
 const panelEdit: ScriptEdit = { op: 'edit-line', lineId: 'l1', patch: { text: 'l1 by the panel' } };
 const agentEdit: ScriptEdit = { op: 'edit-line', lineId: 'l3', patch: { text: 'l3 by the agent' } };
+const rename: ScriptEdit = { op: 'edit-script', patch: { title: 'The studio, second take' } };
 const laterEdit: ScriptEdit = { op: 'edit-line', lineId: 'l3', patch: { text: 'l3, typed while saving' } };
 
 describe('listing scripts', () => {
@@ -305,6 +307,36 @@ describe('saving', () => {
     expect(storedScript(documents).cards.map((item) => item.id)).toEqual(['c9', 'c1', 'c2']);
     expect(storedScript(documents).cards[1]!.title).toBe('c1 by the agent');
     expect(storedScript(documents).cards[2]!.title).toBe('c2 by the panel');
+  });
+
+  it('reapplies a rename beside an unrelated agent edit', async () => {
+    const { documents, record } = await openStudioTour();
+    documents.write(SCRIPT_ID, applyEdit(record.script, agentEdit));
+
+    const result = await saveScript(documents, record, [rename], noSchemaRules);
+
+    // The title is the one the rename was made on, so the agent's line is no
+    // reason to stop: the rename lands beside it.
+    expect(result).toMatchObject({ status: 'saved', record: { version: 3 } });
+    expect(storedScript(documents).title).toBe('The studio, second take');
+    expect(textOf(storedScript(documents), 'c2', 'l3')).toBe('l3 by the agent');
+  });
+
+  it('shows both versions when both sides renamed the script, and writes neither', async () => {
+    const { documents, record } = await openStudioTour();
+    documents.write(SCRIPT_ID, editScript(record.script, { title: 'Studio tour, by the agent' }));
+
+    const result = await saveScript(documents, record, [rename], noSchemaRules);
+
+    expect(result).toMatchObject({ status: 'conflict', mine: { version: 1 }, theirs: { version: 2 } });
+    if (result.status !== 'conflict') throw new Error('expected a conflict');
+    expect(result.problems).toEqual([
+      'the script was renamed to "Studio tour, by the agent" in the stored script',
+    ]);
+    expect(result.mine.script.title).toBe('The studio, second take');
+    expect(result.theirs.script.title).toBe('Studio tour, by the agent');
+    expect(storedScript(documents).title).toBe('Studio tour, by the agent');
+    expect(documents.updates.every((update) => !update.accepted)).toBe(true);
   });
 
   it('reads an answer that was lost as saved, not as a conflict with its own text', async () => {
