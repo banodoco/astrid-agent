@@ -50,6 +50,10 @@ ui:
       path: ui/recorder/pickups.ts
     - kind: support
       path: ui/recorder/cueImport.ts
+    # What a take asks the camera and microphone for, and what the browser
+    # reports it actually used.
+    - kind: support
+      path: ui/recorder/audioSettings.ts
     # The three views of one script, and the pieces they are built from.
     - kind: support
       path: ui/recorder/views/start/StartView.tsx
