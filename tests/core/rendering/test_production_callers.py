@@ -145,6 +145,28 @@ _ALLOWED_STATEMENTS: dict[str, dict[str, str]] = {
             "exactly the timelines the backend will hand to it"
         ),
     },
+    "astrid/packs/rendering/actions/render/task_adapter.py": {
+        "from astrid.packs.rendering.rendering.renderers.ffmpeg.support import _canvas": (
+            "managed clip render (Plan 128 CR-3): the frozen-snapshot clip "
+            "task reads the timeline canvas (width, height, fps) with the "
+            "FFmpeg backend's own geometry helper, so an isolated clip frame "
+            "matches the film frame that backend will render"
+        ),
+        "from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter": (
+            "managed clip render (Plan 128 CR-3): the clip task drives the "
+            "FFmpeg backend's window adapter directly (prepare_window, "
+            "render_window, renderer_digest, owned-subprocess communication); "
+            "no registry- or RenderService-level API exposes a managed clip "
+            "check/copy. Plan 128 CR-10 replaces this coupling with one "
+            "internal runner interface"
+        ),
+        "from astrid.packs.rendering.rendering.renderers.ffmpeg import elements, python_adapter": (
+            "managed clip render (Plan 128 CR-3): resolves the clip's "
+            "renderer owner through the FFmpeg backend's element lookup, then "
+            "prepares that owner's window; Plan 128 CR-10 replaces this "
+            "coupling with one internal runner interface"
+        ),
+    },
 }
 
 # Manifests (executor / renderer declarations) are data, not code: their argv

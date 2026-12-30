@@ -2,19 +2,19 @@
   "files": {
     "astrid/core/timeline/schema/timeline-config.schema.json": {
       "from": "contract/schemas/timeline-config.schema.json",
-      "sha256": "sha256:e2a9e2704f6966d050bd17f650b3e48059af6c410e0cd4d2ff65ba43bada5f2c"
+      "sha256": "sha256:c943442bffee6a6926fe3996b7a025632637345e1e319910e26009af6e11f4c3"
     },
     "astrid_runtime_client/__init__.py": {
       "from": "packages/python/astrid_runtime_client/__init__.py",
-      "sha256": "sha256:3892dbf37a38b4fb8222056a41bfed477c35345aa7f85e21c25ec65248247787"
+      "sha256": "sha256:7412814b477304669ffa7035b375bb6ececbad5048f4667a2681f15f1c51822a"
     },
     "astrid_runtime_client/contract_metadata.py": {
       "from": "packages/python/astrid_runtime_client/contract_metadata.py",
-      "sha256": "sha256:7ad8ada9826f7c14d86f540cc3c388cfd60ab5037cd08ae09ffe397179637a55"
+      "sha256": "sha256:ccabcc0144c10e0dbd970b29b9f2410eb887ed1745eed7c14c7e64b6884fec4f"
     },
     "astrid_runtime_client/generated.py": {
       "from": "packages/python/astrid_runtime_client/generated.py",
-      "sha256": "sha256:224f8ce0925ba42d17c62c11821c596385769e563cc8d2f1e01e279bded2ee93"
+      "sha256": "sha256:6ad2b845b97b0fe3ee9be7eac9e585d4d01cee9a36f2c55454d9d62287f65eba"
     },
     "astrid_runtime_client/timeline_commit_types.py": {
       "from": "packages/python/astrid_runtime_client/timeline_commit_types.py",
@@ -26,15 +26,15 @@
     },
     "tests/fixtures/runtime-responses/events_page_1_200.json": {
       "from": "conformance/responses/events_page_1_200.json",
-      "sha256": "sha256:235b4de800c6a234d537c2607682f0ba9a03331af76c664e4bbf890acba285fb"
+      "sha256": "sha256:b1203ddba6d798ad6afb904ca5311120ec81bfea5237da6f89259fa6beb2b12c"
     },
     "tests/fixtures/runtime-responses/events_page_2_200.json": {
       "from": "conformance/responses/events_page_2_200.json",
-      "sha256": "sha256:d5bffdc93e9939779c92a18c047e70df21711f12e16c345f43f3cbdec5b27eb2"
+      "sha256": "sha256:616383de6084cd1aa6f938cc6b6ec6409b5f619c679a7ca947437b0f1eb0d8c5"
     },
     "tests/fixtures/runtime-responses/invalid_cursor_400.json": {
       "from": "conformance/responses/invalid_cursor_400.json",
-      "sha256": "sha256:16a1db399e06b8d059472f567a091b4bd579d13d8885595376f61835646bfbff"
+      "sha256": "sha256:2d7162a9d6beb8b5e85675bda4644d4c15df3ec8145aa7381d4d92c5d920608d"
     },
     "tests/fixtures/runtime-responses/managed_outputs_200.json": {
       "from": "conformance/responses/managed_outputs_200.json",
@@ -67,6 +67,6 @@
   },
   "manifest": "contract/artifacts.json",
   "producer": "astrid-runtime",
-  "producer_version": "sha256:0bf3a8ed4fa6c3122b6a716d1257d5289446706eef82cf857de03183e893c356",
-  "source_commit": "989517bdc987785229f2d4583fe79279ecfb676e"
+  "producer_version": "sha256:184974d964bec3e889e6245b6abb11411799b9e7654b55c9ecc938ea58ec8c18",
+  "source_commit": "0ba56ac989dba31c8d731a980f5e59f0e87708be"
 }

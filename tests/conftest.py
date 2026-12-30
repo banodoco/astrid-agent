@@ -18,6 +18,14 @@ if sys.pycache_prefix is None:
     sys.pycache_prefix = str(_pycache_prefix)
     atexit.register(lambda: shutil.rmtree(_pycache_prefix, ignore_errors=True))
 
+# source_setup imports atomic_io, which imports runtime_protocol.platform. Select
+# the explicit producer before Python can cache a different installed Runtime.
+if os.environ.get("ASTRID_RUNTIME_CHECKOUT"):
+    from tests.helpers.runtime import locate_runtime
+
+    if (_runtime_root := locate_runtime()) is not None:
+        sys.path.insert(0, str(_runtime_root))
+
 from astrid.core.foundation import project_paths as paths
 from astrid.core.pack import source_setup
 from astrid.core.subprocess_env import (
@@ -151,6 +159,30 @@ def _installer_live_identity(request):
 def real_live_probe():
     """Opt out of ``_installer_live_identity``: ``installation.probe_live`` stays the real probe."""
     return None
+
+
+@pytest.fixture
+def restore_generic_host_stop_handlers(monkeypatch, request):
+    """In-process CLI tests must leave the pytest process able to receive interrupts."""
+    import signal
+
+    from astrid.core.execution import generic_host
+
+    install = generic_host.platform.install_stop_handlers
+
+    def install_for_test(callback):
+        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        restore = install(callback)
+
+        def restore_and_check():
+            restore()
+            for sig, handler in previous.items():
+                assert signal.getsignal(sig) is handler, sig
+
+        request.addfinalizer(restore_and_check)
+        return restore
+
+    monkeypatch.setattr(generic_host.platform, "install_stop_handlers", install_for_test)
 
 
 @pytest.fixture

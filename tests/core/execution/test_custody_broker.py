@@ -2497,6 +2497,35 @@ def test_failed_candidate_diagnostics_bypass_saturated_history_and_preserve_reda
         owner.signal(103, birth, signal.SIGTERM)
 
 
+def test_descendant_identity_argv_sourced_from_correlated_command_match(observed_descendant, monkeypatch):
+    owner, census, birth, _ = _failed_command_fixture(observed_descendant, monkeypatch)
+    diagnostic, _, _ = _observe_failed_command(owner, census, birth)
+    failure = json.loads((owner.root / "observed-containment.json").read_text())["capture_failures"][0]
+    assert diagnostic["target"]["classification"] == "MATCHED_PRE_POST_CENSUS_METADATA"
+    assert failure["descendant_identity"]["classification"] == "MATCHED_PRE_POST_CENSUS_METADATA"
+    assert failure["descendant_identity"]["argv"] == \
+        diagnostic["target"]["observation"]["metadata_first"]["argv"]
+
+
+def test_descendant_identity_argv_omitted_without_correlated_command_match(observed_descendant, monkeypatch):
+    owner, census, birth, original = _failed_command_fixture(observed_descendant, monkeypatch)
+    def command(pid):
+        result = original(pid)
+        if pid == 103:
+            result["native_before"]["start_sec"] += 1
+            result["native_after"]["start_sec"] += 1
+        return result
+    monkeypatch.setattr(custody, "_command_observation", command)
+    diagnostic, _, _ = _observe_failed_command(owner, census, birth)
+    failure = json.loads((owner.root / "observed-containment.json").read_text())["capture_failures"][0]
+    assert diagnostic["target"]["classification"] == "UNPROVED"
+    # Raw bracketed argv exists in the observation but is uncorrelated.
+    assert diagnostic["target"]["observation"]["metadata_first"]["argv"]
+    assert failure["descendant_identity"]["argv"] is None
+    assert failure["descendant_identity"]["executable"] is None
+    assert failure["descendant_identity"]["classification"] == "UNPROVED"
+
+
 @pytest.mark.parametrize("member,field", [(member, field) for member in (103, 100)
                                         for field in ("pid", "uid", "parent_pid", "pgid", "start_sec", "start_usec")])
 def test_failed_candidate_command_metadata_identity_mismatch_remains_unproved(observed_descendant, monkeypatch, member, field):
@@ -2954,7 +2983,10 @@ def test_command_inventory_actual_request_validation_journals_first_failure_befo
     from astrid.core.execution import custody_broker as cb, process_group as pg
     root=tmp_path/"checkout";root.mkdir();state=tmp_path/"state";state.write_text("{}")
     git=tmp_path/"git";git.write_text("#!/bin/sh\nexit 0\n");git.chmod(0o700)
-    env=dict(os.environ,PATH=str(tmp_path))
+    # A fixed caller environment: this request crosses the real 16 KiB frame
+    # limit check, so inheriting the ambient process environment (large on
+    # hosted CI) would make the fixture fail on frame size, not validation.
+    env={"PATH":str(tmp_path),"HOME":str(tmp_path),"LANG":"C.UTF-8"}
     policy={"state_path":str(state),"state_sha256":cb._digest_bytes(state.read_bytes()),
         "roots":{str(root):[str(root)]},"cwd":str(tmp_path),"environment":env,
         "git":str(git),"git_sha256":cb._digest_bytes(git.read_bytes())}
@@ -3081,7 +3113,7 @@ def test_pid_for_task_retries_live_incarnation_or_reconciles_observed_absence(
         "fresh-absence": [live, live, absent],
         "retry-pre-absence": [live, live, absent, absent],
         "admitted": [live] * 5,
-        "still-live": [live] * 5,
+        "still-live": [live] * 9,
         "second-capture-absence": [live] * 4 + [absent],
         "deadline": [live, live],
     }[outcome]
@@ -3118,7 +3150,8 @@ def test_pid_for_task_retries_live_incarnation_or_reconciles_observed_absence(
     if outcome in {"still-live", "second-capture-absence", "deadline"}:
         message = "deadline" if outcome == "deadline" else "controlled pid_for_task failure"
         with pytest.raises(custody.CustodyError, match=message):
-            owner.observe_census(members, census=census, fresh_census=fresh, deadline=10.05)
+            owner.observe_census(members, census=census, fresh_census=fresh,
+                                 deadline=11.0 if outcome == "still-live" else 10.05)
         assert owner._uncertain is not None and not owner._unadmitted_absent
         assert 103 not in owner._handles and not list(owner.root.glob("designation-descendant_103_*.json"))
     else:
@@ -3133,7 +3166,7 @@ def test_pid_for_task_retries_live_incarnation_or_reconciles_observed_absence(
             assert record["exit_reap"] == record["subtree"] == "UNPROVED"
             assert record["terminal_observation_source"] == "same-transaction-later-native-absence"
     assert len(observations) == len(samples)
-    assert captures == ([103, 103] if len(samples) == 5 else [103])
+    assert captures == [103] * {"admitted": 2, "still-live": 4, "second-capture-absence": 2}.get(outcome, 1)
     evidence = json.loads((owner.root / "observed-containment.json").read_text())
     failure = evidence["capture_failures"][0]
     assert failure["observations"]["pre"]["outcome"] == failure["observations"]["post"]["outcome"] == "LIVE"
@@ -3236,6 +3269,124 @@ def test_pid_for_task_retry_rejects_precise_incarnation_drift(
     assert failure["observations"]["pre"]["outcome"] == failure["observations"]["post"]["outcome"] == "LIVE"
     assert failure["retry_decision"]["authority"] == "NONE"
     assert failure["retry_decision"]["outcome"] in {"REFUSED", "ERROR"}
+
+
+def _transient_capture_fixture(observed_descendant, monkeypatch, samples, capture):
+    owner, census, native, birth = _capture_absence_fixture(observed_descendant, monkeypatch)
+    _, _, identities, tokens = observed_descendant
+    census[103]["status"] = 2
+    identity = {"pid": 103, "uid": 501, "parent_pid": 100, "birth_id": birth}
+    identities[103] = identity
+    live = {"outcome": "LIVE", "identity": identity,
+            "native": {**native, "status": 2, "executable_name": "chrome-headless"}}
+    observations, captures = [], []
+
+    def observe(pid):
+        assert pid == 103 and len(observations) < len(samples)
+        observations.append(pid)
+        return live
+
+    def tracked_capture(pid):
+        captures.append(pid)
+        return capture(pid, len(captures))
+
+    monkeypatch.setattr(custody, "ordinary_candidate_observation", observe)
+    monkeypatch.setattr(custody, "current_process_audit_token", tracked_capture)
+    members = {pid: row["birth_id"] for pid, row in census.items()}
+    fresh = lambda: {pid: dict(row) for pid, row in census.items()}
+    return owner, census, tokens, members, fresh, observations, captures
+
+
+def _pid_for_task_failure():
+    failure = custody.NativeTokenCaptureError(
+        "controlled pid_for_task failure", substage="pid_for_task", kern_return=5, port_acquired=True,
+    )
+    failure.capture_failure["port_release_succeeded"] = True
+    return failure
+
+
+def test_transient_capture_failing_twice_then_succeeding_admits_without_abort(observed_descendant, monkeypatch):
+    owner, census, tokens, members, fresh, observations, captures = _transient_capture_fixture(
+        observed_descendant, monkeypatch, samples=[None] * 7,
+        capture=lambda pid, count: (_ for _ in ()).throw(_pid_for_task_failure()) if count < 3 else tokens[103],
+    )
+    sleeps = []
+    monkeypatch.setattr(custody.time, "sleep", sleeps.append)
+    result = owner.observe_census(members, census=census, fresh_census=fresh)
+    assert owner._uncertain is None and 103 in result and 103 in owner._handles
+    assert captures == [103, 103, 103] and len(observations) == 7
+    assert sleeps == [0.05]
+
+
+def test_always_failing_transient_capture_refuses_and_records_descendant_identity(observed_descendant, monkeypatch):
+    owner, census, tokens, members, fresh, observations, captures = _transient_capture_fixture(
+        observed_descendant, monkeypatch, samples=[None] * 9,
+        capture=lambda pid, count: (_ for _ in ()).throw(_pid_for_task_failure()),
+    )
+    monkeypatch.setattr(custody.time, "sleep", lambda seconds: None)
+    with pytest.raises(custody.CustodyError, match="controlled pid_for_task failure"):
+        owner.observe_census(members, census=census, fresh_census=fresh)
+    assert owner._uncertain is not None and 103 not in owner._handles and not owner._unadmitted_absent
+    assert captures == [103, 103, 103, 103] and len(observations) == 9
+    evidence = json.loads((owner.root / "observed-containment.json").read_text())
+    failure = evidence["capture_failures"][0]
+    decision = failure["retry_decision"]
+    assert decision["outcome"] == "ERROR" and decision["authority"] == "NONE"
+    assert decision["descendant_identity"]["pid"] == 103
+    assert decision["descendant_identity"]["executable_name"] == "chrome-headless"
+    assert decision["capture_failure"]["substage"] == "pid_for_task"
+    assert decision["capture_failure"]["kern_return"] == 5
+    assert len(decision["attempts"]) == 3
+    assert failure["descendant_identity"]["executable_name"] == "chrome-headless"
+    assert "live_after_capture_failure" not in failure
+
+
+def test_descendant_identity_copies_argv_only_for_bracketed_metadata():
+    metadata = {"executable": "/opt/chrome", "argv": ["/opt/chrome", "--headless"]}
+
+    def cause_with(target):
+        cause = custody.NativeTokenCaptureError(
+            "controlled", substage="pid_for_task", kern_return=5, port_acquired=True)
+        cause.failure_command_observations = {"target": target}
+        return cause
+
+    observations = {"pre": {"executable_observation": {"name": "chrome-headless"}}}
+    # Raw bracketed metadata is uncorrelated: BRACKETED_METADATA only means
+    # the two reads matched each other, so argv/executable must not be copied.
+    bracketed = cause_with({"outcome": "BRACKETED_METADATA", "metadata_first": metadata,
+                            "metadata_second": dict(metadata)})
+    evidence = custody._descendant_identity_evidence(103, "birth", observations, bracketed)
+    assert evidence["executable"] is None and evidence["argv"] is None
+    assert evidence["classification"] is None
+    changed = cause_with({"outcome": "CHANGED_DURING_OBSERVATION", "metadata_first": metadata})
+    evidence = custody._descendant_identity_evidence(103, "birth", observations, changed)
+    assert evidence["executable"] is None and evidence["argv"] is None
+    wrapped = cause_with({"classification": "MATCHED_PRE_POST_CENSUS_METADATA",
+                          "observation": {"outcome": "BRACKETED_METADATA", "metadata_first": metadata}})
+    evidence = custody._descendant_identity_evidence(103, "birth", observations, wrapped)
+    assert evidence["classification"] == "MATCHED_PRE_POST_CENSUS_METADATA"
+    assert evidence["executable"] == "/opt/chrome"
+    assert evidence["argv"] == ["/opt/chrome", "--headless"]
+    unproved = cause_with({"classification": "UNPROVED",
+                           "observation": {"outcome": "BRACKETED_METADATA", "metadata_first": metadata}})
+    evidence = custody._descendant_identity_evidence(103, "birth", observations, unproved)
+    assert evidence["classification"] == "UNPROVED"
+    assert evidence["executable"] is None and evidence["argv"] is None
+
+
+def test_transient_capture_retry_skips_attempts_without_backoff_budget(observed_descendant, monkeypatch):
+    owner, census, tokens, members, fresh, observations, captures = _transient_capture_fixture(
+        observed_descendant, monkeypatch, samples=[None] * 9,
+        capture=lambda pid, count: (_ for _ in ()).throw(_pid_for_task_failure()),
+    )
+    clock = [10.0]
+    monkeypatch.setattr(custody.time, "monotonic", lambda: clock[0])
+    sleeps = []
+    monkeypatch.setattr(custody.time, "sleep", sleeps.append)
+    with pytest.raises(custody.CustodyError, match="controlled pid_for_task failure"):
+        owner.observe_census(members, census=census, fresh_census=fresh, deadline=10.04)
+    assert captures == [103, 103] and len(observations) == 5
+    assert sleeps == []
 
 
 @pytest.mark.darwin_native
@@ -3425,7 +3576,7 @@ def test_one_same_transaction_live_capture_retry_never_defers_history(observed_d
     else:
         with pytest.raises(custody.CustodyError):
             owner.observe_census({pid:row['birth_id'] for pid,row in census.items()},census=census,fresh_census=fresh)
-        assert len(captures)==(1 if outcome=='recursive-pre-replacement' else 2) and owner._uncertain is not None
+        assert len(captures)==(1 if outcome=='recursive-pre-replacement' else 4 if outcome=='second-live-failure' else 2) and owner._uncertain is not None
         assert not owner._unadmitted_absent
         if outcome=='after-admission-census-failure':
             assert 103 in owner._handles

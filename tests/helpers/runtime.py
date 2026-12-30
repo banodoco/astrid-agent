@@ -18,9 +18,11 @@ One process imports one Runtime tree: the first ``use_runtime`` wins, so every t
 from __future__ import annotations
 
 import atexit
+import importlib.metadata
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,6 +30,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 from tests.lanes import unavailable
 
@@ -103,6 +106,111 @@ def use_runtime(commit: str | None = None) -> Path:
         sys.path.insert(0, str(root))
     _exposed = _exposed or root
     return root
+
+
+_HEX40 = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{40}(?![0-9a-fA-F])")
+
+
+def _direct_url_commit(direct_url: str) -> str | None:
+    """The commit a PEP 610 ``direct_url.json`` names, if any."""
+    try:
+        info = json.loads(direct_url)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(info, dict):
+        return None
+    vcs_info = info.get("vcs_info")
+    if isinstance(vcs_info, dict):
+        commit = vcs_info.get("commit_id")
+        if isinstance(commit, str):
+            return commit
+    url = info.get("url")
+    if not isinstance(url, str):
+        return None
+    # A GitHub archive URL ends in ``<sha>.tar.gz`` or ``<sha>.zip``; only the final
+    # path segment may name the commit, not a directory further up.
+    last = urlparse(url).path.rsplit("/", 1)[-1]
+    match = _HEX40.search(last)
+    return match.group(0) if match else None
+
+
+def _direct_url_is_checkout(direct_url: str, runtime: Path) -> bool:
+    """Whether a PEP 610 ``direct_url.json`` is a local install of ``runtime``.
+
+    ``pip install <checkout>`` records ``{"dir_info": {}, "url": "file:///..."}``
+    with no commit; the caller has separately verified the checkout's HEAD.
+    """
+    try:
+        info = json.loads(direct_url)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(info, dict):
+        return False
+    url = info.get("url")
+    if not isinstance(url, str):
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+        return False
+    return Path(unquote(parsed.path)).resolve() == runtime
+
+
+def assert_runtime_origin(
+    module_file: str | Path,
+    runtime: str | Path,
+    expected_commit: str,
+    relative: str = "runtime_protocol/timeline_commit_store.py",
+) -> None:
+    """Assert ``module_file`` is the Runtime code of ``expected_commit``.
+
+    Passes when the module is exactly ``runtime / relative``, or when it is the same
+    relative path of an
+    installed ``astrid-runtime`` distribution whose ``direct_url.json`` names
+    ``expected_commit`` or is a local install of the checkout, and whose bytes
+    equal the same path in the checkout.
+    Anything else raises ``AssertionError`` naming the module, checkout and commit.
+    """
+    module_file = Path(module_file).resolve()
+    runtime = Path(runtime).resolve()
+    if module_file == runtime / relative:
+        return
+    origin = f"module {module_file} from checkout {runtime} at commit {expected_commit}"
+    # Several astrid-runtime distributions may be importable: a source egg-info
+    # in the checkout (no direct_url.json) shadows the installed dist-info. Only
+    # a distribution whose root holds the module file can vouch for its bytes.
+    installed = [
+        distribution
+        for distribution in importlib.metadata.distributions(name="astrid-runtime")
+        if module_file.is_relative_to(Path(distribution.locate_file("")).resolve())
+    ]
+    if not installed:
+        raise AssertionError(f"{origin}: no astrid-runtime distribution contains the module")
+    failures = []
+    for distribution in installed:
+        direct_url = distribution.read_text("direct_url.json")
+        if not direct_url:
+            failures.append("the installed astrid-runtime has no direct_url.json")
+            continue
+        commit = _direct_url_commit(direct_url)
+        if commit != expected_commit and (commit is not None or not _direct_url_is_checkout(direct_url, runtime)):
+            failures.append(
+                f"astrid-runtime direct_url.json names commit {commit!r}" if commit is not None
+                else f"astrid-runtime direct_url.json neither names commit {expected_commit!r} nor points at the checkout"
+            )
+            continue
+        installed_root = Path(distribution.locate_file("")).resolve()
+        if module_file != installed_root / relative:
+            failures.append(f"the module is not {relative} of the installed distribution")
+            continue
+        checkout_file = runtime / relative
+        if not checkout_file.is_file():
+            failures.append(f"the checkout has no {relative}")
+            continue
+        if module_file.read_bytes() != checkout_file.read_bytes():
+            failures.append(f"installed {relative} differs from the checkout")
+            continue
+        return
+    raise AssertionError(f"{origin}: {'; '.join(failures)}")
 
 
 def initialize_runtime_realm(root: str | Path) -> Path:

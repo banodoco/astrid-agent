@@ -153,15 +153,39 @@ def _transfer_error_code(exc: Exception) -> str:
 
 def _cmd_export(parsed: argparse.Namespace) -> int:
     from astrid.sdk.contracts import DomainResult, ErrorObject
-    from astrid.sdk.timeline_transfer import export_timeline
+    from astrid.sdk.timeline_transfer import export_plan, export_timeline
 
+    backup = bool(getattr(parsed, "backup", False))
+    picks = list(getattr(parsed, "include_transcript", None) or [])
+    choice = {"mode": "backup", **({"extra": picks} if picks else {})} if backup else {"mode": "referenced", "extra": picks}
     try:
-        receipt = export_timeline(parsed.client, parsed.project, parsed.ref, parsed.out)
-        return print_result(DomainResult.success(receipt), as_json=parsed.json)
+        # Preview first, then write exactly the reviewed selection: a saved
+        # head or selected transcript that moved on in between refuses the
+        # export without replacing the destination.
+        plan = export_plan(parsed.client, parsed.project, parsed.ref, selection=choice)
+        receipt = export_timeline(parsed.client, parsed.project, parsed.ref, parsed.out, selection=plan)
     except _TRANSFER_ERRORS as exc:
         return print_result(DomainResult.failure(ErrorObject(
             _transfer_error_code(exc), str(exc), {"timeline": parsed.ref, "out": str(parsed.out)}
         )), as_json=parsed.json)
+    selection = plan["selection"]
+    referenced = list(selection["referenced"])
+    included = sorted({row["document_id"] for row in plan["transcripts"].values()})
+    extras = sorted(set(included) - set(referenced))
+    data = {
+        **receipt,
+        "transcripts": list(plan["manifest"]["transcripts"]),
+        "selection": {
+            "mode": selection["mode"],
+            "referenced_transcripts": referenced,
+            "included_transcripts": included,
+            "extra_transcripts": extras,
+            "excluded_transcripts": list(selection["excluded"]),
+        },
+    }
+    if not getattr(parsed, "json", False) and extras:
+        print(f"includes {len(extras)} transcript(s) not referenced by the timeline: {', '.join(extras)}", file=sys.stderr)
+    return print_result(DomainResult.success(data), as_json=parsed.json)
 
 
 def _cmd_import_scene(parsed: argparse.Namespace) -> int:
@@ -1446,7 +1470,7 @@ def _cmd_elements(parsed: argparse.Namespace) -> int:
     if not opened.ok or not isinstance(opened.data,Mapping):return print_result(opened,as_json=parsed.json)
     data=opened.data
     try:
-        authoring=timeline_element_authoring(parsed.realm or configured_realm(),str(data['project_id']),str(data['timeline_id']),data['bundle'],client=parsed.client)
+        authoring=timeline_element_authoring(parsed.realm or configured_realm(client=parsed.client),str(data['project_id']),str(data['timeline_id']),data['bundle'],client=parsed.client)
         return print_result(DomainResult.success(authoring),as_json=parsed.json)
     except (ValueError,OSError) as exc:
         from astrid.sdk.contracts import ErrorObject
@@ -2415,9 +2439,13 @@ def _cmd_render(parsed: argparse.Namespace) -> int:
     inputs: dict[str, Any] = {}
     clip = getattr(parsed, "clip", None)
     if clip is not None:
-        if parsed.range is not None or getattr(parsed, "draft", None) is not None:
+        if (
+            parsed.range is not None
+            or getattr(parsed, "draft", None) is not None
+            or getattr(parsed, "audio_only", None)
+        ):
             return print_result(DomainResult.failure(ErrorObject(
-                "validation_error", "--clip is exclusive with --range and --draft", {},
+                "validation_error", "--clip is exclusive with --range, --draft and --audio-only", {},
             )), as_json=parsed.json)
         inputs["clip"] = clip
     if parsed.ref not in (None, ""):
@@ -2426,6 +2454,9 @@ def _cmd_render(parsed: argparse.Namespace) -> int:
         value = getattr(parsed, name, None)
         if value not in (None, ""):
             inputs[name] = value
+    if getattr(parsed, "audio_only", None):
+        # The bounce switch. Dropped here, it would render a video instead.
+        inputs["audio_only"] = True
     if parsed.range is not None:
         inputs["range"] = parsed.range
     if parsed.backend not in (None, ""):
@@ -3512,8 +3543,37 @@ from astrid.core.cli import domain_timelines as _core_timelines  # noqa: E402
 from astrid.core.cli.domain_timelines import (  # noqa: E402
     COMMANDS,
     _configure_inspect,
-    build_parser,
 )
+from astrid.core.cli.domain_timelines import (  # noqa: E402
+    build_parser as _build_core_parser,
+)
+
+
+def build_parser(client: Any = None, **kwargs: Any) -> argparse.ArgumentParser:
+    """The core timelines parser plus the export sharing choices.
+
+    Product dispatch resolves this builder for the timelines family, so the
+    sharing flags attach here while the verb declarations stay in
+    ``astrid.core.cli.domain_timelines``.
+    """
+    parser = _build_core_parser(client, **kwargs)
+    for action in parser._actions:
+        if not isinstance(action, argparse._SubParsersAction):
+            continue
+        export_parser = action.choices.get("export")
+        if export_parser is not None:
+            export_parser.add_argument(
+                "--backup", action="store_true",
+                help="Include every matching transcript (complete backup) instead of only the referenced ones.",
+            )
+            export_parser.add_argument(
+                "--include-transcript", action="append", default=None, metavar="DOCUMENT_ID",
+                help="Also include this matching transcript document; repeat for each extra. "
+                     "By default only transcripts the timeline references are shared.",
+            )
+        break
+    return parser
+
 
 # PK-4R: this core pack provides the execution handlers for the core-owned
 # declarations (dependency direction pack -> core).

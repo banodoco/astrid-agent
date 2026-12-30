@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -589,3 +591,81 @@ def test_matching_journal_precedes_claim_continuation(tmp_path, monkeypatch):
     result = update_job.accept(request)
     assert result["operation_id"] == job["operation_id"]
     assert result["state"] == "rolled_back"
+
+
+def _pre_ur15_linux_binding(job):
+    """The Linux worker argv and digest an Agent before UR-15 recorded at acceptance."""
+    old = Version.load(job["old_version"])
+    source = update_job._worker_command_source(old, job)
+    command = [str(old.python), "-B", "-X", "utf8", "-I", "-c", source]
+    encoded = json.dumps([*command, source], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return command, hashlib.sha256(encoded).hexdigest()
+
+
+class _PreUR15Adapter(_ContinuationAdapter):
+    """The real adapter's contract: a positively absent unit reports absence before any argv match."""
+
+    def __init__(self, root, legacy_command):
+        super().__init__(root, registered=True)
+        self.legacy_command = legacy_command
+        self.launched = None
+
+    def is_registered(self, descriptor, command):
+        _assert_lock_busy(self.root)
+        self.events.append("registration")
+        if not self.registered:
+            return False
+        assert descriptor == self.expected and list(command) == self.legacy_command
+        return True
+
+    def launch(self, descriptor, command, log_path):
+        assert descriptor == self.expected
+        self.launched = list(command)
+        self.events.append("launch")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the pre-UR-15 argv is the Linux one")
+def test_update_started_before_ur15_still_reconciles_and_continues_from_a_job_file(tmp_path, monkeypatch):
+    root, _, _, request = _fixture(tmp_path, monkeypatch)
+    original = update_job.accept(request)
+    legacy_command, legacy_digest = _pre_ur15_linux_binding(original)
+    marker = read_json(root / "install.json")
+    marker["update_job"]["worker_command_sha256"] = legacy_digest
+    write_json(root / "install.json", marker)
+    original = marker["update_job"]
+    descriptor = _descriptor(original, legacy_command)
+    _set_unresolved(root, original, "never-entered", descriptor)
+    adapter = _PreUR15Adapter(root, legacy_command)
+    monkeypatch.setattr(update_job, "_platform_api", lambda: adapter)
+
+    p1_request = {key: request[key] for key in (
+        "root", "data_root", "selection_path", "old_instance_id", "old_identity", "old_version")}
+    reply = update_job.reconcile(p1_request)
+
+    assert reply["disposition"] == "continued-existing"
+    assert adapter.events == ["registration", "liveness", "retire", "registration", "launch"]
+    result = reply["job"]
+    assert result["operation_id"] == original["operation_id"]
+    assert result["launch_status"] == "acknowledged"
+    # The continuation runs from the owner-only job file and rebinds to it.
+    old = Version.load(result["old_version"])
+    assert adapter.launched == update_job._expected_worker_command(old, result)
+    assert "-c" not in adapter.launched
+    assert runtime_platform.is_owner_only(Path(adapter.launched[-1]))
+    assert result["worker_command_sha256"] == update_job._worker_binding_digest(old, result)
+    assert result["worker_command_sha256"] != legacy_digest
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the pre-UR-15 argv is the Linux one")
+def test_pre_ur15_binding_is_still_recognised_but_a_foreign_one_is_not(tmp_path, monkeypatch):
+    root, _, _, request = _fixture(tmp_path, monkeypatch)
+    job = update_job.accept(request)
+    old = Version.load(job["old_version"])
+    legacy_command, legacy_digest = _pre_ur15_linux_binding(job)
+    assert update_job._worker_binding_matches(old, job)
+    assert update_job._recorded_worker_command(old, job) == update_job._expected_worker_command(old, job)
+    pre = {**job, "worker_command_sha256": legacy_digest}
+    assert update_job._worker_binding_matches(old, pre)
+    assert update_job._recorded_worker_command(old, pre) == legacy_command
+    foreign = {**job, "worker_command_sha256": "f" * 64}
+    assert not update_job._worker_binding_matches(old, foreign)

@@ -1,0 +1,7 @@
+# Native Linux x86_64, CPython 3.12.10; CUDA wheels come from the PyTorch index.
+# Combined with requirements.txt from the immutable upstream source pin.
+# Exact CPython/architecture wheels from the official CUDA index. Direct URLs
+# also avoid applying PyPI's upload-date cutoff to PyTorch's undated index.
+torch @ https://download.pytorch.org/whl/cu130/torch-2.10.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl
+torchvision @ https://download.pytorch.org/whl/cu130/torchvision-0.25.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl
+torchaudio @ https://download.pytorch.org/whl/cu130/torchaudio-2.10.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl

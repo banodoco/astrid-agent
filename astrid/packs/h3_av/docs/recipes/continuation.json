@@ -46,7 +46,6 @@
     "prompt": {
       "$hole": "prompt"
     },
-    "continuation": true,
     "media": [
       {
         "asset": {

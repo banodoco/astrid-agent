@@ -565,7 +565,10 @@ def estimate_managed_render_storage(
     frame_sequence_bytes = frame_sequence_bytes_per_frame * frames
     if (type(streaming_memory_budget_bytes) is not int or streaming_memory_budget_bytes < 0):
         raise StorageEstimateError("streaming memory budget must be a non-negative owner allocation")
-    streaming_memory_required_bytes = profile.width * profile.height * 1000 + 2 * 1024**3
+    # The renderer's memory gate sees the capture canvas for an explicit
+    # profile and the scaled size for an implicit review render, exactly
+    # the dimensions ``frame_profile`` selects above.
+    streaming_memory_required_bytes = frame_profile.width * frame_profile.height * 1000 + 2 * 1024**3
     streams_frames = (not alpha and streaming_memory_budget_bytes >= streaming_memory_required_bytes)
     # Streaming pipes frames directly to ffmpeg. If the renderer falls back
     # to disk, the live volume guard still protects available space.

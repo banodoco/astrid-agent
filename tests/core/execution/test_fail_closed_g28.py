@@ -1038,7 +1038,19 @@ def test_sustained_transport_keeps_work_until_runtime_verdict_or_deadline(case, 
     assert any(at > lease_clock.ttl for at in lease_clock.reads)
     assert not case.runtime.settlements
     diagnostic = terminal["lease_diagnostic"]
-    assert diagnostic["last_successful_heartbeat_expiry"] == "2035-01-01T00:00:00.200000+00:00"
+    # A failed task read leaves heartbeat transport available. With a 50 ms
+    # poll and a verdict at 600 ms, the last renewal is acknowledged at 550 ms.
+    # When heartbeats themselves fail, only the initial ACK can extend the lease.
+    origin = datetime(2035, 1, 1, tzinfo=timezone.utc)
+    last_ack = 0.55 if operation == "read" else 0.0
+    if operation == "read":
+        failed_reads = [at for at in lease_clock.reads if 0 < at < 0.6]
+        assert failed_reads[-1] == last_ack
+        assert [at for at, _ in lease_clock.pulses if at > 0] == failed_reads
+    assert datetime.fromisoformat(diagnostic["last_successful_heartbeat_at_utc"]) == (
+        origin + timedelta(seconds=last_ack))
+    expected_expiry = origin + timedelta(seconds=last_ack + lease_clock.ttl)
+    assert diagnostic["last_successful_heartbeat_expiry"] == expected_expiry.isoformat()
     assert "private transport detail" not in json.dumps(diagnostic)
     assert len(json.dumps(diagnostic)) < 1200
     assert receipt(case)["lease_diagnostic"] == diagnostic

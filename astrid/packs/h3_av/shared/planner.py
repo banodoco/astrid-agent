@@ -97,6 +97,8 @@ def plan_request(
     plan records the error and must not be treated as an executable compilation.
     """
     root = Path(out_dir).expanduser().resolve()
+    if request._pending_output_check:
+        prepare_request(request, asset_map=asset_map, _output_check_only=True)
     root.mkdir(parents=True, exist_ok=True)
     # A failed replacement must not leave an older successful plan visible.
     plan_path = root / "plan.json"

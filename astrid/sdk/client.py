@@ -778,6 +778,24 @@ class AstridClient:
     def __exit__(self, *exc_info: object) -> None:
         return None
 
+    def session_identity(self) -> dict[str, str]:
+        """The realm, actor and session the opening handshake verified.
+
+        ``open`` validated this handshake before returning the client: a
+        non-empty session id, the realm and actor equal to the explicit
+        context, and exactly the required scopes. Only those three identifiers
+        are exposed; the credential stays private to the connection. The
+        values are the Runtime's statement over this connection, not a signed
+        token, and grant nothing on their own.
+        """
+        handshake = getattr(getattr(self._remote, "_transport", None), "_last_handshake", None)
+        if not isinstance(handshake, Mapping):
+            raise ValueError("this connection has no verified runtime handshake")
+        identity = {key: handshake.get(key) for key in ("realm_id", "actor_id", "session_id")}
+        if any(not isinstance(value, str) or not value.strip() for value in identity.values()):
+            raise ValueError("the runtime handshake identity is incomplete")
+        return identity
+
     @property
     def endpoint(self) -> str:
         """Connected Runtime URL for a same-connection authoring target.

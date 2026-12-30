@@ -509,9 +509,9 @@ def test_unbound_v2_fields_are_refused(key):
         normalize_request(raw)
 
 
-def _size_request(*, output=None, continuation=False):
+def _size_request(*, output=None):
     request = {"version": 2, "prompt": "A scene", "duration": 5, "media": [],
-               "settings": {}, "continuation": continuation}
+               "settings": {}}
     if output is not None:
         request["output"] = output
     return request
@@ -559,9 +559,13 @@ def test_native_output_size_default_identity_and_readback():
     assert inputs.canvas == {"width": 512, "height": 288, "frames": 124}
 
 
-def test_native_continuation_refuses_nondefault_size_from_lowering_limit():
-    with pytest.raises(NativeV2Error, match="continuation_canvas"):
-        normalize_v2(_size_request(output={"size": [512, 288]}, continuation=True))
+@pytest.mark.parametrize("flag", [False, True])
+def test_native_size_refuses_retired_continuation_switch(flag):
+    request = _size_request(output={"size": [512, 288]})
+    request["continuation"] = flag
+    with pytest.raises(NativeV2Error) as exc:
+        normalize_v2(request)
+    assert str(exc.value) == "request contains unsupported field(s): continuation"
 
 
 def test_legacy_persisted_canvas_override_cannot_change_request_identity():

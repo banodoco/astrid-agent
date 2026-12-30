@@ -1,127 +1,63 @@
-"""Phase-1 output cardinality: exactly one declared sink, counted as VibeComfy counts them."""
+"""Workflow output cardinality: every declared final sink is admitted, one selector each."""
+from __future__ import annotations
 
-import json
+from types import SimpleNamespace
 
-from astrid.sdk.generation import _declared_output_count
+import pytest
 
-
-def _companion(tmp_path, document):
-    path = tmp_path / "workflow.vibe.json"
-    path.write_text(json.dumps(document), encoding="utf-8")
-    return path
+from astrid.sdk.generation import _declared_output_intent
 
 
-def test_single_declared_sink_counts_one(tmp_path):
-    path = _companion(tmp_path, {"outputs": [{"node_id": "9", "output_type": "SaveImage"}]})
-    assert _declared_output_count(path) == 1
+def _sink(node_id, output_type="SaveAudio", **fields):
+    return SimpleNamespace(node_id=node_id, output_type=output_type, name=None,
+                           artifact_kind=None, mime_type=None, filename_prefix=None,
+                           expected_cardinality=None, **fields)
 
 
-def test_two_declared_sinks_count_two(tmp_path):
-    path = _companion(tmp_path, {"outputs": [
-        {"node_id": "9", "output_type": "SaveImage"},
-        {"node_id": "10", "output_type": "SaveVideo"},
-    ]})
-    assert _declared_output_count(path) == 2
+def _workflow(*outputs):
+    return SimpleNamespace(outputs=tuple(outputs))
 
 
-def test_mixed_role_entries_without_node_id_do_not_count(tmp_path):
-    path = _companion(tmp_path, {"outputs": [
-        {"node_id": "9", "output_type": "SaveImage"},
-        {"node_id": None, "output_type": "PreviewImage"},
-    ]})
-    assert _declared_output_count(path) == 1
+def _selectors(intent):
+    return [(selector["selector"], selector["ordinal"], selector["variant_key"], selector["required"])
+            for selector in intent["groups"][0]["selectors"]]
 
 
-def test_no_declared_outputs_counts_zero(tmp_path):
-    path = _companion(tmp_path, {"outputs": []})
-    assert _declared_output_count(path) == 0
+def test_two_sinks_are_admitted_as_primary_and_variant_on_one_port():
+    intent = _declared_output_intent(
+        _workflow(_sink("4"), _sink("5")), modality="audio",
+        metadata={"model": "sam-audio-separate", "mode": "workflow"})
+    assert intent == {
+        "version": 1, "modality": "audio", "partial_success_policy": "reject",
+        "groups": [{"group_key": "main", "selectors": [
+            {"selector": "main-0", "ordinal": 0, "variant_key": "original", "required": True},
+            {"selector": "main-1", "ordinal": 1, "variant_key": "variant-1", "required": True},
+        ]}],
+        "metadata": {"model": "sam-audio-separate", "mode": "workflow"},
+    }
 
 
-def test_undeterminable_companion_returns_none(tmp_path):
-    assert _declared_output_count(tmp_path / "missing.json") is None
-    bad = tmp_path / "bad.json"
-    bad.write_text("not json", encoding="utf-8")
-    assert _declared_output_count(bad) is None
-    assert _declared_output_count(_companion(tmp_path, {"nodes": {}})) is None
+def test_single_sink_keeps_the_one_primary_selector():
+    assert _selectors(_declared_output_intent(_workflow(_sink("9")), modality="image", metadata={})) == [
+        ("main-0", 0, "original", True),
+    ]
 
 
-class _FakeTasks:
-    def __init__(self):
-        self.admitted = []
-
-    def prepare_admission(self, *args, **kwargs):
-        self.admitted.append(("prepare", args, kwargs))
-        raise AssertionError("no task may be prepared for a refused workflow")
-
-    def dispatch_admission(self, *args, **kwargs):
-        self.admitted.append(("dispatch", args, kwargs))
-        raise AssertionError("no task may be dispatched for a refused workflow")
+@pytest.mark.parametrize("outputs", [
+    (),
+    (_sink(None, "PreviewImage"),),
+    (_sink("9"), _sink(None, "PreviewImage")),
+])
+def test_only_outputs_with_a_node_id_are_declared_sinks(outputs):
+    assert _selectors(_declared_output_intent(_workflow(*outputs), modality="video", metadata={})) == [
+        ("main-0", 0, "original", True),
+    ]
 
 
-class _FakeRuntime:
-    def __init__(self):
-        self.tasks = _FakeTasks()
-
-
-def _refuse(companion_doc, tmp_path):
-    from astrid.sdk.generation import GenerationFacade
-
-    runtime = _FakeRuntime()
-    workflow = tmp_path / "workflow.py"
-    workflow.write_text("# placeholder source\n", encoding="utf-8")
-    try:
-        GenerationFacade().workflow(workflow=workflow, companion=companion_doc, client=runtime, dry_run=True)
-    except Exception as exc:  # noqa: BLE001 - the assertion below inspects the message
-        return str(exc), runtime
-    raise AssertionError("a workflow with other than one declared output was not refused")
-
-
-def test_two_output_companion_is_refused_before_admission(tmp_path):
-    message, runtime = _refuse({"outputs": [
-        {"node_id": "9", "output_type": "SaveImage"},
-        {"node_id": "10", "output_type": "SaveVideo"},
-    ]}, tmp_path)
-    assert "produces 2 outputs; Phase 1 supports exactly one" in message
-    assert runtime.tasks.admitted == []
-
-
-def test_mixed_role_companion_is_refused_before_admission(tmp_path):
-    message, runtime = _refuse({"outputs": [
-        {"node_id": "9", "output_type": "SaveImage"},
-        {"node_id": "11", "output_type": "SaveVideo"},
-        {"node_id": None, "output_type": "PreviewImage"},
-    ]}, tmp_path)
-    assert "produces 2 outputs; Phase 1 supports exactly one" in message
-    assert runtime.tasks.admitted == []
-
-
-def test_single_declared_output_passes_the_cardinality_check(tmp_path):
-    from astrid.sdk.generation import GenerationFacade
-
-    workflow = tmp_path / "workflow.py"
-    workflow.write_text("# placeholder source\n", encoding="utf-8")
-    try:
-        GenerationFacade().workflow(workflow=workflow, companion={"outputs": [
-            {"node_id": "9", "output_type": "SaveImage"}]}, client=_FakeRuntime(), dry_run=True)
-    except Exception as exc:  # noqa: BLE001 - only the cardinality refusal is forbidden here
-        assert "Phase 1 supports exactly one" not in str(exc)
-
-
-def test_companion_less_workflow_is_not_refused_by_the_cardinality_check(tmp_path):
-    from astrid.sdk.generation import GenerationFacade
-
-    workflow = tmp_path / "workflow.py"
-    workflow.write_text("# plain source, no sealed companion\n", encoding="utf-8")
-    try:
-        GenerationFacade().workflow(workflow=workflow, client=_FakeRuntime(), dry_run=True)
-    except Exception as exc:  # noqa: BLE001 - only the cardinality refusal is forbidden here
-        assert "Phase 1 supports exactly one" not in str(exc)
-
-
-def test_declared_two_sinks_is_refused_with_no_task_admitted(tmp_path):
-    message, runtime = _refuse({"outputs": [
-        {"node_id": "9", "output_type": "SaveImage"},
-        {"node_id": "10", "output_type": "SaveVideo"},
-    ]}, tmp_path)
-    assert "produces 2 outputs; Phase 1 supports exactly one" in message
-    assert runtime.tasks.admitted == []
+def test_three_sinks_keep_declaration_order():
+    workflow = _workflow(_sink("7"), _sink("9"), _sink("8"))
+    assert _selectors(_declared_output_intent(workflow, modality="image", metadata={})) == [
+        ("main-0", 0, "original", True),
+        ("main-1", 1, "variant-1", True),
+        ("main-2", 2, "variant-2", True),
+    ]

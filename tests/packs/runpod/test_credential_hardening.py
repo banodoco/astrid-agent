@@ -63,3 +63,41 @@ def test_api_key_value_never_appears_in_results_or_error_records(tmp_path, monke
     assert seen, "expected at least one recorded result"
     for text in seen:
         assert SECRET not in text
+
+
+def test_missing_credential_message_names_reference_and_restart_recovery():
+    # Runtime started without the key in its environment: the refusal must name
+    # the credential reference and the restart recovery, not a bare dead end.
+    cases = [_raw("env:RUNPOD_API_KEY"),
+             {key: value for key, value in _raw("env:RUNPOD_API_KEY").items() if key != "credential_ref"}]
+    for preferences in cases:
+        holds = WarmHolds()
+        try:
+            with pytest.raises(PaidSelectionError) as caught:
+                build_host_adapter(preferences=preferences, engine="comfyui", holds=holds,
+                                   quiesce=lambda *a, **k: None, credentials=lambda name: None, environ={})
+        finally:
+            holds.close()
+        message = str(caught.value)
+        assert "env:RUNPOD_API_KEY" in message
+        assert "RUNPOD_API_KEY" in message
+        assert "astrid-runtime restart" in message
+
+def test_retained_host_binding_limits_credentials_and_is_terminal_on_close(monkeypatch):
+    from astrid.core.execution.generic_host import GenericPackHost
+
+    root = Path(__file__).resolve().parents[3] / "astrid/packs/runpod"
+    monkeypatch.setenv("OTHER_KEY", "not-for-runpod")
+    host = GenericPackHost(pack_roots=[root], credential_source={"RUNPOD_API_KEY": SECRET})
+    try:
+        owner = host._host_target_bindings("runpod")
+        assert owner is host._host_target_bindings("runpod")
+        assert owner.pack_roots == (root,)
+        assert "OTHER_KEY" not in owner.environ
+        with pytest.raises(ValueError, match="credential"):
+            owner.credentials("OTHER_KEY")
+        assert owner.credentials("RUNPOD_API_KEY") == SECRET
+    finally:
+        host.shutdown()
+    with pytest.raises(ValueError, match="closed"):
+        owner.get(kind="runpod", engine="comfyui")

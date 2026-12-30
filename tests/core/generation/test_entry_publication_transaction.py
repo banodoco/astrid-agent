@@ -72,6 +72,91 @@ def test_retained_unapproved_node_ref_does_not_replace_entry(tmp_path, entry_roo
     assert _tree(directory) == before
 
 
+def _imported_bundle(tmp_path, *, name="imported"):
+    """A ``vibecomfy import`` style bundle: workflow.py declares source.json."""
+    from vibecomfy.porting.import_service import import_workflow_bytes
+
+    api = {
+        "1": {"class_type": "EmptyImage",
+              "inputs": {"width": 16, "height": 16, "batch_size": 1, "color": 0}},
+        "2": {"class_type": "SaveImage",
+              "inputs": {"images": ["1", 0], "filename_prefix": name}},
+    }
+    artifacts = import_workflow_bytes(json.dumps(api).encode(), workflow_id="mine",
+                                      infer_inputs=True)
+    bundle = tmp_path / name
+    bundle.mkdir()
+    (bundle / "workflow.py").write_bytes(artifacts.python_bytes)
+    (bundle / "workflow.vibe.json").write_bytes(artifacts.companion_bytes)
+    (bundle / "source.json").write_bytes(artifacts.source_bytes)
+    return bundle
+
+
+@pytest.fixture
+def staged_without_source_member(monkeypatch):
+    """Stage a revision that lacks its declared member, whatever VibeComfy does.
+
+    VibeComfy's entry writer once dropped ``source.json`` from the staged
+    revision; it now carries it. The publication guard must still refuse such a
+    revision, so remove the member from the staged bundle just before the guard.
+    """
+    from astrid.core.generation import entries
+
+    guard = entries.require_declared_source_member
+
+    def drop_then_check(workflow, bundle_dir):
+        member = entries.declared_source_member(workflow)
+        if member is not None and not Path(member).is_absolute():
+            (Path(bundle_dir) / member).unlink(missing_ok=True)
+        return guard(workflow, bundle_dir)
+
+    monkeypatch.setattr(entries, "require_declared_source_member", drop_then_check)
+
+
+def test_declared_source_member_missing_from_staged_revision_refuses_new_entry(
+        tmp_path, entry_root, capsys, staged_without_source_member):
+    # The emitted workflow.py declares source.json, but the staged revision
+    # lacks it. Publishing it would install an entry no later generation read
+    # can use.
+    source = _imported_bundle(tmp_path)
+    assert cli.main(_argv(source)) == 2
+    error = capsys.readouterr().out
+    assert "source.json" in error and "missing" in error
+    assert "saved" not in error
+    assert not (entry_root / "mine").exists()
+
+
+def test_declared_source_member_missing_refuses_replacement_and_keeps_previous(
+        tmp_path, entry_root, capsys, staged_without_source_member):
+    source = _source(tmp_path)
+    assert cli.main(_argv(source)) == 0
+    assert json.loads(capsys.readouterr().out)["saved"] is True
+    directory = entry_root / "mine"
+    original = load_entry(directory)
+    before = _tree(directory)
+
+    assert cli.main(_argv(_imported_bundle(tmp_path), replace=True)) == 2
+    error = capsys.readouterr().out
+    assert "source.json" in error and "missing" in error
+    assert load_entry(directory) == original
+    assert _tree(directory) == before
+
+
+def test_json_source_with_declared_member_still_saves(tmp_path, entry_root, capsys):
+    api = {
+        "1": {"class_type": "EmptyImage",
+              "inputs": {"width": 16, "height": 16, "batch_size": 1, "color": 0}},
+        "2": {"class_type": "SaveImage",
+              "inputs": {"images": ["1", 0], "filename_prefix": "jsonsave"}},
+    }
+    source = tmp_path / "graph.api.json"
+    source.write_text(json.dumps(api), encoding="utf-8")
+    assert cli.main(_argv(source)) == 0
+    assert json.loads(capsys.readouterr().out)["saved"] is True
+    published = load_entry(entry_root / "mine")
+    assert (Path(published["bundle"]) / "source.json").is_file()
+
+
 @pytest.mark.parametrize("replace", [False, True], ids=["new", "replacement"])
 def test_approval_write_failure_does_not_publish(tmp_path, entry_root, monkeypatch, capsys, replace):
     source = _source(tmp_path)
@@ -298,4 +383,47 @@ def test_v2_missing_sidecar_requests_consent_in_alignment_and_generation(
               if pack["repository"] == REPO]
     assert "requires_code_consent" not in pack
     assert pack["code_approvals"] == [record]
+
+
+def test_damaged_revision_is_typed_refusal_in_alignment_and_readiness(
+        tmp_path, entry_root, monkeypatch):
+    from astrid.core.generation import asset_alignment as alignment, entries
+    from astrid.core.generation.preflight import GenerationReadinessError
+
+    node = {"repo": REPO, "commit": PIN}
+    record = approvals.approval_record(node, placement_class="local")
+    source = _source(tmp_path, ref=node)
+    import_as_entry(source, "mine")
+    directory = entry_root / "mine"
+    # A root approval exists but must never be read for a damaged v2 revision.
+    approvals.write_entry_approvals(directory, [record])
+    selected = import_as_entry(source, "mine", replace=True)
+    revision = Path(selected["bundle"]).parent
+    assert revision.name.startswith("revision-v2-")
+    (revision / "entry.json").write_text(
+        json.dumps(_manifest("bundle", "other")), encoding="utf-8")
+
+    read_calls = []
+    original_read = approvals.read_entry_approvals
+
+    def spy_read(path):
+        read_calls.append(path)
+        return original_read(path)
+
+    monkeypatch.setattr(approvals, "read_entry_approvals", spy_read)
+    saved = entries.find_entry("mine")
+    assert saved is not None and saved["source"] == "user-entry"
+
+    with pytest.raises(GenerationReadinessError) as caught:
+        alignment.catalog_manifests("mine")
+    assert caught.value.readiness["issues"][0]["code"] == "entry_revision_invalid"
+    assert "mine" in json.dumps(caught.value.readiness)
+    assert not read_calls
+
+    with pytest.raises(GenerationReadinessError) as caught:
+        approvals.authorize_nodes([node], placement_class="local", entry=saved,
+                                  retry_argv=["astrid", "generate", "image"])
+    assert caught.value.readiness["issues"][0]["code"] == "entry_revision_invalid"
+    assert "mine" in json.dumps(caught.value.readiness)
+    assert not read_calls
 

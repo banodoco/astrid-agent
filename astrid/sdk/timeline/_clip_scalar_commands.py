@@ -145,8 +145,11 @@ def _clip_element(ctx, command, *, allow_initial=False):
     before = selected if selected is not None else alias
     row = ctx.state.entity(ref)
     # A built-in effect clip (no element ref yet) may be pointed at an admitted project effect.
+    # A new clip that already names the admitted element (clipType is the element id) may be
+    # bound directly with its exact admitted ref, with no dummy built-in clip first.
+    clip_type = row.get('clipType', row.get('clip_type'))
     retarget = (allow_initial and not isinstance(before, dict)
-                and _builtin_effect(row.get('clipType', row.get('clip_type'))))
+                and (_builtin_effect(clip_type) or clip_type == element.get('id')))
     if retarget and element.get('kind') != 'effect':
         raise CommandError('clip.place-element supports effect elements on built-in effect clips only', ref=ref)
     if not isinstance(before, dict) and not retarget:

@@ -19,6 +19,7 @@ from runtime_protocol import platform
 
 from astrid.sdk.command_timing import stage
 from astrid.sdk.lock_wait import thread_lock
+from astrid.sdk.pinokio_start import is_pinokio_owned, pinokio_start_action
 
 PROFILE = "astrid"
 RECONFIGURE_ACTION = "run the Astrid install line again"
@@ -54,6 +55,15 @@ _ACQUISITION_LOCK = threading.RLock()
 
 def _configured(name: str) -> str:
     return os.environ.get(name, "").strip()
+
+
+# Thin wrapper kept so the old name still works.
+def _pinokio_start_action() -> str:
+    return pinokio_start_action()
+
+
+def _is_pinokio_owned(reason: str) -> bool:
+    return is_pinokio_owned(reason)
 
 
 def _manifest_from_environment() -> Path | None:
@@ -143,7 +153,7 @@ def _launcher_command() -> list[str]:
 
 def _launcher_timeout() -> float:
     """Allow the runtime's admission budget plus launcher/process overhead."""
-    raw = _configured("ASTRID_RUNTIME_ADMISSION_TIMEOUT_SECONDS") or "120"
+    raw = _configured("ASTRID_RUNTIME_ADMISSION_TIMEOUT_SECONDS") or "600"
     try:
         admission = float(raw)
     except ValueError as exc:
@@ -287,6 +297,14 @@ def _lifecycle_result(
                 reason,
                 next_action="astrid-runtime restart",
                 code="runtime_identity_mismatch",
+                details=raw_details,
+            )
+        if _is_pinokio_owned(reason):
+            start_action = _pinokio_start_action()
+            raise AutoBootstrapError(
+                f"neutral runtime {action} was not ready: {reason}; {start_action}",
+                next_action=start_action,
+                code="runtime_" + action + "_rejected",
                 details=raw_details,
             )
         raise AutoBootstrapError(

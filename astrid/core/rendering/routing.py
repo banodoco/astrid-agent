@@ -52,9 +52,9 @@ def choose_renderer(config: Mapping[str, Any], *, remotion_ok: bool) -> tuple[st
     FFmpeg is still selected if it refuses a Python timeline: whole-film
     Remotion cannot draw Python elements. The backend reports its own refusal.
     """
+    from astrid.packs.rendering.rendering.renderers import clip_runner
     from astrid.packs.rendering.rendering.renderers.ffmpeg import structural_reasons
     from astrid.packs.rendering.rendering.renderers.remotion import run as remotion
-    from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
 
     with _element_lookup(config) as lookup:
         claims = _clip_claims(config, lookup)
@@ -63,15 +63,23 @@ def choose_renderer(config: Mapping[str, Any], *, remotion_ok: bool) -> tuple[st
         adapters = {id(clip): claim.id for clip, claim in claims}
         reasons = structural_reasons(config, allow_audio_reactive=False, allow_elements=True,
                                      element_adapter=lambda clip: adapters[id(clip)])
-        world_reasons = threejs.support_reasons(config)
-        if world_reasons:
-            raise _unsupported(config, world_reasons)
+        # Each bound runner states its own refusals, once per family and
+        # without launching anything.
+        runner_reasons: list[str] = []
+        seen_families: set[str] = set()
+        for _clip, claim in claims:
+            runner = clip_runner.bind(claim)
+            if runner.id not in seen_families:
+                seen_families.add(runner.id)
+                runner_reasons.extend(runner.support_reasons(config))
+        if runner_reasons:
+            raise _unsupported(config, runner_reasons)
         if not reasons:
             return FFMPEG_RENDERER_ID, None
         if any(claim.id == "python" for _, claim in claims):
             return FFMPEG_RENDERER_ID, "; ".join(reasons)
         for clip, claim in claims:
-            if claim.runner != "remotion":
+            if clip_runner.WHOLE_FILM not in clip_runner.bind(claim).capabilities:
                 raise _unsupported(config, [*reasons,
                     f"Clip {clip.get('id')!r} uses {claim.id!r}, which whole-film Remotion cannot draw"])
         try:
@@ -141,9 +149,11 @@ def remotion_requirements(config: Mapping[str, Any], selector: str) -> list[str]
         return element_pass_reasons(config) or [f"{selector} needs the Remotion capture runtime"]
     if selector != FFMPEG_RENDERER_ID:
         return []
+    from astrid.packs.rendering.rendering.renderers import clip_runner
+
     with _element_lookup(config) as lookup:
         return [
             f"Clip {clip.get('id')!r} ({clip.get('clipType')!r}) uses {claim.id!r} and needs the Remotion capture runtime"
             for clip, claim in _clip_claims(config, lookup)
-            if claim.runner in {"remotion", "threejs"}
+            if clip_runner.CAPTURE_RUNTIME in clip_runner.bind(claim).requirements
         ]

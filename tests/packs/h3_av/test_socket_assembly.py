@@ -434,12 +434,14 @@ def test_captured_continuation_mask_claim_has_named_refusal_before_artifacts(tmp
     _ffmpeg('-f', 'lavfi', '-i', 'color=c=blue:s=1024x576:r=24',
             '-frames:v', '120', '-c:v', 'ffv1', '-an', str(source))
     prepared = prepare_request(normalize_request({
-        'version': 2, 'duration': 6, 'prompt': 'Continue the captured source.', 'continuation': True,
+        'version': 2, 'duration': 6, 'prompt': 'Continue the captured source.',
         'media': [{'id': 'prefix', 'asset': 'source', 'role': 'timeline', 'modality': 'video',
                    'at': {'frame': 0}, 'range': [0, 5]}],
     }), asset_map={'source': str(source)}, provider_inputs=injected)
     job = prepared['job']
-    assert 'captured_continuation' in job['contribution_snapshot']['document']['requirement_conditions']
+    # R1.3 retired the captured route: the typed prefix seals the ported continuation.
+    conditions = job['contribution_snapshot']['document']['requirement_conditions']
+    assert 'continuation' in conditions and 'captured_continuation' not in conditions
     bindings = {key: prepared[key] for key in ('assets', 'occurrence_bindings', 'request_digest')}
     destination = tmp_path / 'refused'
     with pytest.raises(ValueError) as caught:

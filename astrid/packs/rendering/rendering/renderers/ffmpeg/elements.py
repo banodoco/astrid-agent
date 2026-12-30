@@ -28,7 +28,6 @@ import stat
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -521,14 +520,6 @@ class _ElementLookup:
         return self._effects[element_id], clip_type
 
 
-def element_adapter_id(element: Any) -> str:
-    """The renderer an element declares (``runtime.adapter``); Remotion when it declares none."""
-
-    runtime = getattr(element, "runtime", None)
-    adapter = runtime.get("adapter") if isinstance(runtime, Mapping) else None
-    return adapter if isinstance(adapter, str) and adapter else REMOTION_ADAPTER
-
-
 def renderer_for(clip: Mapping[str, Any], *, theme_path: Path | None = None,
                  lookup: _ElementLookup | None = None) -> ClipRendererClaim:
     """One renderer claim for an element clip, including its qualified owner."""
@@ -615,12 +606,16 @@ def _element_digests(
             continue
         element, label = lookup.find(clip)
         if label not in digests:
-            if element_adapter_id(element) != REMOTION_ADAPTER:
+            from astrid.packs.rendering.rendering.renderers import clip_runner
+
+            # The bound runner states whether the element runs admitted pack code.
+            runner = clip_runner.bind(lookup.renderers.renderer_for(clip, element))
+            if clip_runner.CAPTURE_RUNTIME in runner.requirements:
+                digests[label] = element_source_digest(Path(element.root))
+            else:
                 from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
 
                 digests[label] = python_adapter.python_source_digest(element)
-            else:
-                digests[label] = element_source_digest(Path(element.root))
     return digests
 
 
@@ -730,10 +725,14 @@ def resolve_element_clips(
     assets: Mapping[str, Any],
     config: Mapping[str, Any],
     render_window: RenderWindow | None = None,
-    python_render_window: RenderWindow | None = None,
     quality: str = "full",
 ) -> tuple[RenderRequest, list[dict[str, Any]]]:
     """Run the element pass and return the media-only request FFmpeg composes.
+
+    Every window goes through the internal runner its resolved claim binds: the
+    runner answers capability and requirement queries without launching, and its
+    prepared window supplies the cache identity, verification, rendering and
+    cleanup.  ``render_window`` overrides the bound runner's own window renderer.
 
     The returned request names a resolved timeline and registry written in
     ``workspace``.  It carries no materialization handoff: the original
@@ -742,6 +741,8 @@ def resolve_element_clips(
     part of every window identity, so a preview window is never reused as a
     full-quality one.
     """
+
+    from astrid.packs.rendering.rendering.renderers import clip_runner
 
     if any(str(clip.get("id", "")).startswith(INTERMEDIATE_PREFIX)
            for clip in timeline_data.get("clips", []) if isinstance(clip, Mapping)):
@@ -768,22 +769,9 @@ def resolve_element_clips(
         )
     lookup = _ElementLookup(theme_path, registry=registry)
     windows = element_windows(timeline_data, lambda clip: clip_adapter(clip, lookup=lookup))
-    digests_by_adapter: dict[str, str] = {}
-
-    def rendered_by_adapter(adapter: str) -> str:
-        # The Remotion project is only inspected when a Remotion window exists.
-        if adapter not in digests_by_adapter:
-            if lookup.renderers.resolve(adapter).runner == "threejs":
-                from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
-
-                digests_by_adapter[adapter] = threejs.renderer_digest()
-            elif lookup.renderers.resolve(adapter).runner == "pack":
-                from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
-
-                digests_by_adapter[adapter] = python_adapter.renderer_digest()
-            else:
-                digests_by_adapter[adapter] = renderer_digest(project_dir, composition_id)
-        return digests_by_adapter[adapter]
+    # One digest per runner family per run: a family's own sources are read only
+    # when a window of that family exists.
+    digests: dict[str, str] = {}
 
     cache = _WindowCache()
     pass_dir = workspace / "element-pass"
@@ -801,48 +789,42 @@ def resolve_element_clips(
     for index, window in enumerate(windows):
         sub = window_timeline(timeline_data, window)
         claim = lookup.renderers.resolve(window.adapter)
-        pack_runner = claim.runner == "pack"
-        if pack_runner:
-            from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
-
-            definitions = [lookup.find(clip)[0] for clip in window.clips]
-            preparation = python_adapter.prepare_window(
-                sub, elements=definitions, assets=resolved_assets, assets_dir=assets_path.parent,
-            )
-        else:
-            preparation = nullcontext(None)
-        with preparation as prepared:
-            key = window_identity(
+        runner = clip_runner.bind(claim)
+        # The caller already owns this workspace through final assembly, and the
+        # shared derived cache — not this pass — owns reuse.  One private
+        # consumer directory per call preserves an earlier successful window
+        # while a later request in the same workspace is being rendered.
+        window_dir = Path(tempfile.mkdtemp(prefix=f"window-{index}-", dir=pass_dir))
+        bound = clip_runner.ClipWindow(
+            request=request,
+            sub_timeline=sub,
+            workspace=window_dir,
+            config=config,
+            claim=claim,
+            window=window,
+            lookup=lookup,
+            assets=resolved_assets,
+            assets_dir=assets_path.parent,
+            project_dir=project_dir,
+            composition_id=composition_id,
+            digests=digests,
+            render_window=render_window,
+        )
+        with runner.prepare(bound) as prepared:
+            key = window_cache_key(
                 sub,
                 asset_digests=referenced_asset_digests(window.clips, assets, assets_path=assets_path),
                 element_digests=_element_digests(window.clips, theme_path=theme_path, registry=registry),
-                theme_digest=theme_digest, renderer_digest=rendered_by_adapter(window.adapter),
-                adapter=window.adapter, prepared=prepared, quality=quality,
+                theme_digest=theme_digest,
+                renderer_digest=prepared.cache_identity,
+                quality=quality,
             )
 
             def produce(directory: Path) -> Path:
-                if claim.runner == "threejs":
-                    from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
+                return prepared.render(directory)
 
-                    return threejs.render_window(request, sub, workspace=directory, config=config)
-                if pack_runner:
-                    return (python_render_window or _render_with_python)(
-                        request, sub, workspace=directory, config=config,
-                        elements=definitions, assets=resolved_assets, assets_dir=assets_path.parent,
-                        prepared=prepared,
-                    )
-                return (render_window or _render_with_remotion)(
-                    request, sub, workspace=directory, config=config,
-                )
-
-            # The caller already owns this workspace through final assembly.
-            # Unique private files also preserve an earlier successful window
-            # while a later request in the same workspace is being rendered.
             consumer, hit = cached_window(
-                cache, key,
-                window_dir=Path(tempfile.mkdtemp(prefix=f"window-{index}-", dir=pass_dir)),
-                produce=produce,
-                verify=None if prepared is None else prepared.verify,
+                cache, key, window_dir=window_dir, produce=produce, verify=prepared.verify,
             )
         name = f"{INTERMEDIATE_PREFIX}{index}"
         if name in table:
@@ -864,6 +846,9 @@ def resolve_element_clips(
             "from": 0,
             "to": seconds,
             "volume": 0,
+            # The runner that drew this window: the compositor needs it to
+            # choose the canvas the window's alpha is blended onto.
+            "windowRenderer": window.adapter,
         }
         replaced.update(id(clip) for clip in window.clips)
         records.append({
@@ -907,7 +892,6 @@ __all__ = [
     "REMOTION_ADAPTER",
     "clip_adapter",
     "clip_resolution_problem",
-    "element_adapter_id",
     "element_source_digest",
     "element_windows",
     "referenced_asset_digests",

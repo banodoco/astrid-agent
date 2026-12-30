@@ -66,6 +66,24 @@ target_approvals = require_approved_nodes
 APPROVALS_FILENAME = "code-approvals.json"
 
 
+class EntryRevisionInvalidError(ValueError):
+    """A saved entry or its revision failed validation; read no approval from it."""
+
+    code = "entry_revision_invalid"
+
+    def __init__(self, message, *, entry_id=None, entry_path=None):
+        super().__init__(message)
+        self.code = "entry_revision_invalid"
+        self.entry_id = entry_id
+        self.entry_path = str(entry_path) if entry_path is not None else None
+        self.path = self.entry_path
+        self.details = {
+            key: value for key, value in (
+                ("entry_id", self.entry_id), ("entry_path", self.entry_path),
+            ) if value is not None
+        }
+
+
 def read_entry_approvals(entry_directory: str | Path) -> list[NodeApproval]:
     """Read only the entry's approval sidecar; source declarations imply none."""
     path = Path(entry_directory) / APPROVALS_FILENAME
@@ -110,29 +128,51 @@ def entry_approval_directory(entry):
     from vibecomfy.entries import entries_dir, load_entry
 
     root = entries_dir()
-    directory = root / entry["id"]
+    entry_id = entry.get("id")
+    directory = root / entry_id if isinstance(entry_id, str) and entry_id else root
+
+    def refuse(message):
+        raise EntryRevisionInvalidError(
+            f"{message} for entry {entry_id!r} at {directory}",
+            entry_id=entry_id if isinstance(entry_id, str) else None,
+            entry_path=directory)
+
+    if not isinstance(entry_id, str) or not entry_id:
+        refuse("code approvals require a plain saved entry directory")
     if directory.parent != root or directory.is_symlink():
-        raise ValueError("code approvals require a plain saved entry directory")
+        refuse("code approvals require a plain saved entry directory")
     manifest = directory / "entry.json"
     if manifest.is_symlink():
-        raise ValueError("code approvals require a plain saved entry manifest")
+        refuse("code approvals require a plain saved entry manifest")
     if not manifest.exists():
         return None
     if not directory.is_dir() or not manifest.is_file():
-        raise ValueError("code approvals require a plain saved entry manifest")
-    saved = load_entry(directory)
+        refuse("code approvals require a plain saved entry manifest")
+    try:
+        saved = load_entry(directory)
+    except EntryRevisionInvalidError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise EntryRevisionInvalidError(
+            f"saved entry could not be read before code approval for entry {entry_id!r} at {directory}",
+            entry_id=entry_id, entry_path=directory) from exc
     if saved["id"] != entry["id"] or saved["bundle"] != entry["bundle"]:
-        raise ValueError("saved entry changed before code approval")
+        refuse("saved entry changed before code approval")
 
     # load_entry resolves paths; inspect the original spelling too so absolute
     # paths, traversal and aliases cannot disguise a v2 revision as historical.
-    raw = json.loads(manifest.read_text(encoding="utf-8"))
-    raw_bundle = Path(raw["bundle"])
-    resolved_bundle = Path(saved["bundle"])
+    try:
+        raw = json.loads(manifest.read_text(encoding="utf-8"))
+        raw_bundle = Path(raw["bundle"])
+        resolved_bundle = Path(saved["bundle"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise EntryRevisionInvalidError(
+            f"saved entry changed before code approval for entry {entry_id!r} at {directory}",
+            entry_id=entry_id, entry_path=directory) from exc
     saved_root = directory.resolve()
     raw_target = raw_bundle.expanduser()
     if raw["id"] != saved["id"] or (directory / raw_target).resolve() != resolved_bundle:
-        raise ValueError("saved entry changed before code approval")
+        refuse("saved entry changed before code approval")
     # Ignore the saved directory's own name when inspecting an absolute legacy
     # bundle path. A resolved v2 path reached through an alias still fails closed.
     raw_parts = (raw_target.relative_to(directory.absolute()).parts
@@ -147,7 +187,7 @@ def entry_approval_directory(entry):
     if (len(parts) != 2 or not parts[0].startswith("revision-v2-")
             or parts[0] == "revision-v2-" or parts[1] != "bundle"
             or raw["bundle"] != f"{parts[0]}/bundle"):
-        raise ValueError("code approvals require an exact relative v2 revision bundle")
+        refuse("code approvals require an exact relative v2 revision bundle")
     revision = directory / parts[0]
     bundle = revision / "bundle"
     revision_manifest = revision / "entry.json"
@@ -156,28 +196,49 @@ def entry_approval_directory(entry):
             or bundle.is_symlink() or not bundle.is_dir()
             or bundle.resolve() != resolved_bundle
             or revision_manifest.is_symlink() or not revision_manifest.is_file()):
-        raise ValueError("code approvals require plain v2 revision, bundle and manifest paths")
+        refuse("code approvals require plain v2 revision, bundle and manifest paths")
 
-    local = json.loads(revision_manifest.read_text(encoding="utf-8"))
+    try:
+        local = json.loads(revision_manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise EntryRevisionInvalidError(
+            f"code approvals require plain v2 revision, bundle and manifest paths for entry {entry_id!r} at {directory}",
+            entry_id=entry_id, entry_path=directory) from exc
     if not isinstance(local, dict) or local.get("bundle") != "bundle":
-        raise ValueError("code approvals require the v2 revision's relative bundle")
-    selected = load_entry(revision)
+        refuse("code approvals require the v2 revision's relative bundle")
+    try:
+        selected = load_entry(revision)
+    except EntryRevisionInvalidError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise EntryRevisionInvalidError(
+            f"v2 revision manifest does not match the selected entry for entry {entry_id!r} at {directory}",
+            entry_id=entry_id, entry_path=directory) from exc
     if selected["id"] != saved["id"] or selected["bundle"] != saved["bundle"]:
-        raise ValueError("v2 revision manifest does not match the selected entry")
+        refuse("v2 revision manifest does not match the selected entry")
     # Missing sidecar is an empty approval set at this revision, not a reason
     # to consult the root or an earlier revision.
     return revision
 
 
 def _consent_retry(argv, nodes):
-    """Retain the invocation but freeze every offered --add to its displayed SHA."""
+    """Retain the invocation but freeze every offered --add to its displayed SHA.
+
+    A caller's ``--dry-run`` is retained exactly once: the retry replays the
+    same invocation, so a read-only preview can never become a live paid
+    submission merely because node code needed consent.
+    """
     result = []
     pinned = {row["repo"].rstrip("/").removesuffix(".git"): row for row in nodes}
+    dry_run_seen = False
     index = 0
     while index < len(argv):
         value = argv[index]
         index += 1
         if value == "--dry-run" or value.startswith("--dry-run="):
+            if not dry_run_seen:
+                result.append(value)
+                dry_run_seen = True
             continue
         if value.startswith("--consent="):
             if value == "--consent=user_env":
@@ -207,15 +268,100 @@ def _consent_retry(argv, nodes):
     return result
 
 
-def authorize_nodes(nodes, *, placement_class, consent=(), entry=None, retry_argv,
-                    persist=False):
-    """Obtain one informed yes per exact node; declarations alone approve nothing."""
+def _spend_bearing_retry(argv):
+    """Keep the emitted retry a read-only preview.
+
+    A spend-bearing refusal offers no consent token to replay: an offered
+    ``--consent`` is dropped rather than carried, so following this retry can
+    never turn a refusal into a live submission. ``--dry-run`` is retained
+    exactly once.
+    """
+    result = []
+    dry_run_seen = False
+    index = 0
+    while index < len(argv):
+        value = argv[index]
+        index += 1
+        if value == "--consent" and index < len(argv):
+            index += 1
+            continue
+        if value.startswith("--consent="):
+            continue
+        if value == "--dry-run" or value.startswith("--dry-run="):
+            if not dry_run_seen:
+                result.append(value)
+                dry_run_seen = True
+            continue
+        result.append(value)
+    if not dry_run_seen:
+        result.append("--dry-run")
+    return result
+
+
+def spend_bearing_api_classes_for_workflow(workflow) -> set[str]:
+    """The partner/API classes a workflow references (re-exported from VibeComfy).
+
+    Imported lazily: ``vibecomfy.node_packs`` pulls in the registry, which is not
+    ready while this module is being imported.
+    """
+    from vibecomfy.node_packs import spend_bearing_api_classes_for_workflow as scan
+
+    return scan(workflow)
+
+
+def refuse_spend_bearing_api_classes(workflow, *, placement_class, retry_argv, entry=None):
+    """Fail closed before dispatch when a workflow references a partner/API class.
+
+    Spend-bearing partner/API nodes (``comfy_api_nodes.*``) bill a third party
+    that Astrid does not own. No node-code consent approves them: ``PaidCallApproval``
+    is human/operator-only, so this gate refuses before any Modal or local
+    submission and its fix is the operator's approval path, never a consent retry.
+    ``then_argv`` stays a read-only preview (see ``_spend_bearing_retry``).
+    """
+    offending = sorted(spend_bearing_api_classes_for_workflow(workflow))
+    if not offending:
+        return None
     from .preflight import GenerationReadinessError, readiness_envelope
+    shown = ", ".join(offending)
+    step = ("Spend-bearing partner/API code will run against a third party that bills the person's account. "
+            "The following classes are human/operator-only and no node-code consent approves them: "
+            f"{shown}. Remove these nodes from the workflow, or obtain a PaidCallApproval as "
+            "astrid/packs/cloud_tools/docs/SKILL.md describes, then re-run this exact invocation. "
+            "Astrid never approves a spend-bearing call itself.")
+    raise GenerationReadinessError(readiness_envelope(
+        entry={"id": (entry or {}).get("id")},
+        target={"kind": placement_class}, attempt_count=0,
+        issues=[{"code": "spend_bearing_api_class", "severity": "error",
+                 "message": (f"workflow references spend-bearing partner/API classes ({shown}); "
+                             "PaidCallApproval is human/operator-only"),
+                 "details": {"class_types": offending},
+                 "fix_ids": ["approve-spend-bearing-api-class"]}],
+        fixes=[{"id": "approve-spend-bearing-api-class", "who": "human", "scope": "managed_write",
+                "instruction": {"step": step, "then_argv": _spend_bearing_retry(list(retry_argv))}}]))
+
+
+def authorize_nodes(nodes, *, placement_class, consent=(), entry=None, retry_argv,
+                    persist=False, workflow=None):
+    """Obtain one informed yes per exact node; declarations alone approve nothing.
+
+    A ``workflow`` is admitted only after its spend-bearing partner/API classes
+    are refused (plan 146 ``DP-3``): that gate runs before this consent gate so
+    an unapproved spend-bearing node never reaches a local or Modal submission.
+    """
+    from .preflight import GenerationReadinessError, generation_error, readiness_envelope
+
+    if workflow is not None:
+        refuse_spend_bearing_api_classes(
+            workflow, placement_class=placement_class, retry_argv=retry_argv, entry=entry)
 
     current = [approval_record(node, placement_class=placement_class) for node in nodes]
     # Validate the node set's URL and directory constraints without mutating it.
     require_approved_nodes(nodes, current, placement_class=placement_class)
-    directory = entry_approval_directory(entry)
+    try:
+        directory = entry_approval_directory(entry)
+    except EntryRevisionInvalidError as exc:
+        raise generation_error(
+            exc, entry={"id": exc.entry_id or (entry or {}).get("id")}) from exc
     saved = read_entry_approvals(directory) if directory is not None else []
     known = {row["approval_sha256"] for row in [*saved, *reviewed_approvals(nodes, placement_class=placement_class)]}
     choices = [scope for scope in consent if consent_scope(scope) != "user_env"]

@@ -1,0 +1,124 @@
+{
+  "api": 1,
+  "version": "0.1.0",
+  "summary": "Beta — Regional Attention Guider",
+  "example": "See the Regional Attention Guider section in docs/SKILL.md.",
+  "effects": "none",
+  "status": "experimental",
+  "sockets": [
+    "guider"
+  ],
+  "nodes": [
+    {
+      "repository": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment.git",
+      "commit": "14cc4824d965f7c900b427b4d2d0241c8e7df58c",
+      "classes": [
+        "H3ExperimentsRegionalAttentionGuider"
+      ]
+    }
+  ],
+  "ports": {
+    "model": "MODEL",
+    "conditioning": "CONDITIONING",
+    "mask_space": "STRING",
+    "query_chunk": "INT",
+    "mask_cache_mb": "INT",
+    "GUIDER": "GUIDER"
+  },
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "mask_space": {
+        "type": "string",
+        "enum": [
+          "frames",
+          "latent"
+        ],
+        "default": "frames"
+      },
+      "query_chunk": {
+        "type": "integer",
+        "minimum": 64,
+        "maximum": 4096,
+        "default": 512
+      },
+      "mask_cache_mb": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 8192,
+        "default": 256
+      }
+    },
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0,
+    "node_classes": [
+      "H3ExperimentsRegionalAttentionGuider"
+    ],
+    "noise_mask": false
+  },
+  "dependencies": [],
+  "capabilities": {
+    "h3_experiments.regional_attention_guider": {
+      "family": "Process",
+      "shared_fields": {},
+      "params": {
+        "mask_space": {
+          "type": "string",
+          "enum": [
+            "frames",
+            "latent"
+          ],
+          "default": "frames"
+        },
+        "query_chunk": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 4096,
+          "default": 512
+        },
+        "mask_cache_mb": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8192,
+          "default": 256
+        }
+      },
+      "limits": {
+        "reason": "Regional Attention Guider requires the native MiniMaxH3Model, compatible batch-one I2V conditioning entries with per-source masks and no Omni references, area, hooks, control, gligen or percent gating. The cloned native attention and text-embedding patches have no admitted CPU runtime schema and footprint witness for this provider. Refuse before claim. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L18-L46 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L227-L239",
+        "source_footprint": "object_patch:diffusion_model.preprocess_text_embeds and object_patch:diffusion_model.blocks.<i>.attn.forward on a clone; sampling-scoped transformer_options.h3_regional_attention. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L192-L204 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L227-L239",
+        "live_only": "Native joint AV latent shapes, guide ordering and packed layout correspondence, attention chunk/cache memory and actual spatial routing; no runtime patch or cost observation.",
+        "admitted_footprint": "No writes, no evaluations and no execution are claimed; source surfaces above are prospective only."
+      },
+      "conflicts": [],
+      "node_requirements": [],
+      "status": "unavailable",
+      "source_kind": "node_schema",
+      "source_ref": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L208-L239",
+      "footprint": {
+        "writes": [],
+        "requirements": [],
+        "refuses": [],
+        "cost": 0,
+        "node_classes": [],
+        "noise_mask": false
+      }
+    }
+  },
+  "actions": [],
+  "admit": "admit_u5.py:admit_regional_attention_guider",
+  "intent": {
+    "line": "Beta — Regional Attention Guider",
+    "choose_when": "Choose when separate I2V source contexts and image guides should share one denoising evaluation with spatial routing.",
+    "gives_up": "Regional Attention Guider requires the native MiniMaxH3Model, compatible batch-one I2V conditioning entries with per-source masks and no Omni references, area, hooks, control, gligen or percent gating. The cloned native attention and text-embedding patches have no admitted CPU runtime schema and footprint witness for this provider. Refuse before claim. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L18-L46 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L227-L239"
+  },
+  "templates": [
+    "docs/templates/steer-regional-shot.md"
+  ],
+  "skill_section": "docs/SKILL.md#regional-attention-guider"
+}

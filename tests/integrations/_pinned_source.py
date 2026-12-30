@@ -199,7 +199,8 @@ def independent_pinned_cpu_install(tmp_path, comfy_source, *, canonical_sources,
 
 
 @contextlib.contextmanager
-def owned_cpu_peer(provider, pinned_install, monkeypatch, *, extra_files=()):
+def owned_cpu_peer(provider, pinned_install, monkeypatch, *, extra_files=(),
+                   record_producer_digests=False):
     """Serve the slot schemas through the real pinned engine supervisor on CPU."""
     client_engine, _payload, recipe, root, started, _bootstrap = pinned_install
     from astrid.core.generation import entries
@@ -220,9 +221,11 @@ def owned_cpu_peer(provider, pinned_install, monkeypatch, *, extra_files=()):
 
     records = root / "peer-records"
     records.mkdir(exist_ok=True)
+    if record_producer_digests:
+        (records / 'producer-digests').unlink(missing_ok=True)
     write_peer_inventory(provider, records)
     program = f'''\
-import sys,json,os,threading
+import sys,json,os,threading,hashlib
 sys.path[:0]={[str(Path(__file__).resolve().parents[2]), *sys.path]!r}
 from pathlib import Path
 from tests.integrations.runpod_slot_pod import PodComfy,pin_object_info
@@ -235,6 +238,22 @@ class Recorded(list):
 peer=PodComfy({provider.comfy.classes!r},lambda:json.loads((Path({str(records)!r})/'inventory.json').read_text()),extra=pin_object_info())
 peer.h3_output={bool(getattr(provider.comfy, 'h3_output', False))!r}
 peer.prompts=Recorded('prompts');peer.views=Recorded('views');peer.rejections=Recorded('rejections')
+if {record_producer_digests!r}:
+ original_submit=peer.submit
+ producer_lock=threading.Lock()
+ def recorded_submit(body):
+  with producer_lock:
+   before=set(peer.outputs)
+   result=original_submit(body)
+   if isinstance(result,tuple) and result and result[0]==200:
+    fresh=[name for name in peer.outputs if name not in before]
+    with (Path({str(records)!r})/'producer-digests').open('a') as out:
+     for name in fresh:
+      data,mime=peer.outputs[name]
+      out.write(json.dumps({{'name':name,'sha256':hashlib.sha256(data).hexdigest()}})+'\\n')
+     out.flush();os.fsync(out.fileno())
+   return result
+ peer.submit=recorded_submit
 object_info=peer.object_info
 def observed_object_info():
  value=object_info()

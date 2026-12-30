@@ -10,8 +10,15 @@ import pytest
 from astrid.core.execution import custody_broker as custody
 from astrid.core.execution import process_group as groups
 
+_BOOT = "boot"
+_PIDNS = "1234"
 
-def _observed_process(monkeypatch, *, root_birth="boot:100", child_birth="boot:500"):
+
+def _birth(tick):
+    return f"proc-start-ticks:{tick};boot:{_BOOT};pidns:{_PIDNS}"
+
+
+def _observed_process(monkeypatch, *, root_birth=_birth(100), child_birth=_birth(500)):
     monkeypatch.setattr(groups.sys, "platform", "linux")
     observations = []
     process = SimpleNamespace(
@@ -26,11 +33,11 @@ def _observed_process(monkeypatch, *, root_birth="boot:100", child_birth="boot:5
     return process, observations
 
 
-def _replacement_snapshot(*, child_birth="boot:900", child_parent=1):
+def _replacement_snapshot(*, child_birth=_birth(900), child_parent=1):
     return {
-        100: groups._ProcessInfo(100, 1, 100, "boot:100"),
+        100: groups._ProcessInfo(100, 1, 100, _birth(100)),
         200: groups._ProcessInfo(200, child_parent, 200, child_birth),
-        300: groups._ProcessInfo(300, 200, 200, "boot:901"),
+        300: groups._ProcessInfo(300, 200, 200, _birth(901)),
     }
 
 
@@ -38,15 +45,20 @@ def test_later_linux_pid_without_handle_retires_only_the_old_incarnation(monkeyp
     process, observations = _observed_process(monkeypatch)
     monkeypatch.setattr(groups, "_process_snapshot", _replacement_snapshot)
 
-    assert groups.observe_tree(process) == {100: "boot:100"}
-    assert process._astrid_tree_members == {100: "boot:100"}
-    assert process._astrid_tree_exited[(200, "boot:500")] == "boot:900"
-    assert observations == [{100: "boot:100"}]
+    assert groups.observe_tree(process) == {100: _birth(100)}
+    assert process._astrid_tree_members == {100: _birth(100)}
+    assert process._astrid_tree_exited[(200, _birth(500))] == _birth(900)
+    assert observations == [{100: _birth(100)}]
     assert not hasattr(process, "_astrid_tree_uncertain")
-    assert groups.observe_tree(process) == {100: "boot:100"}
+    assert groups.observe_tree(process) == {100: _birth(100)}
 
 
-@pytest.mark.parametrize("replacement", ["boot:400", "boot:0500", "other-boot:900", "boot:invalid"])
+@pytest.mark.parametrize("replacement", [
+    _birth(400),
+    f"proc-start-ticks:0500;boot:{_BOOT};pidns:{_PIDNS}",
+    f"proc-start-ticks:900;boot:other-boot;pidns:{_PIDNS}",
+    f"proc-start-ticks:invalid;boot:{_BOOT};pidns:{_PIDNS}",
+])
 def test_unproved_reuse_names_the_disagreeing_identity(monkeypatch, replacement):
     process, observations = _observed_process(monkeypatch)
     monkeypatch.setattr(groups, "_process_snapshot", lambda: _replacement_snapshot(child_birth=replacement))
@@ -54,17 +66,17 @@ def test_unproved_reuse_names_the_disagreeing_identity(monkeypatch, replacement)
     with pytest.raises(groups.CleanupUncertainError, match="owned process identity was reused") as caught:
         groups.observe_tree(process)
     message = str(caught.value)
-    for detail in ("pid=200", "expected_birth=boot:500", f"observed_birth={replacement}",
+    for detail in ("pid=200", f"expected_birth={_birth(500)}", f"observed_birth={replacement}",
                    "parent_pid=1", "root=False", "handle=none"):
         assert detail in message
     assert observations == []
-    assert process._astrid_tree_members[200] == "boot:500"
+    assert process._astrid_tree_members[200] == _birth(500)
 
 
 def test_later_linux_pid_never_proves_an_unreaped_root_exit(monkeypatch):
     process, observations = _observed_process(monkeypatch)
     snapshot = _replacement_snapshot()
-    snapshot[100] = groups._ProcessInfo(100, 1, 100, "boot:900")
+    snapshot[100] = groups._ProcessInfo(100, 1, 100, _birth(900))
     monkeypatch.setattr(groups, "_process_snapshot", lambda: snapshot)
 
     with pytest.raises(groups.CleanupUncertainError, match="identity was reused") as caught:
@@ -78,9 +90,9 @@ def test_later_pid_with_live_owned_ancestry_is_admitted_as_a_new_process(monkeyp
     process, observations = _observed_process(monkeypatch)
     monkeypatch.setattr(groups, "_process_snapshot", lambda: _replacement_snapshot(child_parent=100))
 
-    assert groups.observe_tree(process) == {100: "boot:100", 200: "boot:900", 300: "boot:901"}
-    assert process._astrid_tree_exited[(200, "boot:500")] == "boot:900"
-    assert observations == [{100: "boot:100", 200: "boot:900", 300: "boot:901"}]
+    assert groups.observe_tree(process) == {100: _birth(100), 200: _birth(900), 300: _birth(901)}
+    assert process._astrid_tree_exited[(200, _birth(500))] == _birth(900)
+    assert observations == [{100: _birth(100), 200: _birth(900), 300: _birth(901)}]
 
 
 def test_later_birth_rule_does_not_apply_to_darwin_tokens(monkeypatch):
@@ -97,7 +109,7 @@ def test_missing_owned_leader_without_exit_witness_stays_uncertain(monkeypatch):
     process, observations = _observed_process(monkeypatch)
     process._astrid_tree_members = {}
     monkeypatch.setattr(groups, "_process_snapshot", lambda: {
-        900: groups._ProcessInfo(900, 1, 900, "boot:900"),
+        900: groups._ProcessInfo(900, 1, 900, _birth(900)),
     })
 
     with pytest.raises(groups.CleanupUncertainError, match="leader exited before ancestry capture"):
@@ -107,14 +119,14 @@ def test_missing_owned_leader_without_exit_witness_stays_uncertain(monkeypatch):
 
 def test_later_birth_does_not_bypass_an_unproved_retained_handle(monkeypatch):
     process, observations = _observed_process(monkeypatch)
-    process._astrid_custody._handles[200] = ("boot:500", 42)
+    process._astrid_custody._handles[200] = (_birth(500), 42)
     process._astrid_custody.retained_incarnation_exited = lambda *_: False
     monkeypatch.setattr(groups, "_process_snapshot", _replacement_snapshot)
 
     with pytest.raises(groups.CleanupUncertainError, match="handle=int"):
         groups.observe_tree(process)
     assert observations == []
-    assert process._astrid_tree_members[200] == "boot:500"
+    assert process._astrid_tree_members[200] == _birth(500)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux pidfds")
@@ -132,8 +144,8 @@ def test_registration_replaces_only_a_proven_exited_pidfd(monkeypatch, released)
         assert owner.retained_incarnation_exited(old.pid, birth)
         if released:
             owner.release_pidfds(only_exited=True)
-        boot, tick = birth.split(":")
-        later_birth = f"{boot}:{int(tick) + 1}"
+        tick, boot, pidns = groups.linux_birth_scope(birth)
+        later_birth = f"proc-start-ticks:{int(tick) + 1};boot:{boot};pidns:{pidns}"
         # Model reuse of the numeric selector; the retained descriptors and
         # their exit/liveness checks still use real kernel processes.
         real_identify = groups.process_birth_identity
@@ -168,10 +180,10 @@ def test_registration_keeps_a_live_old_handle_at_a_later_numeric_pid(monkeypatch
         birth = groups.process_birth_identity(child.pid)
         owner.register(child.pid, birth)
         entry = owner._handles[child.pid]
-        boot, tick = birth.split(":")
+        tick, boot, pidns = groups.linux_birth_scope(birth)
         monkeypatch.setattr(groups.platform, "pidfd_open", lambda *_: pytest.fail("rebound a live handle"))
         with pytest.raises(custody.CustodyError, match="registered process identity was reused"):
-            owner.register(child.pid, f"{boot}:{int(tick) + 1}")
+            owner.register(child.pid, f"proc-start-ticks:{int(tick) + 1};boot:{boot};pidns:{pidns}")
         assert owner._handles[child.pid] == entry
         assert child.poll() is None
     finally:

@@ -6,6 +6,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from typing import Any
 from astrid.core.theme import builtin_theme, load_runtime_theme
 from astrid.core.timeline import Timeline
 
-from .contracts import AudioOwnership, RenderProfile
+from .contracts import AUDIO_ONLY_CODECS, NO_PICTURE_CODEC, AudioOwnership, RenderProfile
 
 _DEFAULT_CANVAS = {"width": 1920, "height": 1080, "fps": 30}
 
@@ -284,4 +285,92 @@ def resolve_render_profile(
     )
 
 
-__all__ = ["resolve_render_profile"]
+def audio_only_container(
+    profile: Mapping[str, Any] | RenderProfile | None, output_name: str
+) -> str:
+    """The lossless container an audio-only request bounces its mix to.
+
+    An explicit profile names the container and must name ``wav`` or ``flac``.
+    Without one the output filename's suffix chooses when it is either of
+    those; any other name takes the default, WAV (the output policy then
+    refuses a name that does not end in that suffix).
+    """
+
+    if profile is not None:
+        container = profile.get("container") if isinstance(profile, Mapping) else profile.container
+        if container not in AUDIO_ONLY_CODECS:
+            raise ValueError(
+                "an audio-only bounce writes "
+                + " or ".join(AUDIO_ONLY_CODECS)
+                + f"; the requested profile names container {container!r}"
+            )
+        return container
+    suffix = Path(output_name).suffix.lower().lstrip(".")
+    return suffix if suffix in AUDIO_ONLY_CODECS else "wav"
+
+
+def resolve_audio_only_profile(
+    timeline: Mapping[str, Any] | str | Path | Timeline,
+    assets: Mapping[str, Any] | str | Path | None = None,
+    *,
+    container: str,
+    requested: Mapping[str, Any] | RenderProfile | None = None,
+    theme: Mapping[str, Any] | str | Path | None = None,
+) -> RenderProfile:
+    """Resolve the profile of a picture-less bounce of the timeline's mix.
+
+    The bounce is the picture render's mix on the picture render's clock: the
+    canonical canvas and frame rate, no picture, and the container's lossless
+    codec where the film has AAC. An explicit request may name what the bounce
+    writes — its container and audio trio — and is refused when it asks for
+    anything the bounce does not produce; its picture fields are ignored, since
+    nothing renders them.
+    """
+    if container not in AUDIO_ONLY_CODECS:
+        raise ValueError(
+            "an audio-only bounce writes "
+            + " or ".join(AUDIO_ONLY_CODECS)
+            + f"; got {container!r}"
+        )
+
+    canonical = resolve_render_profile(
+        timeline, assets, theme=theme, audio_ownership=AudioOwnership.RENDERED
+    )
+    profile = replace(
+        canonical,
+        container=container,
+        video_codec=NO_PICTURE_CODEC,
+        pixel_format=NO_PICTURE_CODEC,
+        # A lossless audio container keeps the sample clock, not an MP4 timescale.
+        time_base=(1, canonical.audio_sample_rate),
+        audio_codec=AUDIO_ONLY_CODECS[container],
+    )
+    if requested is None:
+        return profile
+    requested = (
+        RenderProfile.from_dict(requested) if isinstance(requested, Mapping) else requested
+    )
+    if requested.container != container:
+        raise ValueError(
+            f"a {container} bounce cannot honour a profile naming container "
+            f"{requested.container!r}"
+        )
+    unmet = [
+        f"{field}={value!r} (a {container} bounce writes {getattr(profile, field)!r})"
+        for field in ("audio_codec", "audio_sample_rate", "audio_channel_layout")
+        if (value := getattr(requested, field)) is not None
+        and value != getattr(profile, field)
+    ]
+    unmet.extend(
+        f"{field}={getattr(requested, field)!r} (a bounce renders no picture to pin it on)"
+        for field in ("video_profile", "video_level")
+        if getattr(requested, field) is not None
+    )
+    if unmet:
+        raise ValueError(
+            "an audio-only bounce cannot honour the requested profile: " + "; ".join(unmet)
+        )
+    return profile
+
+
+__all__ = ["audio_only_container", "resolve_audio_only_profile", "resolve_render_profile"]

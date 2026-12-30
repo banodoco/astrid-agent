@@ -328,11 +328,13 @@ def _declare_source_video(monkeypatch):
         workflow = bundle.workflow.clone()
         node = next(n for n in workflow.nodes.values() if n.class_type == "VHS_LoadVideoFFmpeg")
         # Rename the existing binding so emission retains one primary per field.
-        existing = workflow.inputs.pop("video")
-        workflow._manual_input_names.discard("video")
+        # The pinned VibeComfy names the video picker ``video_ref`` (alias
+        # ``video``); keep the alias so existing callers still resolve it.
+        existing = workflow.inputs.pop("video_ref")
+        workflow._manual_input_names.discard("video_ref")
         workflow.register_input(
             "source_video", node.id, "video", "", type="COMBO",
-            aliases=(*existing.aliases, "video"), media_semantics="video",
+            aliases=existing.aliases, media_semantics="video",
         )
         root = Path(args[1]) / "declared-workflow"
         root.mkdir(parents=True, exist_ok=True)

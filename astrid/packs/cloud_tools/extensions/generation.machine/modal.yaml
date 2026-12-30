@@ -1,0 +1,7 @@
+api: 2
+summary: Run one approved generation job as a single call of the pinned Modal worker
+example: astrid generate image --placement modal
+effects: edit
+entry: machine.py:MACHINE
+lifecycle: per_call
+paid: true

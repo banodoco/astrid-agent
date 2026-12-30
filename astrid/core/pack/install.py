@@ -213,6 +213,16 @@ def _copy_folder(source: Path, stage: Path) -> None:
 _WINDOWS_SYSTEM_VARIABLES = ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT")
 
 
+# Network transport settings only: where the proxy is and which CA to trust. They
+# select no program, config file or helper, so unlike GIT_SSH_COMMAND or
+# GIT_EXEC_PATH they cannot run code. Without them every fetch from behind a proxy
+# or a private CA fails, because the isolated child has no other route out.
+_TRANSPORT_VARIABLES = (
+    "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+    "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
+)
+
+
 def _askpass_program(work: Path, windows: bool) -> str:
     """A no-op credential helper: it prints nothing and refuses, so Git never prompts.
 
@@ -261,6 +271,12 @@ def _git_environment(work: Path, askpass: str, *, windows: bool | None = None,
         "GIT_NO_REPLACE_OBJECTS": "1",
         "GIT_SSH_COMMAND": f"{ssh_program} -F {os.devnull} -oBatchMode=yes",
     }
+    for name in _TRANSPORT_VARIABLES:
+        # POSIX proxy variables are conventionally lower case too (curl reads
+        # ``https_proxy`` but ignores ``HTTP_PROXY`` in CGI contexts).
+        for variant in ((name,) if windows else (name, name.lower())):
+            if lookup.get(variant):
+                env[variant] = lookup[variant]
     if windows:
         env["USERPROFILE"] = str(work)
         env["TEMP"] = env["TMP"] = str(work)
@@ -372,6 +388,15 @@ def _fetch_tree(work: Path, source: str, revision: str, subpath: str, stage: Pat
     if not reachable.strip():
         raise PackInstallError("unreachable_revision", "Commit is not reachable from a declared source ref.")
     treeish = commit if subpath == "." else commit + ":" + subpath
+    if subpath != ".":
+        try:
+            _git(work, "rev-parse", "--verify", "--end-of-options", treeish)
+        except PackInstallError as exc:
+            raise PackInstallError(
+                "missing_subpath",
+                f"The source has no folder {subpath!r} at revision {revision!r} "
+                f"(commit {commit[:12]}). A local branch may be older than the one you expect; "
+                "check that the revision contains the pack folder.") from exc
     records = _git(work, "ls-tree", "-rz", "--full-tree", treeish).split(b"\0")
     entries: list[tuple[str, str, bytes]] = []
     folded: dict[str, str] = {}
@@ -563,6 +588,12 @@ def install_pack(*, source: str | Path, pack_id: str, revision: str | None = Non
     # the lock is opened with O_CREAT (LB-TXN r1 finding 11).
     _directory(root, create=True)
     destination = root / pack_id
+    if revision is None and re.match(r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+:)", str(source)) \
+            and not str(source).startswith("file://"):
+        raise PackInstallError(
+            "revision_required",
+            "A Git URL needs --revision (a branch, tag, HEAD or full commit SHA). "
+            "Without a revision the source is read as a local folder.")
     source_text = _git_source(str(source)) if revision is not None else _directory(Path(source)).as_uri()
     if revision is None:
         folder = _directory(Path(source) / subpath)
