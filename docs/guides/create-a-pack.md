@@ -62,6 +62,24 @@ python3 -m astrid.core.pack.cli validate .
 
 Validation checks the pack’s structure; it does not install dependencies or prove its runtime behavior. Follow the authoring guide to register, discover, and try the capability in the intended environment.
 
+A pack with a browser panel (`--role ui`) is compiled before it is installed, so
+its path has one more step. `new --role ui` writes a working notes panel and the
+`documents.note` format its data lives in; validate it, start the workspace from
+source (`npm run dev:local`), and install it with the toolchain lock that
+launcher prints:
+
+```bash
+python3 -m astrid.core.pack.cli validate ./my_notes
+python3 -m astrid.core.pack.cli add ./my_notes --packs-root ~/Astrid/packs \
+  --toolchain <the path the launcher printed> --yes
+```
+
+Run the same `add` again after every edit to reinstall it. `validate` and `add`
+read one rule set, so a pack that validates is never refused by the installer for
+a different reason. [Build and install a local
+pack](../packs/creating-packs.md#build-and-install-a-local-pack) has the whole
+sequence.
+
 [Choosing what to build](creating-tools.md) · [Pack contract](../packs/contract.md) · [Extension point authoring](../packs/workflow-authoring.md)
 
 Have a useful finding rather than a reusable tool? [Contribute knowledge](contributing-knowledge.md).

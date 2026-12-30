@@ -128,6 +128,29 @@ and external-service needs in the pack `permissions`; declare the specific
 secret environment variables in the pack-level `secrets` list in `pack.yaml`.
 Permission metadata is disclosure-only in the current contract.
 
+### Build and install a UI panel
+
+A `--role ui` pack is browser code, so it is compiled before it is installed and
+the App then reads the built manifest:
+
+```bash
+python3 -m astrid.core.pack.cli new my_notes --role ui --destination ./my_notes
+# Edit ui/editor/NotesPanel.tsx and ui/editor/astrid-extension.json. Keep the
+# entry importing that manifest: it is the one the installer admits.
+python3 -m astrid.core.pack.cli validate ./my_notes
+cd <app checkout> && npm run dev:local   # prints the pinned toolchain lock path
+python3 -m astrid.core.pack.cli add ./my_notes --packs-root ~/Astrid/packs \
+  --toolchain <the printed path> --yes
+# edit, then run the same add again to reinstall
+```
+
+`validate` and `add` read one rule set (`astrid/core/pack/editor_entry.py`): one
+`.tsx` entry, exactly one extension manifest beside it, an entry that imports the
+editor SDK and that manifest, and a manifest with `apiVersion: 1`, a `publisher`
+and an SPDX `license`. `new --role ui` writes all of it plus a working notes
+panel over a `documents.note` format, whose schema the panel and
+`astrid documents create` both check.
+
 ## Implementation invariants
 
 - Discover capabilities through the SDK and manifests. Do not guess ids from

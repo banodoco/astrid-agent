@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 from uuid import uuid4
@@ -25,6 +25,7 @@ import yaml
 
 from astrid.core.pack.canonical import validate_canonical_pack
 from astrid.core.pack.defaults import _exact_pin
+from astrid.core.pack.editor_entry import read_editor_entry
 from astrid.core.pack.identity import pack_digest, read_pin
 from astrid.core.pack.install import PackInstallError, _fetch_tree, _git_source
 from astrid.core.pack.personal import resolve_personal_packs_root
@@ -102,7 +103,6 @@ def _confirm(prompt: str, *, yes: bool) -> bool:
 # from the pack bytes and selects the release-pinned toolchain; it never runs
 # pack code and never downloads a tool.
 TOOLCHAIN_ENV = "ASTRID_PACK_TOOLCHAIN"
-_EXTENSION_MANIFEST_NAMES = ("astrid-extension.json", "extension.json")
 _TOOLCHAIN_FIELDS = frozenset({"version", "node_path", "node_version", "node_sha256", "esbuild_path",
                                "esbuild_version", "esbuild_sha256", "shared_modules_lock"})
 
@@ -111,41 +111,20 @@ def _editor_build(pack_root: Path) -> dict[str, Any] | None:
     """Return the transaction build input for the pack's one `ui.<name>` editor entry.
 
     A missing or unreadable manifest yields None: the transaction then refuses it
-    with its own validation error. A declared editor entry must be complete.
+    with its own validation error. A declared editor entry must be complete, and the
+    rules that decide that are `astrid.core.pack.editor_entry`'s: `packs validate`
+    refuses the same entry for the same reason, because both read them there.
     """
     try:
         data = yaml.safe_load((pack_root / "pack.yaml").read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError):
         return None
-    ui = data.get("ui") if isinstance(data, dict) else None
-    if not isinstance(ui, dict):
+    entry, problems = read_editor_entry(pack_root, data, installed=True)
+    if problems:
+        raise PackInstallError("invalid_request", " ".join(problems))
+    if entry is None:
         return None
-    editors = sorted(name for name, item in ui.items() if isinstance(item, dict) and item.get("type") == "editor")
-    if not editors:
-        return None
-    if len(editors) > 1:
-        raise PackInstallError("invalid_request", "The pack declares more than one ui editor entry ("
-                               + ", ".join(f"ui.{name}" for name in editors)
-                               + "); the build hook admits one browser entry per pack.")
-    name = editors[0]
-    entry = ui[name].get("entry")
-    parts = PurePosixPath(entry).parts if isinstance(entry, str) else ()
-    if (not isinstance(entry, str) or not entry.endswith(".tsx") or "\\" in entry
-            or PurePosixPath(entry).is_absolute() or any(part in {"", ".", ".."} for part in parts)):
-        raise PackInstallError("invalid_request", f"ui.{name}.entry must be a relative .tsx path inside the pack.")
-    folder = pack_root.joinpath(*parts[:-1])
-    found = [folder / manifest_name for manifest_name in _EXTENSION_MANIFEST_NAMES
-             if (folder / manifest_name).is_file() and not (folder / manifest_name).is_symlink()]
-    if len(found) != 1:
-        raise PackInstallError("invalid_request", f"ui.{name} needs exactly one extension manifest beside its entry ("
-                               + " or ".join(_EXTENSION_MANIFEST_NAMES) + ").")
-    try:
-        manifest = json.loads(found[0].read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError) as exc:
-        raise PackInstallError("invalid_request", f"ui.{name} extension manifest {found[0].name} is not valid JSON.") from exc
-    if not isinstance(manifest, dict):
-        raise PackInstallError("invalid_request", f"ui.{name} extension manifest {found[0].name} must be an object.")
-    return {"entry": entry, "extension_manifest": manifest}
+    return {"entry": entry.entry, "extension_manifest": dict(entry.manifest or {})}
 
 
 def _source_builds(source: str, revision: str | None, packs: Mapping[str, str]) -> dict[str, dict[str, Any]]:

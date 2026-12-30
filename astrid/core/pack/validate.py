@@ -387,6 +387,7 @@ class PackValidator:
             self._validate_v3_clip_renderers(canonical.definition)
             self._validate_v3_authoring_metadata(canonical.definition)
             self._validate_v3_documentation()
+            self._validate_v3_editor_entry()
             self._validate_v3_contract_schemas()
             self._validate_v3_element_text(canonical.definition)
             self._validate_layout_contract(version=version)
@@ -1174,6 +1175,22 @@ class PackValidator:
                         self.warnings.append(
                             f"pack.yaml: {location}.required is missing; state whether callers must provide this input without changing its behavior"
                         )
+
+    def _validate_v3_editor_entry(self) -> None:
+        """Apply the shared editor-entry rules to a pack that is not bundled with the App.
+
+        A pack under ``astrid/packs/`` is compiled by the App's own build from the
+        source checkout and never staged by ``packs add``; every other pack arrives
+        through the install route, and both routes must refuse the same entry. Both
+        call ``astrid.core.pack.editor_entry``, so ``packs validate`` and ``packs add``
+        cannot drift apart.
+        """
+        from astrid.core.pack.editor_entry import read_editor_entry, uses_installed_rules
+
+        _entry, problems = read_editor_entry(
+            self.pack_root, self._pack_data, installed=uses_installed_rules(self.pack_root)
+        )
+        self.errors.extend(f"pack.yaml: {problem}" for problem in problems)
 
     def _validate_v3_documentation(self) -> None:
         """Validate the authored metadata of the one declared pack skill."""
