@@ -329,3 +329,34 @@ def test_plan_and_resolved_job_view_report_the_declared_list_only(tmp_path):
     # A broken list leaves the plan on its derived view; compilation reports the refusal.
     prepared['job']['passes'] = [{'id': 'pass-1', 'init': {'pass': 'pass-2', 'output': 'latent'}}, {'id': 'pass-2'}]
     assert _declared_pass_view(prepared) == []
+
+
+_TWO_PASSES = [{'id': 'pass-1'}, {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'}}]
+
+
+def _continuation_job(tmp_path):
+    from tests.packs.h3_av.test_native_v2_contract import _av
+    source = tmp_path / 'source.mkv'
+    _av(source, frames=120, color='blue', frequency=440)
+    prepared = prepare_request(normalize_request({'version': 2, 'duration': 6,
+        'prompt': 'Continue the action.', 'media': [{'id': 'prefix', 'asset': 'source',
+            'role': 'timeline', 'modality': 'video', 'at': {'frame': 0}, 'range': [0, 5]}]}),
+        asset_map={'source': str(source)})
+    prepared['job']['passes'] = _TWO_PASSES
+    return _admit_fixture(prepared, None)
+
+
+def _bridge_job(tmp_path):
+    from tests.packs.h3_av.test_native_v2_contract import _bridge_prepared_fixture
+    prepared = _bridge_prepared_fixture(tmp_path)[0]
+    prepared['job']['passes'] = _TWO_PASSES
+    return _admit_fixture(prepared, None)
+
+
+@pytest.mark.parametrize('build,kind', [(_continuation_job, 'continuation'), (_bridge_job, 'bridge')])
+def test_multi_pass_continuation_and_bridge_are_refused_before_any_artifact(tmp_path, build, kind):
+    job, bindings = build(tmp_path)
+    destination = tmp_path / 'compiled'
+    with pytest.raises(CompilationError, match=f'{kind} jobs take one pass'):
+        compile_job(job, bindings, destination)
+    assert not destination.exists()

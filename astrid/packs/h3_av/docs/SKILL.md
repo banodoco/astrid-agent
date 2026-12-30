@@ -114,7 +114,8 @@ later point on the schedule, and may run a provider's action on an earlier
 pass's output. A provider comes from an installed pack the host admits; using
 one edits nothing in H3. To edit placed footage then re-denoise it, declare
 `edit: carry` on the later pass: only the edit's own mask changes again. A masked edit
-without it, and a continuation, still take two jobs. In the dry run, `build_plan.resolved_job_view.budget` lists
+without it, and a continuation, still take two jobs; a continuation or bridge with more than one pass is
+refused before claim, because a later pass would re-denoise the protected context. In the dry run, `build_plan.resolved_job_view.budget` lists
 each pass's ceiling of frames and model calls against its planned work. A model
 call is one model evaluation, so a pass plans one call per sampler step, plus the
 extra evaluations each provider it names declares per step (`footprint.cost`) and

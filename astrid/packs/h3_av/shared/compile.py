@@ -2285,6 +2285,14 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     except H3SpecError as exc:
         raise CompilationError(str(exc)) from exc
     pass_budget = None
+    if len(passes) > 1 and (continuation or bridge is not None):
+        # Only the first pass samples under the context mask; a later pass
+        # re-encodes its init with an all-ones mask and would re-denoise the
+        # protected context, so a multi-pass job refuses instead of dropping it.
+        raise CompilationError(
+            f"{'continuation' if continuation else 'bridge'} jobs take one pass, not {len(passes)}: "
+            "a later pass would re-denoise the protected context; sample one pass, then "
+            "refine that result in a second job (two jobs)")
     if len(passes) > 1 or any(declared.repeat is not None for declared in passes):
         _validate_declared_passes(passes, sockets)
         # Every pass is bounded from provider declarations before claim: an
