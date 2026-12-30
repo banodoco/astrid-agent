@@ -75,6 +75,7 @@ python3 -m astrid.core.pack.cli validate examples/packs/minimal
 python3 -m astrid.core.pack.cli validate examples/packs/file_summarizer
 python3 -m astrid.core.pack.cli validate examples/packs/text_digest
 python3 -m astrid.core.pack.cli validate examples/packs/text_review
+python3 -m astrid.core.pack.cli validate examples/packs/field_notes
 python3 -m astrid.core.pack.cli validate examples/packs/media
 ```
 
@@ -85,6 +86,7 @@ python3 -m astrid.core.pack.cli validate examples/packs/media
 | `file_summarizer` | Multi-step text pipeline: read files, produce attested JSON summaries with counts, emit a verdict. |
 | `text_digest` | Agent-in-the-loop text pipelines: multiple orchestrators for reading, summarizing, and delivering verdicts on text files. |
 | `text_review` | Machine summary (auto-generated line/word/char counts) followed by an agent-attested human-readable verdict. |
+| `field_notes` | The one worked example of a pack that owns project data: one declared format, its JSON Schema, and the shared good and bad examples of both that the App and the Agent both run. |
 
 ### What these packs are NOT
 
