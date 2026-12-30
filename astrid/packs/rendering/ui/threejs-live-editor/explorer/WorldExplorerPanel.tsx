@@ -531,7 +531,9 @@ export function WorldExplorerPanel(props: PanelRenderProps & { context: Extensio
     const clock = mode === 'explore' ? worldClock.current : travelClock.current;
     if (!clock) return;
     const view = mode === 'explore' ? roam.current : null;
-    const key = `${mode}|${clock.time}|${view ? view.version : -1}`;
+    // The key names the frame the scene would be sent, never the UI mode. Two modes can ask for the same frame, and
+    // the scene sends no acknowledgement for a request that repeats what it already drew, so that must not count as sent.
+    const key = `${clock.time}|${view ? view.version : -1}`;
     if (key === sentKey.current) return;
     sentKey.current = key;
     inFlight.current = true;
@@ -705,7 +707,7 @@ export function WorldExplorerPanel(props: PanelRenderProps & { context: Extensio
     inFlight.current = false;
     revealedRef.current = false;
     const first = startMode === 'explore' ? world : travel;
-    sentKey.current = `${startMode}|${first.time}|-1`;
+    sentKey.current = `${first.time}|-1`;
     setSelected(row);
     setFollowedClipId(options.clipId ?? null);
     setModeChoice(startMode);
