@@ -254,7 +254,10 @@ def _patch_proactor(originals: MutableMapping[tuple[Any, str], Any], proactor_cl
     if proactor_cls is None:
         if sys.platform != "win32":
             return
-        from asyncio.windows_events import IocpProactor as proactor_cls
+        # ``IocpProactor`` lives only in the Windows asyncio module, which mypy
+        # does not expose under the pinned non-Windows platform.
+        import asyncio.windows_events as _windows_events
+        proactor_cls = getattr(_windows_events, "IocpProactor")
 
     original = proactor_cls.connect
     originals[(proactor_cls, "connect")] = original

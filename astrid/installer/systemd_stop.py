@@ -217,7 +217,7 @@ class _ManagerBus:
                 self.events.append((member, path, interface, values))
                 if member == "Disconnected":
                     self.fault = "The original systemd manager connection was lost."
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - a libsystemd cffi callback must record any verification failure, never raise into C
                 self.fault = f"The systemd event could not be verified: {exc}"
             return 1
 

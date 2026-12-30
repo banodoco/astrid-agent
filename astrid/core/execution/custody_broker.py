@@ -1068,7 +1068,7 @@ class AuthenticatedCleanupActor:
         except BaseException as error:
             try:
                 retained.close()
-            except BaseException as close_error:
+            except (OSError, RuntimeError) as close_error:
                 error.add_note(f"native peer close also failed: {close_error}")
             raise
 
@@ -1091,7 +1091,7 @@ class AuthenticatedCleanupActor:
     def __exit__(self, _kind, primary, _tb) -> None:
         try:
             self.close()
-        except BaseException as close_error:
+        except (OSError, RuntimeError) as close_error:
             if primary is None:
                 raise
             primary.add_note(f"native peer close also failed: {close_error}")
