@@ -12,6 +12,7 @@
  * is gone, it has nothing left to replace, and it keeps whatever words it was
  * given so they can be read or copied.
  */
+import { useEffect, useRef } from 'react';
 import { pickupsInScriptOrder, readPickup } from '../../pickups';
 import type { PickupStatus, Script, ScriptEdit, ScriptPickup } from '../../script';
 import { InPlaceText } from '../script/InPlaceText';
@@ -20,6 +21,8 @@ export interface PickupsViewProps {
   readonly script: Script;
   /** Apply one edit. Empty means it landed; anything else is why it did not. */
   readonly onEdit: (edit: ScriptEdit) => readonly string[];
+  /** The pickup the person was taken to, which is put under the keyboard once. */
+  readonly focused?: string | null;
 }
 
 /** Open first, then the ones read and the ones set aside. */
@@ -30,7 +33,7 @@ const STATUS_WORD: Record<PickupStatus, string> = {
   dismissed: 'Dismissed',
 };
 
-export function PickupsView({ script, onEdit }: PickupsViewProps) {
+export function PickupsView({ script, onEdit, focused = null }: PickupsViewProps) {
   const ordered = [...pickupsInScriptOrder(script)].sort(
     (left, right) => RANK[left.status] - RANK[right.status],
   );
@@ -44,7 +47,7 @@ export function PickupsView({ script, onEdit }: PickupsViewProps) {
       ) : null}
 
       {ordered.map((pickup) => (
-        <Pickup key={pickup.id} pickup={pickup} script={script} onEdit={onEdit} />
+        <Pickup key={pickup.id} pickup={pickup} script={script} onEdit={onEdit} focused={pickup.id === focused} />
       ))}
     </div>
   );
@@ -54,23 +57,45 @@ function Pickup({
   pickup,
   script,
   onEdit,
+  focused,
 }: {
   readonly pickup: ScriptPickup;
   readonly script: Script;
   readonly onEdit: (edit: ScriptEdit) => readonly string[];
+  readonly focused: boolean;
 }) {
   const read = readPickup(script, pickup.id);
   const title = read?.title ?? pickup.title;
   const words = read?.text ?? pickup.text_override ?? '';
   const overridden = pickup.text_override !== null;
   const decisions = decisionsFor(pickup, read !== undefined && read.ready);
+  const here = useRef<HTMLElement | null>(null);
+
+  // Being taken to a pickup has to be visible: it is scrolled to and its card is
+  // the focus, so a keyboard can act on it and a reader hears which one it is.
+  useEffect(() => {
+    if (!focused) return;
+    const card = here.current;
+    if (card === null) return;
+    // Bringing it into view is best effort — a viewer without it still gets the focus.
+    card.scrollIntoView?.({ block: 'nearest' });
+    card.focus();
+  }, [focused]);
 
   function decide(status: PickupStatus): void {
     onEdit({ op: 'set-pickup-status', pickupId: pickup.id, status });
   }
 
   return (
-    <article className="rounded-md border border-border bg-card p-2" data-pickup={pickup.id}>
+    <article
+      ref={here}
+      tabIndex={focused ? -1 : undefined}
+      data-focused={focused ? 'true' : undefined}
+      className={`rounded-md border bg-card p-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+        focused ? 'border-ring' : 'border-border'
+      }`}
+      data-pickup={pickup.id}
+    >
       <div className="flex items-baseline justify-between gap-2">
         <p className="min-w-0 text-sm font-medium">{title}</p>
         <span className="shrink-0 text-[11px] uppercase tracking-wide text-muted-foreground">

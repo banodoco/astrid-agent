@@ -7,6 +7,7 @@ import {
   type PanelRenderProps,
 } from '@astrid/editor-sdk';
 import { RecorderPanel } from './RecorderPanel';
+import type { ScriptDocuments } from './records';
 
 /** Stable release identity; the bundled pack owner is `recorder`. */
 export const RECORDER_EXTENSION_ID = 'haus.astrid.recorder';
@@ -29,13 +30,14 @@ export const recorderExtension = defineExtension({
   },
 
   activate(ctx: ExtensionContext) {
-    // Panel render props carry no documents surface and no project, so both are
-    // read off this context once, at activation: the panel keeps being handed the
-    // same store for as long as it lives, instead of reaching into the session
-    // on every render. `recorder.script` documents are project-scoped, so the
-    // project comes from the reader's snapshot, and is `null` until the editor
-    // has one — the panel says so rather than guessing.
-    const documents = ctx.creative?.documents;
+    // Panel render props carry no documents surface and no project, so the panel
+    // is handed two accessors instead, and calls them when it needs them: the
+    // project is what a new script is stamped with, so it has to be the project
+    // the editor has open at that moment, not the one it had at activation.
+    // `recorder.script` documents are project-scoped, and the reader's snapshot
+    // is `null` until the editor has a project — the panel says so rather than
+    // guessing.
+    const documents = (): ScriptDocuments | undefined => ctx.creative?.documents;
     const projectId = (): string | null => ctx.creative?.reader?.snapshot().projectId ?? null;
 
     // Return a React element rather than invoking the component: hooks and

@@ -18,14 +18,17 @@ import {
   FULLSCREEN_BUTTON,
   IMPORT_PREVIEW,
   PANEL,
+  PROBLEM,
   START,
   byText,
   chooseFile,
   click,
+  field,
   find,
   mountPanel,
   settle,
   storedScript,
+  typeInto,
   words,
   type Mounted,
 } from './panelHarness';
@@ -192,7 +195,7 @@ describe('the cue-file import', () => {
 
     chooseFile('[aria-label="Cue file"]', 'cues.json', 'not json at all');
     await settle();
-    expect(words(START)).toMatch(/not JSON/i);
+    expect(words(PROBLEM)).toMatch(/not JSON/i);
     expect((await mounted.documents.list(SCRIPT_KIND, {})).items).toHaveLength(0);
   });
 
@@ -214,22 +217,28 @@ describe('the cue-file import', () => {
     expect((await documents.list(SCRIPT_KIND, {})).items).toHaveLength(1);
   });
 
-  it('lets a person start again from a named script that cannot be opened', async () => {
+  it('offers a fresh script beside one it cannot open, and writes over neither', async () => {
     const documents = fakeDocuments();
     documents.seed('document:old', SCRIPT_KIND, { schema: 'recorder.script/v3' });
     mounted = mountPanel({ documents });
     await settle();
     expect(find(BROKEN)).not.toBeNull();
 
+    // A new script is made from the start view, and only when it is asked for.
     click(byText('button', 'New script'));
     await settle();
+    expect(find(START)).not.toBeNull();
+    expect((await documents.list(SCRIPT_KIND, {})).items).toHaveLength(1);
 
-    expect(document.querySelector(BROKEN)).toBeNull();
+    typeInto(field('Paste a script'), '# Bench\n\n## 1 Opening shot\nOne line.');
+    click(byText('button', 'Make script'));
+    await settle();
+
     const ids = (await documents.list(SCRIPT_KIND, {})).items.map((document) => document.document_id);
     const fresh = ids.filter((id) => id !== 'document:old');
     expect(fresh).toHaveLength(1);
-    expect((await storedScript(documents, fresh[0]!)).cards).toEqual([]);
-    expect(words(PANEL)).not.toContain('cannot be opened');
+    expect((await storedScript(documents, fresh[0]!)).cards).toHaveLength(1);
+    // The script it could not read is still exactly as it was.
     expect(documents.stored('document:old')!.content).toEqual({ schema: 'recorder.script/v3' });
   });
 

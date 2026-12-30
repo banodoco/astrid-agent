@@ -226,4 +226,27 @@ describe('the rehearse view', () => {
     expect(words(find(REHEARSE))).toMatch(/no open pickups/i);
     expect(document.querySelector(SCRIPT_VIEW)).toBeNull();
   });
+
+  it('takes the keyboard as it opens, restarts its clock, and keeps the card across views', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const documents = fakeDocuments();
+    seedScript(documents, sampleScript());
+    mounted = mountPanel({ documents });
+    await settle();
+
+    click(byText('button', 'Rehearse'));
+
+    // No click into the rehearsal first: the keys work as soon as it opens.
+    press('ArrowRight');
+    expect(words(find(POSITION))).toBe('2 of 2');
+
+    advance(2000);
+    expect(words(find(ELAPSED))).toBe('0:02 of 0:05');
+    click(byText('button', 'Restart'));
+    expect(words(find(ELAPSED))).toBe('0:00 of 0:05');
+
+    click(byText('button', 'Script'));
+    click(byText('button', 'Rehearse'));
+    expect(words(find(POSITION))).toBe('2 of 2');
+  });
 });

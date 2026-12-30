@@ -5,7 +5,8 @@
  * at the largest type and everything else — points, direction, the visual note,
  * the target — quieter beside them. Words are edited where they are read
  * (`InPlaceText`) and a line carries the one action worth having here: make a
- * pickup of it.
+ * pickup of it. Once a line has an open pickup the row says so, and the action
+ * takes the person to it instead of making a second one.
  *
  * There are deliberately no add, move or delete buttons: the agent guide teaches
  * those, and this view is for reading and for fixing a word. Text pasted at the
@@ -13,9 +14,9 @@
  * paste is stored exactly like any other change and never replaces a card.
  */
 import { useId, useState } from 'react';
-import { pickupFromLine } from '../../pickups';
+import { openPickups } from '../../pickups';
 import type { PasteNote } from '../../paste';
-import type { Script, ScriptCard, ScriptEdit, ScriptPoint } from '../../script';
+import type { Script, ScriptCard, ScriptEdit, ScriptLine, ScriptPoint } from '../../script';
 import { InPlaceText } from './InPlaceText';
 
 /** What a paste did: the reasons it was refused, and what it left out. */
@@ -30,9 +31,12 @@ export interface ScriptViewProps {
   readonly onEdit: (edit: ScriptEdit) => readonly string[];
   /** Add pasted text as cards at the end of the script. */
   readonly onPaste: (text: string) => Promise<PasteOutcome>;
+  /** Make a pickup of this line, or go to the open one it already has. */
+  readonly onPickup: (lineId: string) => void;
 }
 
-export function ScriptView({ script, onEdit, onPaste }: ScriptViewProps) {
+export function ScriptView({ script, onEdit, onPaste, onPickup }: ScriptViewProps) {
+  const withPickup = new Set(openPickups(script).map((pickup) => pickup.line_id));
   return (
     <div className="flex flex-col gap-3 px-3 py-3" data-testid="astrid-recorder-script">
       <InPlaceText
@@ -50,7 +54,7 @@ export function ScriptView({ script, onEdit, onPaste }: ScriptViewProps) {
       ) : null}
 
       {script.cards.map((card) => (
-        <Card key={card.id} card={card} script={script} onEdit={onEdit} />
+        <Card key={card.id} card={card} withPickup={withPickup} onEdit={onEdit} onPickup={onPickup} />
       ))}
 
       <PasteBox onPaste={onPaste} />
@@ -60,12 +64,15 @@ export function ScriptView({ script, onEdit, onPaste }: ScriptViewProps) {
 
 function Card({
   card,
-  script,
+  withPickup,
   onEdit,
+  onPickup,
 }: {
   readonly card: ScriptCard;
-  readonly script: Script;
+  /** The lines that already have an open pickup, so the row can say so. */
+  readonly withPickup: ReadonlySet<string>;
   readonly onEdit: (edit: ScriptEdit) => readonly string[];
+  readonly onPickup: (lineId: string) => void;
 }) {
   const name = card.label === '' ? 'card' : `card ${card.label}`;
   return (
@@ -98,20 +105,7 @@ function Card({
                   onCommit={(text) => onEdit({ op: 'edit-line', lineId: line.id, patch: { text } })}
                 />
               </div>
-              <button
-                type="button"
-                aria-label={`Pickup ${line.label}`}
-                className="ml-7 self-start rounded-sm px-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                onClick={() =>
-                  onEdit({
-                    op: 'insert-pickup',
-                    pickup: pickupFromLine(script, line.id),
-                    at: script.pickups.length,
-                  })
-                }
-              >
-                Pickup
-              </button>
+              <PickupAction line={line} open={withPickup.has(line.id)} onPickup={onPickup} />
             </li>
           ))}
         </ul>
@@ -137,6 +131,32 @@ function Card({
         <p className="mt-1 text-[11px] text-muted-foreground">Target {Math.round(card.target_seconds)}s</p>
       )}
     </article>
+  );
+}
+
+/**
+ * The one action a line has. A line with an open pickup says so and offers the
+ * way to it — the pickup itself is made only when there is none, so a second
+ * click can never leave two of them.
+ */
+function PickupAction({
+  line,
+  open,
+  onPickup,
+}: {
+  readonly line: ScriptLine;
+  readonly open: boolean;
+  readonly onPickup: (lineId: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={open ? `Open pickup ${line.label}` : `Pickup ${line.label}`}
+      className="ml-7 self-start rounded-sm px-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      onClick={() => onPickup(line.id)}
+    >
+      {open ? 'Pickup open' : 'Pickup'}
+    </button>
   );
 }
 

@@ -53,6 +53,8 @@ Rules that keep your edits and the panel's from fighting:
 
 To add a card, append one to `cards`; to move it, reorder `cards`; to take it out, leave it out and keep the rest in order — the same for `lines` inside a card, and for `points`.
 
-A pickup is one line said differently: `line_id` names the line it replaces, `text_override` is the replacement wording (`null` reads the card's line as it stands, which is what the panel shows), and `points`, `direction` and `target_seconds` override the card's when they are set. Offer a pickup `open`; `recorded` and `dismissed` are the person's own decisions in the panel, and either can be reopened. Reword one by writing its `text_override`, and close one by setting its `status` — never delete a pickup just to be rid of it.
+A pickup is one line said differently: `line_id` names the line it replaces, `text_override` is the replacement wording (`null` reads the card's line as it stands, which is what the panel shows), and `points`, `direction` and `target_seconds` override the card's when they are set. Make a new one `open`, and reword it by writing its `text_override`.
 
-The panel re-reads when the window comes back, so after a write, say in one line what changed.
+`status` belongs to the person. `recorded` and `dismissed` say what they did with the words, and only they know that, so **change `status` only when they ask you to** — never to tidy up, and never to close a pickup you think has been dealt with. Two things follow. When you are asked to set it, set exactly the one asked for and say what you set. And when a pickup is not needed any more, ask: a pickup that is wrong as words is reworded or deleted, while one that was read or set aside is left as it is, because that is the record of what happened.
+
+The panel reads again when it is shown and when the window comes back, so after a write, say in one line what changed.

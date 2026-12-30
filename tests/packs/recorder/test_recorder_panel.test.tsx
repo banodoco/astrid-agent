@@ -23,16 +23,30 @@ import recorderExtension, {
 import {
   FULLSCREEN_BUTTON,
   EXIT_BUTTON,
+  NOTICE,
   PANEL,
   PANEL_KEY,
+  PROBLEM,
+  SCRIPT_VIEW,
   START,
   activateRecorder,
+  blur,
+  byText,
+  choose,
+  click,
+  edited,
+  field,
   find,
   mountPanel,
+  sampleScript,
+  seedScript,
   settle,
+  storedScript,
+  typeInto,
   words,
   type Mounted,
 } from './panelHarness';
+import { fakeDocuments } from './documentsFake';
 
 vi.mock('@/tools/video-editor/contexts/VideoEditorRuntimeContext.tsx', () => ({
   useOptionalVideoEditorRuntime: () => null,
@@ -128,5 +142,104 @@ describe('recorder pack panel', () => {
     for (const button of document.querySelectorAll<HTMLButtonElement>('button')) {
       expect(button.disabled).toBe(false);
     }
+  });
+});
+
+describe('starting another script', () => {
+  it('opens the start view on New script, creates nothing until asked, and goes back', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, { ...sampleScript(), title: 'Bench build' });
+    mounted = mountPanel({ documents });
+    await settle();
+    expect(find(SCRIPT_VIEW)).not.toBeNull();
+
+    click(byText('button', 'New script'));
+    await settle();
+
+    expect(find(START)).not.toBeNull();
+    // Asking for a new script is not making one.
+    expect((await documents.list('recorder.script', {})).items).toHaveLength(1);
+
+    click(byText('button', 'Back to “Bench build”'));
+    await settle();
+
+    expect(find(SCRIPT_VIEW)).not.toBeNull();
+    expect(words(SCRIPT_VIEW)).toContain('The bench');
+    expect((await documents.list('recorder.script', {})).items).toHaveLength(1);
+  });
+
+  it('shows why a script could not be made, and keeps the pasted text', async () => {
+    const documents = fakeDocuments();
+    vi.spyOn(documents, 'create').mockRejectedValue(new Error('the server is not answering'));
+    mounted = mountPanel({ documents });
+    await settle();
+
+    typeInto(field('Paste a script'), '# Bench\n\nOne line.');
+    click(byText('button', 'Make script'));
+    await settle();
+
+    expect(words(PROBLEM)).toContain('the server is not answering');
+    expect(field('Paste a script').value).toBe('# Bench\n\nOne line.');
+    expect(byText('button', 'Try again')).not.toBeNull();
+  });
+});
+
+describe('choosing which script is open', () => {
+  it('opens the most recently written script, and hides the ones put away', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, { ...sampleScript(), title: 'The older one' }, 'document:older');
+    seedScript(documents, { ...sampleScript(), title: 'The newer one' }, 'document:newer');
+    seedScript(
+      documents,
+      { ...sampleScript(), title: 'Put away', archived_at: '2026-12-30T00:00:00.000Z' },
+      'document:archived',
+    );
+    mounted = mountPanel({ documents });
+    await settle();
+
+    expect(words(SCRIPT_VIEW)).toContain('The newer one');
+    const picker = field('Script') as unknown as HTMLSelectElement;
+    const offered = [...picker.options].map((option) => option.textContent);
+    expect(offered).toEqual(['The newer one', 'The older one']);
+  });
+
+  it('keeps the person on a script with words that are not saved yet, and says why', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, { ...sampleScript(), title: 'The older one' }, 'document:older');
+    seedScript(documents, { ...sampleScript(), title: 'The newer one' }, 'document:newer');
+    mounted = mountPanel({ documents });
+    await settle();
+
+    vi.spyOn(documents, 'update').mockRejectedValue(new Error('the connection went away'));
+    click(field('Line 1a'));
+    typeInto(field('Line 1a'), 'The person wrote this.');
+    blur(field('Line 1a'));
+    await settle();
+
+    choose(field('Script'), 'The older one');
+    await settle();
+
+    expect(words(NOTICE)).toMatch(/not been saved yet/i);
+    expect(words(SCRIPT_VIEW)).toContain('The person wrote this.');
+  });
+});
+
+describe('reading again', () => {
+  it('reads the stored script when the panel is shown again', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, sampleScript());
+    mounted = mountPanel({ documents });
+    await settle();
+
+    mounted.show(false);
+    const read = await storedScript(documents);
+    documents.write(
+      'document:script-1',
+      edited(read, { op: 'edit-line', lineId: 'l1', patch: { text: 'The agent wrote this while it was closed.' } }),
+    );
+    mounted.show(true);
+    await settle();
+
+    expect(words(SCRIPT_VIEW)).toContain('The agent wrote this while it was closed.');
   });
 });

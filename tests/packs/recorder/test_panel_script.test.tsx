@@ -14,12 +14,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CONFLICT,
+  NOTICE,
   PANEL,
+  PICKUPS_VIEW,
   POSITION,
   PROBLEM,
   REHEARSE,
   SCRIPT_VIEW,
   START,
+  TEXT_CONFLICT,
+  edited,
   blur,
   byText,
   click,
@@ -295,5 +299,138 @@ describe('the script view', () => {
 
     click(byText('button', 'Script'));
     expect(words(SCRIPT_VIEW)).toContain('The vice came with the bench.');
+  });
+});
+
+describe('words that changed while a field was open', () => {
+  /** A script open in the panel, and the agent reword of one line while a field is open. */
+  async function withAgentReword() {
+    const documents = fakeDocuments();
+    seedScript(documents, sampleScript());
+    mounted = mountPanel({ documents });
+    await settle();
+    click(field('Line 1b'));
+    typeInto(field('Line 1b'), 'The vice came with the bench.');
+    const read = await storedScript(documents);
+    documents.write(
+      'document:script-1',
+      edited(read, { op: 'edit-line', lineId: 'l2', patch: { text: 'The agent reworded this.' } }),
+    );
+    windowFocus();
+    await settle();
+    return documents;
+  }
+
+  it('asks which words to keep rather than writing over someone else’s', async () => {
+    const documents = await withAgentReword();
+
+    blur(field('Line 1b'));
+
+    const choice = find(TEXT_CONFLICT);
+    expect(words(choice)).toContain('Yours: The vice came with the bench.');
+    expect(words(choice)).toContain('Stored: The agent reworded this.');
+    // Nothing has been written while the question is open.
+    expect((await storedScript(documents)).cards[0]!.lines[1]!.text).toBe('The agent reworded this.');
+  });
+
+  it('keeps the person’s words when they say so', async () => {
+    const documents = await withAgentReword();
+    blur(field('Line 1b'));
+
+    click(byText('button', 'Keep mine'));
+    await settle();
+
+    expect((await storedScript(documents)).cards[0]!.lines[1]!.text).toBe('The vice came with the bench.');
+    expect(document.querySelector(TEXT_CONFLICT)).toBeNull();
+  });
+
+  it('puts the stored words back when the person chooses theirs', async () => {
+    const documents = await withAgentReword();
+    blur(field('Line 1b'));
+
+    click(byText('button', 'Use theirs'));
+    await settle();
+
+    expect((await storedScript(documents)).cards[0]!.lines[1]!.text).toBe('The agent reworded this.');
+    expect(document.querySelector(TEXT_CONFLICT)).toBeNull();
+    expect(words(SCRIPT_VIEW)).toContain('The agent reworded this.');
+  });
+});
+
+describe('what the panel says about a conflict', () => {
+  it('names the item the way a person knows it, never by its id', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, sampleScript());
+    mounted = mountPanel({ documents });
+    await settle();
+
+    const read = await storedScript(documents);
+    documents.write(
+      'document:script-1',
+      edited(read, { op: 'edit-line', lineId: 'l1', patch: { text: 'The agent got here first.' } }),
+    );
+    click(field('Line 1a'));
+    typeInto(field('Line 1a'), 'The person wrote this.');
+    blur(field('Line 1a'));
+    await settle();
+
+    const conflict = words(find(CONFLICT));
+    expect(conflict).toContain('Line 1a was changed by someone else');
+    expect(conflict).not.toMatch(/"l1"|cards\[|line_id/);
+  });
+
+  it('says the person’s words are kept, and that a clash will be asked about', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, sampleScript());
+    mounted = mountPanel({ documents });
+    await settle();
+
+    // A write that cannot go through leaves a draft, which is what makes the
+    // next read keep the person's words rather than replace them.
+    vi.spyOn(documents, 'update').mockRejectedValue(new Error('the connection went away'));
+    click(field('Line 1a'));
+    typeInto(field('Line 1a'), 'The person wrote this.');
+    blur(field('Line 1a'));
+    await settle();
+
+    const read = await storedScript(documents);
+    documents.write(
+      'document:script-1',
+      edited(read, { op: 'edit-line', lineId: 'l1', patch: { text: 'The agent got here first.' } }),
+    );
+    windowFocus();
+    await settle();
+
+    const notice = words(NOTICE);
+    expect(notice).toMatch(/your words are still here/i);
+    expect(notice).toMatch(/you will be asked which to keep/i);
+    expect(notice).not.toMatch(/put your words over/i);
+    expect(words(SCRIPT_VIEW)).toContain('The person wrote this.');
+  });
+});
+
+describe('making a pickup from a line', () => {
+  it('says it was made, and goes to it rather than making a second', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, sampleScript());
+    mounted = mountPanel({ documents });
+    await settle();
+    expect((await storedScript(documents)).pickups).toHaveLength(0);
+
+    click('[aria-label="Pickup 1b"]');
+    await settle();
+
+    expect(words(NOTICE)).toMatch(/pickup made/i);
+    expect((await storedScript(documents)).pickups).toHaveLength(1);
+    // The row now says the pickup is there, and offers the way to it.
+    expect(words(find('[aria-label="Open pickup 1b"]'))).toBe('Pickup open');
+
+    click('[aria-label="Open pickup 1b"]');
+    await settle();
+
+    expect(find(PICKUPS_VIEW)).not.toBeNull();
+    expect(find('[data-focused="true"]')).not.toBeNull();
+    // A second click made nothing.
+    expect((await storedScript(documents)).pickups).toHaveLength(1);
   });
 });

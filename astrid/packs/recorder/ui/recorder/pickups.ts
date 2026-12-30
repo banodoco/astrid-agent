@@ -91,7 +91,7 @@ export function pickupFromLine(script: Script, lineId: string, draft: PickupDraf
   for (const card of script.cards) {
     if (card.lines.some((line) => line.id === lineId)) return newPickup(card, lineId, draft);
   }
-  throw new ScriptEditError([`line "${lineId}" is not in this script`]);
+  throw new ScriptEditError(['That line is no longer in the script']);
 }
 
 /**
@@ -103,7 +103,7 @@ export function pickupFromCard(script: Script, cardId: string, draft: PickupDraf
   const card = script.cards.find((candidate) => candidate.id === cardId);
   if (!card) throw new ScriptEditError([`card "${cardId}" is not in this script`]);
   const line = card.lines[0];
-  if (!line) throw new ScriptEditError([`card "${cardId}" has no line for a pickup to replace`]);
+  if (!line) throw new ScriptEditError(['That card has no line for a pickup to replace']);
   return newPickup(card, line.id, draft);
 }
 

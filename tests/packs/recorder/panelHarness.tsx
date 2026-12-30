@@ -49,6 +49,8 @@ export const IMPORT_PREVIEW = '[data-testid="astrid-recorder-import-preview"]';
 export const FULLSCREEN_BUTTON = '[aria-label="Full screen Recorder"]';
 export const EXIT_BUTTON = '[aria-label="Back to sidebar"]';
 export const SAVE_WORD = '[data-testid="astrid-recorder-save"]';
+export const NOTICE = '[data-testid="astrid-recorder-notice"]';
+export const TEXT_CONFLICT = '[data-testid="astrid-recorder-text-conflict"]';
 export const POSITION = '[data-testid="rehearse-position"]';
 export const ELAPSED = '[data-testid="rehearse-elapsed"]';
 

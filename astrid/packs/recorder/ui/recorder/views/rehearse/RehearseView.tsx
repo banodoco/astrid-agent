@@ -7,21 +7,28 @@
  * reader is, and the timer runs from the moment the current card appeared against
  * that card's target, so a card that has no target is simply timed.
  *
- * Arrow keys and Space do the same as Next and Previous, but only while the
- * keyboard focus is inside this area, and never while it is in a field or on a
- * button: typing space into a control must not move the rehearsal on. Leaving
- * the view, or the host hiding the panel, stops the timer.
+ * Arrow keys and Space do the same as Next and Previous. The area takes the
+ * keyboard as soon as the view opens, so they work at once, but they are ignored
+ * in a field or on a button: typing space into a control must not move the
+ * rehearsal on. Leaving the view, or the host hiding the panel, stops the timer.
+ *
+ * Where the reader had got to lives above this view (`session.ts`), so leaving
+ * Rehearse for the script and coming back puts them on the same card.
  */
-import { useEffect, useId, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import { openPickups, readPickup } from '../../pickups';
+import type { RehearseSpot } from '../../session';
 import type { Script, ScriptPoint } from '../../script';
 
-export type RehearseMode = 'script' | 'pickups';
+export type RehearseMode = RehearseSpot['mode'];
 
 export interface RehearseViewProps {
   readonly script: Script;
   /** Hidden panels stay mounted; nothing ticks while this is false. */
   readonly visible: boolean;
+  /** Where the reader was, kept by the panel so it survives leaving this view. */
+  readonly spot: RehearseSpot;
+  readonly onSpot: (spot: RehearseSpot) => void;
 }
 
 /** One thing to read: a card, or one open pickup. */
@@ -39,17 +46,20 @@ interface Prompt {
   readonly target: number | null;
 }
 
-export function RehearseView({ script, visible }: RehearseViewProps) {
+export function RehearseView({ script, visible, spot, onSpot }: RehearseViewProps) {
   const modeField = useId();
-  const [mode, setMode] = useState<RehearseMode>('script');
-  const [index, setIndex] = useState(0);
   const [elapsed, setElapsed] = useState(0);
+  const [run, setRun] = useState(0);
+  const area = useRef<HTMLDivElement | null>(null);
+  const mode = spot.mode;
   const prompts = promptsFor(script, mode);
-  const current = prompts[Math.min(index, Math.max(0, prompts.length - 1))];
+  const index = Math.min(spot.index, Math.max(0, prompts.length - 1));
+  const current = prompts[index];
 
+  // The keys belong to this view, so they work the moment it opens.
   useEffect(() => {
-    if (index >= prompts.length) setIndex(0);
-  }, [index, prompts.length]);
+    area.current?.focus();
+  }, []);
 
   useEffect(() => {
     setElapsed(0);
@@ -57,10 +67,10 @@ export function RehearseView({ script, visible }: RehearseViewProps) {
     const started = Date.now();
     const tick = setInterval(() => setElapsed(Date.now() - started), 200);
     return () => clearInterval(tick);
-  }, [visible, mode, index, prompts.length, current?.key]);
+  }, [visible, mode, index, run, prompts.length, current?.key]);
 
   function go(to: number): void {
-    setIndex(Math.max(0, Math.min(prompts.length - 1, to)));
+    onSpot({ mode, index: Math.max(0, Math.min(prompts.length - 1, to)) });
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
@@ -80,6 +90,7 @@ export function RehearseView({ script, visible }: RehearseViewProps) {
 
   return (
     <div
+      ref={area}
       role="group"
       aria-label="Rehearsal"
       tabIndex={0}
@@ -94,10 +105,7 @@ export function RehearseView({ script, visible }: RehearseViewProps) {
         <select
           id={modeField}
           value={mode}
-          onChange={(event) => {
-            setMode(event.target.value === 'pickups' ? 'pickups' : 'script');
-            setIndex(0);
-          }}
+          onChange={(event) => onSpot({ mode: event.target.value === 'pickups' ? 'pickups' : 'script', index: 0 })}
           className="rounded-sm border border-border bg-background px-1 py-0.5 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <option value="script">The whole script</option>
@@ -175,6 +183,13 @@ export function RehearseView({ script, visible }: RehearseViewProps) {
               className="rounded-sm border border-border px-2 py-1 text-[11px] hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               Next
+            </button>
+            <button
+              type="button"
+              onClick={() => setRun((count) => count + 1)}
+              className="rounded-sm border border-border px-2 py-1 text-[11px] hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              Restart
             </button>
             <p className="ml-auto text-[11px] text-muted-foreground">← → or Space</p>
           </div>

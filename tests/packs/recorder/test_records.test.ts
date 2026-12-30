@@ -331,7 +331,7 @@ describe('saving', () => {
     expect(result).toMatchObject({ status: 'conflict', mine: { version: 1 }, theirs: { version: 2 } });
     if (result.status !== 'conflict') throw new Error('expected a conflict');
     expect(result.problems).toEqual([
-      'the script was renamed to "Studio tour, by the agent" in the stored script',
+      'The script was renamed to “Studio tour, by the agent” by someone else',
     ]);
     expect(result.mine.script.title).toBe('The studio, second take');
     expect(result.theirs.script.title).toBe('Studio tour, by the agent');
@@ -371,7 +371,7 @@ describe('saving', () => {
 
     expect(result).toMatchObject({ status: 'conflict', mine: { version: 1 }, theirs: { version: 2 } });
     if (result.status !== 'conflict') throw new Error('expected a conflict');
-    expect(result.problems).toEqual(['line "l1" was edited in the stored script']);
+    expect(result.problems).toEqual(['Line a was changed by someone else']);
     expect(textOf(result.mine.script, 'c1', 'l1')).toBe('l1 by the panel');
     expect(textOf(result.theirs.script, 'c1', 'l1')).toBe('l1 by the agent');
     expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the agent');
@@ -386,7 +386,7 @@ describe('saving', () => {
 
     expect(result).toMatchObject({ status: 'conflict' });
     if (result.status !== 'conflict') throw new Error('expected a conflict');
-    expect(result.problems).toEqual(['line "l1" was moved in the stored script']);
+    expect(result.problems).toEqual(['Line a was moved in the stored script']);
     expect(documents.updates.every((update) => !update.accepted)).toBe(true);
   });
 
@@ -403,7 +403,7 @@ describe('saving', () => {
 
     expect(result).toMatchObject({ status: 'conflict' });
     if (result.status !== 'conflict') throw new Error('expected a conflict');
-    expect(result.problems).toEqual(['line "l2" was deleted from the stored script']);
+    expect(result.problems).toEqual(['Line a was taken out of the stored script']);
   });
 
   it('treats deleting or moving an item the agent edited as a conflict', async () => {
@@ -416,8 +416,8 @@ describe('saving', () => {
     expect(deleted).toMatchObject({ status: 'conflict' });
     expect(moved).toMatchObject({ status: 'conflict' });
     if (deleted.status !== 'conflict' || moved.status !== 'conflict') throw new Error('expected conflicts');
-    expect(deleted.problems).toEqual(['card "c2" was edited in the stored script']);
-    expect(moved.problems).toEqual(['card "c2" was edited in the stored script']);
+    expect(deleted.problems).toEqual(['Card c2 was changed by someone else']);
+    expect(moved.problems).toEqual(['Card c2 was changed by someone else']);
     expect(documents.updates.every((update) => !update.accepted)).toBe(true);
   });
 
@@ -634,8 +634,7 @@ describe('keeping my words', () => {
 
     expect(result.status).toBe('conflict');
     if (result.status !== 'conflict') throw new Error('expected a conflict');
-    expect(result.problems.join('; ')).toContain('line "l1"');
-    expect(result.problems.join('; ')).toContain('deleted');
+    expect(result.problems.join('; ')).toEqual('Line a was taken out of the stored script');
     expect(textOf(result.mine.script, 'c1', 'l1')).toBe('l1 by the panel');
     expect(textOf(store.script(), 'c1', 'l1')).toBe('l1 by the panel');
     expect(store.hasDraft()).toBe(true);

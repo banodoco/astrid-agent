@@ -34,6 +34,7 @@ import {
   editTarget,
   emptyScript,
   locateItem,
+  nameOfItem,
   scriptProblems,
   type Script,
   type ScriptEdit,
@@ -315,6 +316,9 @@ export async function keepMineScript(
  * an item the caller's script has that the stored one no longer has, or an id
  * the stored script has already taken. A different edit to the same item is not
  * one of them — the caller's words win — so nothing here compares values.
+ *
+ * Every reason names the item the way the panel does — "Line 4b was taken out of
+ * the script" — never by its id: these sentences are read by a person.
  */
 function goneProblems(record: Script, edits: readonly ScriptEdit[], stored: Script): string[] {
   const problems: string[] = [];
@@ -326,13 +330,13 @@ function goneProblems(record: Script, edits: readonly ScriptEdit[], stored: Scri
     checked.add(target.id);
     if (target.insert) {
       if (locateItem(stored, target.id)) {
-        problems.push(`${target.kind} "${target.id}" is already in the stored script`);
+        problems.push(`${nameOfItem(record, target.id)} is already in the stored script`);
       }
       continue;
     }
     if (!locateItem(record, target.id)) continue;
     if (!locateItem(stored, target.id)) {
-      problems.push(`${target.kind} "${target.id}" was deleted from the stored script`);
+      problems.push(`${nameOfItem(record, target.id)} was taken out of the stored script`);
     }
   }
   return problems;
@@ -356,14 +360,14 @@ function reapplyProblems(record: Script, edits: readonly ScriptEdit[], stored: S
   const problems: string[] = [];
   const compared = new Set<string>();
   if (edits.some((edit) => editTarget(edit).kind === 'script') && record.title !== stored.title) {
-    problems.push(`the script was renamed to "${stored.title}" in the stored script`);
+    problems.push(`The script was renamed to “${stored.title === '' ? 'Untitled script' : stored.title}” by someone else`);
   }
   for (const edit of edits) {
     const target = editTarget(edit);
     if (target.kind === 'script') continue;
     if (target.insert) {
       if (locateItem(stored, target.id)) {
-        problems.push(`${target.kind} "${target.id}" was added to the stored script too`);
+        problems.push(`${nameOfItem(record, target.id)} was added to the stored script too`);
       }
       continue;
     }
@@ -373,15 +377,15 @@ function reapplyProblems(record: Script, edits: readonly ScriptEdit[], stored: S
     if (!before) continue;
     const now = locateItem(stored, target.id);
     if (!now || now.kind !== before.kind) {
-      problems.push(`${target.kind} "${target.id}" was deleted from the stored script`);
+      problems.push(`${nameOfItem(record, target.id)} was taken out of the stored script`);
       continue;
     }
     if (before.index !== now.index || before.parentId !== now.parentId) {
-      problems.push(`${target.kind} "${target.id}" was moved in the stored script`);
+      problems.push(`${nameOfItem(record, target.id)} was moved in the stored script`);
       continue;
     }
     if (!sameJson(before.value, now.value)) {
-      problems.push(`${target.kind} "${target.id}" was edited in the stored script`);
+      problems.push(`${nameOfItem(record, target.id)} was changed by someone else`);
     }
   }
   return problems;

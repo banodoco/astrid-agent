@@ -212,22 +212,22 @@ describe('editing', () => {
 describe('what the pack refuses', () => {
   it('refuses an id that is already used in the script', () => {
     expect(refusal(() => insertCard(studioTour(), card('c1', ['l9']), 0))).toEqual([
-      'card id "c1" is already used in this script',
+      'Card c1 is already in the script, so this one cannot be added',
     ]);
   });
 
   it('refuses a pickup whose line is not in the script', () => {
     expect(refusal(() => insertPickup(studioTour(), pickup('pickup-2', 'l9'), 0))).toEqual([
-      'pickups[0].line_id "l9" does not name a line in this script',
+      'Pickup “pickup-2 title” reads a line that is not in the script',
     ]);
   });
 
   it('refuses to delete a line a pickup still replaces, and names the pickup', () => {
     expect(refusal(() => deleteLine(studioTour(), 'l2'))).toEqual([
-      'pickup "pickup-1" replaces line "l2"; delete or dismiss it first',
+      'Pickup “pickup-1 title” replaces Line a; take it out or dismiss it first',
     ]);
     expect(refusal(() => deleteCard(studioTour(), 'c1'))).toEqual([
-      'pickup "pickup-1" replaces a line of card "c1"; delete or dismiss it first',
+      'Pickup “pickup-1 title” replaces a line of Card c1; take it out or dismiss it first',
     ]);
   });
 
@@ -235,10 +235,10 @@ describe('what the pack refuses', () => {
     const still = { kind: 'media' as const, id: 'sha256:abc' };
     expect(
       refusal(() => editCard(studioTour(), 'c1', { visual: { note: 'Wide', media: still, from: 15, to: 12 } })),
-    ).toEqual(['cards[0].visual.from must be before cards[0].visual.to']);
+    ).toEqual(['The media on Card c1 starts at 15 and ends at 12, so it shows nothing']);
     expect(
       refusal(() => editCard(studioTour(), 'c1', { visual: { note: 'Wide', media: still, from: 1, to: null } })),
-    ).toEqual(['cards[0].visual must give media, from and to together, or none of them']);
+    ).toEqual(['The media on Card c1 must give a file, a start and an end together, or none of them']);
     expect(
       editCard(studioTour(), 'c1', { visual: { note: 'Wide', media: still, from: 12.4, to: 15 } }).cards[0]!.visual!.to,
     ).toBe(15);
@@ -246,19 +246,19 @@ describe('what the pack refuses', () => {
 
   it('refuses seconds outside the range the schema cannot state', () => {
     expect(refusal(() => editCard(studioTour(), 'c1', { target_seconds: -1 }))).toEqual([
-      `cards[0].target_seconds must be between 0 and ${MAX_TARGET_SECONDS} seconds`,
+      `The target on Card c1 is -1 seconds, outside the 0 to ${MAX_TARGET_SECONDS} a card allows`,
     ]);
     expect(refusal(() => editPickup(studioTour(), 'pickup-1', { target_seconds: 40000 }))).toEqual([
-      `pickups[0].target_seconds must be between 0 and ${MAX_TARGET_SECONDS} seconds`,
+      `The target on Pickup “pickup-1 title” is 40000 seconds, outside the 0 to ${MAX_TARGET_SECONDS} a card allows`,
     ]);
     expect(editCard(studioTour(), 'c1', { target_seconds: 8 }).cards[0]!.target_seconds).toBe(8);
   });
 
   it('refuses an item that is not there, or an index outside the list', () => {
-    expect(refusal(() => editLine(studioTour(), 'l9', { text: 'x' }))).toEqual(['line "l9" is not in this script']);
-    expect(refusal(() => moveCard(studioTour(), 'c1', 7))).toEqual(['move card to 7 is outside 0..1']);
+    expect(refusal(() => editLine(studioTour(), 'l9', { text: 'x' }))).toEqual(['That line is no longer in the script']);
+    expect(refusal(() => moveCard(studioTour(), 'c1', 7))).toEqual(['There is nothing at position 8 for a card']);
     expect(refusal(() => insertLine(studioTour(), 'c1', { id: 'l9', label: 'c', text: 'x' }, 5))).toEqual([
-      'insert line at 5 is outside 0..2',
+      'There is nothing at position 6 for a line',
     ]);
   });
 });
@@ -276,9 +276,9 @@ describe('the pack checks a stored document too', () => {
       pickups: [pickup('pickup-1', 'l9')],
     };
     expect(scriptProblems(broken)).toEqual([
-      'cards[1].id "c1" is already used by cards[0]',
-      'cards[1].visual.from must be before cards[1].visual.to',
-      'pickups[0].line_id "l9" does not name a line in this script',
+      'Card c1 is recorded as the same item as Card c1, so the script cannot be read safely',
+      'The media on Card c1 starts at 15 and ends at 12, so it shows nothing',
+      'Pickup “pickup-1 title” reads a line that is not in the script',
     ]);
   });
 });

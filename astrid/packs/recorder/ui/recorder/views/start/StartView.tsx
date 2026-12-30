@@ -25,24 +25,30 @@ export interface ImportPreview {
 export interface StartViewProps {
   /** True while the panel is creating the script, so a second click is ignored. */
   readonly busy: boolean;
-  /** Why the last attempt was refused, in the pack's own words. */
-  readonly problems: readonly string[];
   /** The import waiting on Create or Cancel, or `null` when none has been read. */
   readonly preview: ImportPreview | null;
+  /** The script that was open before this view, when there is one to go back to. */
+  readonly back: { readonly title: string } | null;
+  /** Put the script that was open back in front of the person. */
+  readonly onBack: () => void;
   /** Make a script from this text. Empty means it was made; anything else is why not. */
   readonly onMakeScript: (text: string) => Promise<readonly string[]>;
-  /** The two files' text. They are only read; the panel creates nothing yet. */
+  /** The two files' text and names. They are only read; the panel creates nothing yet. */
   readonly onFiles: (cues: string, pickups: string | null) => void;
   readonly onCreate: () => void;
   readonly onCancel: () => void;
 }
 
-export function StartView({ busy, problems, preview, onMakeScript, onFiles, onCreate, onCancel }: StartViewProps) {
+export function StartView({ busy, preview, back, onBack, onMakeScript, onFiles, onCreate, onCancel }: StartViewProps) {
   const pasteField = useId();
   const [text, setText] = useState('');
   const [refused, setRefused] = useState<readonly string[]>([]);
   const [cues, setCues] = useState<string | null>(null);
   const [pickups, setPickups] = useState<string | null>(null);
+  const [names, setNames] = useState<{ readonly cues: string | null; readonly pickups: string | null }>({
+    cues: null,
+    pickups: null,
+  });
 
   async function make(): Promise<void> {
     if (busy) return;
@@ -55,6 +61,7 @@ export function StartView({ busy, problems, preview, onMakeScript, onFiles, onCr
     if (!file) return;
     const read = await file.text();
     setCues(read);
+    setNames((previous) => ({ ...previous, cues: file.name }));
     onFiles(read, pickups);
   }
 
@@ -62,13 +69,23 @@ export function StartView({ busy, problems, preview, onMakeScript, onFiles, onCr
     if (!file) return;
     const read = await file.text();
     setPickups(read);
+    setNames((previous) => ({ ...previous, pickups: file.name }));
     if (cues !== null) onFiles(cues, read);
   }
 
-  const said = [...refused, ...problems];
+  const said = refused;
 
   return (
     <div className="flex flex-col gap-3 px-3 py-3" data-testid="astrid-recorder-start">
+      {back === null ? null : (
+        <button
+          type="button"
+          onClick={onBack}
+          className="self-start rounded-sm px-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          Back to {back.title === '' ? 'the script' : `“${back.title}”`}
+        </button>
+      )}
       <label className="text-xs" htmlFor={pasteField}>
         Paste a script
       </label>
@@ -110,7 +127,11 @@ export function StartView({ busy, problems, preview, onMakeScript, onFiles, onCr
             className="w-full text-[11px] file:mr-2 file:rounded-sm file:border file:border-border file:bg-background file:px-1 file:text-[11px] file:text-foreground"
           />
         </label>
-        <p>Both files are read only. Nothing is created until you say so.</p>
+        <p>
+          {names.cues === null && names.pickups === null
+            ? 'Both files are read only. Nothing is created until you say so.'
+            : `Read ${[names.cues, names.pickups].filter((name) => name !== null).join(' and ')}. Nothing is created until you say so.`}
+        </p>
       </div>
 
       <p className="text-[11px] leading-relaxed text-muted-foreground">
