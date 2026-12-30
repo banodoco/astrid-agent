@@ -46,6 +46,18 @@ def log(message: str) -> None:
     print(f"astrid-mcp: {message}", file=sys.stderr, flush=True)
 
 
+def product_command() -> list[str]:
+    """The argv prefix that runs one Astrid product command.
+
+    The installed console script when this interpreter has one, and otherwise
+    ``python -m astrid`` — the executable package gateway, which is what a
+    checkout has instead. ``python -m astrid.core.gateway`` is not an option:
+    that package has no ``__main__``.
+    """
+    executable = Path(sys.executable).with_name("astrid-tools")
+    return [str(executable)] if executable.exists() else [sys.executable, "-m", "astrid"]
+
+
 # --- tools from the CLI parsers ---------------------------------------------
 
 def _leaves(parser: argparse.ArgumentParser, path: tuple[str, ...], summary: str):
@@ -307,8 +319,7 @@ def call_tool(tool: dict[str, Any], arguments: dict[str, Any], state: dict[str, 
             argv = argv_for(tool, arguments, workdir, outputs)
         except (TypeError, ValueError) as exc:
             return _text(f"invalid arguments: {exc}", error=True)
-        executable = Path(sys.executable).with_name("astrid-tools")
-        command = [str(executable)] if executable.exists() else [sys.executable, "-m", "astrid.core.gateway"]
+        command = product_command()
         if tool["path"] == ("engines", "install"):
             deadline = arguments.get("deadline")
             if (isinstance(deadline, bool) or not isinstance(deadline, (int, float))
@@ -375,9 +386,7 @@ def _comfy_workflow_import(arguments: dict[str, Any], workdir: Path) -> dict[str
         return _text(f"{name} is not JSON", error=True)
     target = workdir / name
     target.write_bytes(raw)
-    executable = Path(sys.executable).with_name("astrid-tools")
-    command = [str(executable)] if executable.exists() else [sys.executable, "-m", "astrid.core.gateway"]
-    done = _run([*command, "media", "import", str(target), "--project", project, "--json"], Path.cwd())
+    done = _run([*product_command(), "media", "import", str(target), "--project", project, "--json"], Path.cwd())
     return done if isinstance(done, dict) else _cli_result(done)
 
 

@@ -108,6 +108,44 @@ def _normalise_starter_roles(roles: tuple[str, ...] | list[str] | None) -> tuple
     return tuple(normalized)
 
 
+# The manifest fields a person edits by hand. PyYAML writes a plain scalar that
+# folds at eighty columns and stops being YAML the moment an edit introduces
+# ": " — a colon is the whole reason these are written single-quoted instead.
+_EDITABLE_SCALAR_KEYS = frozenset({"name", "description", "purpose", "summary"})
+
+
+class _QuotedScalar(str):
+    """A manifest scalar written single-quoted, so an edit cannot break the file."""
+
+
+class _ManifestDumper(yaml.SafeDumper):
+    """The dumper behind ``pack.yaml``, which quotes the fields people edit."""
+
+
+_ManifestDumper.add_representer(
+    _QuotedScalar, lambda dumper, data: dumper.represent_scalar("tag:yaml.org,2002:str", str(data), style="'")
+)
+
+
+def _quote_editable_scalars(value: Any) -> Any:
+    """Wrap each editable manifest scalar, leaving every other value as written."""
+    if isinstance(value, dict):
+        return {
+            key: _QuotedScalar(item)
+            if isinstance(item, str) and key in _EDITABLE_SCALAR_KEYS
+            else _quote_editable_scalars(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_quote_editable_scalars(item) for item in value]
+    return value
+
+
+def _manifest_yaml(manifest: dict[str, Any]) -> str:
+    """Render one scaffolded ``pack.yaml``."""
+    return yaml.dump(_quote_editable_scalars(manifest), Dumper=_ManifestDumper, sort_keys=False)
+
+
 def _starter_target(
     pack_id: str,
     *,
@@ -1234,7 +1272,16 @@ def _validation_errors(pack_root: Path, schema_errors: list[str]) -> list[str]:
         # astrid_video) is checked as itself, not as one of its siblings.
         candidate = pack_root
         named_roots = {pack_root.resolve(): declared_id}
-    compatibility_scan = scan_configured_packs((candidate,), include_hidden=True, named_roots=named_roots)
+    try:
+        compatibility_scan = scan_configured_packs((candidate,), include_hidden=True, named_roots=named_roots)
+    except PackValidationError:
+        # A folder whose id is already installed collides with that copy and
+        # refuses the whole scan. The pack being checked is this folder, so read
+        # it on its own: an author must be able to validate their own edit.
+        compatibility_scan = scan_configured_packs(
+            (pack_root,), include_hidden=True,
+            named_roots={pack_root.resolve(): declared_id} if declared_id else None,
+        )
     incompatible = next(
         (record for record in compatibility_scan.quarantined if record.pack_dir.resolve() == pack_root.resolve()),
         None,
@@ -1363,10 +1410,7 @@ def _create_pack_skeleton(
         roles=selected_roles,
         dependency=dependency.strip(),
     )
-    (target / "pack.yaml").write_text(
-        yaml.safe_dump(manifest, sort_keys=False),
-        encoding="utf-8",
-    )
+    (target / "pack.yaml").write_text(_manifest_yaml(manifest), encoding="utf-8")
     files = _starter_files(
         pack_id,
         pack_name,
@@ -1403,9 +1447,7 @@ def _create_pack_skeleton(
             if resolved.owner not in packs:
                 packs.append(resolved.owner)
             dependencies["packs"] = packs
-        (target / "pack.yaml").write_text(
-            yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8",
-        )
+        (target / "pack.yaml").write_text(_manifest_yaml(manifest), encoding="utf-8")
     for relative, content in files.items():
         path = target / relative
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -50,6 +50,10 @@ _EDITOR_SDK = "@astrid/editor-sdk"
 
 # The one extension API version the current editor host speaks.
 EDITOR_API_VERSION = 1
+# The one host that mounts an installed editor extension, and the manifest
+# declaration that names its API version (see ``read_editor_entry``).
+_EDITOR_TARGET = "video-editor"
+_EDITOR_COMPATIBILITY: Mapping[str, Any] = {"sdk": "1"}
 # Beside the entry, exactly one of these names the extension.
 MANIFEST_FILE_NAMES = ("astrid-extension.json", "extension.json")
 # Packs the App's own build compiles from this checkout.
@@ -106,6 +110,23 @@ def read_editor_entry(
 
     name = editors[0]
     location = f"ui.{name}"
+    # The one editor host that mounts an installed extension, and the one API
+    # version it speaks; the App's build refuses anything else
+    # (``scripts/gen_editor_extension_catalog.py``), and a pack that names another
+    # host installs and then never appears. ``ui.<name>.type: tool`` is a separate
+    # host projection and is not read here.
+    declared_target = ui[name].get("target", _EDITOR_TARGET)
+    if declared_target != _EDITOR_TARGET:
+        return None, [
+            f"{location}.target must be {_EDITOR_TARGET!r} or omitted (the one host that mounts an "
+            f"installed editor extension), not {declared_target!r}."
+        ]
+    compatibility = ui[name].get("compatibility", _EDITOR_COMPATIBILITY)
+    if compatibility != _EDITOR_COMPATIBILITY:
+        return None, [
+            f"{location}.compatibility must be omitted or {_EDITOR_COMPATIBILITY!r} (the extension API "
+            f"the current editor host speaks), not {compatibility!r}."
+        ]
     entry = ui[name].get("entry")
     parts = PurePosixPath(entry).parts if isinstance(entry, str) else ()
     if (

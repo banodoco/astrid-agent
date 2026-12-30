@@ -183,6 +183,20 @@ REFUSALS: list[tuple[str, Callable[[Path], None], str]] = [
     ("version is not a version", lambda root: rewrite_manifest(root, version="v1"), "manifest version"),
     ("contributions is not a list", lambda root: rewrite_manifest(root, contributions={}), "contributions must be a list"),
     (
+        "manifest targets another host",
+        lambda root: rewrite_manifest_yaml(
+            root, lambda t: t.replace("    target: video-editor\n", "    target: astrid\n")
+        ),
+        "must be 'video-editor' or omitted",
+    ),
+    (
+        "manifest declares another SDK line",
+        lambda root: rewrite_manifest_yaml(
+            root, lambda t: t.replace("      sdk: '1'\n", "      sdk: '2'\n")
+        ),
+        "must be omitted or {'sdk': '1'}",
+    ),
+    (
         "entry does not import the editor SDK",
         lambda root: rewrite_entry(root, lambda t: t.replace("@astrid/editor-sdk", "./notes")),
         "must import the editor SDK",

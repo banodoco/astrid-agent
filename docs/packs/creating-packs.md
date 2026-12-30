@@ -263,6 +263,11 @@ documents:
     schema: docs/references/settings.schema.json
 ```
 
+`examples/packs/field_notes` is the worked example of a pack that owns project
+data — one declared format, its JSON Schema, and shared good and bad content for
+both — while `python3 -m astrid.core.pack.cli new <id> --role ui` is the
+starting point that writes a working `documents.note` declaration for you.
+
 `format_version` is an integer of at least 1 or a non-blank string. Keep code,
 schemas, assets and static defaults as ordinary declared resources, and put a
 pack's mutable per-project configuration in the Runtime document. The Runtime
@@ -957,11 +962,19 @@ live outside `astrid/packs/`); see [`examples/README.md`](../../examples/README.
 - `text_digest`: agent-in-the-loop text pipelines.
 - `text_review`: machine summary plus agent verdict.
 - `media`: actions, a JSON Schema, and a rendering element resource.
+- `field_notes`: a pack that owns project data — the format, the schema and its
+  shared good and bad examples.
 
 ```bash
 python3 -m astrid.core.pack.cli validate examples/packs/minimal
 python3 -m astrid.core.pack.cli validate examples/packs/media
+python3 -m astrid.core.pack.cli validate examples/packs/field_notes
 ```
+
+Running these commands from a source checkout needs both checkouts on
+`PYTHONPATH` (`export PYTHONPATH=/path/to/astrid-agent:/path/to/astrid-runtime`)
+until the packages are installed; see
+[Run Astrid from source](../setup/run-from-source.md).
 
 ## Related guides
 

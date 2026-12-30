@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -128,6 +129,71 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
     return stop
 
 
+# The pack host's entry point, run from a checkout instead of an installation. The
+# Runtime starts a declared service on the declaration's own interpreter and discards
+# the caller's ``PYTHONPATH`` (``runtime_protocol/services.py``), so a service whose
+# product is a checkout must name its roots itself. ``alter_sys`` is what makes this
+# the ``-m astrid.core.execution.generic_host`` run rather than a second copy of it:
+# the module registers itself under its dotted name, which the ``--service`` branch
+# and ``run_pack_host_foreground`` both rely on.
+_PACK_HOST_MODULE = "astrid.core.execution.generic_host"
+_PACK_HOST_BOOTSTRAP = (
+    "import json,runpy,sys;sys.path[:0]=json.loads(sys.argv.pop(1));"
+    f"runpy.run_module({_PACK_HOST_MODULE!r},run_name='__main__',alter_sys=True)"
+)
+
+
+def _imported_root(name: str) -> Path | None:
+    """The directory *name* is imported from in this process, or ``None`` if it is not importable."""
+    import importlib.util
+
+    module = sys.modules.get(name)
+    spec = getattr(module, "__spec__", None)
+    if spec is None:
+        try:
+            spec = importlib.util.find_spec(name)
+        except (ImportError, ValueError):
+            return None
+    origin = getattr(spec, "origin", None)
+    if not isinstance(origin, str) or not origin.endswith(".py"):
+        return None
+    return Path(origin).resolve().parent.parent
+
+
+# Asked without ``PYTHONPATH``, like the Runtime asks it: an installed product (including an
+# editable install in the declared environment) answers yes and needs nothing from here.
+_PRODUCT_PROBE = (
+    "import importlib.util,sys;sys.exit(0 if all("
+    "importlib.util.find_spec(name) for name in ('astrid','runtime_protocol')) else 1)"
+)
+
+
+def _declared_interpreter_imports_product(python: str) -> bool:
+    """Whether *python* imports the pack host's product with no help from this process."""
+    environment = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    try:
+        done = subprocess.run(
+            [python, "-E", "-c", _PRODUCT_PROBE], env=environment, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=120, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def _declared_checkout_roots(python: str) -> tuple[str, ...]:
+    """The checkout roots the pack host needs, empty when *python* has the product installed.
+
+    A declaration is only as good as the interpreter running it, so this asks that
+    interpreter rather than guessing from the layout: an installation in its own
+    environment keeps the plain ``-m`` form and the declaration is unchanged.
+    """
+    if _declared_interpreter_imports_product(python):
+        return ()
+    roots = (_imported_root("astrid"), _imported_root("runtime_protocol"))
+    return tuple(dict.fromkeys(str(root) for root in roots if root is not None))
+
+
 def service_declaration(
     *, source_checkout: Path, data_root: Path, python: str | None = None, bun: str | None = None,
     chat_cwd: Path | None = None,
@@ -176,9 +242,16 @@ def service_declaration(
     # Resolve it at declaration time so the supervised bridge cannot select an
     # older launcher through the Scheduled Task's inherited PATH.
     default_agent_command = str(Path(python).with_name("astrid.exe")) if sys.platform == "win32" else "astrid"
+    checkout_roots = _declared_checkout_roots(python)
+    pack_host = [python, "-X", "utf8"]
+    pack_host += (
+        ["-c", _PACK_HOST_BOOTSTRAP, json.dumps(list(checkout_roots))] if checkout_roots
+        else ["-m", _PACK_HOST_MODULE]
+    )
+    pack_host += ["--service", "--source-checkout", str(source_checkout),
+                  "--support-root", str(discovery.parent)]
     return {"version": 1, "services": [
-        {"name": "pack-host", "argv": [python, "-X", "utf8", "-m", "astrid.core.execution.generic_host", "--service",
-            "--source-checkout", str(source_checkout), "--support-root", str(discovery.parent)],
+        {"name": "pack-host", "argv": pack_host,
             "env": {**host_env, "ASTRID_PACK_HOST_PYTHON": python}, "restart": "always",
             "ready": {"file": "generic-host.ready.json", "timeout_seconds": 300}},
         {"name": "chat", "argv": [bun, str(Path(__file__).parent / "chat" / "service.mjs")],
