@@ -98,8 +98,40 @@ async function openStudioTour(): Promise<{ documents: FakeDocuments; record: Scr
   return { documents, record: await readRecord(documents) };
 }
 
+/**
+ * A surface that holds its writes until the test lets them through, so a save can
+ * be held in flight while the person keeps typing. Releasing lets every later
+ * write through as well.
+ */
+function gatedUpdates(documents: FakeDocuments): {
+  readonly surface: ScriptDocuments;
+  readonly waiting: () => number;
+  readonly release: () => void;
+} {
+  const waiting: (() => void)[] = [];
+  let open = false;
+  return {
+    surface: {
+      ...documents,
+      async update(documentId, content, expectedVersion) {
+        if (!open) {
+          // The runtime here has no `Promise.withResolvers`, so the gate keeps its own.
+          await new Promise<void>((resolve) => waiting.push(resolve));
+        }
+        return documents.update(documentId, content, expectedVersion);
+      },
+    },
+    waiting: () => waiting.length,
+    release: () => {
+      open = true;
+      for (const resolve of waiting.splice(0)) resolve();
+    },
+  };
+}
+
 const panelEdit: ScriptEdit = { op: 'edit-line', lineId: 'l1', patch: { text: 'l1 by the panel' } };
 const agentEdit: ScriptEdit = { op: 'edit-line', lineId: 'l3', patch: { text: 'l3 by the agent' } };
+const laterEdit: ScriptEdit = { op: 'edit-line', lineId: 'l3', patch: { text: 'l3, typed while saving' } };
 
 describe('listing scripts', () => {
   it('follows every page, not only the first', async () => {
@@ -234,6 +266,69 @@ describe('saving', () => {
     expect(documents.updates.map((update) => update.expectedVersion)).toEqual([1, 1, 2]);
     // The same script either way round: neither order can lose the other's edit.
     expect(storedScript(documents)).toEqual(applyEdit(applyEdit(record.script, panelEdit), agentEdit));
+  });
+
+  it('reapplies a line the panel edited twice, next to an unrelated agent edit', async () => {
+    const { documents, record } = await openStudioTour();
+    documents.write(SCRIPT_ID, applyEdit(record.script, agentEdit));
+
+    const result = await saveScript(
+      documents,
+      record,
+      [{ op: 'edit-line', lineId: 'l1', patch: { text: 'l1, first pass' } }, panelEdit],
+      noSchemaRules,
+    );
+
+    // Both edits are the panel's own: the earlier one is not a second writer of `l1`.
+    expect(result).toMatchObject({ status: 'saved', record: { version: 3 } });
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
+    expect(textOf(storedScript(documents), 'c2', 'l3')).toBe('l3 by the agent');
+  });
+
+  it('reapplies an inserted card followed by an edit to a later card', async () => {
+    const { documents, record } = await openStudioTour();
+    documents.write(SCRIPT_ID, editCard(record.script, 'c1', { title: 'c1 by the agent' }));
+
+    const result = await saveScript(
+      documents,
+      record,
+      [
+        { op: 'insert-card', card: card('c9', ['l9']), at: 0 },
+        { op: 'edit-card', cardId: 'c2', patch: { title: 'c2 by the panel' } },
+      ],
+      noSchemaRules,
+    );
+
+    // The insert is the panel's own, and it moves `c2` along by one; that is not
+    // the agent moving it.
+    expect(result).toMatchObject({ status: 'saved', record: { version: 3 } });
+    expect(storedScript(documents).cards.map((item) => item.id)).toEqual(['c9', 'c1', 'c2']);
+    expect(storedScript(documents).cards[1]!.title).toBe('c1 by the agent');
+    expect(storedScript(documents).cards[2]!.title).toBe('c2 by the panel');
+  });
+
+  it('reads an answer that was lost as saved, not as a conflict with its own text', async () => {
+    const { documents, record } = await openStudioTour();
+    // The write lands, but its answer never gets back to the caller.
+    const lossy: ScriptDocuments = {
+      ...documents,
+      async update(documentId, content) {
+        documents.write(documentId, content);
+        throw new Error('the connection dropped before the answer arrived');
+      },
+    };
+
+    await expect(saveScript(lossy, record, [panelEdit], noSchemaRules)).rejects.toThrow(/connection dropped/);
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
+
+    const retried = await saveScript(documents, record, [panelEdit], noSchemaRules);
+
+    // The retry is stale, but what is stored is what it sent: saved, and no
+    // second write landed.
+    expect(retried).toMatchObject({ status: 'saved', record: { version: 2 } });
+    expect(documents.updates).toHaveLength(1);
+    expect(documents.updates.every((update) => !update.accepted)).toBe(true);
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
   });
 
   it('shows both versions when the same line was edited on both sides, and writes neither', async () => {
@@ -413,6 +508,50 @@ describe('the open script', () => {
     expect(store.hasDraft()).toBe(true);
     expect(documents.updates.every((update) => !update.accepted)).toBe(true);
     expect(storedScript(documents).schema).toBe('recorder.script/v2');
+  });
+
+  it('keeps an edit made while a save is in flight, and joins a second save to the first', async () => {
+    const { documents, record } = await openStudioTour();
+    const gate = gatedUpdates(documents);
+    const store = openScriptStore(gate.surface, record, noSchemaRules);
+    store.apply(panelEdit);
+
+    const inFlight = store.save();
+    expect(gate.waiting()).toBe(1);
+    store.apply(laterEdit);
+    const joined = store.save();
+
+    gate.release();
+    expect(await inFlight).toMatchObject({ status: 'saved', record: { version: 2 } });
+    // One draft means one write: the second call joined the one in flight.
+    expect(documents.updates).toHaveLength(1);
+    expect(joined).toBe(inFlight);
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
+    // The later edit is the draft now, not something the saved one carried away.
+    expect(store.hasDraft()).toBe(true);
+    expect(textOf(store.script(), 'c2', 'l3')).toBe('l3, typed while saving');
+
+    expect(await store.save()).toMatchObject({ status: 'saved', record: { version: 3 } });
+    expect(store.hasDraft()).toBe(false);
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
+    expect(textOf(storedScript(documents), 'c2', 'l3')).toBe('l3, typed while saving');
+  });
+
+  it('leaves a consistent script when the draft is discarded while a save is in flight', async () => {
+    const { documents, record } = await openStudioTour();
+    const gate = gatedUpdates(documents);
+    const store = openScriptStore(gate.surface, record, noSchemaRules);
+    store.apply(panelEdit);
+
+    const inFlight = store.save();
+    store.discard();
+    gate.release();
+
+    expect(await inFlight).toMatchObject({ status: 'saved', record: { version: 2 } });
+    expect(store.hasDraft()).toBe(false);
+    // The store is on what was written, not on the version it was read at.
+    expect(textOf(store.script(), 'c1', 'l1')).toBe('l1 by the panel');
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
   });
 
   it('lets a refused edit leave the draft exactly as it was', async () => {
