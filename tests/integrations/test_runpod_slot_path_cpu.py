@@ -519,7 +519,13 @@ _SLOT_PARAMS = [
 def test_default_slot_through_the_runpod_machine(slot, tmp_path, monkeypatch, real_runtime, tuple_sources):
     modality, mode = slot
     def call(facade, controls, tmp):
-        inputs = dict(PROMPTS[slot])
+        inputs = dict(PROMPTS.get(slot, {}))
+        if slot == ("audio", "transcribe"):
+            import subprocess
+            audio = tmp / "source.wav"
+            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                            "sine=frequency=440:duration=1", str(audio)], check=True, timeout=60)
+            inputs["audio_ref"] = str(audio)
         if modality == "image" and mode == "edit":
             source = tmp / "source.png"
             from PIL import Image
@@ -835,7 +841,9 @@ def test_capability_reaches_generation_on_each_target(capability, target_kind, a
         assets.write_text(json.dumps({request["media"][0]["asset"]["id"]: str(source), "source": str(source)}))
         h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
                                      / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
-        h3_classes |= _h3_built_classes(H3_REQUEST, json.loads(assets.read_text()), tmp_path)
+        registry_cache = tmp_path / "vibecomfy-registry-cache"
+        monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
+        h3_classes |= _h3_built_classes(H3_REQUEST, json.loads(assets.read_text()), tmp_path, registry_cache)
         def call(facade, controls, tmp):
             return facade.video(entry="h3", request=str(H3_REQUEST), asset_map=str(assets), **controls)
         drive = dict(extra_classes=h3_classes, call=call, machine_identity=True, h3_output=True)
@@ -901,7 +909,9 @@ def test_h3_facade_passes_its_after_outputs_job_and_the_hook_composes_the_candid
     assets_path.write_text(json.dumps(assets))
     h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
                                  / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
-    h3_classes |= _h3_built_classes(H3_REQUEST, assets, tmp_path)
+    registry_cache = tmp_path / "vibecomfy-registry-cache"
+    monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
+    h3_classes |= _h3_built_classes(H3_REQUEST, assets, tmp_path, registry_cache)
     captured = {}
 
     class Stop(Exception):
