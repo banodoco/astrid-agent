@@ -88,9 +88,17 @@ def captured_pack_command(selected, argv: list[str]) -> str:
     """Encode a Runtime-selected Python command for the one ``--pack-command`` route."""
     from astrid.core.pack.identity import pack_digest
 
-    root, pack_id = _selected_pack_identity(selected)
-    return json.dumps({"pack_id": pack_id, "root": str(root),
-                       "source_digest": pack_digest(root), "argv": list(argv)})
+    root = Path(selected.get("snapshot_root") or selected["source"]["root"])
+    control = {"pack_id": root.name, "root": str(root),
+               "source_digest": pack_digest(root), "argv": list(argv)}
+    if "snapshot_root" in selected:
+        # The private descriptor binds this copy to its installed owner. Carry
+        # that relationship to the existing digest/custody-checked importer.
+        entry = {"root": str(root), "source_digest": control["source_digest"]}
+        control["map"] = {root.name: entry}
+        control["verified_relocations"] = {
+            root.name: {"original_root": selected["source"]["root"], **entry}}
+    return json.dumps(control)
 
 
 def _captured_pack_relocation(record, pack_id: str, pack_root: Path, digest: str):

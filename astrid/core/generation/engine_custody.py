@@ -6,15 +6,11 @@ The session marker fences owner loss. It never authorizes PID adoption.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-from concurrent.futures import CancelledError
-from dataclasses import asdict, replace
 import hashlib
-import logging
 import json
+import logging
 import math
 import os
-from pathlib import Path
 import re
 import select
 import signal
@@ -27,26 +23,42 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import CancelledError
+from contextlib import contextmanager
+from dataclasses import asdict, replace
+from pathlib import Path
 from typing import Callable
 
 from runtime_protocol import platform as native
 
 from astrid.core.execution.process_group import (
-    process_birth_identity, held_child_birth_identity, _zombie_birth_identity,
+    _zombie_birth_identity,
+    held_child_birth_identity,
     linux_birth_scope,
+    process_birth_identity,
 )
 
 from . import engine_recipe as recipes
 from ._engine_python_bootstrap import engine_child_env, engine_process_env
 from ._engine_target_files import _TargetFiles
 from .engine_contracts import (
-    CommandRequest, CommandResult, CustodyUnresolved, DeadlineExceeded,
-    EndpointHealthError, EndpointOwnershipError, EngineError, IntegrityError,
-    RecipeValidationError, UnsafePathError, UnsupportedPlatform, effective_models_root,
-    custody_message, engine_reason,
+    CommandRequest,
+    CommandResult,
+    CustodyUnresolved,
+    DeadlineExceeded,
+    EndpointHealthError,
+    EndpointOwnershipError,
+    EngineError,
+    IntegrityError,
+    RecipeValidationError,
+    UnsafePathError,
+    UnsupportedPlatform,
+    custody_message,
+    effective_models_root,
+    engine_reason,
 )
-from .engine_runner import _json, _object_info_sha256, _root, _sha, helper_manifest
 from .engine_platforms import LinuxPlatformAdapter
+from .engine_runner import _json, _object_info_sha256, _root, _sha, helper_manifest
 
 _SCHEMA = "astrid.engine-service.v1"
 _FRAME_LIMIT = 16 * 1024 * 1024
@@ -666,39 +678,35 @@ def _flock_reliable(fd):
 
 
 def _owner_process_state(marker):
-    """Return positive incarnation evidence; an unreadable pid proves nothing."""
+    """Return positive scoped incarnation evidence; legacy markers are diagnostic."""
+
     pod_id = marker.get("pod_id")
     current_pod = os.environ.get("RUNPOD_POD_ID")
+    process = marker.get("process")
+    if process is not None and (not isinstance(process, dict) or set(process) != {"pid", "birth_id"}
+                                or linux_birth_scope(process["birth_id"]) is None):
+        return "unknown", "none"
     if (isinstance(pod_id, str) and isinstance(current_pod, str)
             and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", pod_id)
             and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", current_pod) and pod_id != current_pod):
         return "dead", "different_pod"
-    process = marker.get("process")
-    if not isinstance(process, dict) or set(process) != {"pid", "birth_id"}:
+    if process is None:
         return "unknown", "none"
     pid, birth = process["pid"], process["birth_id"]
-    if type(pid) is not int or pid <= 0 or not isinstance(birth, str):
-        return "unknown", "none"
-    if not sys.platform.startswith("linux"):
-        # Windows and Darwin record a ``ps lstart`` token, not the Linux scope.
-        return "unknown", "none"
     scope = linux_birth_scope(birth)
-    if scope is None:
-        # Only the complete canonical scope names an incarnation; the retired
-        # ``<boot_id>:<ticks>`` token carries no PID namespace and proves nothing.
+    if type(pid) is not int or pid <= 0 or scope is None:
         return "unknown", "none"
     current = linux_birth_scope(process_birth_identity())
-    if current is None:
+    if current is None or scope[2] != current[2]:
         return "unknown", "none"
-    if scope[1] != current[1]:  # kernel boot id
+    if scope[1] != current[1]:
         return "dead", "boot_id"
     observed = process_birth_identity(pid) or process_birth_identity(pid)
     if observed:
-        # Both are validated canonical scopes, so equal tokens share start
-        # ticks, boot and PID namespace: one incarnation.
-        return ("alive" if observed == birth else "dead"), "pid_start_ticks"
-    # The shared helper deliberately collapses absent, zombie and unreadable.
-    # Only ENOENT or a witnessed zombie disambiguates death from failed reads.
+        match = native.process_birth_matches(birth, observed)
+        if match is not None:
+            return ("alive" if match else "dead"), "pid_start_ticks"
+        return "unknown", "none"
     if _zombie_birth_identity(pid) == birth:
         return "dead", "pid_start_ticks"
     try:
@@ -1044,9 +1052,11 @@ def _command(value, deadline):
 
 
 def _vibe_birth(pid):
-    # VibeComfy's Linux session registry uses /proc start ticks (native custody
-    # independently retains boot+ticks and pidfds). This is observation only.
-    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    from astrid.core.execution.vibecomfy_engine_adapter import linux_registry_birth
+    ticks = linux_registry_birth(pid)
+    if ticks is None:
+        raise OSError("VibeComfy registry process is not live")
+    return ticks
 
 
 def _listener_owned(process, port):

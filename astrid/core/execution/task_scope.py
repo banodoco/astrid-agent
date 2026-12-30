@@ -152,6 +152,11 @@ def reap_orphans(path: Path | str) -> list[str]:
     for entry in entries if isinstance(entries, list) else []:
         try:
             pid, pgid, start = int(entry["pid"]), int(entry["pgid"]), entry.get("start")
+            if sys.platform.startswith("linux"):
+                outcome, adopted = pg.adopt_release17_linux_birth(pid, start)
+                if outcome == "ended":
+                    continue  # recorded under another boot: the group cannot exist now
+                start = adopted or start  # an unadopted record still cannot authorize a signal
             census = pg._process_snapshot()
             if not census:
                 remaining.append(entry)
@@ -196,7 +201,12 @@ def spawn_for_host(argv: Sequence[str], **kwargs: Any) -> subprocess.Popen:
 
 def spawn(argv: Sequence[str], **popen_kwargs: Any) -> subprocess.Popen:
     """Start ``argv`` as the leader of a new session and group."""
+    from astrid.core.execution.process_group import _record_launch_ancestors
+
+    # Before the tree exists no orphan of it can exist: record who can adopt one.
+    launch_ancestors = _record_launch_ancestors()
     process = platform.spawn_tree(list(argv), **{**popen_kwargs, "start_new_session": True})
+    setattr(process, "_astrid_launch_ancestors", launch_ancestors)
     setattr(process, "_astrid_task_scope", True)
     birth = _birth(process.pid)
     setattr(process, "_astrid_scope_birth", birth)

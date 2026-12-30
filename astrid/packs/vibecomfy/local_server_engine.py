@@ -97,7 +97,10 @@ def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str,
         validate_api_link_shapes,
     )
 
-    from astrid.core.generation.backends.comfy_schema import TargetSchemaProvider, WorkflowSchemaCapture
+    from astrid.core.generation.backends.comfy_schema import (
+        TargetSchemaProvider,
+        WorkflowSchemaCapture,
+    )
     from astrid.core.generation.backends.comfy_target import ComfyTarget, ComfyTargetClient
 
     client = client if client is not None else ComfyTargetClient(ComfyTarget(url, "attached"))

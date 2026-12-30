@@ -5,8 +5,9 @@ import copy
 import re
 from typing import Any
 
-from astrid.core.generation.backends.comfy_target import scoped_object_info_classes
 from vibecomfy.schema.provider import TargetSchemaProvider as _TargetSchemaProvider
+
+from astrid.core.generation.backends.comfy_target import scoped_object_info_classes
 
 
 class WorkflowSchemaCapture:

@@ -725,7 +725,7 @@ def test_host_only_cleanup_wrong_owner_binding_never_calls_shutdown(tmp_path):
             'operation_id':'other','channel_id':'ch','owner_epoch':'epoch'})
 
 
-@pytest.mark.parametrize('boot_case', ['pretty', 'compact', 'raw_digest', 'wrong_semantic', 'malformed_pin', 'corrupt', 'outside', 'symlink', 'symlink_parent', 'wrong_peer'])
+@pytest.mark.parametrize('boot_case', ['pretty', 'compact', 'raw_digest', 'wrong_semantic', 'malformed_pin', 'corrupt', 'outside', 'symlink', 'symlink_parent', 'wrong_peer', 'wrong_closure'])
 def test_host_only_private_prepare_never_allocates_engine_and_rejects_replay(tmp_path,monkeypatch,boot_case):
     from types import SimpleNamespace
     from astrid.core.execution import generic_host as module
@@ -762,12 +762,25 @@ def test_host_only_private_prepare_never_allocates_engine_and_rejects_replay(tmp
         'support_root':str(support),'machine_id':'machine','host_executable':str(executable),'host_artifact_digest':'sha256:'+module.hashlib.sha256(executable.read_bytes()).hexdigest(),
         'session_config_digest':module._handoff_digest(launch),'profile_revision':'revision','profile_digest':'sha256:'+'1'*64,'release_digest':'sha256:'+'2'*64,
         'host_protocol':{'version':module.CURRENT_ROLES_VERSION,'module':'astrid.core.execution.generic_host','source_closure_digest':'3'*64},'host_launch':launch}
-    monkeypatch.setattr(module,'source_checkout_closure_digest',lambda path:'3'*64)
+    monkeypatch.setattr(module,'source_checkout_closure_digest',lambda path:('4' if boot_case == 'wrong_closure' else '3')*64)
     request={'version':module._LOCAL_PREPARATION_VERSION,'command':'prepare_local_execution','operation_id':'op','channel_id':'ch',
         'owner_epoch':'epoch','runtime_owner':owner,'profile':profile,'custody_scope':str(tmp_path/'scope')}
     if boot_case not in ('pretty','compact'):
-        expected='original Runtime peer' if boot_case=='wrong_peer' else 'boot input differs'
-        with pytest.raises(module.HostError,match=expected):preparation.dispatch(request)
+        expected = ('original Runtime peer' if boot_case == 'wrong_peer' else
+                    'admitted import closure differs' if boot_case == 'wrong_closure' else
+                    'boot input differs')
+        with pytest.raises(module.HostError, match=expected) as failure:
+            preparation.dispatch(request)
+        message = str(failure.value)
+        if boot_case == 'wrong_peer':
+            assert 'peer identity gate: different fields: birth_id' in message
+            assert 'Restart Runtime and start a fresh host' in message
+        elif boot_case == 'wrong_closure':
+            assert 'measured source closure' in message
+            assert 'Repair the installed pair and reselect the profile' in message
+        else:
+            assert 'boot manifest' in message
+            assert 'Rebuild the boot manifest and reselect the profile' in message
         assert preparation.graph is None and preparation._request is None
         assert preparation._handoff_lock_fd is None
         return
@@ -1699,14 +1712,21 @@ def test_native_engine_graph_listener_commands_keep_platform_timeout_and_parsing
     monkeypatch.setattr(gh.sys, "platform", platform)
     if platform == "win32":
         monkeypatch.setattr(gh, "_is_posix", lambda: False, raising=False)
+    # On Linux the registry's parent edge is re-read from the real /proc; this
+    # fixture's synthetic pids are not processes, so model that observation.
+    from astrid.core.execution import process_group
+    monkeypatch.setattr(process_group, "_linux_parent_edge", lambda *_a, **_k: None)
     root = tmp_path / "engine"; root.mkdir()
     birth = "ps-lstart:Mon Oct 12 20:00:00 2026"
+    registry_birth = birth
+    if platform == "linux":  # A Linux registry holds the start ticks of a scoped birth.
+        birth, registry_birth = "proc-start-ticks:100;boot:fixture;pidns:1", "100"
     config = b"{}"; digest = "sha256:" + hashlib.sha256(config).hexdigest()
-    for name, value in [("pid", "910001"), ("comfy_pid", "910002"), ("comfy_process_start_identity", birth),
+    for name, value in [("pid", "910001"), ("comfy_pid", "910002"), ("comfy_process_start_identity", registry_birth),
             ("url", "http://127.0.0.1:8188"), ("source_revision", "revision"), ("source_content_digest", "content")]:
         (root / name).write_text(value)
     (root / "config.json").write_bytes(config)
-    (root / "launch.json").write_text(json.dumps({"launch_token":"nonce", "pid":910001, "url":"http://127.0.0.1:8188", "process_start_identity":birth}))
+    (root / "launch.json").write_text(json.dumps({"launch_token":"nonce", "pid":910001, "url":"http://127.0.0.1:8188", "process_start_identity":registry_birth}))
     reference = {"generation":1,"target":{"pid":910001}}
     broker = SimpleNamespace(state="ready-bound", channel=None, role_authority=SimpleNamespace(reference=lambda:reference))
     graph = gh._NativeEngineGraph.__new__(gh._NativeEngineGraph)

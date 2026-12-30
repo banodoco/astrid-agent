@@ -39,7 +39,12 @@ from typing import Any, Iterable, Mapping, Sequence
 from runtime_protocol import platform
 
 from astrid.core.dev import reference_realm
-from astrid.sdk.workspace_client import PROTOCOL, SCHEMA_DIGEST, WorkspaceClient, WorkspaceClientError
+from astrid.sdk.workspace_client import (
+    PROTOCOL,
+    SCHEMA_DIGEST,
+    WorkspaceClient,
+    WorkspaceClientError,
+)
 
 # No phase is judged by how long it takes: durations and machine load are recorded for information.
 # A command is stopped only when it is genuinely hung, with no exit within a ceiling many times its

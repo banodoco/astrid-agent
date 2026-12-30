@@ -291,11 +291,58 @@ class SelectedSourceObserver:
         validate_selected_observation_sources(self.module, self.pins)
         if fact not in _SOURCE_FACTS or (fact == "_process_start_identity" and (type(pid) is not int or pid < 1)) or (fact != "_process_start_identity" and pid is not None):
             raise EngineAdapterError("selected source fact is invalid")
-        value = self.functions[fact](pid) if fact == "_process_start_identity" else self.functions[fact]()
+        if fact == "_process_start_identity" and sys.platform.startswith("linux"):
+            value = linux_registry_birth(pid)
+        else:
+            value = self.functions[fact](pid) if fact == "_process_start_identity" else self.functions[fact]()
         validate_selected_observation_sources(self.module, self.pins)
         if value is not None and (not isinstance(value, str) or not value or len(value.encode("utf-8")) > 1024):
             raise EngineAdapterError("selected source fact is not compact")
         return value
+
+
+def linux_registry_birth(pid: int) -> str | None:
+    """VibeComfy registry compatibility only; never a custody birth."""
+    from runtime_protocol import process_binding
+    try:
+        return process_binding.birth_ticks(pid)
+    except (OSError, AttributeError) as exc:
+        raise EngineAdapterError("Linux registry birth observation unavailable") from exc
+
+
+def selected_birth_matches(observed: Any, retained: Any) -> bool:
+    """Compare registry representation only; full birth is checked separately."""
+    if not isinstance(observed, str) or not observed or not isinstance(retained, str) or not retained:
+        return False
+    if sys.platform.startswith("linux"):
+        from astrid.core.execution.process_group import linux_birth_scope
+        scope = linux_birth_scope(retained)
+        return scope is not None and observed == scope[0]
+    return observed == retained or (
+        sys.platform == "darwin" and retained.startswith("ps-lstart:")
+        and observed == retained[len("ps-lstart:"):]
+    )
+
+
+def observe_retained_source_fact(observer, fact, pid, retained, error_type):
+    """Bracket the tick-only source fact with a full retained incarnation."""
+    def verify():
+        if retained is not None and sys.platform.startswith("linux"):
+            from astrid.core.execution.process_group import scoped_linux_identity
+            row = scoped_linux_identity(pid)
+            if row is None or row["birth_id"] != retained["birth_id"]:
+                raise error_type("selected registry birth changed during observation")
+    verify()
+    value = observer.observe(fact, pid)
+    verify()
+    return value
+
+
+def verify_registry_parent(process, listener_pid: int, listener_birth: str) -> None:
+    """A registry string never replaces current full birth and parent evidence."""
+    if sys.platform.startswith("linux"):
+        from astrid.core.execution.process_group import _linux_parent_edge
+        _linux_parent_edge(process.pid, process._astrid_process_birth, listener_pid, listener_birth)
 
 
 def install_selected_observation_boundary(module: Any, pins: Mapping[str, Any], control: Any) -> None:

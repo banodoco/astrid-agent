@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
 from astrid.core.env_vars import ASTRID_INTERNAL_INVOCATION
+from astrid.core.execution.custody_broker import CustodyLockBusy
 from astrid.core.execution.process_group import (
     observe_tree,
     popen_owned_process,
@@ -282,7 +283,13 @@ class CommandTransport:
                 # Finish custody's bounded observation even if the renderer's
                 # execution allowance expires during its census. That expiry
                 # requires normal timeout cleanup, not uncertain custody.
-                observe_tree(process, deadline=None)
+                try:
+                    observe_tree(process, deadline=None)
+                except CustodyLockBusy:
+                    # Unobserved, not uncertain: fall through so the child's
+                    # pipes are still drained and the stall clock still runs.
+                    # The custody observer thread keeps observing.
+                    pass
                 remaining = (
                     None if deadline is None else deadline - time.monotonic()
                 )
