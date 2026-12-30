@@ -1,0 +1,8 @@
+{
+  "schema": "recorder.script/v1",
+  "subject": { "kind": "project", "id": "project-1" },
+  "title": "",
+  "cards": [],
+  "pickups": [],
+  "archived_at": null
+}

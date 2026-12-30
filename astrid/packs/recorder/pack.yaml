@@ -17,6 +17,19 @@ keywords:
 documentation:
   kind: skill
   path: docs/SKILL.md
+documents:
+  # The format key is `script`, so the kind is `recorder.script` and the content
+  # marker is `recorder.script/v1`, exactly as the schema's `schema` constant says.
+  script:
+    format_version: 1
+    schema: schemas/script.v1.json
+    resources:
+    # Sample scripts travel with the format they show; the pack's own tests
+    # check every one of them against the declared schema.
+    - kind: example
+      path: samples/script-empty.json
+    - kind: example
+      path: samples/script-studio-tour.json
 ui:
   recorder:
     type: editor
@@ -27,6 +40,10 @@ ui:
     resources:
     - kind: support
       path: ui/recorder/RecorderPanel.tsx
+    - kind: support
+      path: ui/recorder/script.ts
+    - kind: support
+      path: ui/recorder/records.ts
 extensions:
   astrid:
     skills:

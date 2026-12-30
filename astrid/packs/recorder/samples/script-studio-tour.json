@@ -1,0 +1,65 @@
+{
+  "schema": "recorder.script/v1",
+  "subject": { "kind": "project", "id": "project-1" },
+  "title": "Studio tour",
+  "cards": [
+    {
+      "id": "c1",
+      "label": "1",
+      "title": "The door",
+      "lines": [
+        { "id": "l1", "label": "1a", "text": "This is the room I work in." },
+        { "id": "l2", "label": "1b", "text": "Everything here is within arm's reach." }
+      ],
+      "points": [],
+      "direction": "Walk in from the left, no rush.",
+      "target_seconds": 6,
+      "visual": { "note": "Wide shot of the doorway", "media": null, "from": null, "to": null }
+    },
+    {
+      "id": "c4",
+      "label": "4",
+      "title": "The lighting desk",
+      "lines": [
+        { "id": "l4", "label": "4a", "text": "This is where every scene starts." },
+        { "id": "l5", "label": "4b", "text": "One slider changes the whole room." }
+      ],
+      "points": [
+        { "id": "p1", "text": "One slider changes the room.", "emphasis": "One slider" }
+      ],
+      "direction": "Pause after the second line.",
+      "target_seconds": 8,
+      "visual": {
+        "note": "Close view of the desk",
+        "media": { "kind": "media", "id": "sha256:3f1c0b7d" },
+        "from": 12.4,
+        "to": 15
+      }
+    }
+  ],
+  "pickups": [
+    {
+      "id": "pickup-1",
+      "line_id": "l5",
+      "title": "Slower read",
+      "text_override": "One slider changes the entire room.",
+      "points": null,
+      "direction": null,
+      "target_seconds": 4,
+      "status": "open"
+    },
+    {
+      "id": "pickup-2",
+      "line_id": "l2",
+      "title": "Quieter",
+      "text_override": null,
+      "points": [
+        { "id": "p2", "text": "Arm's reach, not a step.", "emphasis": "arm's reach" }
+      ],
+      "direction": "Half the volume, same pace.",
+      "target_seconds": 5,
+      "status": "recorded"
+    }
+  ],
+  "archived_at": null
+}
