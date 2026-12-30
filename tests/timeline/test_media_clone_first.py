@@ -18,6 +18,7 @@ without a byte of the owner's media.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -29,8 +30,10 @@ from PIL import Image
 
 from astrid.sdk import authoring_media
 from astrid.sdk.remote import RemoteMedia, _clone_import_key, _file_identity
-from astrid.sdk.timeline import media_add
+from astrid.sdk.timeline import _media_inputs, media_add
+from astrid.sdk.timeline.commit_session import Timeline
 from astrid.sdk.workspace_client import WorkspaceClient, WorkspaceClientError
+from tests.sdk.test_timeline_checkout import bundle as session_bundle
 
 REFUSALS = ("clone-unsupported", "source-unreadable", "source-changed", "too-large")
 
@@ -321,3 +324,48 @@ def test_the_agent_client_posts_the_clone_route_with_the_stat_identity(tmp_path)
     assert payload == {"path": str(path), "identity": identity, "media_type": "image/png",
                        "original_name": "clip.png", "width": 8, "height": 6}
     assert result.receipt is not None and result.receipt.receipt_id == "receipt-1"
+
+
+class _AddCatalog(_TimelineCatalog):
+    """The timeline transport: the clone route plus the catalog reads of one add."""
+
+    def list_generations(self, _project, **_kwargs):
+        return [], None
+
+    def list_variants(self, _generation_id, **_kwargs):
+        return [], None
+
+
+def test_one_file_added_twice_in_one_commit_is_one_row_the_guard_accepts(tmp_path, monkeypatch):
+    """Adding one file twice registers the row the first add registered.
+
+    The clone route reports ``transfer`` for the import it performed.  The cache
+    hit that adds the same file again rebuilds the row without it, so the two
+    rows claimed the same selection pin while disagreeing about it, and
+    ``_media_inputs._verified`` refuses a pin whose rows disagree.
+    """
+    source = _png(tmp_path / "picture.png")
+    catalog = _AddCatalog()
+    session = SimpleNamespace(project_id="demo",
+                              client=SimpleNamespace(_remote=SimpleNamespace(_transport=catalog)))
+    timeline = Timeline(session, session_bundle(), {"revision_id": "rev-0"}, evaluating=True)
+    registered = []
+
+    def append(commands, *, label, verified_media, capture, **kwargs):
+        # Stand in for command execution only, as the other local-media fixtures
+        # do; the capture check below still reads the bundle it writes.
+        registered.append((label, copy.deepcopy(verified_media)))
+        timeline.bundle["parent"]["clips"].append(copy.deepcopy(commands[-1]["args"]["row"]))
+        timeline._command_bundle = copy.deepcopy(timeline.bundle)
+
+    monkeypatch.setattr(timeline, "_append", append)
+
+    timeline.add(source, at=0, id="first")
+    timeline.add(source, at=1, id="second")
+
+    label, rows = registered[-1]
+    assert label == "Add media"
+    pin = rows[-1]["selection"]
+    value, kind = _media_inputs._verified(SimpleNamespace(verified_media=rows), pin)
+    assert kind == "image"
+    assert [row for row in rows if row["selection"] == pin] == [value]
