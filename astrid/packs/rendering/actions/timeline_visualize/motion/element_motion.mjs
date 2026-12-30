@@ -10,10 +10,25 @@
 // esbuild comes from the renderer's own project; npm imports (react, remotion)
 // are stubbed, because motion maths must not touch them.
 import {createRequire} from 'node:module';
+import fs from 'node:fs';
 import path from 'node:path';
 
 const projectDir = process.argv[2];
 const esbuild = createRequire(path.join(projectDir, 'package.json'))('esbuild');
+
+// Elements import the rendering contract by its host alias. Resolve it from the
+// checkout that owns the Remotion project, exactly as the renderer's webpack
+// aliases and the pack builder do, so an element's own maths bundles here too.
+const renderingContract = path.resolve(path.dirname(path.resolve(projectDir)), 'astrid/packs/rendering/shared/element_contracts.ts');
+const renderingContractPlugin = {
+  name: 'astrid-rendering-contract',
+  setup: (build) => build.onResolve({filter: /^@astrid-rendering\/shared\/element_contracts$/}, () => {
+    if (!fs.existsSync(renderingContract)) {
+      return {errors: [{text: `rendering element_contracts missing: ${renderingContract}`}]};
+    }
+    return {path: renderingContract};
+  }),
+};
 
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
@@ -47,6 +62,7 @@ const load = async (file) => {
   const out = await esbuild.build({
     entryPoints: [file], bundle: true, write: false, format: 'cjs', platform: 'node', jsx: 'automatic',
     external: ['react', 'react/*', 'react-dom', 'react-dom/*', 'remotion', '@remotion/*', '@banodoco/*'], logLevel: 'silent',
+    plugins: [renderingContractPlugin],
   });
   const module = {exports: {}};
   new Function('require', 'module', 'exports', out.outputFiles[0].text)(() => stub, module, module.exports);

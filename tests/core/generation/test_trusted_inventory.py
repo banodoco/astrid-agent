@@ -110,7 +110,10 @@ def test_catalog_trust_resolves_only_a_single_declared_missing_name():
     workflow = workflow_from_ready(entry.modes['t2i'].backends['local'].template)
     info = object_info(workflow)
     info['UNETLoader']['input']['required']['unet_name'] = [[]]
+    # An attached target names each missing file's folder from its own folder paths
+    # (plans/20-zero-to-first-image P4.6/P4.6b: `_attached_model_placements` reads `client.folder_paths()`).
     client = SimpleNamespace(object_info=lambda: info, http_origin='http://127.0.0.1:8188',
+                             folder_paths=lambda: {'diffusion_models': ['/comfy/models/diffusion_models']},
                              target=SimpleNamespace(url='http://127.0.0.1:8188', kind='attached'))
     backend = VibeComfyBackend(target_client=client)
     with pytest.raises(ComfyModelMissing):

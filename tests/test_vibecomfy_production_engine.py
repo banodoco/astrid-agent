@@ -691,8 +691,10 @@ def test_local_server_mode_selection_canonicalizes_url_and_requires_managed_resu
     monkeypatch.setattr(production_engine, "run_workflow_result_path", run)
     from astrid.core.generation import entries
     probed = []  # nothing listens on this port: the engine probe is a double here (real in test_local_run_site)
-    monkeypatch.setattr(type(entries.engine_table()["comfyui"]), "probe",
-                        lambda self, endpoint, timeout=5.0: probed.append(endpoint) or {"ready": True, "endpoint": endpoint})
+    # The instance run() resolves, not its class: tests that stub this cached engine's probe leave an
+    # instance attribute behind on undo, which would shadow a class-level double.
+    monkeypatch.setattr(entries.engine_table()["comfyui"], "probe",
+                        lambda endpoint, timeout=5.0: probed.append(endpoint) or {"ready": True, "endpoint": endpoint})
     with pytest.raises(ValueError, match="managed_generation_result_path"):
         action._run_and_settle(
             tmp_path / "workflow.json", tmp_path / "attempt" / "outputs",
