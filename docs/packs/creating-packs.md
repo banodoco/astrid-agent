@@ -923,9 +923,8 @@ python3 -m astrid.core.pack.cli new my_notes --role ui --destination ./my_notes
 python3 -m astrid.core.pack.cli validate ./my_notes
 
 # 3. Start the workspace from source. It prepares the release-pinned Node and
-#    esbuild and prints the toolchain lock to pass on. Its own hint line names the
-#    toolchain only; the pack id goes on the command as well:
-#      Pack panel builds: astrid packs add <pack folder> --toolchain <path>
+#    esbuild and prints the install command with the toolchain lock to pass on:
+#      Pack panel builds: astrid packs add <pack folder> --pack-id <pack id> --toolchain <path>
 cd <app checkout> && npm run dev:local
 
 # 4. Install it. The pack id must be the one pack.yaml declares; without --yes the

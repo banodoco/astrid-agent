@@ -20,7 +20,7 @@
       "audience": "Channel",
       "master": "R13",
       "sections": ["opening", "bench"],
-      "picture": "Intercut the presenter with the drawings.",
+      "picture": "Alternate the drawings and the speaker.",
       "camera": true,
       "edit": "edit-full",
       "review": "review-full"
@@ -36,7 +36,7 @@
       "role": "Voice",
       "purpose": "Explain what arrived and what was in it.",
       "order": "Start with the box itself, then the first fold.",
-      "after": "Leave a beat before the fold.",
+      "after": "Pause, then fold.",
       "scriptLabel": "first pass",
       "source": "workshop notes",
       "stages": [
@@ -88,7 +88,7 @@
       "role": "Voice",
       "purpose": "Show how the box is filled and where it goes.",
       "order": "Soil, then the plants, then the window.",
-      "after": "Leave a beat before the last line.",
+      "after": "Pause, then say the last line.",
       "scriptLabel": "second pass",
       "source": "workshop notes",
       "stages": [
