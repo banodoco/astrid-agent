@@ -92,6 +92,36 @@
             "document"
           ],
           "verbs": {}
+        },
+        "update": {
+          "flags": {
+            "--expected-version": {
+              "required": true
+            },
+            "--file": {
+              "required": true
+            },
+            "--format": {
+              "choices": [
+                "json",
+                "markdown"
+              ],
+              "required": false
+            },
+            "--idempotency-key": {
+              "required": false
+            },
+            "--json": {
+              "required": false
+            },
+            "--project": {
+              "required": false
+            }
+          },
+          "positionals": [
+            "document"
+          ],
+          "verbs": {}
         }
       }
     },
