@@ -243,36 +243,60 @@ describe('the writing a person already uses', () => {
     ]);
   });
 
-  it('takes a number off the front of a heading as the card\u2019s label', () => {
-    const numbered = parseScriptText(
-      ['# Field notes', '', '## 4b The vice', 'It holds the bench.', '', '## 5 Opening', 'Say this first.'].join('\n'),
-    );
-    expect(numbered.status).toBe('parsed');
-    if (numbered.status !== 'parsed') return;
-    // The label is shown beside the title, so leaving the number in the heading
-    // would read `4b 4b The vice`.
-    expect(numbered.cards.map((card) => [card.label, card.title])).toEqual([
+  it('takes a number off a heading only when it is numbering the script', () => {
+    const named = (text: string, options: PasteOptions = {}) =>
+      parsed(text, options).cards.map((card) => [card.label, card.title]);
+
+    // Punctuation after the number is somebody numbering their cards — at the front
+    // of the script and later in it. Without it the heading would be read twice:
+    // `4b 4b The vice`.
+    expect(named(['# Field notes', '', '## 4b. The vice', 'It holds the bench.', '', '## 5: Opening', 'Say this.'].join('\n'))).toEqual([
       ['4b', 'The vice'],
       ['5', 'Opening'],
     ]);
-    // The lines still name the card they are on.
-    expect(numbered.cards[0]!.lines[0]!.label).toBe('4ba');
+    expect(parsed('## 4b. The vice\n\nSay this.').cards[0]!.lines[0]!.label).toBe('4ba');
+    expect(named('## 5 - Opening\n\nSay this.', { firstCard: 9 })).toEqual([['5', 'Opening']]);
 
-    // Nothing is dropped to make a label. A number with no words after it is not
-    // one, and a number another card already has is not one either: in both cases
-    // the heading stays whole and the card keeps its place in the script.
-    const kept = parseScriptText(['## 3a The bench', 'A line.', '', '## 3a Again', 'Another line.'].join('\n'));
-    expect(kept.status).toBe('parsed');
-    if (kept.status !== 'parsed') return;
-    expect(kept.cards.map((card) => [card.label, card.title])).toEqual([
-      ['3a', 'The bench'],
-      ['2', '3a Again'],
+    // A bare number is numbering only when it is the place the card is going to take,
+    // or that place with a letter after it.
+    expect(named('## 1 Opening\n\nSay this.')).toEqual([['1', 'Opening']]);
+    expect(named('## 2b Opening\n\nSay this.', { firstCard: 2 })).toEqual([['2b', 'Opening']]);
+    expect(named('## 2 Opening\n\nSay this.')).toEqual([['1', '2 Opening']]);
+    expect(named('## 4b Opening\n\nSay this.')).toEqual([['1', '4b Opening']]);
+    expect(named('## 4) Bar\n\nSay this.')).toEqual([['4', 'Bar']]);
+
+    // A number that opens a sentence is a word, not a label: these keep their words
+    // as the first card and as a later one.
+    expect(named('## 15 seconds just to queue\n\nA line.')).toEqual([['1', '15 seconds just to queue']]);
+    expect(
+      named(['## 3 reasons packs break', 'A line.', '', '## 15 seconds just to queue', 'Another line.'].join('\n')),
+    ).toEqual([
+      ['1', '3 reasons packs break'],
+      ['2', '15 seconds just to queue'],
     ]);
 
-    const bare = parseScriptText('## 7\n\nA line.');
-    expect(bare.status).toBe('parsed');
-    if (bare.status !== 'parsed') return;
-    expect(bare.cards.map((card) => [card.label, card.title])).toEqual([['1', '7']]);
+    // Nothing is lost to make a label: a number with no words after it keeps its
+    // heading, and so does one this paste has already used.
+    expect(named('## 7\n\nA line.')).toEqual([['1', '7']]);
+    expect(named(['## 3a. The bench', 'A line.', '', '## 3a. Again', 'Another line.'].join('\n'))).toEqual([
+      ['3a', 'The bench'],
+      ['2', '3a. Again'],
+    ]);
+
+    // A label the script being pasted into already has is not taken again: the
+    // heading keeps its words, and the pasted card is numbered after the script.
+    const existing: Script = {
+      ...emptyScript(SUBJECT, { title: 'Field notes' }),
+      cards: [cardNamed('card:1', '1', 'The bench', ['A line.'])],
+    };
+    const into = pasteIntoScript(existing, '## 1. Opening\n\nSay this first.');
+    if (into.status === 'refused') throw new Error(into.problems.join('; '));
+    const next = applied(existing, into.edits);
+    expect(next.cards.map((card) => [card.label, card.title])).toEqual([
+      ['1', 'The bench'],
+      ['2', '1. Opening'],
+    ]);
+    expect(scriptProblems(next)).toEqual([]);
   });
 
   it('says when a card has nothing under its title', () => {
