@@ -67,6 +67,78 @@ def test_one_declared_pass_matches_the_default_job(tmp_path):
     assert 'pass_count' not in explicit['capabilities']
 
 
+# R1.18: freeze the one-pass result against base 61b4071438b9 so a move from that
+# head is visible. `test_one_declared_pass_matches_the_default_job` compares two
+# compilations on the same head, so it cannot see one. The graph is byte-identical
+# to base; the assembly gains exactly the two intended fields below.
+_FROZEN_BASE_GRAPH = {
+    '1': {'class_type': 'CLIPLoader',
+          'inputs': {'clip_name': 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+                     'device': 'default', 'type': 'minimax'}},
+    '2': {'class_type': 'VAELoader',
+          'inputs': {'vae_name': 'minimax_h3_video_vae_int8_convrot.safetensors'}},
+    '3': {'class_type': 'VAELoader',
+          'inputs': {'vae_name': 'minimax_h3_audio_vae_fp32.safetensors'}},
+    '4': {'class_type': 'MiniMaxH3AudioVAECompatibility', 'inputs': {'audio_vae': ['3', 0]}},
+    '5': {'class_type': 'ModelAttentionBackend',
+          'inputs': {'attention': 'comfy kitchen attention', 'model': ['model', 0]}},
+    '6': {'class_type': 'MiniMaxH3SigmaShift',
+          'inputs': {'model': ['5', 0], 'shift_audio': 3.0, 'shift_video': 12.0}},
+    '7': {'class_type': 'BasicGuider',
+          'inputs': {'conditioning': ['target', 0], 'model': ['6', 0]}},
+    '8': {'class_type': 'SamplerCustomAdvanced',
+          'inputs': {'guider': ['7', 0], 'latent_image': ['target', 1], 'noise': ['noise', 0],
+                     'sampler': ['sampler', 0], 'sigmas': ['schedule', 0]}},
+    '9': {'class_type': 'VAEDecode', 'inputs': {'samples': ['8', 0], 'vae': ['2', 0]}},
+    '10': {'class_type': 'VAEDecodeAudio', 'inputs': {'samples': ['8', 0], 'vae': ['4', 0]}},
+    '11': {'class_type': 'VHS_VideoCombine',
+           'inputs': {'audio': ['10', 0], 'crf': 19, 'filename_prefix': 'h3_av/generated',
+                      'format': 'video/h264-mp4', 'frame_rate': 24, 'images': ['9', 0],
+                      'loop_count': 0, 'pingpong': False, 'pix_fmt': 'yuv420p',
+                      'save_metadata': False, 'save_output': True, 'trim_to_audio': False}},
+    'model': {'class_type': 'UNETLoader',
+              'inputs': {'unet_name': 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
+                         'weight_dtype': 'default'}},
+    'noise': {'class_type': 'RandomNoise', 'inputs': {'noise_seed': 123456789}},
+    'reference_0': {'class_type': 'LoadImage', 'inputs': {'image': 'e241890768200c94-portrait.png'}},
+    'sampler': {'class_type': 'KSamplerSelect', 'inputs': {'sampler_name': 'res_multistep'}},
+    'schedule': {'class_type': 'BasicScheduler',
+                 'inputs': {'denoise': 1.0, 'model': ['6', 0], 'scheduler': 'simple', 'steps': 8}},
+    'target': {'class_type': 'MiniMaxH3ReferenceToVideo',
+               'inputs': {'audio_vae': ['4', 0], 'clip': ['1', 0], 'height': 64, 'length': 39,
+                          'prompt': 'A subject waves.', 'ref_image_size': 'match',
+                          'ref_images.ref_image_0': ['reference_0', 0], 'vae': ['2', 0],
+                          'width': 64}},
+}
+_FROZEN_BASE_ASSEMBLY = {
+    'arrangement': 'native',
+    'calls': [],
+    'frame_map': list(range(39)),
+    'lowerings': [],
+    'mask_claims': [],
+    'parameters': {},
+    'receipt_labels': {
+        'combination_status': 'untested',
+        'cost': {'declared_evaluations_per_step': [0.0] * 8,
+                 'measured_additional_evaluations': None},
+        'testkit': None},
+}
+# The two fields `prepare_socket_assembly` now always adds (HP-3's media socket
+# and HP-9b's composed clock), including for a one-pass job. They are intended;
+# because the sealed manifest carries the assembly, the one-pass compilation
+# digest moves from its base value. Recorded here, not treated as a regression.
+_ONE_PASS_ASSEMBLY_ADDITIONS = {'canvas_frames': 24, 'media': []}
+
+
+def test_one_pass_result_matches_the_frozen_base_graph_and_assembly(tmp_path):
+    result, graph = _compile(tmp_path, None, name='compiled')
+    assert graph == _FROZEN_BASE_GRAPH
+    assembly = result['socket_assembly']
+    assert {key: assembly[key] for key in _ONE_PASS_ASSEMBLY_ADDITIONS} == _ONE_PASS_ASSEMBLY_ADDITIONS
+    assert {key: value for key, value in assembly.items()
+            if key not in _ONE_PASS_ASSEMBLY_ADDITIONS} == _FROZEN_BASE_ASSEMBLY
+
+
 def test_two_passes_sample_in_declared_order(tmp_path):
     result, graph = _compile(tmp_path, [
         {'id': 'pass-1'},
