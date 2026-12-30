@@ -6,14 +6,14 @@ status: active
 domain: media
 stability: experimental
 support: core
-description: Write a script in the editor, rehearse it, and keep takes and pickups
-  beside it.
+description: Write a script card by card in the editor, rehearse it aloud, and keep
+  pickups — the lines read differently — beside it.
 keywords:
 - recorder
 - script
-- take
-- pickup
 - rehearsal
+- pickup
+- editor
 documentation:
   kind: skill
   path: docs/SKILL.md

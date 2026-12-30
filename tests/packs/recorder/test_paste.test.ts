@@ -243,6 +243,38 @@ describe('the writing a person already uses', () => {
     ]);
   });
 
+  it('takes a number off the front of a heading as the card\u2019s label', () => {
+    const numbered = parseScriptText(
+      ['# Field notes', '', '## 4b The vice', 'It holds the bench.', '', '## 5 Opening', 'Say this first.'].join('\n'),
+    );
+    expect(numbered.status).toBe('parsed');
+    if (numbered.status !== 'parsed') return;
+    // The label is shown beside the title, so leaving the number in the heading
+    // would read `4b 4b The vice`.
+    expect(numbered.cards.map((card) => [card.label, card.title])).toEqual([
+      ['4b', 'The vice'],
+      ['5', 'Opening'],
+    ]);
+    // The lines still name the card they are on.
+    expect(numbered.cards[0]!.lines[0]!.label).toBe('4ba');
+
+    // Nothing is dropped to make a label. A number with no words after it is not
+    // one, and a number another card already has is not one either: in both cases
+    // the heading stays whole and the card keeps its place in the script.
+    const kept = parseScriptText(['## 3a The bench', 'A line.', '', '## 3a Again', 'Another line.'].join('\n'));
+    expect(kept.status).toBe('parsed');
+    if (kept.status !== 'parsed') return;
+    expect(kept.cards.map((card) => [card.label, card.title])).toEqual([
+      ['3a', 'The bench'],
+      ['2', '3a Again'],
+    ]);
+
+    const bare = parseScriptText('## 7\n\nA line.');
+    expect(bare.status).toBe('parsed');
+    if (bare.status !== 'parsed') return;
+    expect(bare.cards.map((card) => [card.label, card.title])).toEqual([['1', '7']]);
+  });
+
   it('says when a card has nothing under its title', () => {
     const pasted = parsed('## One\n## Two\nSay this.');
 

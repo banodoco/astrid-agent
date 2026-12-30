@@ -278,10 +278,13 @@ function readDraft(text: string, options: PasteOptions, firstCard: number): Draf
   }
   const body = naming ? rows.filter((row) => row !== naming) : rows;
   const cards: DraftCard[] = [];
+  const used = new Set<string>();
   for (const block of blocksOf(body, staged)) {
     const card = readCard(block, notes);
     if (card === null) continue;
-    const labelled = withLabel(card, String(firstCard + cards.length));
+    const numbered = labelFrom(card.title, used, String(firstCard + cards.length));
+    const labelled = withLabel({ ...card, title: numbered.title }, numbered.label);
+    used.add(labelled.label);
     if (
       labelled.lines.length === 0 &&
       labelled.points.length === 0 &&
@@ -400,6 +403,32 @@ function readCard(block: readonly Row[], notes: PasteNote[]): ReadCard | null {
     visual: visual.length > 0 ? visual.join('\n') : null,
     source,
   };
+}
+
+/**
+ * The label a card is stored with, and the title that goes with it.
+ *
+ * A heading that numbers itself — `## 4b The vice` — already carries the card's
+ * label, and the panel shows a card's label beside its title, so a heading left as
+ * it was is read twice: `4b 4b The vice`. The number is taken out and used as the
+ * label instead.
+ *
+ * Nothing is lost for it. A number with no words after it is not a label, and
+ * neither is one another card has already taken: in both cases the heading stays
+ * exactly as it was pasted and the card keeps its place in the script.
+ */
+function labelFrom(
+  title: string,
+  used: ReadonlySet<string>,
+  place: string,
+): { readonly label: string; readonly title: string } {
+  // A number, or a number and a letter, then the words it numbers.
+  const numbered = /^(\d{1,3}[a-z]?)\s*[.):\-—–]?\s+(\S.*)$/i.exec(title);
+  if (numbered === null) return { label: place, title };
+  const label = numbered[1]!;
+  const rest = collapse(numbered[2]!);
+  if (rest === '' || used.has(label)) return { label: place, title };
+  return { label, title: rest };
 }
 
 /** The card with its label, its line labels and its reading estimate. */

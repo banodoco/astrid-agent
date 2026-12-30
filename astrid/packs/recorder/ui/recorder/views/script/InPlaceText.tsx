@@ -60,6 +60,16 @@ export function InPlaceText({
     field?.select();
   }, [editing, multiline]);
 
+  // A line of script is not three rows of text: the field grows to the words in it,
+  // so the end of a long line is not hidden below its own bottom edge.
+  useEffect(() => {
+    if (!editing || !multiline) return;
+    const field = asText.current;
+    if (field === null) return;
+    field.style.height = 'auto';
+    if (field.scrollHeight > 0) field.style.height = `${field.scrollHeight}px`;
+  }, [editing, multiline, draft]);
+
   function start(): void {
     started.current = value;
     setDraft(value);
