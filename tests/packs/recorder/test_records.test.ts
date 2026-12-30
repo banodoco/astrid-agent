@@ -596,6 +596,67 @@ describe('the open script', () => {
   });
 });
 
+describe('keeping my words', () => {
+  it("writes the draft over the stored script, keeping what the draft never touched", async () => {
+    const { documents, record } = await openStudioTour();
+    const store = openScriptStore(documents, record, noSchemaRules);
+    // The agent moves the script on, in a place the person is not editing.
+    documents.write(SCRIPT_ID, applyEdit(storedScript(documents), agentEdit));
+    store.apply(panelEdit);
+
+    expect(await store.keepMine()).toMatchObject({ status: 'saved' });
+
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
+    expect(textOf(storedScript(documents), 'c2', 'l3')).toBe('l3 by the agent');
+    expect(store.hasDraft()).toBe(false);
+  });
+
+  it("writes over the other writer's version of the very line the person changed", async () => {
+    const { documents, record } = await openStudioTour();
+    const store = openScriptStore(documents, record, noSchemaRules);
+    documents.write(SCRIPT_ID, applyEdit(storedScript(documents), { op: 'edit-line', lineId: 'l1', patch: { text: 'l1 by the agent' } }));
+    store.apply(panelEdit);
+
+    expect(await store.keepMine()).toMatchObject({ status: 'saved' });
+
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 by the panel');
+    // The rest of the agent's version is left as it stands.
+    expect(textOf(storedScript(documents), 'c1', 'l2')).toBe('l2 text');
+  });
+
+  it('refuses when the item the person changed has gone, and keeps their words to copy', async () => {
+    const { documents, record } = await openStudioTour();
+    const store = openScriptStore(documents, record, noSchemaRules);
+    documents.write(SCRIPT_ID, applyEdit(storedScript(documents), { op: 'delete-card', cardId: 'c1' }));
+    store.apply(panelEdit);
+
+    const result = await store.keepMine();
+
+    expect(result.status).toBe('conflict');
+    if (result.status !== 'conflict') throw new Error('expected a conflict');
+    expect(result.problems.join('; ')).toContain('line "l1"');
+    expect(result.problems.join('; ')).toContain('deleted');
+    expect(textOf(result.mine.script, 'c1', 'l1')).toBe('l1 by the panel');
+    expect(textOf(store.script(), 'c1', 'l1')).toBe('l1 by the panel');
+    expect(store.hasDraft()).toBe(true);
+    // Nothing was written: the card the agent took away is still gone, and the
+    // line the person changed is not in the stored script at all.
+    expect(storedScript(documents).cards.map((item) => item.id)).toEqual(['c2']);
+  });
+
+  it('refuses a script the format will not take, before writing anything', async () => {
+    const { documents, record } = await openStudioTour();
+    const store = openScriptStore(documents, record, () => [{ path: 'cards', message: 'is not accepted' }]);
+    store.apply(panelEdit);
+
+    const result = await store.keepMine();
+
+    expect(result).toMatchObject({ status: 'refused' });
+    expect(documents.updates).toHaveLength(0);
+    expect(textOf(storedScript(documents), 'c1', 'l1')).toBe('l1 text');
+  });
+});
+
 describe('the schema check this pack is given', () => {
   it('sees the document content, not the stored envelope', async () => {
     const { documents } = await openStudioTour();

@@ -240,6 +240,105 @@ export async function saveScript(
 }
 
 /**
+ * Write the caller's own edits over what is stored now, whatever changed in
+ * between: the person's words win. This is the one path that writes over another
+ * writer's version of the same item, so it is deliberately narrow.
+ *
+ * - Everything the caller never touched is kept exactly as it is stored, so
+ *   unrelated changes by the other writer survive.
+ * - Every item the caller touched must still be there. A deleted card, line or
+ *   pickup is refused — nothing is written, and the caller's draft keeps the
+ *   words to copy.
+ * - An item the caller adds is refused when the stored script already has that id.
+ *
+ * A refusal is a `conflict` with both versions and the items that have gone; a
+ * script the schema will not accept is `refused`, and nothing is written either.
+ */
+export async function keepMineScript(
+  documents: ScriptDocuments,
+  record: ScriptRecord,
+  edits: readonly ScriptEdit[],
+  check: ScriptSchemaCheck,
+): Promise<ScriptSave> {
+  if (edits.length === 0) return { status: 'saved', record };
+
+  const mine: ScriptVersioned = {
+    version: record.version,
+    script: edits.reduce<Script>((script, edit) => applyEdit(script, edit), record.script),
+  };
+  const problems = scriptDocumentProblems(mine.script, check);
+  if (problems.length > 0) return { status: 'refused', problems };
+
+  for (let attempt = 1; attempt <= MAX_SAVE_ATTEMPTS; attempt += 1) {
+    const read = await getScript(documents, record.documentId, check);
+    if (read.status === 'refused') return read;
+    const theirs: ScriptVersioned = { version: read.record.version, script: read.record.script };
+    // The stored script is already this caller's version: the write landed and
+    // only its answer was lost, so there is nothing left to write.
+    if (sameJson(theirs.script, mine.script)) return { status: 'saved', record: read.record };
+
+    const gone = goneProblems(record.script, edits, theirs.script);
+    if (gone.length > 0) return { status: 'conflict', mine, theirs, problems: gone };
+
+    let rebuilt: Script;
+    try {
+      rebuilt = edits.reduce<Script>((script, edit) => applyEdit(script, edit), theirs.script);
+    } catch (error) {
+      if (!(error instanceof ScriptEditError)) throw error;
+      return { status: 'conflict', mine, theirs, problems: error.problems };
+    }
+
+    try {
+      const written = await documents.update(record.documentId, rebuilt, theirs.version);
+      return {
+        status: 'saved',
+        record: {
+          documentId: written.document_id,
+          version: written.version,
+          script: rebuilt,
+          updatedAt: written.updated_at,
+        },
+      };
+    } catch (error) {
+      if (statusOf(error) !== 409) throw error;
+    }
+  }
+
+  return {
+    status: 'refused',
+    problems: [`the stored script changed ${MAX_SAVE_ATTEMPTS} times while keeping your words; nothing was written`],
+  };
+}
+
+/**
+ * The reasons the caller's edits cannot be laid over what is stored now at all:
+ * an item the caller's script has that the stored one no longer has, or an id
+ * the stored script has already taken. A different edit to the same item is not
+ * one of them — the caller's words win — so nothing here compares values.
+ */
+function goneProblems(record: Script, edits: readonly ScriptEdit[], stored: Script): string[] {
+  const problems: string[] = [];
+  const checked = new Set<string>();
+  for (const edit of edits) {
+    const target = editTarget(edit);
+    if (target.kind === 'script') continue;
+    if (checked.has(target.id)) continue;
+    checked.add(target.id);
+    if (target.insert) {
+      if (locateItem(stored, target.id)) {
+        problems.push(`${target.kind} "${target.id}" is already in the stored script`);
+      }
+      continue;
+    }
+    if (!locateItem(record, target.id)) continue;
+    if (!locateItem(stored, target.id)) {
+      problems.push(`${target.kind} "${target.id}" was deleted from the stored script`);
+    }
+  }
+  return problems;
+}
+
+/**
  * The reasons the caller's edits cannot be replayed onto what is stored now.
  * Empty means every touched item is still there, unchanged, in the same place.
  *
@@ -336,6 +435,12 @@ export interface ScriptStore {
    * the meantime drops it, and the store then shows the saved script.
    */
   save(): Promise<ScriptSave>;
+  /**
+   * Keep the draft's words: write them over what is stored now, whatever the
+   * other writer changed. An item the stored script no longer has is refused
+   * (`keepMineScript`), and the draft keeps every word for copying.
+   */
+  keepMine(): Promise<ScriptSave>;
 }
 
 /** Open a script that has already been read, keeping its draft apart from the stored document. */
@@ -418,6 +523,23 @@ export function openScriptStore(
           saving = null;
         });
       return saving;
+    },
+
+    async keepMine(): Promise<ScriptSave> {
+      const upTo = seq;
+      const edits = pending.map((entry) => entry.edit);
+      const result = await keepMineScript(documents, base, edits, check);
+      if (result.status !== 'saved') return result;
+      base = result.record;
+      // Whatever was applied while this write was in flight is not in the
+      // document yet: rebuild the draft on the kept script so it is not lost.
+      const later = pending.filter((entry) => entry.seq > upTo);
+      pending = later;
+      draft =
+        later.length === 0
+          ? null
+          : later.reduce<Script>((script, entry) => applyEdit(script, entry.edit), result.record.script);
+      return result;
     },
   };
 }

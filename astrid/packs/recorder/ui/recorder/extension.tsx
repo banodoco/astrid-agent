@@ -19,7 +19,7 @@ export const recorderExtension = defineExtension({
     version: '1.0.0',
     apiVersion: 1,
     label: 'Recorder',
-    description: 'Script, rehearsal, take and pickup panel for the Astrid editor.',
+    description: 'Script, rehearsal and pickup panel for the Astrid editor.',
     contributions: [{
       id: RECORDER_PANEL_ID as ContributionId,
       kind: 'panel',
@@ -29,12 +29,21 @@ export const recorderExtension = defineExtension({
   },
 
   activate(ctx: ExtensionContext) {
+    // Panel render props carry no documents surface and no project, so both are
+    // read off this context once, at activation: the panel keeps being handed the
+    // same store for as long as it lives, instead of reaching into the session
+    // on every render. `recorder.script` documents are project-scoped, so the
+    // project comes from the reader's snapshot, and is `null` until the editor
+    // has one — the panel says so rather than guessing.
+    const documents = ctx.creative?.documents;
+    const projectId = (): string | null => ctx.creative?.reader?.snapshot().projectId ?? null;
+
     // Return a React element rather than invoking the component: hooks and
     // local drafts belong to the host-retained panel instance, not activation.
     // Registration disposal is host-owned and removes this renderer on unload.
     const panelRegistration = ctx.ui.registerRenderer<PanelRenderProps>(
       RECORDER_PANEL_RENDER_ID,
-      (props) => createElement(RecorderPanel, props),
+      (props) => createElement(RecorderPanel, { ...props, documents, projectId }),
     );
     return {
       dispose() {
