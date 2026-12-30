@@ -262,6 +262,22 @@ The worked example is the field-notes pack in
 its schema, the subset, and `vectors.json` with the good and bad data and
 schemas shared with the App, each refusal naming its field path.
 
+## Limits
+
+- A document belongs to one project. The same pack in two projects has two
+  documents, and a document cannot be shared or moved between projects.
+- Keep one document under 256 KiB and one format to hundreds of documents. The
+  Runtime refuses a JSON request body over 1 MiB, so a document that grows
+  without a bound stops saving long before it stops being wrong.
+- A panel refreshing its view does it on open, on focus, and before saving:
+  the version it read is the version it must send back.
+- There is no history. A version is the compare-and-swap stamp for a
+  whole-document write, not a revision to return to, and a write that is
+  replaced is gone.
+
+The raw document routes stay generic, so the check above catches mistakes, not
+misuse: it knows nothing about your pack beyond the schema it declares.
+
 ## Astrid project-pack binding record
 
 Astrid's project-draft-pack coordinator is the first core adopter of this
