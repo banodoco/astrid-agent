@@ -303,7 +303,12 @@ def _inputs(root: Path) -> dict[str, str]:
     import subprocess
     request, assets = folder / "request.json", folder / "assets.json"
     template = Path(__file__).resolve().parents[2] / "fixtures" / "h3_cpu" / "request.v2.json"
-    request.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
+    # Plan 70 R1.2 (e3ffb10190) retired the public continuation switch; the
+    # fixture keeps it for the readers that strip it themselves. The timeline
+    # prefix selects continuation without the legacy field.
+    request_document = json.loads(template.read_text(encoding="utf-8"))
+    request_document.pop("continuation", None)
+    request.write_text(json.dumps(request_document), encoding="utf-8")
     source = folder / "h3-source.mp4"
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
                     "color=c=blue:s=1024x576:r=24", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",

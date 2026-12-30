@@ -38,11 +38,16 @@ _ADAPTER_MAP: dict[str, type] = {
 # singular fallback used by the other edit routes.  The shipped catalog and
 # the bounded transport tests are authoritative for these route-specific
 # mappings; the manifest map wins whenever one is present.
+#
+# The local z-image i2i template is the same case on the local backend: its
+# public inputs are image and strength (models.yaml, cataloged by c261961adf),
+# not the mode-wide image_ref/denoise fallback.
 _ROUTE_SPECIFIC_REMOTE_MAPS: dict[tuple[str, str, str], dict[str, str]] = {
     ("qwen-image-edit-2511", "edit", "cloud"): {"image_ref": "image_urls"},
     ("flux2-klein-4b", "edit", "cloud"): {"image_ref": "image_urls"},
     ("flux2-klein-9b", "edit", "cloud"): {"image_ref": "image_urls"},
     ("seedream-v5-pro", "edit", "cloud"): {"image_ref": "image_urls"},
+    ("z-image", "i2i", "local"): {"image_ref": "image", "strength": "strength"},
 }
 
 
@@ -71,6 +76,17 @@ _CATALOG_ALIAS_MAPS = {
         "audio_ref": "audio_url", "audio_format": "audio_format", "bitrate": "bitrate",
     },
     ("deepfilternet3", "sfx", "cloud"): {"audio_ref": "audio_url"},
+    # Cataloged after the migration, so no mode-wide fallback covers them:
+    # hunyuan-foley-local is the only local sfx route and VibeComfyBackend has
+    # no 'sfx' entry, and the Qwen 2.1 edit template's negative_prompt is
+    # absent from DEFAULT_PARAM_MAP['edit'].
+    ("hunyuan-foley-local", "sfx", "local"): {
+        "video_ref": "video_ref", "prompt": "prompt", "seed": "seed",
+    },
+    ("qwen-image-2.1-turbo-edit", "edit", "local"): {
+        "prompt": "prompt", "negative_prompt": "negative_prompt", "seed": "seed",
+        "count": "count", "image_ref": "image",
+    },
 }
 
 
