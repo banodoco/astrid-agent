@@ -189,7 +189,8 @@ def _scan_packs_locked(source_root: Path, *, include_hidden: bool, strict: bool,
                     raise
                 raise PackValidationError(f"{child}: {exc}") from exc
             record = QuarantinedPack(
-                pack_id=child.name,
+                # A managed root is a revision directory: its identity is the expected id.
+                pack_id=expected_pack_id if child == source_root and expected_pack_id else child.name,
                 pack_dir=child,
                 manifest_path=(child / "pack.yaml") if (child / "pack.yaml").is_file() else None,
                 error=" ".join(str(exc).split()),
@@ -297,7 +298,7 @@ def _legacy_schema_refusal(manifest_path: Path | None) -> int | None:
         return None
     try:
         raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return None
     if not isinstance(raw, dict):
         return None
@@ -501,7 +502,7 @@ def _raw_declared_capabilities(manifest_path: Path | None) -> tuple[str, ...]:
         return ()
     try:
         raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return ()
     labels = raw.get("capabilities") if isinstance(raw, dict) else None
     if not isinstance(labels, list):
