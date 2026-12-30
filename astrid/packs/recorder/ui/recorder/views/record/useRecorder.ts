@@ -19,6 +19,11 @@ export interface RecorderState {
    * views are closed, and nothing is edited, for as long as this holds.
    */
   readonly busy: boolean;
+  /**
+   * `busy`, or a take that has stopped and is still on screen waiting for Done. The Record
+   * view is shown for as long as this holds, whatever view the panel last had.
+   */
+  readonly holding: boolean;
 }
 
 export function useRecorder(
@@ -56,5 +61,7 @@ export function useRecorder(
     if ((snapshot.phase === 'asking' || snapshot.phase === 'preview') && state.run === null) void engine.stop();
   }, [visible, flow, engine, snapshot.phase, state.run]);
 
-  return { services, engine: snapshot, flow: state, busy };
+  const holding = busy || (state.run !== null && snapshot.phase === 'finished');
+
+  return { services, engine: snapshot, flow: state, busy, holding };
 }

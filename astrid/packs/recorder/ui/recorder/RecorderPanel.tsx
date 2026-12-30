@@ -64,9 +64,15 @@ export function RecorderPanel({ documents, projectId, pendingWork, services, sco
   // panel and focuses its first control — usually "New script", which nobody asked
   // for — so the panel puts the focus back where the person left it.
   const wasFocused = useRef<HTMLElement | null>(null);
+  // A take under way is the Record view, whatever the panel was showing when it was drawn
+  // again: it is the screen the take ends on, and leaving it would put the result away unseen.
+  useEffect(() => {
+    if (recorder.busy && session.view !== 'record') session.showView('record');
+  }, [recorder.busy, session.view, session.showView]);
+
   // The views that put the keyboard on their own area when full screen opens.
   const reading =
-    recorder.busy || (session.script !== null && !session.starting && (session.view === 'rehearse' || session.view === 'record'));
+    recorder.holding || (session.script !== null && !session.starting && (session.view === 'rehearse' || session.view === 'record'));
 
   useEffect(() => {
     if (!inFullscreen) return;
@@ -162,7 +168,7 @@ function Header({
   const choices = pickerChoices(session);
   // Recording closes the other views and holds the script where it is.
   const locked = recorder.busy;
-  const current = locked ? 'record' : session.view;
+  const current = recorder.holding ? 'record' : session.view;
   const saveWord = session.save.kind === 'saving' ? 'Saving…' : session.save.kind === 'saved' ? 'Saved' : '';
   return (
     <header className="flex shrink-0 flex-col gap-2 border-b border-border px-3 py-2">
@@ -175,6 +181,7 @@ function Header({
             value={session.script === null ? '' : session.openId ?? ''}
             onChange={(event) => {
               const chosen = choices.find((summary) => summary.documentId === event.target.value);
+              recorder.services.flow.finish();
               session.openScript(event.target.value, chosen?.title ?? '');
             }}
           >
@@ -191,7 +198,14 @@ function Header({
           <p className="min-w-0 truncate font-sans text-xs font-medium">Recorder</p>
         )}
         {session.documents === undefined || session.starting || locked ? null : (
-          <button type="button" className={`${QUIET_BUTTON} shrink-0`} onClick={session.startScript}>
+          <button
+            type="button"
+            className={`${QUIET_BUTTON} shrink-0`}
+            onClick={() => {
+              recorder.services.flow.finish();
+              session.startScript();
+            }}
+          >
             New script
           </button>
         )}
@@ -222,7 +236,11 @@ function Header({
                 aria-current={current === key ? 'true' : undefined}
                 disabled={locked && key !== 'record'}
                 title={locked && key !== 'record' ? 'Stop the recording first' : undefined}
-                onClick={() => session.showView(key)}
+                onClick={() => {
+                  // Leaving a take that has stopped is the same as Done.
+                  if (key !== 'record') recorder.services.flow.finish();
+                  session.showView(key);
+                }}
                 // The tab you are on is underlined, and the others fill on hover: a
                 // filled tab and a hovered tab are the same rectangle, so a pointer
                 // left resting on the next one reads as if it were the open view.
@@ -323,9 +341,10 @@ function Content({
   readonly scope: PanelRenderProps['scope'];
   readonly big: boolean;
 }): ReactNode {
-  // A take under way is on screen whatever else the panel was showing, even if the
-  // panel was drawn again and has not found its script yet: the words are the run's own.
-  if (recorder.busy) {
+  // A take under way, or one just stopped and not yet put away with Done, is on screen whatever
+  // else the panel was showing, even if the panel was drawn again and has not found its script
+  // yet: the words and the result are the run's own. Going anywhere else is Done.
+  if (recorder.holding) {
     return <RecordView recorder={recorder} session={session} scope={scope} big={big} visible={session.visible} />;
   }
   if (session.starting || session.script === null) {

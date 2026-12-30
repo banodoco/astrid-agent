@@ -37,7 +37,8 @@ import {
   type TakeRecord,
   type TakeSchemaCheck,
 } from '../../../astrid/packs/recorder/ui/recorder/takes';
-import { editLine, type Script, type ScriptRef } from '../../../astrid/packs/recorder/ui/recorder/script';
+import { editLine, insertPickup, type Script, type ScriptRef } from '../../../astrid/packs/recorder/ui/recorder/script';
+import { buildRun } from '../../../astrid/packs/recorder/ui/recorder/views/record/run';
 import { fakeDocuments, type FakeDocuments } from './documentsFake';
 import takeSchema from '../../../astrid/packs/recorder/schemas/take.v1.json';
 import scriptSample from '../../../astrid/packs/recorder/samples/script-studio-tour.json';
@@ -221,6 +222,54 @@ describe('building and checking a take', () => {
     ).toEqual([
       'The mark on card c4 is recorded as the same item as The mark on card c1, so the take cannot be read safely',
     ]);
+  });
+
+  describe('a take of several pickups', () => {
+    /** The studio tour with `extra` open pickups added, recorded together as the Record view records them. */
+    function pickupTake(extra: readonly { id: string; line: string }[]): Take {
+      let script = SCRIPT;
+      for (const { id, line } of extra) {
+        script = insertPickup(
+          script,
+          { id, line_id: line, title: id, text_override: `Said again: ${id}`, points: null, direction: null, target_seconds: null, status: 'open' },
+          script.pickups.length,
+        );
+      }
+      const run = buildRun(script, { kind: 'pickups', cardId: null }, { documentId: 'document:script-1', version: 7 }, 'camera')!;
+      const marks = run.prompts.map((visit, i) => mark(`mark-${i + 1}`, visit.id, i * 2, i * 2 + 2));
+      return buildTake({ ...RECORDING, durationSeconds: run.prompts.length * 2 }, run.prompts, marks);
+    }
+
+    it('keeps two pickups on different lines of one card, which share the card’s points', () => {
+      const take = pickupTake([{ id: 'pickup-a', line: 'l4' }]);
+      // The sample's own open pickup is on l5 of the same card: two visits, one set of point ids.
+      expect(take.prompts.map((visit) => visit.card_id)).toEqual(['c4', 'c4']);
+      expect(take.prompts[0]!.points.map((point) => point.id)).toEqual(take.prompts[1]!.points.map((point) => point.id));
+      expect(takeDocumentProblems(take, CHECK)).toEqual([]);
+    });
+
+    it('keeps two pickups on one line, which share the line’s id', () => {
+      const take = pickupTake([{ id: 'pickup-b', line: 'l5' }]);
+      expect(take.prompts.map((visit) => visit.lines[0]!.id)).toEqual(['l5', 'l5']);
+      expect(takeDocumentProblems(take, CHECK)).toEqual([]);
+    });
+
+    it('still refuses one id for two items inside a single visit, and for two visits or marks', () => {
+      const [first] = TAKE.prompts;
+      const twice = { ...first!, lines: [...first!.lines, first!.lines[0]!] };
+      expect(takeProblems({ ...TAKE, prompts: [twice, TAKE.prompts[1]!] })).toEqual([
+        'A line of The visit to card c1 is recorded as the same item as A line of The visit to card c1, so the take cannot be read safely',
+      ]);
+      expect(takeProblems({ ...TAKE, prompts: [first!, { ...TAKE.prompts[1]!, id: first!.id }] })).toContain(
+        'The visit to card c4 is recorded as the same item as The visit to card c1, so the take cannot be read safely',
+      );
+    });
+
+    it('finds the saved visits to a line that two visits show, one per visit', () => {
+      const take = pickupTake([{ id: 'pickup-b', line: 'l5' }]);
+      const record: TakeRecord = { documentId: TAKE_ID, version: 1, take, updatedAt: '2026-12-30T12:00:00Z' };
+      expect(takesForItem([record], SCRIPT, 'l5').map((use) => use.prompt.id)).toEqual(['prompt-1', 'prompt-2']);
+    });
   });
 
   it('refuses a take that says it lasted no time, and one recorded at no time', () => {

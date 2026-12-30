@@ -15,7 +15,7 @@
  */
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { RecorderEngine } from '../../engine';
-import { clock, readingKey } from '../../readingKeys';
+import { clock, editorKey, readingKey } from '../../readingKeys';
 import { LevelMeter, LivePreview } from './Widgets';
 import type { RecorderState } from './useRecorder';
 import type { Run, RunCard } from './run';
@@ -52,6 +52,7 @@ export function LiveStage({
     area.current?.focus();
   }, [counting]);
 
+  // On the whole stage, buttons included: the keys work from Next as they do from the words.
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
     if (event.key === 'Escape' && kind === 'countdown') {
       // Only the count is called off by Escape; a take that is recording never is.
@@ -59,11 +60,16 @@ export function LiveStage({
       flow.cancel();
       return;
     }
-    if (kind !== 'recording' && kind !== 'starting') return;
-    const key = readingKey(event);
-    if (key === null) return;
-    event.preventDefault();
-    flow.go(recorder.flow.index + (key === 'next' ? 1 : -1));
+    if (kind === 'recording' || kind === 'starting') {
+      const key = readingKey(event);
+      if (key !== null) {
+        event.preventDefault();
+        flow.go(recorder.flow.index + (key === 'next' ? 1 : -1));
+        return;
+      }
+    }
+    // Everything else the editor would act on — play, seek, split, delete, undo — is not for this screen.
+    if (editorKey(event)) event.preventDefault();
   }
 
   const preview =
@@ -80,6 +86,7 @@ export function LiveStage({
       className="relative flex min-h-0 flex-1 flex-col"
       data-testid="astrid-recorder-live"
       data-size={big ? 'full' : 'sidebar'}
+      onKeyDown={onKeyDown}
     >
       <div
         ref={area}
@@ -87,7 +94,6 @@ export function LiveStage({
         aria-label="What to read"
         tabIndex={0}
         data-autofocus={big ? 'true' : undefined}
-        onKeyDown={onKeyDown}
         className={`flex min-h-0 flex-1 flex-col overflow-y-auto focus:outline-none focus-visible:outline-none ${
           big ? 'px-6 pb-4 pt-6' : 'gap-2 px-3 py-3'
         }`}

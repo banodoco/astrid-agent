@@ -23,6 +23,8 @@ import type { FileSink, InputPrefs } from '../../../astrid/packs/recorder/ui/rec
 import { length } from '../../../astrid/packs/recorder/ui/recorder/views/record/run';
 import { measureWebmLength } from '../../../astrid/packs/recorder/ui/recorder/webmLength';
 import type { ChosenInputs } from '../../../astrid/packs/recorder/ui/recorder/audioSettings';
+import { isActivatableTarget } from '@/tools/video-editor/hooks/useKeyboardShortcuts.ts';
+import { isEditableTarget } from '@/tools/video-editor/lib/coordinate-utils.ts';
 import { PANEL_SCOPE, World, openTab, type Tab } from './engineFakes';
 import { WEBM_FIXTURES } from './webmFixtures';
 import { fakeDocuments, type FakeDocuments } from './documentsFake';
@@ -756,6 +758,174 @@ describe('the Record view', () => {
       expect(stage()).toBe('after');
       expect(await storedTakes(s)).toHaveLength(1);
       expect(s.tab.pendingWork.open).toHaveLength(0);
+    });
+  });
+
+  describe('when the panel is drawn again during a take', () => {
+    it('shows the Record view and ends on the finished take, not the script', async () => {
+      const s = await openScene();
+      await turnOn(s);
+      await record(s);
+      advance(4000);
+
+      // The editor rebuilds the dock: a new panel, back on the Script view, with no memory of the take.
+      s.mounted.remount();
+      await settle();
+      expect(stage()).toBe('recording');
+      expect(nav('Record')).toHaveAttribute('aria-current', 'true');
+      expect(words(WORDS)).toContain('This bench has been here for years.');
+      expect(words(TAKE_TIME)).toBe('Take 0:04');
+      expect(phase(s)).toBe('recording');
+      expect(s.tab.recorder.stopCalls).toBe(0);
+      // Still held: the other views are closed.
+      expect(nav('Script')).toBeDisabled();
+
+      await readThrough(s);
+      expect(stage()).toBe('after');
+      expect(words(AFTER)).toContain('Your take is saved on this device');
+      expect(find(`${PLAYER} video`)).toBeTruthy();
+      expect(await storedTakes(s)).toHaveLength(1);
+
+      // And Done is the person's to press.
+      click(byText('button', 'Done'));
+      await settle();
+      expect(stage()).toBe('setup');
+    });
+
+    it('does the same when the script had not loaded again by the time the take stopped', async () => {
+      const s = await openScene();
+      await turnOn(s);
+      await record(s);
+      s.mounted.remount();
+      // Stopped from the editor's bar before the new panel has finished reading its script.
+      s.tab.recorder.emit(pieces()[0]!);
+      s.tab.recorder.emit(pieces()[1]!);
+      s.tab.recorder.finalPiece = pieces()[2]!;
+      await act(async () => {
+        await s.tab.pendingWork.pressStop();
+      });
+      await waitFor(() => stage() === 'after', 'the finished take');
+      expect(words(AFTER)).toContain('saved on this device');
+    });
+  });
+
+  describe('the editor’s own keys while a take is recorded', () => {
+    /**
+     * The editor's keyboard handler as the App attaches it (`useKeyboardShortcuts.ts`): one window
+     * listener in the bubble phase, which leaves a key alone when something already prevented it,
+     * when it lands on a field, when Space or Enter lands on a button, and while a panel is full
+     * screen. It records what it would do instead of doing it.
+     */
+    function editor(): { acted: string[]; stop: () => void } {
+      const acted: string[] = [];
+      const listener = (event: KeyboardEvent) => {
+        if (isEditableTarget(event.target) || event.defaultPrevented) return;
+        if ((event.key === ' ' || event.key === 'Enter') && isActivatableTarget(event.target)) return;
+        if (document.querySelector('[data-panel-fullscreen-frame]')) return;
+        const command = event.metaKey || event.ctrlKey;
+        const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
+        const key = event.key.toLowerCase();
+        if (command && key === 'z') acted.push('undo');
+        else if (command && key === 'y') acted.push('redo');
+        else if (command && key === 'a') acted.push('select all');
+        else if (event.altKey && event.key.startsWith('Arrow')) acted.push('nudge or seek');
+        else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') acted.push('seek');
+        else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') acted.push('move clip');
+        else if (event.code === 'Space' && plain) acted.push('play');
+        else if (['m', 'f', 's'].includes(key) && plain) acted.push(`shortcut ${key}`);
+        else if (event.key === 'Backspace' || event.key === 'Delete') acted.push('delete');
+        else if (event.key === 'Escape') acted.push('clear selection');
+      };
+      window.addEventListener('keydown', listener);
+      return { acted, stop: () => window.removeEventListener('keydown', listener) };
+    }
+
+    const KEYS: readonly KeyboardEventInit[] = [
+      { key: ' ', code: 'Space' },
+      { key: ' ', code: 'Space', shiftKey: true },
+      { key: 'ArrowLeft', code: 'ArrowLeft' },
+      { key: 'ArrowRight', code: 'ArrowRight' },
+      { key: 'ArrowRight', code: 'ArrowRight', altKey: true },
+      { key: 'ArrowRight', code: 'ArrowRight', shiftKey: true },
+      { key: 'ArrowUp', code: 'ArrowUp' },
+      { key: 'ArrowDown', code: 'ArrowDown' },
+      { key: 'm', code: 'KeyM' },
+      { key: 'f', code: 'KeyF' },
+      { key: 's', code: 'KeyS' },
+      { key: 'Delete', code: 'Delete' },
+      { key: 'Backspace', code: 'Backspace' },
+      { key: 'Escape', code: 'Escape' },
+      { key: 'z', code: 'KeyZ', ctrlKey: true },
+      { key: 'z', code: 'KeyZ', metaKey: true, shiftKey: true },
+      { key: 'a', code: 'KeyA', metaKey: true },
+    ];
+
+    /** Press a key on `target` the way the browser delivers it, and say whether anything prevented it. */
+    function key(target: Element, init: KeyboardEventInit): boolean {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+      act(() => {
+        target.dispatchEvent(event);
+      });
+      return event.defaultPrevented;
+    }
+
+    it('reach nothing in the editor from the words or from Previous, Next and Stop', async () => {
+      const s = await openScene();
+      await turnOn(s);
+      await record(s);
+      const probe = editor();
+      try {
+        const area = find(`${LIVE} [role="group"]`);
+        for (const target of [area, byText('button', 'Next'), byText('button', 'Previous'), byText('button', 'Stop')]) {
+          (target as HTMLElement).focus();
+          for (const init of KEYS) {
+            // Space on a button is the button's own, which the editor also leaves alone.
+            key(target, init);
+          }
+        }
+        expect(probe.acted).toEqual([]);
+        expect(phase(s)).toBe('recording');
+      } finally {
+        probe.stop();
+      }
+    });
+
+    it('would play, seek and split if nothing stopped them, which is what the probe is for', async () => {
+      const s = await openScene();
+      await turnOn(s);
+      await record(s);
+      const probe = editor();
+      try {
+        // The same keys with the focus outside the panel's reading: the editor takes them.
+        for (const init of KEYS) key(document.body, init);
+        expect(probe.acted).toEqual(
+          expect.arrayContaining(['play', 'seek', 'nudge or seek', 'move clip', 'delete', 'undo', 'select all', 'clear selection']),
+        );
+      } finally {
+        probe.stop();
+      }
+      expect(s.tab.recorder.stopCalls).toBe(0);
+    });
+
+    it('still lets Tab, the function keys, the browser’s own chords and Space on a button through', async () => {
+      const s = await openScene();
+      await turnOn(s);
+      await record(s);
+      const next = byText('button', 'Next');
+      next.focus();
+      expect(key(next, { key: 'Tab', code: 'Tab' })).toBe(false);
+      expect(key(next, { key: 'F5', code: 'F5' })).toBe(false);
+      expect(key(next, { key: 'r', code: 'KeyR', metaKey: true })).toBe(false);
+      expect(key(next, { key: 'r', code: 'KeyR', ctrlKey: true })).toBe(false);
+      expect(key(next, { key: ' ', code: 'Space' })).toBe(false);
+      expect(key(next, { key: 'Enter', code: 'Enter' })).toBe(false);
+      // …and the reading keys still read.
+      expect(key(find(`${LIVE} [role="group"]`), { key: 'ArrowRight', code: 'ArrowRight' })).toBe(true);
+      expect(words(POSITION)).toBe('2 of 2');
+      // Arrows from Previous read too, where they used to fall through to the editor.
+      byText('button', 'Previous').focus();
+      expect(key(byText('button', 'Previous'), { key: 'ArrowLeft', code: 'ArrowLeft' })).toBe(true);
+      expect(words(POSITION)).toBe('1 of 2');
     });
   });
 

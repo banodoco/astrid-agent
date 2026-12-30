@@ -105,6 +105,8 @@ export interface Mounted {
   fullscreen(): void;
   /** Leave it again. */
   exitFullscreen(): void;
+  /** Draw the panel again from nothing, as the editor does when it rebuilds the dock; the extension stays. */
+  remount(): void;
   unmount(): void;
 }
 
@@ -155,7 +157,7 @@ export function mountPanel(options: MountOptions = {}): Mounted {
   const container = document.createElement('div');
   document.body.append(container);
   const root: Root = createRoot(container);
-  const state = { visible: options.visible !== false, fullscreen: null as string | null };
+  const state = { visible: options.visible !== false, fullscreen: null as string | null, drawn: 0 };
   const scope =
     options.scope === null ? undefined : (options.scope ?? (options.recorder === undefined ? undefined : SCOPE));
 
@@ -163,6 +165,7 @@ export function mountPanel(options: MountOptions = {}): Mounted {
     act(() => {
       root.render(
         <ExtensionPanelHost
+          key={state.drawn}
           panels={[panel]}
           visiblePanelKeys={state.visible ? new Set([PANEL_KEY]) : new Set()}
           scope={scope}
@@ -190,6 +193,10 @@ export function mountPanel(options: MountOptions = {}): Mounted {
     },
     exitFullscreen() {
       click(EXIT_BUTTON);
+    },
+    remount() {
+      state.drawn += 1;
+      draw();
     },
     unmount() {
       act(() => root.unmount());

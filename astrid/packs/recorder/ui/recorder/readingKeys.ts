@@ -18,6 +18,24 @@ export function readingKey(event: KeyboardEvent<HTMLElement>): 'previous' | 'nex
   return null;
 }
 
+/**
+ * Whether the editor would take this key as one of its own shortcuts, which it must
+ * not while a take is being read: Space plays the timeline (and its sound would be in
+ * the take), the arrows seek or nudge a clip, and M, S, F, Delete, Escape and
+ * Cmd/Ctrl+Z, Y or A mute, split, resize the preview, delete, clear and undo.
+ *
+ * The editor listens at the window, in the bubble phase, and leaves a key whose
+ * default was prevented alone, so a screen that is recording prevents every key
+ * but the ones that must still work: Tab to move around, Space and Enter on a
+ * button, the browser's own chords (reload, devtools) and the function keys.
+ */
+export function editorKey(event: KeyboardEvent<HTMLElement>): boolean {
+  if (event.key === 'Tab' || /^F\d+$/.test(event.key)) return false;
+  if (event.ctrlKey || event.metaKey) return ['z', 'y', 'a'].includes(event.key.toLowerCase());
+  if ((event.key === ' ' || event.key === 'Enter') && isControl(event.target)) return false;
+  return true;
+}
+
 /** True while the focus is in something a person types into, where Space and the arrows belong to the field. */
 function inField(target: EventTarget | null): boolean {
   const element = target as HTMLElement | null;
