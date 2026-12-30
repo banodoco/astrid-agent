@@ -1110,8 +1110,15 @@ def _ordered_socket_providers(document: Mapping[str, Any]) -> list[Mapping[str, 
 def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                             frame_map: tuple[int, ...], arrangement: str,
                             kept_frames: tuple[int, ...] = (),
-                            kept_audio_samples: tuple[tuple[int, int], ...] = ()) -> dict[str, Any]:
-    """Resolve admitted data once, without provider imports or re-admission."""
+                            kept_audio_samples: tuple[tuple[int, int], ...] = (),
+                            pass_providers: Mapping[str, Sequence[str]] | None = None) -> dict[str, Any]:
+    """Resolve admitted data once, without provider imports or re-admission.
+
+    ``pass_providers`` maps each declared pass to the providers it names. A media
+    transform then carries one row per naming pass, so the row says which pass's
+    ``init`` or decode it runs at; a transform no pass names keeps a row without a
+    pass and is shared by every pass.
+    """
     from .contributions import (
         SOCKET_OUTPUTS,
         _binding_key,
@@ -1170,7 +1177,10 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                     path=f'{owner}.parameters.{name}')
         parameters_by_owner[owner] = parameters
         if declaration is not None:
-            media.append({'provider': owner, **declaration})
+            named = [ident for ident, providers in (pass_providers or {}).items() if owner in providers]
+            media.extend({'provider': owner, **declaration, 'pass': ident} for ident in named)
+            if not named:
+                media.append({'provider': owner, **declaration})
         for record in fields.get('lowerings', ()):
             if record.get('branch') is not None and record['branch'] not in branch_ids:
                 raise ValueError(f"{owner}.{record['id']}: selected branch is absent")
@@ -1329,9 +1339,13 @@ def check_media_transform(owner: str, entry: Mapping[str, Any], before: MediaVal
 
 
 def run_media_socket(assembly: Mapping[str, Any], *, at: str, value: MediaValue,
-                     transforms: Mapping[str, Callable[[MediaValue, Mapping[str, Any]], MediaValue]]) -> MediaValue:
+                     transforms: Mapping[str, Callable[[MediaValue, Mapping[str, Any]], MediaValue]],
+                     pass_id: str | None = None) -> MediaValue:
     """Pass ``value`` through every declared media transform for ``at``, in provider order.
 
+    A transform a pass names runs only at that pass (``pass_id``); one no pass
+    names is shared and runs at every position. A row that names a pass cannot
+    run without saying which pass is running.
     Each hop is checked before the next runs, so a bad hop is refused before
     the pass that would consume it is dispatched.
     """
@@ -1343,6 +1357,12 @@ def run_media_socket(assembly: Mapping[str, Any], *, at: str, value: MediaValue,
         if entry['at'] != at or entry['wire_type'] != value.wire_type:
             continue
         owner = entry['provider']
+        if 'pass' in entry:
+            if pass_id is None:
+                raise ValueError(f"{owner}: the media socket names pass {entry['pass']!r}; "
+                                 f"say which pass runs it at {at}")
+            if entry['pass'] != pass_id:
+                continue
         if owner not in transforms:
             raise ValueError(f'{owner}: the media socket has no transform to run at {at}')
         result = transforms[owner](value, assembly.get('parameters', {}).get(owner, {}))
