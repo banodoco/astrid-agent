@@ -13,6 +13,8 @@ import wave
 import zipfile
 from array import array
 from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
@@ -805,6 +807,8 @@ def _verify_spatial_mask_complement(
     except ImportError as exc:
         raise CompositionError("Pillow is required to verify regional video preservation") from exc
 
+    import numpy as np
+
     results: list[dict[str, Any]] = []
     duration = max(float(mask["during"][1]) for mask in masks)
     segments = _segments_with_spatial_masks(duration, [list(mask["during"]) for mask in masks], masks)
@@ -834,10 +838,10 @@ def _verify_spatial_mask_complement(
                 with Image.open(mask_path) as opened:
                     channel = opened.convert("RGB").getchannel("R")
                     static_pixels.append((channel if member.get("prepared") else channel.resize((width, height), resampling)).tobytes())
-        protected_pixels = [
-            index for index in range(width * height)
-            if all(pixels[index] == 0 for pixels in static_pixels)
-        ]
+        static_protected = np.ones(width * height, dtype=bool)
+        for pixels in static_pixels:
+            static_protected &= np.frombuffer(pixels, dtype=np.uint8, count=width * height) == 0
+        protected_pixels = np.flatnonzero(static_protected)
         mask_evidence = _mask_segment_evidence(mask)
         frame_bytes = width * height * 3
 
@@ -866,11 +870,10 @@ def _verify_spatial_mask_complement(
             for frame_index in range(frame_count):
                 if mask_frame_iters:
                     mask_frames = [next(iterator) for iterator in mask_frame_iters]
-                    protected_pixels = [
-                        pixel for pixel in range(width * height)
-                        if all(pixels[pixel] == 0 for pixels in static_pixels)
-                        and all(frame[pixel * 3] == 0 for frame in mask_frames)
-                    ]
+                    protected = static_protected.copy()
+                    for frame in mask_frames:
+                        protected &= np.frombuffer(frame, dtype=np.uint8, count=frame_bytes)[::3] == 0
+                    protected_pixels = np.flatnonzero(protected)
                     per_frame_counts.append(len(protected_pixels))
                 frames: list[bytes] = []
                 for decoder in decoders:
@@ -881,22 +884,34 @@ def _verify_spatial_mask_complement(
                     frames.append(frame)
                 source_frame, candidate_frame = frames
                 observed_frames += 1
-                for pixel_index in protected_pixels:
+                source_pixels = np.frombuffer(source_frame, dtype=np.uint8).reshape(-1, 3)
+                candidate_pixels = np.frombuffer(candidate_frame, dtype=np.uint8).reshape(-1, 3)
+                # Widen before subtracting so both 0->255 and 255->0 have delta 255,
+                # then reduce the three channels in place: per-pixel temporaries, not
+                # arithmetic, dominate this loop's cost on a full-resolution frame.
+                channel_deltas = np.empty_like(source_pixels, dtype=np.int16)
+                np.subtract(source_pixels, candidate_pixels, dtype=np.int16, out=channel_deltas)
+                np.abs(channel_deltas, out=channel_deltas)
+                per_pixel_delta = np.empty(width * height, dtype=np.int16)
+                np.maximum(channel_deltas[:, 0], channel_deltas[:, 1], out=per_pixel_delta)
+                np.maximum(per_pixel_delta, channel_deltas[:, 2], out=per_pixel_delta)
+                differences = per_pixel_delta[protected_pixels]
+                max_difference = max(max_difference, int(differences.max(initial=0)))
+                failures = np.flatnonzero(differences > tolerance)
+                if failures.size:
+                    # flatnonzero retains the scalar loop's row-major first failure.
+                    first = int(failures[0])
+                    pixel_index = int(protected_pixels[first])
                     offset = pixel_index * 3
-                    difference = max(
-                        abs(source_frame[offset + channel] - candidate_frame[offset + channel])
-                        for channel in range(3)
+                    difference = int(differences[first])
+                    x, y = pixel_index % width, pixel_index // width
+                    source_rgb = list(source_frame[offset:offset + 3])
+                    candidate_rgb = list(candidate_frame[offset:offset + 3])
+                    raise CompositionError(
+                        "candidate changes source pixels outside the declared regional video mask "
+                        f"at frame {frame_index}, pixel ({x}, {y}): "
+                        f"source={source_rgb}, candidate={candidate_rgb}, max_delta={difference}"
                     )
-                    max_difference = max(max_difference, difference)
-                    if difference > tolerance:
-                        x, y = pixel_index % width, pixel_index // width
-                        source_rgb = list(source_frame[offset:offset + 3])
-                        candidate_rgb = list(candidate_frame[offset:offset + 3])
-                        raise CompositionError(
-                            "candidate changes source pixels outside the declared regional video mask "
-                            f"at frame {frame_index}, pixel ({x}, {y}): "
-                            f"source={source_rgb}, candidate={candidate_rgb}, max_delta={difference}"
-                        )
             for decoder in decoders:
                 assert decoder.stdout is not None
                 if decoder.stdout.read(1):
@@ -2046,8 +2061,46 @@ def _exact_delivery_audio_clock(preparation: Mapping[str, Any], owners=None, *,
     return audio_rate, int(Fraction(total * audio_rate, 48000))
 
 
+# Only composition can leave this one-use, in-process receipt for its verifier.
+# It is never reconstructed from caller-supplied composition evidence.
+_DELIVERY_RECEIPT: ContextVar[tuple[tuple[Any, ...], dict[str, Any]] | None] = ContextVar(
+    "h3_delivery_receipt", default=None,
+)
+
+
+def _delivery_verification_key(preparation: Mapping[str, Any], candidate: Path,
+                               masks: Sequence[Mapping[str, Any]]) -> tuple[Any, ...]:
+    return (
+        candidate.resolve(), _sha256(candidate), deepcopy(preparation),
+        tuple((deepcopy(mask), _sha256(Path(mask["path"]))) for mask in masks),
+    )
+
+
 def _verify_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
-                                masks: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+                                masks: Sequence[Mapping[str, Any]] = (), *,
+                                remember: bool = False) -> dict[str, Any]:
+    """Reuse this job's comparison once, only while all verified inputs match."""
+    receipt = _DELIVERY_RECEIPT.get()
+    _DELIVERY_RECEIPT.set(None)
+    if not isinstance(preparation.get("job"), Mapping):
+        return {}
+    key = _delivery_verification_key(preparation, candidate, masks) if remember or receipt is not None else None
+    if not remember and receipt is not None and receipt[0] == key:
+        # A hit still authenticates every prepared owner. Matching candidate
+        # bytes cannot certify a substituted source with unchanged metadata.
+        for row, _span in _exact_delivery_owners(preparation):
+            _occurrence_source(preparation, row)
+        return deepcopy(receipt[1])
+    evidence = _compare_occurrence_delivery(preparation, candidate, masks)
+    if remember and key is not None and key == _delivery_verification_key(preparation, candidate, masks):
+        # Do not reuse a comparison across a concurrent input change, and do
+        # not expose a mutable alias of the private receipt in the manifest.
+        _DELIVERY_RECEIPT.set((key, deepcopy(evidence)))
+    return evidence
+
+
+def _compare_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
+                                 masks: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
     """Compare the final file to each named prepared RGB/PCM owner.
 
     Counts and bytes are exact; channel comparisons never downmix. Regional
@@ -2194,6 +2247,7 @@ def compose_candidate(
     preservation_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compose one candidate and publish custody plus preservation evidence."""
+    _DELIVERY_RECEIPT.set(None)
 
     if preparation.get("status") == "orchestration_only":
         raise CompositionError("orchestration-only preparation cannot be composed; use a compiled pass preparation")
@@ -2349,7 +2403,9 @@ def compose_candidate(
 
         evidence = dict(preservation_evidence or {})
         if preparation.get("job") and _probe(candidate) is not None:
-            evidence["exact_delivery"] = _verify_occurrence_delivery(preparation, candidate, spatial_video_masks)
+            evidence["exact_delivery"] = _verify_occurrence_delivery(
+                preparation, candidate, spatial_video_masks, remember=True,
+            )
         if source_path is not None and protected and _probe(source_path) is not None and _probe(candidate) is not None:
             try:
                 auto = _auto_sample_evidence(

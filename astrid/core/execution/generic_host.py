@@ -32,7 +32,6 @@ import io
 import json
 import logging
 import mimetypes as mimetypes
-import queue
 import re
 import secrets as secrets_module
 import shutil
@@ -66,6 +65,12 @@ from astrid.core.execution.execution_contract_helpers import (
     _assert_verified_placement_binding,
     _canonical_digest,
 )
+from astrid.core.execution.generation_session import (
+    GenerationSessionMixin,
+    RuntimeTaskWaitMixin,
+    _ManagedGenerationChildAdapter,
+    _generation_job_frame as _generation_job_frame,
+)
 from astrid.core.execution.host_errors import HostError
 from astrid.core.execution.host_matrix import load_matrix as _load_host_matrix
 from astrid.core.execution.host_pack_admission import (
@@ -98,6 +103,7 @@ from astrid.core.execution import (
     measured_hivemind_custody,
     rented_render,
     retained_scratch,
+    terminal_publication as _terminal_publication,
 )
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
 from astrid.core.execution.storage_envelope import (
@@ -269,8 +275,7 @@ from astrid.core.execution.provider_route_grant import (
     ProviderRouteGrantError,
 )
 from astrid.core.execution.task_scope import TaskScopeUnresolved
-from astrid.core.execution.task_scope import spawn as spawn_task_scope
-from astrid.core.execution.terminal_publication import publish_before_cleanup
+from astrid.core.execution.task_scope import spawn_for_host as spawn_task_scope
 from astrid.core.execution.terminal_result import serialize_terminal_result
 from astrid.core.execution.thumbnail_settlement import generation_thumbnail_outputs
 from astrid.core.execution.warm_hold import DEFAULT_IDLE_SECONDS, WarmHolds, WarmLease, idle_seconds
@@ -291,7 +296,7 @@ from astrid.core.generation.vibecomfy_dependency import (
     dependency_pythonpath,
 )
 from astrid.core.rendering.assets import managed_asset_digest as managed_asset_digest
-from astrid.core.subprocess_env import build_child_subprocess_env
+from astrid.core.subprocess_env import build_child_subprocess_env, name_child_capture_area
 from astrid.core.util.secrets import load_local_api_key_with_source
 from astrid.sdk.execution_request import normalize_execution_request
 from astrid.sdk.workspace_client import WorkspaceClientError, validate_runtime_endpoint
@@ -336,16 +341,17 @@ class _RuntimeOperationFailure(Protocol):
     runtime_operation: str
 
 
-def _runtime_authority_refusal(error: BaseException, *, operation: str) -> str | None:
-    """Only a typed refusal of this authority is a lifecycle verdict."""
-    if isinstance(error, HostLeaseLost):
-        return str(error)
-    operation = getattr(error, "runtime_operation", operation)
-    code = getattr(error, "code", None)
-    if code in {"lease_fenced", "unauthorized", "forbidden"} or (
-            code == "not_found" and operation in {"task", "heartbeat", "settle", "fail"}):
-        return f"Runtime refused {operation}: {code}"
-    return None
+def _renew_after_task_read_fault(exc, renew_progress, lease_transport_fault, lifetime, force_abort) -> bool:
+    """Renew the lease on a transport read fault; True to re-read, False after aborting."""
+    if lease_transport_fault("task_read_exception", exc):
+        try:
+            renew_progress(liveness=True)
+            return True
+        except BaseException as renew_exc:  # noqa: BLE001 - a renew fault is a lifecycle verdict
+            if lease_transport_fault("heartbeat_exception", renew_exc):
+                return True
+    force_abort("timeout" if lifetime.expired() else "lease_lost")
+    return False
 
 
 class TerminalPublicationRejected(HostError):
@@ -1102,6 +1108,7 @@ class _ManagedWanChildAdapter:
 # release does to each; every other session is released when its task ends.
 _WARM_SESSION_ADAPTERS = {
     _ManagedWanChildAdapter: "child process ended",
+    _ManagedGenerationChildAdapter: "child process ended",
 }
 
 
@@ -3089,9 +3096,9 @@ def _interactive_review_authority(
                 validate()
             except Exception as exc:
                 unknown = (observe_fault("interactive_authority_exception", exc) if observe_fault
-                           else _runtime_authority_refusal(exc, operation="task") is None)
+                           else _terminal_publication.runtime_authority_refusal(exc, operation="task") is None)
                 if not unknown:
-                    raise HostLeaseLost(_runtime_authority_refusal(exc, operation="task")) from exc
+                    raise HostLeaseLost(_terminal_publication.runtime_authority_refusal(exc, operation="task")) from exc
             else:
                 if observe_fault:
                     observe_fault("interactive_authority_recovered", None)
@@ -5079,7 +5086,7 @@ def _prepare_review_resume_input(client: Any, *, source_task_id: str, source_att
     return {"object_id": row["object_id"], "digest": row["object_id"], "filename": "review-state.json"}
 
 
-class RuntimeProtocolClient:
+class RuntimeProtocolClient(RuntimeTaskWaitMixin):
     """Host adapter composed over the generated workspace client.
 
     This class intentionally contains no HTTP implementation.  The generated
@@ -5738,7 +5745,7 @@ class RuntimeProtocolClient:
                         return self._verify_terminal_evidence_readback(task_id, expected_result, None)
                     except Exception:
                         pass
-                reason = _runtime_authority_refusal(exc, operation=operation)
+                reason = _terminal_publication.runtime_authority_refusal(exc, operation=operation)
                 if reason is not None:
                     refusal = HostLeaseLost(reason)
                     refusal.code = getattr(exc, "code", None)
@@ -6375,6 +6382,21 @@ def _local_machine(inputs: Mapping[str, Any]) -> dict[str, Any]:
             "device": device if device not in (None, "") else "auto"}
 
 
+def _runpod_job_inbox(support_root: Path) -> Any | None:
+    """The pod job-inbox consumer under this host's support root, or None when unpublished.
+
+    The protocol and its consumer live with the rented job's transport
+    (``astrid/packs/runpod/admitted_job.py``); this module is the kernel-to-pack
+    composition edge, so the import stays here.
+    """
+    from astrid.packs.runpod.admitted_job import INBOX_DIRNAME, HostJobInbox
+
+    root = Path(support_root) / INBOX_DIRNAME
+    if not root.is_dir():
+        return None
+    return HostJobInbox(root)
+
+
 def _machine_align_mode(task: Mapping[str, Any]) -> str:
     """The align mode a rented machine runs: the admitted one, else align (an empty machine has nothing to check)."""
     intent = _task_generation_intent(task)
@@ -6397,7 +6419,7 @@ def _align_admission(task: Mapping[str, Any]) -> dict[str, str]:
     return admitted
 
 
-class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
+class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSupport, MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
     """Discover, register, preflight, and execute pack capabilities."""
 
     def __init__(
@@ -6449,6 +6471,7 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
         self._admitted_pack_ids: set[str] = set()
         self._pack_refresh_failures = 0
         self._pack_refresh_reason = ""
+        self._init_session_state()
         self.client = client
         self.executor_id = executor_id
         self.recovery_blocked: list[dict[str, str]] = []
@@ -6939,8 +6962,8 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             raise
 
     def _track_process(self, process: subprocess.Popen) -> None:
-        with self._process_lock:
-            self._active_processes.add(process)
+        from astrid.sdk.host_bootstrap import track_owned_helper
+        track_owned_helper(process, self._active_processes, self._process_lock)
         # A signal can arrive between Popen and registration in the set.  Do
         # not let that small window leave an owned child running after host
         # shutdown has begun.
@@ -6948,18 +6971,18 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             _terminate_process_group(process)
 
     def _untrack_process(self, process: subprocess.Popen) -> None:
-        with self._process_lock:
-            self._active_processes.discard(process)
+        from astrid.sdk.host_bootstrap import untrack_owned_helper
+        untrack_owned_helper(process, self._active_processes, self._process_lock)
 
     def _track_host_lifetime_process(self, process: subprocess.Popen) -> None:
-        with self._process_lock:
-            self._host_lifetime_processes.add(process)
+        from astrid.sdk.host_bootstrap import track_owned_helper
+        track_owned_helper(process, self._host_lifetime_processes, self._process_lock)
         if self._shutdown.is_set():
             raise HostError("host shutdown began during renderer child acquisition")
 
     def _untrack_host_lifetime_process(self, process: subprocess.Popen) -> None:
-        with self._process_lock:
-            self._host_lifetime_processes.discard(process)
+        from astrid.sdk.host_bootstrap import untrack_owned_helper
+        untrack_owned_helper(process, self._host_lifetime_processes, self._process_lock)
 
     def _renderer_scratch_account(self, root: Path) -> None:
         observed = self.execution_policy.evidence_bytes(root)
@@ -7326,6 +7349,7 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
     def _observe_machines(self, now: float) -> None:
         """Throttle each retained owner independently, across all serving slots."""
         owner = self._handoff_accounting_owner
+        owner._machines_observed_at = now
         if not hasattr(owner, "_target_owners"):  # single-owner poll callers
             targets = ((owner, owner._target_bindings),)
         else:
@@ -10184,6 +10208,7 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
         if command is None:
             raise HostError(f"capability {record.id!r} has no dispatchable command")
         pack_root = Path(str(record.definition.metadata.get("pack_root") or record.source_root)).resolve()
+        from .generic_host_worker import pack_command_control
         selected_command = _is_selected_command(record)
         if selected_command:
             from astrid.core.pack.imports import pack_command_args
@@ -10398,25 +10423,16 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                 raise HostError("captured external commands require the admitted Python interpreter")
             inherited_fds += (source_channel.fileno(),)
             if child_bridge is None:
-                from astrid.core.pack.identity import pack_digest
-
-                captured_root = (Path(record.definition.metadata["pack_root"])
-                                 if record.captured_from is not None else Path(record.source_root))
-                argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker",
-                        "--pack-command", json.dumps({
-                            "pack_id": captured_root.name, "root": str(captured_root),
-                            "source_digest": pack_digest(captured_root), "argv": argv[1:]})]
+                argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker", "--pack-command",
+                        json.dumps(name_child_capture_area(env, pack_command_control(record, pack_root, argv[1:])))]
             worker_index = argv.index("astrid.core.execution.generic_host_worker") + 1
             argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
             # The descriptor proves Runtime selection/custody; execution reads raw source.
             if filesystem.environ.get('ASTRID_HOST_EXECUTION_PROFILE') != 'installed':
                 env["PYTHONPATH"] = filesystem.pathsep.join((*network_hook_roots, package_parent, *_dependency_pythonpath()))
         if selected_command:
-            control = {"pack_id": str(record.definition.metadata["source_pack"]), "root": str(pack_root),
-                       "source_digest": (admission or {}).get("source_digest") or _source_digest_for_roots((pack_root,)),
-                       "argv": selected_arguments,
-                       "map": selected_map,
-                       "verified_relocations": selected_relocations}
+            control = name_child_capture_area(env, pack_command_control(record, pack_root, selected_arguments,
+                                           selected_map=selected_map, relocations=selected_relocations))
             # pack_command_args accepts a leading -u; only the interpreter can
             # apply it (the worker re-applies -B itself), so carry it over.
             leading = list(selected_arguments)
@@ -10564,7 +10580,7 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                 process._astrid_process_birth = process_birth_identity(process.pid)
                 process._astrid_review_launch_nonce = review_nonce
             guards_due = 0.0
-            while process.poll() is None:
+            while _task_scope.poll(process) is None:
                 if render_scope:
                     observe_tree(process)
                 if review_session:
@@ -10895,7 +10911,7 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             if remotion_lease is not None:
                 remotion_lease.launched()
             guards_due = 0.0
-            while process.poll() is None:
+            while _task_scope.poll(process) is None:
                 if render_scope:
                     observe_tree(process)
                 if time.monotonic() >= guards_due:
@@ -11347,8 +11363,8 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             try:
                 result = self._handoff_settlement_call(operation, *args, **kwargs)
             except Exception as exc:
-                if _runtime_authority_refusal(exc, operation=("settle" if operation == self.client.settle else "fail")):
-                    record_publication_refusal(exc)
+                if refusals.record_authority_refusal(
+                        exc, operation=("settle" if operation == self.client.settle else "fail")):
                     raise terminal["error"] from exc
                 # The protocol adapter classifies mutation errors itself. Its
                 # raw errors may come from readback, which cannot prove rejection.
@@ -11494,13 +11510,10 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             except Exception:  # noqa: BLE001 - diagnostics must not change attempt behavior
                 pass
 
-        def record_publication_refusal(error):
-            reason = _runtime_authority_refusal(error, operation="settle")
-            record_lease_diagnostic("publication_refused", error=error, verdict="lease_lost")
-            terminal.update(recorded=True, status="failed", settled=False, retain_spool=True,
-                            error=HostLeaseLost(reason), disposition="authority_refused")
-            terminal.pop("publication_pending", None)
-            terminal.pop("evidence_pending", None)
+        # Coded Runtime refusals of the frozen publication stay bounded (RS1.3b).
+        refusals = _terminal_publication.RefusalCustody(
+            terminal, record_lease_diagnostic, self._handoff_settlement_call, self.client.fail,
+            data, lease_token, exact_attempt, exact_fence)
 
         def ensure_failure(error):
             if (terminal.get("recorded") or terminal.get("evidence_pending")
@@ -11561,7 +11574,7 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             record_lease_diagnostic(category if error is not None else "observing",
                                     current=current, error=error, condition=condition)
             operation = "heartbeat" if category.startswith("heartbeat") else "task"
-            refused = _runtime_authority_refusal(error, operation=operation) is not None
+            refused = _terminal_publication.runtime_authority_refusal(error, operation=operation) is not None
             if refused and not terminal.get("publication_pending"):
                 force_abort("timeout" if lifetime.expired() else "lease_lost")
             return not refused
@@ -11789,10 +11802,9 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                 except BaseException as exc:
                     task_read_wait = time.monotonic() - task_read_started
                     log_lease_pump_event("task_read_gate", reason="read_failed", wait_seconds=task_read_wait)
-                    log_lease_pump_event("heartbeat_skipped", reason="task_read_failed")
-                    if lease_transport_fault("task_read_exception", exc):
+                    if _renew_after_task_read_fault(
+                            exc, renew_progress, lease_transport_fault, lifetime, force_abort):
                         continue
-                    force_abort("timeout" if lifetime.expired() else "lease_lost")
                     return
                 task_read_wait = time.monotonic() - task_read_started
                 if terminal.get("publication_pending") and (
@@ -11998,10 +12010,11 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                                             settled=terminal.get("pending_status") == "succeeded",
                                             settlement=response)
                 except Exception as exc:  # noqa: BLE001 - retain custody through Runtime outages
-                    if _runtime_authority_refusal(exc, operation="task"):
-                        record_publication_refusal(exc)
+                    if refusals.record_authority_refusal(exc):
                         break
                     terminal["reporting_error"] = exc
+                    if refusals.note_refusal(exc):
+                        break
                 if not terminal.get("recorded"):
                     time.sleep(delay)
                     delay = min(delay * 2, 5.0)
@@ -12474,6 +12487,7 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
         managed_token = None
         managed_settled = False
         managed_opened = False
+
         self._requested_idle_seconds = ((execution_contract or {}).get("lifecycle") or {}).get("idle_timeout_seconds")
         execution_identity = ""
         model_id = "vibecomfy.run"
@@ -13112,21 +13126,11 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                     # workflow switch stays in the same owned session.
                     execution_identity=stable_session_identity,
                 )
-            if capability_id == "wan2gp.generate_video":
-                managed_binding = self.prepare_wan_session(**self._wan_session_context(task_data))
-                managed_adapter = self.managed_tool_session.current_adapter
-                managed_capability = CapabilityDescriptor(
-                    capability_id=capability_id,
-                    residency_support="unknown",
-                    resources_claimed=tuple(record.resource_keys),
-                    warm_reuse_expected=True,
-                )
-            else:
-                self._open_managed_task_session(
-                    capability=managed_capability,
-                    binding=managed_binding,
-                    adapter=managed_adapter,
-                )
+            # An admitted job that names a retained generation session is served
+            # by that one owned interpreter; a job without one keeps today's
+            # verified per-task route (``None`` here is not a failure).
+            managed_binding, managed_adapter, managed_capability, managed_generation = self._managed_session_for(
+                task_data, record, capability_id, (managed_binding, managed_adapter, managed_capability))
             managed_opened = True
             self.managed_tool_session.observe(managed_binding)
             managed_token = self.managed_tool_session.admit(
@@ -13179,14 +13183,18 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                         job_evidence.start_execution()
                 _terminal["publish_stage"]("execution")
                 render_child_pending = True
-                if capability_id != "wan2gp.generate_video":
+                # A retained Wan or generation child begins its own admission on
+                # the invocation; every other route dispatches it here.
+                if capability_id != "wan2gp.generate_video" and not managed_generation:
                     managed_adapter = self.managed_tool_session.adapter_for(managed_token, begin=True)
-                if machine_policy is None and capability_id == "vibecomfy.run":
-                    _terminal["machine"] = _local_machine(inputs)
-                    if engine_preparation is not None:
-                        _terminal["machine"].update(placement="managed", machine="local",
-                            id=engine_preparation.root, device=engine_preparation.visibility if engine_preparation.visibility is not None else "auto")
-                if capability_id == "wan2gp.generate_video":
+                self._bind_local_machine(_terminal, inputs, machine_policy, capability_id, engine_preparation)
+                worker_admission = self._worker_admission(network_admission, private_runtime_context)
+                if managed_generation:
+                    result = self._run_generation_session(
+                        record=record, task_id=task_id, task_data=task_data, inputs=inputs, output_root=output_root,
+                        attempt=root, managed_token=managed_token, admission=worker_admission,
+                        execution_deadline=execution_deadline, cancelled=cancelled)
+                elif capability_id == "wan2gp.generate_video":
                     result = self._run_wan_session(
                         inputs=inputs,
                         output_root=output_root,
@@ -13256,10 +13264,6 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                     # Dispatch through the process boundary.  The immutable
                     # admitted definition is serialized for the child so a
                     # registry reload cannot silently select a different pack.
-                    worker_admission = network_admission
-                    if private_runtime_context:
-                        worker_admission = {key: value for key, value in network_admission.items()
-                                            if key not in {"task_id", "attempt_id", "fence", "network_nonce", "allowed_routes"}}
                     deferred_readiness = []
                     worker_env, worker_secrets = self._child_environment(
                         record, root, admission=network_admission, network_broker=network_broker, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}), execution=_selected_managed_backend(inputs), allow_runtime_connection=not private_runtime_context)
@@ -13669,7 +13673,7 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                     _terminal["ensure_failure"](_terminal["error"])
                 except BaseException as reporting_error:
                     _terminal["reporting_error"] = reporting_error
-            publish_before_cleanup(self._write_task_result, _terminal, pump_stop, pump_thread, cleanup_errors)
+            _terminal_publication.publish_before_cleanup(self._write_task_result, _terminal, pump_stop, pump_thread, cleanup_errors)
             if child_bridge is not None:
                 child_bridge.revoke()
                 with self._process_lock:
@@ -14603,143 +14607,6 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             setattr(slot, name, getattr(self, name))
 
         return slot
-
-    def _run_claim_slots(self, *, poll_seconds: float, max_tasks: int | None) -> list[Mapping[str, Any]]:
-        """Dispatch at most one attempt per isolated, reusable serving slot.
-
-        The coordinator alone renews registration. A slot is unavailable until
-        claim_once has returned, including lease pumping, settlement and owned
-        cleanup. In-flight claims reserve result allowance before acquisition.
-        """
-        if self.attempt_root is not None:
-            raise HostError("parallel serving requires attempt_base or ephemeral attempt roots")
-        if not self._claim_loop_lock.acquire(blocking=False):
-            raise HostError("generic host claim loop is already running")
-        completed: queue.SimpleQueue = queue.SimpleQueue()
-        active: dict[int, threading.Thread] = {}
-        results: list[Mapping[str, Any]] = []
-        failures: dict[int, int] = {}
-        retry_at: dict[int, float] = {}
-        refresh_retry_at = 0.0
-        refresh_failures = 0
-        pack_ack_at = 0.0
-        slots: tuple[GenericPackHost, ...] = ()
-        poll_delay = max(0.01, float(poll_seconds))
-
-        def serve(index: int) -> None:
-            try:
-                result = slots[index].claim_once()
-            except BaseException as exc:
-                completed.put((index, None, exc))
-            else:
-                completed.put((index, result, None))
-
-        def backoff(count: int) -> float:
-            return min(30.0, max(0.05, float(poll_seconds)) * (2 ** min(count - 1, 10)))
-
-        def report_failure(exc: BaseException, count: int) -> None:
-            if count == 1 or not (count & (count - 1)):
-                print(f"generic host claim failed ({count} consecutive): "
-                      f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-
-        try:
-            if self._shutdown.is_set() or (max_tasks is not None and max_tasks <= 0):
-                return results
-            # Do not create more retained sessions than a finite run can use.
-            count = min(self.max_concurrency, max_tasks) if max_tasks is not None else self.max_concurrency
-            slots = tuple(self._new_claim_slot() for _ in range(count))
-            self._claim_slots = slots
-            while not self._shutdown.is_set():
-                now = time.monotonic()
-                self._observe_machines(now)
-                while not completed.empty():
-                    index, result, exc = completed.get()
-                    active.pop(index).join()
-                    slot = slots[index]
-                    if exc is not None:
-                        if not isinstance(exc, Exception):
-                            raise exc
-                        failures[index] = failures.get(index, 0) + 1
-                        report_failure(exc, failures[index])
-                        retry_at[index] = now + backoff(failures[index])
-                    else:
-                        failures[index] = 0
-                        if result is not None:
-                            results.append(result)
-                        retry_at[index] = now if result is not None else now + poll_delay
-                if max_tasks is not None and len(results) >= max_tasks:
-                    break
-                if now >= pack_ack_at and not active:
-                    try:
-                        self.acknowledge_pack_refresh()
-                    except Exception as exc:  # noqa: BLE001 - the outbox stays pending and is retried
-                        self._record_pack_refresh_failure(f"{type(exc).__name__}: {exc}")
-                    pack_ack_at = time.monotonic() + self._pack_refresh_delay()
-                if now >= max(self._registration_refresh_deadline, refresh_retry_at):
-                    try:
-                        self._renew_executor_registration(idle=not active)
-                    except Exception as exc:
-                        refresh_failures += 1
-                        report_failure(exc, refresh_failures)
-                        refresh_retry_at = now + backoff(refresh_failures)
-                    else:
-                        refresh_failures = 0
-                        refresh_retry_at = 0.0
-                # A failed registration refresh blocks new claims while the
-                # existing attempts continue their independent lease pumps.
-                if refresh_failures == 0:
-                    for index, slot in enumerate(slots):
-                        if self._shutdown.is_set():
-                            break
-                        if index in active or now < retry_at.get(index, 0.0):
-                            continue
-                        if max_tasks is not None and len(results) + len(active) >= max_tasks:
-                            break
-                        slot.capabilities = dict(self.capabilities)
-                        slot.source_epoch = self.source_epoch
-                        slot.runtime_state = dict(self.runtime_state)
-                        with self._handoff_condition:
-                            slot._remotion_full_preflight = copy.deepcopy(self._remotion_full_preflight)
-                        try:
-                            slot.client.refresh_local_connection()
-                        except Exception as exc:
-                            failures[index] = failures.get(index, 0) + 1
-                            report_failure(exc, failures[index])
-                            retry_at[index] = now + backoff(failures[index])
-                            continue
-                        slot._runtime_registration_fence = self._runtime_registration_fence
-                        slot._registration_refresh_blocked = self._registration_refresh_blocked
-                        worker = threading.Thread(target=serve, args=(index,),
-                                                  name=f"astrid-claim-slot-{index}", daemon=True)
-                        active[index] = worker
-                        worker.start()
-                self._shutdown.wait(min(0.05, poll_delay))
-            return results
-        finally:
-            # Shutdown fences each slot's bridge/session/process census, then
-            # await one common deadline. Never discard a still-live owner.
-            # Fence all admissions first: an earlier session close may block
-            # while a sibling's outstanding claim returns with a new lease.
-            for slot in slots:
-                slot._shutdown.set()
-            cleanup_errors = []
-            for slot in slots:
-                try:
-                    slot.shutdown()
-                except Exception as exc:
-                    cleanup_errors.append(str(exc))
-            deadline = time.monotonic() + 5.0
-            for worker in active.values():
-                worker.join(timeout=max(0.0, deadline - time.monotonic()))
-            if any(worker.is_alive() for worker in active.values()):
-                cleanup_errors.append("serving slot did not terminate within five seconds")
-            if not cleanup_errors:
-                self._claim_slots = ()
-            else:
-                self._latch_cleanup_uncertainty("; ".join(cleanup_errors))
-            self._claim_loop_lock.release()
-            if cleanup_errors:
-                raise HostError("claim-loop cleanup incomplete: " + "; ".join(cleanup_errors))
 
     def persistent_supervisor(
         self,
@@ -18363,7 +18230,7 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
             preparation._retain_producer_profile(producer_profile, source_closure_digest=closure)
     if support_root is not None:
         host.cleanup_latch_path = support_root / CLEANUP_LATCH_NAME
-        host.busy_path = support_root / BUSY_NAME
+        host.bind_support_root(support_root)
         _publish_busy(host.busy_path, 0)
         # A host killed mid-render leaves its task groups running: end them now.
         _scope_journal = support_root / "generic-host.task-scopes.json"

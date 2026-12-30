@@ -234,6 +234,25 @@ def build_child_subprocess_env(
     return env
 
 
+def name_child_capture_area(environment: dict[str, str], control: Mapping[str, object]) -> Mapping[str, object]:
+    """Name the host support root for a relocated ``--pack-command`` child.
+
+    The child re-checks that a control's verified relocation sits in the private
+    capture area below ``resolve_runtime_data_root()``. Its launch environment is
+    narrowed to safe process variables, so without this name the child resolves
+    the fallback ``~/.astrid-data`` and refuses a genuine relocation. Only the
+    path is named; every custody check still runs in the child.
+    """
+    if not control.get("verified_relocations"):
+        return control
+    from astrid.sdk.storage_root import resolve_runtime_data_root
+
+    data_root = resolve_runtime_data_root()
+    if data_root is not None:
+        environment["ASTRID_RUNTIME_DATA_ROOT"] = str(data_root)
+    return control
+
+
 def _normalize_names(values: Iterable[str], label: str) -> set[str]:
     names: set[str] = set()
     for value in values:
@@ -275,4 +294,5 @@ __all__ = [
     "TASK_RUN_ID_ENV",
     "TASK_STEP_ID_ENV",
     "build_child_subprocess_env",
+    "name_child_capture_area",
 ]

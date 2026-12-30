@@ -382,8 +382,13 @@ def _file_binding(path: Path, *, digest_memo: dict | None = None) -> dict[str, A
             "uid": facts.st_uid, "device": facts.st_dev, "inode": facts.st_ino}
 
 
-# Names the OS or Python creates on its own (Finder, bytecode); never installation inputs.
-_GENERATED_NAMES = frozenset({"__pycache__", ".DS_Store"})
+# Names a tool creates on its own rather than the installer (Finder, bytecode, and
+# Remotion's ``node_modules/.remotion`` runtime cache); never installation inputs.
+# Remotion downloads its managed Chrome Headless Shell into that cache on the first
+# render, so binding it would invalidate the very launch validation that render
+# just qualified - the same generated-vs-installed distinction ``.cache`` already
+# carries.
+_GENERATED_NAMES = frozenset({"__pycache__", ".DS_Store", ".remotion"})
 
 
 def _startup_names(directory: Path) -> list[str]:

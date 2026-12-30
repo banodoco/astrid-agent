@@ -404,12 +404,43 @@ def _probe_required_video(probe: MediaProbe) -> None:
     _rational(probe.time_base, label="video time base")
 
 
+def _probe_audio_only(probe: MediaProbe) -> None:
+    """A bounce is exactly one audio stream; any picture stream is a wrong artifact."""
+    if not isinstance(probe, MediaProbe):
+        _invalid(
+            "incomplete_probe",
+            "strict ffprobe returned an invalid probe object",
+            received_type=type(probe).__name__,
+        )
+    if probe.has_video_stream:
+        _invalid("unexpected_video_stream", "an audio-only artifact has a video stream")
+    if not probe.has_audio_stream:
+        _invalid("missing_audio_stream", "an audio-only artifact has no audio stream")
+    streams = probe._raw.get("streams") if isinstance(probe._raw, Mapping) else None
+    audio_streams = [
+        stream
+        for stream in streams or []
+        if isinstance(stream, Mapping) and stream.get("codec_type") == "audio"
+    ]
+    if len(audio_streams) != 1:
+        _invalid(
+            "invalid_stream_count",
+            "an audio-only artifact must have exactly one audio stream",
+            audio_streams=len(audio_streams),
+        )
+    if probe.duration_rational is None and probe.duration_seconds is None:
+        _invalid("incomplete_probe", "ffprobe returned no duration for the audio-only artifact")
+    if probe.container is None and probe.format_name is None:
+        _invalid("incomplete_probe", "ffprobe returned no container for the audio-only artifact")
+
+
 def _compare_probe_to_profile(
     probe: MediaProbe,
     profile: RenderProfile,
     *,
     label: str,
     compare_audio: bool,
+    picture: bool = True,
 ) -> None:
     actual_values: dict[str, Any] = {
         "width": probe.width,
@@ -419,7 +450,8 @@ def _compare_probe_to_profile(
         "video_codec": probe.video_codec,
         "pixel_format": probe.pixel_format,
     }
-    for field, actual in actual_values.items():
+    # A picture-less bounce has no video stream to compare; its canvas is only the clock.
+    for field, actual in actual_values.items() if picture else ():
         expected = _profile_value(profile, field)
         if not _same_profile_value(field, actual, expected):
             _invalid(
@@ -440,7 +472,7 @@ def _compare_probe_to_profile(
     for field, actual in (
         ("video_profile", probe.video_profile),
         ("video_level", probe.video_level),
-    ):
+    ) if picture else ():
         expected = _profile_value(profile, field)
         if expected is not None and not _same_profile_value(field, actual, expected):
             _invalid(
@@ -500,6 +532,7 @@ def _validate_audio(
     ownership: AudioOwnership,
     declared: RenderProfile,
     expected: RenderProfile,
+    picture: bool = True,
 ) -> None:
     has_audio = probe.has_audio_stream
     if has_audio:
@@ -539,8 +572,8 @@ def _validate_audio(
             actual_audio_stream=has_audio,
         )
     if has_audio:
-        _compare_probe_to_profile(probe, declared, label="the declared profile", compare_audio=True)
-        _compare_probe_to_profile(probe, expected, label="the canonical profile", compare_audio=True)
+        _compare_probe_to_profile(probe, declared, label="the declared profile", compare_audio=True, picture=picture)
+        _compare_probe_to_profile(probe, expected, label="the canonical profile", compare_audio=True, picture=picture)
 
 
 def _duration_fraction(probe: MediaProbe) -> Fraction:
@@ -725,14 +758,21 @@ def validate_render_result(
             path=video.path,
             error_type=type(exc).__name__,
         )
-    _probe_required_video(probe)
-    _compare_probe_to_profile(probe, declared, label="the declared profile", compare_audio=False)
-    _compare_probe_to_profile(probe, expected, label="the canonical profile", compare_audio=False)
+    # A picture-less bounce is one audio stream with no picture; every other
+    # artifact is a picture render and must carry its video stream.
+    picture = not declared.is_audio_only
+    if picture:
+        _probe_required_video(probe)
+    else:
+        _probe_audio_only(probe)
+    _compare_probe_to_profile(probe, declared, label="the declared profile", compare_audio=False, picture=picture)
+    _compare_probe_to_profile(probe, expected, label="the canonical profile", compare_audio=False, picture=picture)
     _validate_audio(
         probe,
         ownership=ownership,
         declared=declared,
         expected=expected,
+        picture=picture,
     )
     _validate_duration(probe, duration_frames=video.duration_frames, expected=expected)
     return render_result

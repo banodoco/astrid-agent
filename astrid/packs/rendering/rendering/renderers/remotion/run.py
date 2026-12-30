@@ -1492,7 +1492,13 @@ def _execute_remotion_locked(
                     "--sample-rate=48000",
                 ]
         if render_scale is not None and render_scale != 1:
-            remotion_args.append(f"--scale={render_scale:.15g}")
+            # Remotion multiplies the composition dimensions by this factor and
+            # hands the raw float product to ``stitchFramesToVideo()``, which
+            # rejects any non-integer. Emit the scale with full round-trip
+            # precision: the shortened ``:.15g`` form rounded 2/3 up so that
+            # 960 * scale was 640.0000000000001. The exact double keeps every
+            # emitted width and height integral.
+            remotion_args.append(f"--scale={render_scale!r}")
         diagnostic_acceptance = any(clip.get('app', {}).get('liveScene', {}).get('__l1bTrace') is True for clip in merged_props['timeline'].get('clips', []))
         diagnostic_trace = diagnostic_acceptance or any('<!-- astrid-l1b-diagnostic -->' in str(clip.get('app', {}).get('liveScene', {}).get('html', '')) for clip in merged_props['timeline'].get('clips', []))
         diagnostic_root = project_dir.parent / '.otto' / 'l1b-fixtures'

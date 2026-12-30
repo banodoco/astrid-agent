@@ -137,8 +137,9 @@ def _price_card_remediation(exc: BaseException) -> list[dict[str, Any]]:
         return []
     return [{'scope': 'read_only',
              'details': {'who': 'human',
-                         'action': ('Operator must pin the approved deployment image_id and price card in '
-                                    'astrid/packs/cloud_tools/extensions/generation.machine/machine.py '
+                         'action': ('Operator must pin the approved deployment image_id and price card with '
+                                    '`astrid cloud_tools pin --profile <name>` and the approved build facts, '
+                                    'then select the profile with ASTRID_MODAL_DEPLOYMENT_PROFILE=<name> '
                                     f'(see {_PAID_APPROVAL_DOC}) before quoting or running paid Modal calls.'),
                          'operator_doc': _PAID_APPROVAL_DOC,
                          'then_argv': ['astrid', 'cloud_tools', 'status', '--json']}}]
@@ -204,7 +205,7 @@ def _import_generation_member(path: Path, controls: dict[str, Any], *,
             raise CapabilityPreconditionError(
                 'generate with placement requires a connected Runtime client with '
                 'media.import_file; use astrid generate or pass client= explicitly')
-        invoke_out, invoke_project = _resolve_invoke_destination(
+        invoke_out, invoke_project = _resolve_invoke_project(
             client=client, out=controls.get('out'), project=controls.get('project'),
             project_root=controls.get('project_root'))
         controls.update(out=invoke_out, project=invoke_project)
@@ -387,8 +388,12 @@ def _generation_controls(*, engine, consent):
         except ValueError as exc:
             raise GenerationInputError(str(exc)) from exc
         # Plan 12 E1: an engine is valid when an admitted generation.engine implements it.
-        from astrid.core.generation.entries import engine_table
-        if not callable(getattr(engine_table().get(selected), 'execute', None)):
+        from astrid.core.generation.entries import DuplicateEngineError, engine_table
+        try:
+            table = engine_table()
+        except DuplicateEngineError as exc:
+            raise GenerationInputError(str(exc)) from exc
+        if not callable(getattr(table.get(selected), 'execute', None)):
             raise GenerationInputError(f'no admitted generation.engine contribution implements {selected!r}')
     from astrid.core.generation.consent import consent_scope
     if not isinstance(consent, (tuple, list)):
@@ -591,7 +596,7 @@ def _admit_workflow_inputs(
         return {"inputs": values}
 
     client = controls.get("client")
-    _, project = _resolve_invoke_destination(client=client, out=controls.get("out"),
+    _, project = _resolve_invoke_project(client=client, out=controls.get("out"),
         project=controls.get("project"), project_root=controls.get("project_root"), dry_run=True)
     if client is None or not project:
         raise CapabilityValidationError("media handles require a project and Runtime connection")
@@ -973,7 +978,7 @@ def _prepare_codex_image_ref(
             "client with media.import_file to import it into the project"
         )
 
-    invoke_out, invoke_project = _resolve_invoke_destination(
+    invoke_out, invoke_project = _resolve_invoke_project(
         client=client, out=None, project=project, project_root=project_root,
     )
     del invoke_out
@@ -1175,7 +1180,7 @@ def _codex_catalog_free_entry(mode: str) -> Any:
     return ModelEntry(id="", modality="image", modes={mode: mode_spec})
 
 
-def _resolve_invoke_destination(
+def _resolve_invoke_project(
     *,
     out: Path | str | None,
     project: str | None,
@@ -1260,6 +1265,97 @@ def _resolve_invoke_destination(
             format_project_required_guidance(operation="generation")
         )
     return out, selected
+
+
+@dataclass(frozen=True)
+class _PreparedDestination:
+    """One generate call's destination, parsed and resolved before admission (G4)."""
+
+    value: Any
+    """The typed :class:`~astrid.core.generation.destination.Destination`."""
+
+    variant_context: dict[str, Any] | None
+    """The lineage/publication context the Runtime settlement effect is built from."""
+
+    def unwaited_block(self) -> dict[str, Any]:
+        """The result block of a call that did not wait for settlement."""
+        from astrid.core.generation.destination import TIMELINE_NOT_REQUESTED
+
+        context = self.variant_context
+        variant = (
+            None if context is None else {
+                "generation_id": context["generation_id"],
+                "variant_id": None,
+                "primary": context["primary_policy"],
+            }
+        )
+        return {
+            "variant": variant,
+            "timeline": {"status": TIMELINE_NOT_REQUESTED, "clip_id": None,
+                         "revision_id": None, "reason": None, "retry": None},
+        }
+
+
+def _destination_output_count(inputs: Mapping[str, Any]) -> int:
+    """How many outputs this request publishes; a destination places exactly one."""
+    try:
+        return int(inputs.get("count", 1))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _apply_destination(result: Any, prepared: _PreparedDestination | None, *, client: Any,
+                       task_id: str | None = None) -> Any:
+    """Attach the ``destination`` result block, landing its timeline step (G4).
+
+    The generation is settled by now and is never rolled back: a refused or
+    conflicting timeline commit is reported inside the block, with the exact
+    ``generate land`` command that retries it.
+    """
+    if prepared is None:
+        return result
+    block = prepared.unwaited_block()
+    if task_id:
+        from astrid.core.generation import destination as destinations
+
+        try:
+            block = destinations.land(client, task_id, prepared.value)
+        except AstridSDKError as error:
+            details = getattr(error, "details", None)
+            code = details.get("code") if isinstance(details, Mapping) else None
+            block = {"variant": block["variant"], "timeline": {
+                "status": destinations.TIMELINE_FAILED, "clip_id": None, "revision_id": None,
+                "reason": code or destinations.TIMELINE_EDIT_FAILED, "retry": None,
+            }}
+    # ``InvocationResult`` is frozen, so set its declared ``destination`` field directly.
+    object.__setattr__(result, "destination", block)
+    return result
+
+
+def _prepare_destination(destination: Any, *, client: Any, project: str | None, modality: str,
+                         output_count: int, wait: bool) -> _PreparedDestination:
+    """Parse, resolve and preflight one call's ``destination``, read-only (G4).
+
+    Every check runs before admission, so a refusal here leaves no run, no task
+    row and no timeline flight behind. ``wait=False`` is refused with a timeline
+    part (D5): the placement needs the settled result, and ``generate land`` is
+    the one call that retries it.
+    """
+    from astrid.core.generation import destination as destinations
+
+    parsed = destinations.parse(destination)
+    if parsed.timeline is not None and not wait:
+        timeline, track, at = parsed.timeline["timeline"], parsed.timeline["track"], parsed.timeline["at"]
+        raise CapabilityValidationError(
+            "a timeline destination is applied once the result lands, which wait=False skips; "
+            f"run it, then retry just the placement with `astrid generate land TASK_ID "
+            f"--timeline {timeline} --track {track} --at {at}`",
+            details={"code": "timeline_destination_requires_wait"},
+        )
+    variant_context = destinations.resolve_variant(client, project, parsed)
+    destinations.preflight_timeline(
+        client, project, parsed, modality=modality, output_count=output_count)
+    return _PreparedDestination(value=parsed, variant_context=variant_context)
 
 
 def _validate_catalog_target_request(*, registry, candidate, mode, modality, inputs):
@@ -1586,7 +1682,7 @@ def _speech_invoke(facade: Any, *, inputs: dict[str, Any], client: Any, out: Any
                    include_missing_roots: bool, brief: Any, dry_run: bool, check_binaries: bool,
                    python_exec: Any, verbose: bool, argv: Any) -> Any:
     speech_inputs = _speech_inputs_from_audio_request(inputs)
-    invoke_out, invoke_project = _resolve_invoke_destination(
+    invoke_out, invoke_project = _resolve_invoke_project(
         client=client,
         out=out,
         project=project,
@@ -1954,6 +2050,7 @@ class GenerationFacade:
         self, *,
         workflow: WorkflowFile | None = None,
         placement: str | None = None,
+        destination: Mapping[str, Any] | None = None,
         inputs: Mapping[str, Any] | None = None,
         mode: str | None = None,
         engine: str | None = None,
@@ -1978,6 +2075,7 @@ class GenerationFacade:
         execution_request: ExecutionRequest | Mapping[str, Any] | None = None,
         idempotency_context: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
+        variant_context: Mapping[str, Any] | None = None,
         recovery_path: Path | str | None = None,
         resume: bool = False,
         wait: bool = True,
@@ -2003,6 +2101,12 @@ class GenerationFacade:
         """
         controls = _generation_controls(engine=engine, consent=consent)
         _reject_claim_controls(inputs or {})
+        if destination is not None:
+            # Plan 37: the workflow route carries the same destination as the one
+            # ``generate``; it is resolved and checked read-only before admission.
+            if placement is None:
+                raise CapabilityValidationError("a destination requires an explicit placement")
+            controls['destination'] = destination
         if placement is not None:
             from astrid.core.generation.entries import resolve_workflow_inputs
             if align is not None:
@@ -2091,7 +2195,7 @@ class GenerationFacade:
                 "generation_intent": generation_intent,
             }.items() if value is not None
         }
-        invoke_out, invoke_project = _resolve_invoke_destination(
+        invoke_out, invoke_project = _resolve_invoke_project(
             client=client, out=out, project=project, project_root=project_root, dry_run=dry_run,
         )
         if not dry_run and placement_policy and (placement_policy.get("paid") or "approval_ref" in placement_policy):
@@ -2108,6 +2212,7 @@ class GenerationFacade:
             "vibecomfy.run", kind="executor", inputs=inputs, client=client,
             out=invoke_out, project=invoke_project, execution_request=execution_request,
             idempotency_context=idempotency_context, idempotency_key=idempotency_key,
+            **({'variant_context': variant_context} if variant_context is not None else {}),
             recovery_path=recovery_path, resume=resume, wait=wait,
             read_managed_outputs=read_managed_outputs, timeout_seconds=timeout_seconds,
             poll_seconds=poll_seconds, project_root=project_root,
@@ -2168,6 +2273,8 @@ class GenerationFacade:
         _admitted: Any = None,
         _preview: Mapping[str, Any] | None = None,
         _discovery: Any = None,
+        _destination: _PreparedDestination | None = None,
+        destination: Mapping[str, Any] | None = None,
         _selection: Mapping[str, Any] | None = None,
         **controls: Any,
     ) -> Any:
@@ -2216,6 +2323,18 @@ class GenerationFacade:
             raise CapabilityValidationError(
                 "shot_generation_recipe requires the generation image action"
             )
+        if destination is not None and _destination is None:
+            # Plan 37: parse, resolve and preflight the whole destination before
+            # any task is admitted, exactly as the one ``generate`` does.
+            _, destination_project = _resolve_invoke_project(
+                client=controls.get('client'), out=controls.get('out'),
+                project=controls.get('project'), project_root=controls.get('project_root'),
+                dry_run=dry_run)
+            _destination = _prepare_destination(
+                destination, client=controls.get('client'), project=destination_project,
+                modality=modality, output_count=_destination_output_count(inputs),
+                wait=controls.get('wait', True))
+            controls['project'] = destination_project
         # Catalog priority is explicit, stable and per modality/mode. Unknown
         # catalog entries and user entries remain eligible in lexical order.
         from astrid.core.generation import defaults as generation_defaults
@@ -2385,7 +2504,7 @@ class GenerationFacade:
                  and admitted.identity.get("lifecycle") == "per_call")
         pending = _PendingMachineInputs(_job_dirs) if quote or (admitted.approval_ref and not dry_run) else None
         if admitted.approval_ref and not dry_run:
-            controls["out"], controls["project"] = _resolve_invoke_destination(
+            controls["out"], controls["project"] = _resolve_invoke_project(
                 client=controls.get("client"), out=controls.get("out"), project=controls.get("project"),
                 project_root=controls.get("project_root"), dry_run=True)
             show = getattr(getattr(controls.get("client"), "projects", None), "show", None)
@@ -2415,6 +2534,7 @@ class GenerationFacade:
         selected = None
         failures: list[str] = []
         state = _admission_state or _WorkflowAdmissionState()
+        variant_context = _destination.variant_context if _destination is not None else None
         for source, candidate in candidates:
             with stage("candidate preparation"):
                 if source == 'workflow':
@@ -2688,7 +2808,7 @@ class GenerationFacade:
         code_approvals = authorize_nodes(node_manifest['extra']['nodes'],
             placement_class=placement.kind, consent=code_consent,
             entry=candidate if source == 'workflow' else None,
-            retry_argv=retry, persist=not dry_run)
+            retry_argv=retry, persist=not dry_run, workflow=workflow)
         target_record = getattr(target_client, 'generation_target', None)
         from astrid.core.generation.targets import TargetRecord
         if target_record is None:
@@ -2887,6 +3007,16 @@ class GenerationFacade:
                         bound_inputs=dict(sent_inputs))
                     if type(sent_seed) is int and 'seed' not in inputs:
                         readiness["fixes"] = [_seed_pin_fix(sent_seed, retry), *readiness["fixes"]]
+                    if not readiness["fixes"]:
+                        machine = admitted.registry.entry(admitted.contribution, source_digest=admitted.digest)
+                        try:
+                            review = machine.quote_review()
+                        except (OSError, ValueError) as exc:
+                            raise GenerationInputError(
+                                "The selected deployment or reference price changed or is unavailable. "
+                                "Have the operator verify the pin and re-quote before approval.") from exc
+                        if review is not None:
+                            readiness["fixes"] = [review]
                     return readiness
 
                 controls["idempotency_key"] = _paid_machine_key(
@@ -2908,16 +3038,18 @@ class GenerationFacade:
                 comfy_url=(target_client.target.url if placement.kind == 'attached' and target_client is not None else None),
                 placement_policy=placement_policy,
                 generation_intent=_declared_output_intent(workflow, modality=modality, metadata=metadata),
+                variant_context=variant_context,
                 **controls,
             )
         if controls.get('wait') is False:
-            return result
+            return _apply_destination(result, _destination, client=controls.get('client'))
         generated = _reconstruct_generation_result(result)
         # The Runtime result carries no seed; report the one this call bound and sent,
         # which the executor posts as is. A workflow without a seed input keeps the default 0.
         if type(sent_seed) is int:
             generated.seed_used = sent_seed
-        return generated
+        return _apply_destination(generated, _destination, client=controls.get('client'),
+                                  task_id=result.kernel_task_id)
 
     @staticmethod
     def _select_grouped_tool(modality: str, *, selector: str | None, mode: str | None, engine: str | None,
@@ -3044,17 +3176,21 @@ class GenerationFacade:
         return description, values
 
     def generate(self, entry: str | None = None, inputs: Mapping[str, Any] | None = None,
-                 placement: str | None = None, **options: Any) -> Any:
+                 placement: str | None = None, destination: Mapping[str, Any] | None = None,
+                 **options: Any) -> Any:
         """The one generation front door: ``generate(entry, inputs, placement)``.
 
         The kind (image, video or audio) is read from the entry's own declaration, so this is the
         one place that refuses an unknown entry or malformed inputs. ``image``, ``video`` and
-        ``audio`` remain as the typed aliases that pin a kind.
+        ``audio`` remain as the typed aliases that pin a kind. ``destination`` says where the
+        result goes — lineage, promotion and timeline placement — in this one call (Plan 37).
         """
         if entry is None:
             raise CapabilityValidationError("generate requires an entry")
         if inputs is not None and not isinstance(inputs, Mapping):
             raise CapabilityValidationError("generate inputs must be an object")
+        if inputs is not None and "destination" in inputs:
+            raise CapabilityValidationError("pass destination to generate, outside model inputs")
         from astrid.core.generation.entries import _EntryDiscovery
 
         sdk_module = importlib.import_module(self.sdk_module_name)
@@ -3076,6 +3212,9 @@ class GenerationFacade:
         except (KeyError, ValueError) as exc:
             raise CapabilityValidationError(str(exc)) from exc
         method = self._typed_command(kind, discovery, registry=registry)
+        # Older typed aliases accept only their existing generation fields.
+        if destination is not None:
+            options["destination"] = destination
         return method(entry=entry, placement=placement, **dict(inputs or {}), **options)
 
     def _typed_command(self, modality, discovery, *, registry=None):
@@ -3112,6 +3251,7 @@ class GenerationFacade:
         out: Path | str | None = None,
         project: str | None = None,
         client: Any | None = None,
+        destination: Mapping[str, Any] | None = None,
         recovery_path: Path | str | None = None,
         project_root: str | Path | None = None,
         extra_pack_roots: tuple[str, ...] = (),
@@ -3158,6 +3298,7 @@ class GenerationFacade:
         out: Path | str | None = None,
         project: str | None = None,
         client: Any | None = None,
+        destination: Mapping[str, Any] | None = None,
         recovery_path: Path | str | None = None,
         project_root: str | Path | None = None,
         extra_pack_roots: tuple[str, ...] = (),
@@ -3247,6 +3388,18 @@ class GenerationFacade:
             model, mode = entry, description["mode"]
         if entry_source == "workflow" and placement is None:
             placement = "auto"
+        prepared_destination = None
+        if destination is not None:
+            # Plan 37 G4 requirement 1: parse, resolve and preflight before
+            # anything is admitted, so a refusal leaves no run, no task row and
+            # no timeline flight behind. The project these read-only checks
+            # name is the one the invocation will own.
+            _, destination_project = _resolve_invoke_project(
+                client=client, out=out, project=project, project_root=project_root, dry_run=dry_run)
+            prepared_destination = _prepare_destination(
+                destination, client=client, project=destination_project, modality=modality,
+                output_count=_destination_output_count(inputs), wait=wait)
+            project = destination_project
         if registry is None:
             registry = command_registry()
         # Engine selects the ComfyUI target resolver; establish that selector
@@ -3305,6 +3458,7 @@ class GenerationFacade:
                 registry=registry, model=model, mode=resolved_mode, modality=modality,
                 _discovery=discovery, placement=placement, execution=execution, inputs=inputs, dry_run=dry_run,
                 client=client, out=out, project=project, project_root=project_root,
+                _destination=prepared_destination,
                 extra_pack_roots=extra_pack_roots, banodoco_config=banodoco_config,
                 active_theme=active_theme, include_missing_roots=include_missing_roots,
                 brief=brief, check_binaries=check_binaries, python_exec=python_exec,
@@ -3316,6 +3470,19 @@ class GenerationFacade:
             )
         kind.check_explicit_target(recovery_path=recovery_path, resume=resume, wait=wait)
         if kind.speech_mode is not None and resolved_mode == kind.speech_mode:
+            if prepared_destination is not None:
+                # The speech route has no lineage to append to and no placement to
+                # commit, so a destination is refused by name rather than resolved and
+                # dropped (R2.1). Refusal style matches _speech_inputs_from_audio_request.
+                from astrid.core.generation.destination import DESTINATION_UNSUPPORTED_FOR_MODE
+
+                raise CapabilityValidationError(
+                    "generate.audio(mode='tts') does not accept a destination; the "
+                    "exact-text speech route has no generation to append a variant to and "
+                    "no managed output to place on a timeline; pass destination only for "
+                    "image, video or non-speech audio generation.",
+                    details={"code": DESTINATION_UNSUPPORTED_FOR_MODE},
+                )
             return _speech_invoke(
                 self, inputs=inputs, client=client, out=out, project=project,
                 project_root=project_root, extra_pack_roots=extra_pack_roots,
@@ -3421,16 +3588,18 @@ class GenerationFacade:
                 resolved_mode,
                 python_executable=python_exec,
             )
-        invoke_out, invoke_project = _resolve_invoke_destination(
+        invoke_out, invoke_project = _resolve_invoke_project(
             client=client,
             out=out,
             project=project,
             project_root=project_root,
             dry_run=dry_run,
         )
+        variant_context = prepared_destination.variant_context if prepared_destination else None
         result = self._invoke(
             kind.capability,
             kind="executor",
+            **({'variant_context': variant_context} if variant_context is not None else {}),
             client=client,
             project_root=project_root,
             extra_pack_roots=extra_pack_roots,
@@ -3460,9 +3629,14 @@ class GenerationFacade:
             # reach, and every other operation this backend serves.
             result = {**result, "operation": managed_operation,
                       "compatible_operations": managed_operations}
-        if dry_run or not wait:
+        if dry_run:
             return result
-        return _reconstruct_generation_result(result)
+        if not wait:
+            return _apply_destination(result, prepared_destination, client=client)
+        return _apply_destination(
+            _reconstruct_generation_result(result), prepared_destination,
+            client=client, task_id=result.kernel_task_id,
+        )
 
     @_generation_boundary
     def video(
@@ -3481,6 +3655,7 @@ class GenerationFacade:
         out: Path | str | None = None,
         project: str | None = None,
         client: Any | None = None,
+        destination: Mapping[str, Any] | None = None,
         recovery_path: Path | str | None = None,
         resume: bool = False,
         project_root: str | Path | None = None,
@@ -3515,6 +3690,7 @@ class GenerationFacade:
         out: Path | str | None = None,
         project: str | None = None,
         client: Any | None = None,
+        destination: Mapping[str, Any] | None = None,
         recovery_path: Path | str | None = None,
         resume: bool = False,
         project_root: str | Path | None = None,

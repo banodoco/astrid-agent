@@ -23,6 +23,74 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_put_checked_relies_on_the_real_pod_upload_digest(
+        tmp_path, monkeypatch, corrupt, record_property):
+    """One upload, no per-file exec, and the pod agent's own digest refusal."""
+    import threading
+    from types import SimpleNamespace
+
+    from runpod_lifecycle.https import HttpsPodTransport, PodTransportError
+    from runpod_lifecycle.pod_agent import AgentServer
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    token = "local-upload-proof-" + "x" * 40
+    server = AgentServer(("127.0.0.1", 0), token, tmp_path / "agent")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    transport = HttpsPodTransport("localpod", token,
+                                  base_url=f"http://127.0.0.1:{server.server_port}", poll_interval=.01)
+    source = tmp_path / "input.tar"
+    source.write_bytes(b"the job's verified upload")
+    target = tmp_path / "new-parent" / "job-inputs.tar"
+    requests, metadata, upload_ids = [], [], []
+    request = transport._request
+
+    def transfer(method, path, **kwargs):
+        requests.append((method, path))
+        if method == "POST" and path == "/uploads":
+            metadata.append(dict(kwargs["json"]))
+        if corrupt and method == "PUT":
+            data = kwargs["content"]
+            kwargs["content"] = bytes([data[0] ^ 1]) + data[1:]
+        response = request(method, path, **kwargs)
+        if method == "POST" and path == "/uploads":
+            upload_ids.append(response.json()["id"])
+        return response
+
+    monkeypatch.setattr(transport, "_request", transfer)
+    ops = SimpleNamespace(put=transport.put,
+                          exec=lambda *_args: pytest.fail("upload issued a separate exec"))
+    placement = RemotePlacement(SimpleNamespace())
+    state = placement.begin_claimed(Claim("localpod", ops, {}), out=tmp_path / "placement",
+                                   deadline_seconds=30)
+    placement.begin_execution(deadline_seconds=30)
+    try:
+        if corrupt:
+            with pytest.raises(PodTransportError, match="upload verification failed"):
+                placement._put_checked(state, source, str(target))
+            assert not target.exists()
+        else:
+            placement._put_checked(state, source, str(target))
+            assert target.read_bytes() == source.read_bytes()
+        assert metadata == [{"path": str(target), "size": source.stat().st_size,
+                             "sha256": _sha(source.read_bytes()), "reserved": False}]
+        assert requests.count(("POST", "/uploads")) == 1
+        assert sum(method == "PUT" for method, _path in requests) == 1
+        assert all(path.startswith("/uploads") for _method, path in requests)
+        receipt = json.loads((server.state_dir / f"{upload_ids[0]}.json").read_text())
+        assert receipt["sha256"] == _sha(source.read_bytes())
+        assert receipt["complete"] is (not corrupt)
+        if corrupt:
+            assert receipt["error"] == "upload verification or promotion failed"
+        record_property("upload_http_requests", len(requests))
+    finally:
+        transport.disconnect()
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+
+
 class FakePod:
     """In-memory pod: a persistent volume (files), an agent and detached jobs."""
 
@@ -34,10 +102,19 @@ class FakePod:
         self.exec_log: list[str] = []
         self.job_log: list[str] = []
         self.put_log: list[str] = []
+        # The operations the controller made through this pod, so a test can
+        # check the job's one meter against what the machine actually saw.
+        self.get_log: list[str] = []
+        self.poll_log: list[str] = []
         self.fail_jobs: set[str] = set()  # substrings of commands that exit 1
         self.corrupt_put = False
         self.corrupt_get: str | None = None
         self.corrupt_manifest = False
+        #: A test's own rewrite of the bytes the pod reports, applied when the
+        #: pod builds the job's one return archive (SP-4).
+        self.report_filter = None
+        #: A pod whose report the controller cannot read at all.
+        self.drop_report = False
         self.cancelled: list[str] = []
         self.listed: list[str] = ["cpu-image"]  # entries the pod's runtime lists as ready
         # The pod's one Runtime (T5f): container-disk state, not the volume.
@@ -49,6 +126,8 @@ class FakePod:
     # --- agent surface
     def exec(self, command, timeout=600):
         self.exec_log.append(command)
+        if "astrid.runpod.input-cache.v1" in command:
+            return self._input_cache(command)
         if "from astrid.core._shared.log_redaction import redact_log" in command:
             import shlex
 
@@ -99,13 +178,79 @@ class FakePod:
     def put(self, local, remote):
         self.put_log.append(remote)
         data = Path(local).read_bytes()
-        self.files[remote] = data + b"X" if self.corrupt_put else data
+        received = data + b"X" if self.corrupt_put else data
+        if _sha(received) != _sha(data):
+            # The pod agent verifies the upload digest before it publishes the file.
+            from runpod_lifecycle.https import PodTransportError
+            raise PodTransportError("upload verification failed")
+        self.files[remote] = received
 
     def get(self, remote, local):
+        self.get_log.append(remote)
         data = self.files[remote]
         if self.corrupt_get and remote.endswith(self.corrupt_get):
             data = data + b"tampered"
         Path(local).write_bytes(data)
+
+    def _return_archive(self, command: str, stdout: str) -> None:
+        """The job's own command ends by building its one return archive (SP-4)."""
+        import os
+        import re
+
+        if "pod_reset" in command or "pod-state:" in command:
+            return
+        # The job's run folder, as the command names it (``--job <root>/job.json``,
+        # the ``ASTRID_JOB=...`` export or the admitted frame's own path).
+        match = re.search(r"([^\s\"';]*/job\.json)", command)
+        if match is not None:
+            self.publish_return_archive(os.path.dirname(match.group(1).rsplit("=", 1)[-1]), stdout)
+
+    def publish_return_archive(self, root: str, stdout: str = "") -> None:
+        """SP-4: the job's one archive out — its report, result and declared files.
+
+        A pod builds this at the end of the run, so the controller reads the
+        whole job back with one request. ``corrupt_get`` here models a pod whose
+        archived bytes disagree with the inventory it wrapped.
+        """
+        import io
+        import tarfile
+
+        out = f"{root}/out"
+        text = self.report_filter(stdout) if self.report_filter is not None else stdout
+        members = ({} if self.drop_report else {rp.REPORT_NAME: text.encode()})
+        members["result.json"] = self.files.get(f"{root}/result.json", b"")
+        try:
+            inventory = json.loads(self.files[f"{out}/{rp.MANIFEST_NAME}"])["files"]
+            selected = {rp.MANIFEST_NAME, "manifest.json"}
+            for output in json.loads(self.files[f"{out}/manifest.json"])["outputs"]:
+                parent = output["path"]
+                children = output.get("entries")
+                if children is None:
+                    selected.add(parent)
+                else:
+                    selected.update(f"{parent}/{child['path']}" for child in children)
+            # The pod collects its logs before it builds its own ``out`` inventory,
+            # so the declared log files travel in the same one archive (production's
+            # ``_RETURN_ARCHIVE_SCRIPT`` adds every ``logs/`` row it recorded).
+            selected.update(name[len(out) + 1:] for name in self.files
+                            if name.startswith(f"{out}/logs/"))
+        except (KeyError, ValueError, TypeError):
+            # A failed or unreadable run has no result manifest: ship every file.
+            selected = {name[len(out) + 1:] for name in self.files if name.startswith(out + "/")}
+        for name in sorted(selected):
+            data = self.files.get(f"{out}/{name}")
+            if data is None:
+                continue
+            if self.corrupt_get and name.endswith(self.corrupt_get):
+                data = data + b"tampered"
+            members[f"out/{name}"] = data
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            for name, data in members.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        self.files[f"{root}/{rp.RETURN_ARCHIVE_NAME}"] = buffer.getvalue()
 
     def job_start(self, command):
         self.job_log.append(command)
@@ -129,9 +274,11 @@ class FakePod:
         self.files[f"{directory}/stdout"] = stdout.encode()
         self.files[f"{directory}/stderr"] = stderr.encode()
         self.jobs[job_id] = rc
+        self._return_archive(command, stdout)
         return {"id": job_id, "dir": directory}
 
     def job_poll(self, job_id):
+        self.poll_log.append(job_id)
         return {"id": job_id, "state": "exited", "exit_code": self.jobs[job_id]}
 
     def _reset(self, command: str, *, ok: bool) -> str:
@@ -161,6 +308,24 @@ class FakePod:
         assert "ensure_runtime" not in command and "astrid-runtime" not in command, "a warm job ran up/connect"
         assert "export ASTRID_PREPARED_CONNECTION=/root/astrid/prepared-connection.json" in command
         assert "flock -s 9" in command and "ASTRID_RUNTIME_DOOR_PORT=0" in command
+        extract = next((row for row in command.splitlines() if row.startswith("tar -xf ")), None)
+        if extract is not None:
+            # The job's one command extracts the handoff archive before anything reads it.
+            import io
+            import tarfile
+            argv = _shlex.split(extract.removesuffix(" || exit 3"))
+            source, root = argv[2], argv[4]
+            with tarfile.open(fileobj=io.BytesIO(self.files[source])) as archive:
+                for member in archive.getmembers():
+                    if member.isfile():
+                        self.files[f"{root}/{member.name}"] = archive.extractfile(member).read()
+            self.files.pop(source)
+        cache = next((row for row in command.splitlines() if "astrid.runpod.input-cache.v1" in row), None)
+        if cache is not None:
+            # The job's own command publishes this job's freshly uploaded inputs to the claim cache.
+            code, _stdout, stderr = self._input_cache(cache.removesuffix(" || exit 3"))
+            if code != 0:
+                return 3, stderr
         if self.pod_state != "ready" or self.active_job is not None:
             return 75, "the pod is not ready: a reset is pending"
         active = next(row for row in command.splitlines()
@@ -173,6 +338,30 @@ class FakePod:
         if entry != "workflow" and entry not in self.listed:
             return 3, f"entry {entry!r} is not listed by the pod's runtime"
         return 0, ""
+
+    def _input_cache(self, command):
+        """Run the shipped copy/check code against the fake pod's actual bytes."""
+        import shlex
+        import tempfile
+
+        argv = shlex.split(command)
+        request = json.loads(argv[-1])
+        with tempfile.TemporaryDirectory() as temporary:
+            roots = {key: (request[key], Path(temporary) / key) for key in ("root", "cache")}
+            for key, (remote, local) in roots.items():
+                request[key] = str(local)
+                for path, data in self.files.items():
+                    if path.startswith(remote + "/"):
+                        target = local / path[len(remote) + 1:]
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(data)
+            argv[-1] = json.dumps(request)
+            result = subprocess.run(argv, capture_output=True, text=True)
+            for remote, local in roots.values():
+                for path in local.rglob("*"):
+                    if path.is_file():
+                        self.files[f"{remote}/{path.relative_to(local).as_posix()}"] = path.read_bytes()
+        return result.returncode, result.stdout, result.stderr
 
     def job_cancel(self, job_id):
         self.cancelled.append(job_id)
@@ -224,7 +413,12 @@ def _fake_generate(pod: "FakePod", command: str) -> str:
     root = argv[argv.index("--job") + 1].rsplit("/", 1)[0]
     out = f"{root}/out"
     pod.files[f"{root}/progress.json"] = b'{"phase": "fetch"}'
-    tree = {f"{out}/artifacts/cpu.png": b"png-bytes", f"{out}/manifest.json": b'{"outputs": []}'}
+    receipt = {"outputs": [{"path": "artifacts/cpu.png", "name": "take", "role": "result",
+                            "is_primary": True,
+                            "content_hash": "sha256:" + _sha(b"png-bytes"),
+                            "bytes": len(b"png-bytes")}]}
+    tree = {f"{out}/artifacts/cpu.png": b"png-bytes",
+            f"{out}/manifest.json": json.dumps(receipt).encode()}
     pod.files.update(tree)
     files = {path[len(out) + 1:]: {"sha256": _sha(data), "size": len(data)} for path, data in tree.items()}
     body = json.dumps({"schema_version": 1, "files": files}, sort_keys=True, indent=2) + "\n"
@@ -304,6 +498,7 @@ def _provider(sources, volume=None):
 
 def test_bootstrap_archive_and_actual_extract_command_agree_on_source_layout(tmp_path, sources):
     provider = _provider(sources)
+    provider.existing.add("pod-1")
     pod = FakePod({}, provider.marker)
     _wrapper(provider, sources).prepare_claimed(Claim("pod-1", pod, {}), out=tmp_path / "out", deadline_seconds=120)
     archive = next(data for path, data in pod.files.items() if path.endswith("sources.tar.gz"))
@@ -354,6 +549,27 @@ def test_prepare_claimed_install_is_model_free(tmp_path, sources):
     assert "--model-cache" not in install
     assert not any("fetch" in c or "download" in c for c in claim.ops.job_log)
     assert [step["step"] for step in state.steps] == ["bootstrap", "install"]
+
+
+def test_prepare_claimed_makes_one_liveness_call_per_admit(tmp_path, sources):
+    provider = _provider(sources)
+    claim = provider.claim(rp.ClaimSpec())
+    seen = []
+    original = provider.pod_exists
+    provider.pod_exists = lambda pod_id: (seen.append(pod_id), original(pod_id))[1]
+    _wrapper(provider, sources).prepare_claimed(claim, out=tmp_path / "one", deadline_seconds=120)
+    _wrapper(provider, sources).prepare_claimed(claim, out=tmp_path / "two", deadline_seconds=120)
+    assert seen == [claim.pod_id, claim.pod_id]
+    assert provider.claims == 1
+
+
+def test_prepare_claimed_refuses_dead_pod_before_any_pod_work(tmp_path, sources):
+    provider = _provider(sources)
+    claim = provider.claim(rp.ClaimSpec())
+    provider.existing.discard(claim.pod_id)
+    with pytest.raises(RemotePlacementError, match="not live"):
+        _wrapper(provider, sources).prepare_claimed(claim, out=tmp_path / "out", deadline_seconds=120)
+    assert claim.ops.exec_log == [] and claim.ops.job_log == [] and claim.ops.put_log == []
 
 
 @pytest.mark.parametrize("config_present", [True, False], ids=["all-artifacts", "missing-config"])

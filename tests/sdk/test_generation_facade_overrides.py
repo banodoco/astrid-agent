@@ -132,3 +132,48 @@ def test_unpinned_default_video_stays_h3_beside_a_second_engine(stub_engine):
         pinned, preferred = defaults.dispatch_ids("video", mode, snapshot, discovery=_entries._EntryDiscovery(),
                                                   automatic=True)
         assert pinned is None and preferred[0] == "h3"
+
+
+# F3: two contributions that claim one engine name are refused at each boundary, by name, before any
+# claim or execution. The registry yields both, so the refusal is the table's, not a caller's.
+def _duplicate_engine_packs(root: Path) -> Path:
+    """Two admitted packs whose generation.engine contributions claim one engine name.
+
+    Each is a copy of the stub fixture pack, renamed so both are admitted, with the engine's own
+    ``name`` set to one shared value: the registry admits two contributions that claim it, which is
+    exactly the duplicate :func:`entries.engine_table` refuses.
+    """
+    import shutil
+
+    source = _STUB_PACKS / "stub_engine"
+    env_root = root / "dupe-packs"
+    for pack_id in ("dupe_alpha", "dupe_beta"):
+        pack = env_root / pack_id
+        shutil.copytree(source, pack)
+        (pack / "pack.yaml").write_text(
+            (pack / "pack.yaml").read_text().replace("id: stub_engine", f"id: {pack_id}"))
+        engine_dir = pack / "extensions" / "generation.engine"
+        (engine_dir / "stub.yaml").rename(engine_dir / f"{pack_id}.yaml")
+        (engine_dir / "stub_engine.py").rename(engine_dir / f"{pack_id}.py")
+        manifest = engine_dir / f"{pack_id}.yaml"
+        manifest.write_text(manifest.read_text().replace("stub_engine.py:ENGINE", f"{pack_id}.py:ENGINE"))
+        module = engine_dir / f"{pack_id}.py"
+        module.write_text(module.read_text().replace('name = "stub"', 'name = "dupe"'))
+    return env_root
+
+
+@pytest.fixture
+def duplicate_engine_registry(monkeypatch, tmp_path):
+    from astrid.core.pack.discovery import ASTRID_PACKS_PATH_ENV
+
+    monkeypatch.setenv(ASTRID_PACKS_PATH_ENV, str(_duplicate_engine_packs(tmp_path)))
+    _entries.engine_table.cache_clear()
+    yield
+    _entries.engine_table.cache_clear()
+
+
+def test_duplicate_engine_name_is_refused_through_the_sdk(duplicate_engine_registry):
+    """F3: SDK validation names the duplicated engine instead of leaking the registry refusal."""
+    with pytest.raises(GenerationInputError,
+                       match="two generation.engine contributions claim engine 'dupe'"):
+        _sdk_generation._generation_controls(engine="dupe", consent=())

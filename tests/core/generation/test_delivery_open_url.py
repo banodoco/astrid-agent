@@ -14,8 +14,11 @@ def _managed_result(tmp_path, *, row_project):
            'role': 'result', 'filename': 'first.png'}
     if row_project is not None:
         row['project_id'] = row_project
+    # The media boundary reports the identity it established when it read the
+    # bytes; delivery reuses it instead of hashing the view again.
     client = SimpleNamespace(media=SimpleNamespace(open=lambda *a, **k: SimpleNamespace(
-        ok=True, data={'local_path': str(local)}, error=None)))
+        ok=True, data={'local_path': str(local), 'content_identity': row['digest'],
+                       'size_bytes': row['size']}, error=None)))
     result = {'task_id': 'task-1', 'manifest': {'outputs': [row]}}
     return result, client
 

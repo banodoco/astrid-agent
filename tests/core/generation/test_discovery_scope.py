@@ -1,6 +1,7 @@
 """Generation discovery reuse must retain admission and observe changed inputs."""
 from __future__ import annotations
 
+import builtins
 import json
 import os
 import shutil
@@ -333,3 +334,103 @@ def test_managed_checkout_is_verified_even_on_snapshot_hits(corpus, tmp_path, mo
         (root / "executors/echo/executor.yaml").write_text("tampered")
         with pytest.raises(source_setup.SourceSetupError, match="dirty"):
             read()
+
+
+def _pack_reads(monkeypatch, *roots):
+    """Record every open of a file under *roots*, through pathlib or builtins.
+
+    The counter is deliberately blunt: both ``Path.open`` (and therefore
+    ``read_text``) and ``builtins.open`` are wrapped, so a cache hit that skips
+    a pack file leaves the list empty while any real read shows up.
+    """
+    resolved = [Path(root).resolve() for root in roots]
+    opened: list[Path] = []
+
+    def record(candidate):
+        try:
+            path = Path(candidate).resolve()
+        except (TypeError, ValueError, OSError):
+            return
+        if any(path.is_relative_to(root) for root in resolved):
+            opened.append(path)
+
+    real_path_open = Path.open
+    real_builtin_open = builtins.open
+
+    def path_open(self, *args, **kwargs):
+        record(self)
+        return real_path_open(self, *args, **kwargs)
+
+    def builtin_open(file, *args, **kwargs):
+        record(file)
+        return real_builtin_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", path_open)
+    monkeypatch.setattr(builtins, "open", builtin_open)
+    return opened
+
+
+def test_second_discovery_reads_no_pack_file_and_still_sees_an_edit(corpus, tmp_path, monkeypatch):
+    """One discovery per scope, with a fingerprint that still observes edits."""
+    manifest = _pack(corpus, "demo")
+    opened = _pack_reads(monkeypatch, corpus)
+    with discovery.pack_discovery_scope():
+        first = discovery.discover_pack_metadata(project_root=tmp_path)
+        assert next(row.pack.name for row in first if row.id == "demo") == "Before"
+        assert opened, "the counter must observe the first discovery"
+        del opened[:]
+        second = discovery.discover_pack_metadata(project_root=tmp_path)
+        assert next(row.pack.name for row in second if row.id == "demo") == "Before"
+        assert opened == [], [str(path) for path in opened]
+        # A same-size edit with a restored timestamp still invalidates: the
+        # fingerprint observes ctime, which ``os.utime`` cannot rewind.
+        original = manifest.stat()
+        manifest.write_text(manifest.read_text().replace('"Before"', '"After!"'))
+        os.utime(manifest, ns=(original.st_atime_ns, original.st_mtime_ns))
+        del opened[:]
+        third = discovery.discover_pack_metadata(project_root=tmp_path)
+        assert next(row.pack.name for row in third if row.id == "demo") == "After!"
+        assert opened, "the edit must be re-admitted by reading the manifest again"
+    del opened[:]
+    discovery.discover_pack_metadata(project_root=tmp_path)
+    assert opened, "a new scope starts fresh"
+
+
+def test_registries_and_model_catalog_load_once_per_process(corpus, tmp_path, monkeypatch):
+    """Each registry is loaded once per scope, and a pack edit is still seen."""
+    import astrid.sdk.discovery as sdk_discovery
+    from tests.core.model_catalog.test_registry import _make_v2_payload
+
+    raw = _make_v2_payload(modes={"t2i": {"supports": ["prompt"], "requires": ["prompt"],
+                                          "backends": {"studio": {"param_map": {"prompt": "prompt"}}}}})
+    loads: list[Path] = []
+
+    def load_yaml(path):
+        loads.append(path)
+        return raw
+
+    monkeypatch.setattr("astrid.core.model_catalog.registry._load_yaml", load_yaml)
+    manifest = _pack(corpus, "demo", backend_id="studio")
+    opened = _pack_reads(monkeypatch, corpus)
+    with discovery.pack_discovery_scope():
+        executor, orchestrator, element = sdk_discovery._load_registries(
+            project_root=tmp_path, include_elements=True)
+        assert opened, "the first registry load must read the packs"
+        del opened[:]
+        reused = sdk_discovery._load_registries(project_root=tmp_path, include_elements=True)
+        assert opened == [], [str(path) for path in opened]
+        assert [type(registry).__name__ for registry in reused] == [
+            type(registry).__name__ for registry in (executor, orchestrator, element)]
+        assert ModelRegistry.load_default(project_root=tmp_path).backend_available(
+            "test-model", "t2i", "studio")
+        assert len(loads) == 1, "the catalog is parsed once per process"
+        del loads[:]
+        assert ModelRegistry.load_default(project_root=tmp_path).backend_available(
+            "test-model", "t2i", "studio")
+        assert loads == []
+        manifest.write_text(manifest.read_text().replace('"studio"', '"otherx"'))
+        del opened[:]
+        with pytest.raises(ValueError, match="unknown backend"):
+            ModelRegistry.load_default(project_root=tmp_path)
+        assert loads, "the edited pack must be re-read"
+        assert opened, "the edited pack must be re-read from disk"

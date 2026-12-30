@@ -19,7 +19,7 @@
 | `rendering.clip_check` | Check the renderer for a frozen clip. |
 | `rendering.clip_copy` | Render a frozen clip to transparent WebM and a contact sheet. |
 | `rendering.html_canvas_effect` | Scaffold a local Remotion HTML-in-canvas effect element. |
-| `rendering.render` | Render a hype timeline to opaque MP4 or explicitly stamped alpha MOV through the selected backend. |
+| `rendering.render` | Render a hype timeline to opaque MP4, stamped alpha MOV, or an audio-only WAV or FLAC bounce. |
 | `rendering.sprite_sheet` | Generate, slice, and preview GPT Image sprite sheets for batch image work. |
 | `rendering.timeline_export_plan` | Build a read-only timeline export plan and staged artifact. |
 | `rendering.timeline_prepare_import` | Validate and prepare timeline import data without Runtime writes. |

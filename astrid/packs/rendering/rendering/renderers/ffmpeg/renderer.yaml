@@ -31,8 +31,13 @@ capabilities:
   # never launches Chromium/Remotion.
   supports_windows: true
   support_during_render: true
+  # ``audio/wav`` and ``audio/flac`` are the lossless audio-only containers:
+  # a Chromium-free bounce of the timeline's mix (whole timeline or one
+  # ``--range`` window) with no picture. ``video/mp4`` stays the default.
   output_profiles:
     - video/mp4
+    - audio/wav
+    - audio/flac
   audio_ownership:
     - rendered
     - passthrough

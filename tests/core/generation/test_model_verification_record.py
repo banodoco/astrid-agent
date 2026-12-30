@@ -81,12 +81,12 @@ def record(model):
     return records[0]
 
 
-def vibecomfy_receipt(model):
+def vibecomfy_receipt(model, info=None):
     """Write the exact receipt format produced by pinned VibeComfy.verify()."""
     canonical = str(model.path.resolve())
     key = hashlib.sha256(canonical.encode('utf-8')).hexdigest()
     path = model.path.parent / '.vibecomfy/model-verification' / f'{key}.json'
-    info = model.path.stat()
+    info = model.path.stat() if info is None else info
     value = {'schema_version': 1, 'path': canonical,
              'expected_sha256': model.row['sha256'], 'actual_sha256': model.row['sha256'],
              'expected_size_bytes': info.st_size,
@@ -108,7 +108,7 @@ def test_vibecomfy_receipt_supplies_first_witness(model):
     value = json.loads(files[0].read_text())
     info = model.path.stat()
     assert value == {'schema': 'astrid.model-verification.v3', 'path': model.path.name,
-                     'stat': [info.st_size, info.st_mtime_ns, info.st_ino],
+                     'stat': [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino],
                      'declared_sha256': model.row['sha256'], 'sha256': model.row['sha256']}
     assert model.prep._model_verification.files == [
         {'path': model.path.name, 'outcome': 'trusted_vibecomfy_receipt'}]
@@ -121,6 +121,69 @@ def test_vibecomfy_receipt_accepts_dev_only_difference(model):
     model.verify()
     assert model.reads == []
     assert model.prep._model_verification.skipped == 1
+
+
+def witnessed_descriptor(monkeypatch, model, **override):
+    """Serve the model's open descriptor a resolution-less or metadata-poor stat.
+
+    ``_TargetFiles.file_fact`` inspects the open descriptor, so the fake is installed
+    on ``os.fstat`` with the real device, inode and mode: the open-descriptor
+    cross-check still passes and only the witness has to refuse the record.
+    """
+    original = os.fstat
+    real = model.path.stat()
+    values = {'st_mode': real.st_mode, 'st_nlink': 1, 'st_dev': real.st_dev, 'st_ino': real.st_ino,
+              'st_size': real.st_size, 'st_mtime_ns': real.st_mtime_ns, 'st_ctime_ns': real.st_ctime_ns}
+    values.update(override)
+    fake = SimpleNamespace(**values)
+
+    def fstat(fd):
+        current = original(fd)
+        return fake if current.st_ino == fake.st_ino else current
+
+    monkeypatch.setattr(target.os, 'fstat', fstat)
+    return fake
+
+
+@pytest.mark.parametrize('metadata', ['mtime-whole-second', 'ctime-unavailable'])
+def test_receipt_does_not_license_unwitnessable_metadata(model, monkeypatch, metadata):
+    """SP-41 finding: a VibeComfy receipt is gated by the same witness as the Astrid
+    record, so metadata with no resolution, or none at all, re-hashes instead of
+    licensing a hit -- the receipt agrees with the stat it was written from, so only
+    the witness can refuse it."""
+    from astrid.core.generation import model_verification as mv
+
+    real = model.path.stat()
+    override = ({'st_mtime_ns': real.st_mtime_ns // 10 ** 9 * 10 ** 9}
+                if metadata == 'mtime-whole-second' else {'st_ctime_ns': 0})
+    info = witnessed_descriptor(monkeypatch, model, **override)
+    assert mv._witnessable(info) is False
+    vibecomfy_receipt(model, info)
+    model.verify()
+    assert model.reads
+    assert model.prep._model_verification.hashed == 1
+    assert model.prep._model_verification.skipped == 0
+    assert model.prep._model_verification.files == [
+        {'path': model.path.name, 'outcome': 'hashed_changed'}]
+    # The v3 record that hash wrote cannot witness that stat either, so the next
+    # preparation reads the bytes again rather than trusting the promoted receipt.
+    model.reads.clear()
+    preparation(model.root)._verify_models(model.manifest)
+    assert model.reads
+
+
+def test_matching_receipt_witness_still_reuses_and_moves_the_mtime(model):
+    """SP-41 counter-case: with identity, size and high-resolution mtime/ctime all
+    available, the same receipt reuses the verified bytes and the promoted record
+    keeps serving after a later preparation."""
+    vibecomfy_receipt(model)
+    model.verify()
+    assert model.reads == []
+    assert model.prep._model_verification.skipped == 1
+    model.reads.clear()
+    preparation(model.root)._verify_models(model.manifest)
+    assert model.reads == []
+    assert json.loads(record(model).read_text())['sha256'] == model.row['sha256']
 
 
 @pytest.mark.parametrize('damage', ['schema_version', 'path', 'expected_sha256', 'actual_sha256',
@@ -264,7 +327,9 @@ def test_stdout_lists_all_five_outcomes_in_check_order(model):
                   ('hashed_new', 'trusted_record', 'trusted_vibecomfy_receipt', 'hashed_changed', 'hashed_opt_in')]}
 
 
-def test_receipt_promotes_after_mismatching_astrid_record(model):
+def test_receipt_never_overturns_a_mismatching_astrid_record(model):
+    """SP-41 finding 1: a VibeComfy receipt binds only inode/size/mtime_ns, so it may
+    supply a *first* witness but must never bless an existing record that mismatches."""
     model.verify()
     saved = record(model)
     value = json.loads(saved.read_text())
@@ -273,11 +338,32 @@ def test_receipt_promotes_after_mismatching_astrid_record(model):
     vibecomfy_receipt(model)
     model.reads.clear()
     model.verify()
-    assert model.reads == []
-    assert model.prep._model_verification.files[-1]['outcome'] == 'trusted_vibecomfy_receipt'
+    # The mismatching record re-verifies; the receipt cannot mask the edit it missed.
+    assert model.reads
+    assert model.prep._model_verification.files[-1]['outcome'] == 'hashed_changed'
+    # The genuine full hash repairs the record, so the next preparation reuses it.
     assert json.loads(saved.read_text())['declared_sha256'] == model.row['sha256']
+    model.reads.clear()
     model.verify()
+    assert model.reads == []
     assert model.prep._model_verification.files[-1]['outcome'] == 'trusted_record'
+
+
+def test_whole_second_timestamp_reverifies_instead_of_reusing_the_record(model):
+    """SP-41 finding 2: a whole-second mtime has no sub-second resolution and is what a
+    coarse filesystem reports for every write, so it never licences a cache hit."""
+    from astrid.core.generation import model_verification as mv
+
+    warm(model)
+    info = model.path.stat()
+    whole_second = info.st_mtime_ns // 10 ** 9 * 10 ** 9
+    os.utime(model.path, ns=(whole_second, whole_second))
+    assert model.path.stat().st_mtime_ns % 10 ** 9 == 0
+    assert mv._witnessable(model.path.stat()) is False
+    model.reads.clear()
+    model.verify()
+    assert model.reads
+    assert model.prep._model_verification.files[-1]['outcome'] == 'hashed_changed'
 
 
 def test_receipt_promotion_write_failure_remains_optional(model, monkeypatch):
@@ -400,11 +486,9 @@ def test_each_stat_field_obeys_record_key(model, monkeypatch, field):
             model.verify()
     else:
         model.verify()
-    if field == 'st_ctime_ns':
-        # Schema v3 deliberately trusts through ctime changes between checks.
-        assert model.reads == []
-    else:
-        assert model.reads
+    # Every keyed component invalidates the record, ctime included: the owner's 22 Dec
+    # 2026 fast-lane guardrail binds high-resolution ctime as well as mtime.
+    assert model.reads
 
 
 def test_replaced_inode_rehashes_even_with_same_size_and_mtime(model):
@@ -558,8 +642,8 @@ def test_changed_device_rehashes_different_bytes_at_same_path(model, monkeypatch
     model.verify()
     assert model.reads == []
     assert model.prep._model_verification.files[-1]['outcome'] == 'trusted_record'
-    # The approved metadata key omits dev and ctime. A caller requiring byte
-    # integrity despite identical key fields selects full hashing explicitly.
+    # The approved metadata key omits dev only. A caller requiring byte integrity
+    # despite identical key fields selects full hashing explicitly.
     generation_settings_store.documents['generation'] = ({'models': {'trust_unchanged': False}}, 1)
     model.prep = preparation(model.root)
     with pytest.raises(IntegrityError, match='managed model bytes differ from the declared digest: weight.bin'):

@@ -117,14 +117,14 @@ def machine_case(retained, tmp_path, monkeypatch):
     c.machine = rm.MACHINE.for_host(c.adapter, begin=lambda lease: c.active.append(("begin", lease.generation)),
                                     done=lambda lease: c.active.append(("done", lease.generation)))
 
-    def job(n=1):
+    def job(n=1, timing=None):
         attempt = tmp_path / f"attempt-{n}"
         attempt.mkdir(exist_ok=True)
         return MachineJob(entry="cpu-image", mode="t2i", policy=policy,
                           inputs={"python": str(root / "workflow.py"), "companion": str(root / "workflow.vibe.json"),
                                   "source": str(source), "workflow_inputs": "{}"},
                           invocation_id=f"task:attempt:{n}", task_id="task", attempt_id=f"attempt-{n}",
-                          scratch=attempt, progress_path=attempt / ".astrid-progress.json")
+                          scratch=attempt, progress_path=attempt / ".astrid-progress.json", timing=timing)
     c.job = job
     return c
 
@@ -136,6 +136,120 @@ def _claim_machine(c):
     c.host.start_fresh_claim()
     c.host.claim(replace(c.grant, invocation_id="manual-claim", preparation_seconds=0,
                          execution_seconds=0), requested_idle_seconds=c.grant.idle_seconds)
+
+
+def test_twelve_job_inputs_ship_once_with_identical_bytes_and_bindings(
+        machine_case, tmp_path, monkeypatch, record_property):
+    import hashlib
+    import subprocess
+
+    from astrid.core.generation.job_inputs import write_archive
+
+    c = machine_case
+    _claim_machine(c)
+    original = c.job()
+    public_files = []
+    for index in range(9):
+        path = original.scratch / f"public image {index}.png"
+        path.write_bytes(f"image-{index}".encode() + bytes(range(256)))
+        public_files.append(path)
+    entry_inputs = write_archive(original.scratch / "entry-inputs.zip", {
+        "image": str(public_files[0]),
+        "guides": {f"guide-{index}": str(path) for index, path in enumerate(public_files[1:], 1)},
+        "prompt": "keep the public inputs",
+    }, [{"name": "image", "type": "file"}, {"name": "guides", "type": "file_map"}])
+    job = replace(original, inputs={**original.inputs, "entry_inputs": str(entry_inputs),
+                                   "workflow_inputs": '{"seed": 7}', "strength": 0.25})
+    monkeypatch.setattr(rm, "RUNS_ROOT", str(tmp_path / "pod-runs"))
+    observed = {}
+    put = c.pod.put
+    start = c.machine.start
+
+    def upload(local, remote):
+        put(local, remote)
+        if not remote.startswith(rm.RUNS_ROOT + "/"):
+            return  # Bootstrap uploads stay on the in-memory pod.
+        # Materialize the verified upload so the exact extraction command can
+        # also run on a real filesystem, independently of the in-memory pod.
+        target = Path(remote)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(Path(local).read_bytes())
+
+    def handoff(lease, request, **kwargs):
+        before = (len(c.pod.put_log), len(c.pod.exec_log), len(c.pod.job_log))
+        run = start(lease, request, **kwargs)
+        observed.update(root=run.remote_root, files=dict(c.pod.files),
+                        uploads=c.pod.put_log[before[0]:], command=c.pod.job_log[-1],
+                        requests={"upload": len(c.pod.put_log) - before[0],
+                                  "exec": len(c.pod.exec_log) - before[1],
+                                  "job_start": len(c.pod.job_log) - before[2]})
+        return run
+
+    monkeypatch.setattr(c.pod, "put", upload)
+    monkeypatch.setattr(c.machine, "start", handoff)
+    fetched = run_on_machine(c.machine, job, destination=job.scratch / "outputs",
+                             cancelled=lambda: False, sleep=lambda seconds: None)
+    record_property("handoff_requests", json.dumps(observed["requests"], sort_keys=True))
+    # One upload and one job start: no per-file exec and no job-directory exec.
+    assert observed["requests"] == {"upload": 1, "exec": 0, "job_start": 1}
+    root = observed["root"]
+    assert observed["uploads"] == [f"{root}/job-inputs.tar"]
+    # Extraction is part of the detached start, before anything reads the run.
+    prefix, _generation = observed["command"].split("\nset -u\n", 1)
+    subprocess.run(["bash", "-c", prefix], check=True, capture_output=True, text=True)
+    assert (Path(root) / "in").is_dir() and (Path(root) / "out").is_dir()
+    assert not (Path(root) / "job-inputs.tar").exists()
+
+    body = json.loads((Path(root) / "job.json").read_text())
+    expected_execution = {name: f"{root}/in/{name}{''.join(Path(value).suffixes)[-16:]}"
+                          for name, value in original.inputs.items() if name in original.files}
+    assert body["execution"] == {**expected_execution, "strength": 0.25}
+    assert body["inputs"] == {
+        "image": f"{root}/in/entry-0.png",
+        "guides": {f"guide-{index}": f"{root}/in/entry-{index}.png" for index in range(1, 9)},
+        "prompt": "keep the public inputs",
+    }
+    assert body["bindings"] == {"seed": 7}
+    assert (body["entry"], body["mode"], body["align"]) == (job.entry, job.mode, job.align)
+    assert (body["task_identity"], body["attempt_identity"]) == (job.task_id, job.attempt_id)
+    assert body["code_approvals"] == list(job.code_approvals)
+    expected_files = {remote: Path(original.inputs[name]).read_bytes()
+                      for name, remote in expected_execution.items()}
+    expected_files.update({f"{root}/in/entry-{index}.png": path.read_bytes()
+                           for index, path in enumerate(public_files)})
+    assert len(expected_files) == 12
+    assert {str(path) for path in (Path(root) / "in").iterdir()} == set(expected_files)
+    for remote, expected in expected_files.items():
+        assert Path(remote).read_bytes() == observed["files"][remote] == expected
+        assert hashlib.sha256(Path(remote).read_bytes()).digest() == hashlib.sha256(expected).digest()
+    assert (Path(root) / rm.SELECTION_NAME).read_bytes() == observed["files"][f"{root}/{rm.SELECTION_NAME}"]
+    assert (job.scratch / "outputs/artifacts/cpu.png").read_bytes() == b"png-bytes"
+    assert set(fetched["files"]) == {"artifacts/cpu.png", "manifest.json"}
+    assert c.read()["lease"]["state"] == "idle"
+
+
+def test_corrupt_job_archive_is_refused_before_generation_start(machine_case):
+    from runpod_lifecycle.https import PodTransportError
+
+    c = machine_case
+    _claim_machine(c)
+    job = c.job()
+    before = {}
+
+    def corrupt_upload(_lease):
+        before.update(uploads=len(c.pod.put_log), jobs=list(c.pod.job_log))
+        c.pod.corrupt_put = True
+
+    with pytest.raises(PodTransportError, match="upload verification failed"):
+        run_on_machine(c.machine, job, destination=job.scratch / "outputs",
+                       cancelled=lambda: False, on_claim=corrupt_upload, sleep=lambda seconds: None)
+    uploaded = c.pod.put_log[before["uploads"]:]
+    assert len(uploaded) == 1 and uploaded[0].endswith("/job-inputs.tar")
+    assert uploaded[0] not in c.pod.files
+    assert c.pod.job_log == before["jobs"]
+    assert not c.pod.cancelled
+    assert c.read()["lease"]["state"] == "idle"
+    assert not (job.scratch / "machine/job-inputs.tar").exists()
 
 
 def test_a_job_runs_ships_fetches_and_settles_warm(machine_case, tmp_path):
@@ -164,9 +278,9 @@ def test_a_job_runs_ships_fetches_and_settles_warm(machine_case, tmp_path):
     assert not [path for path in c.pod.files if path.startswith(reset["dirs"][0] + "/")]
     assert c.creates == 1 and c.deletes == []
     assert [kind for kind, _ in c.active] == ["begin", "done"]
-    # Inputs shipped inside the job directory, each digest-checked after upload.
-    shipped = [path for path in c.pod.put_log if "/in/" in path]
-    assert len(shipped) == 3 and any(path.endswith("job.json") for path in c.pod.put_log)
+    # Inputs and the job envelope ship as one digest-checked archive.
+    shipped = [path for path in c.pod.put_log if path.startswith(reset["dirs"][0] + "/")]
+    assert shipped == [reset["dirs"][0] + "/job-inputs.tar"]
     # A second job on the warm machine fetches and installs nothing again.
     jobs = len(c.pod.job_log)
     second = c.job(2)
@@ -179,6 +293,78 @@ def test_a_job_runs_ships_fetches_and_settles_warm(machine_case, tmp_path):
     assert c.creates == 1 and c.read()["lease"]["state"] == "idle"
     c.host.release()
     assert c.deletes == ["pod-1"]
+
+
+def test_a_warm_second_job_reports_one_meter_and_a_complete_clock(machine_case):
+    """SP-1: one shared meter and a clock whose phases plus `unaccounted` are the wall."""
+    from astrid.core.execution import phase_timing
+
+    c = machine_case
+    _claim_machine(c)
+    first = c.job(1)
+    run_on_machine(c.machine, first, destination=first.scratch / "outputs", cancelled=lambda: False,
+                   sleep=lambda s: None)
+    gets, polls = len(c.pod.get_log), len(c.pod.poll_log)
+
+    timing = phase_timing.PhaseTiming()
+    second = c.job(2, timing=timing)
+    run_on_machine(c.machine, second, destination=second.scratch / "outputs", cancelled=lambda: False,
+                   sleep=lambda s: None)
+    # The host publishes the block through attach(); the same call closes the wall clock.
+    machine: dict = {}
+    phase_timing.attach(machine, timing)
+    block = machine["timing"]
+
+    counts = block["counts"]
+    # One meter, fed by the real pod transport the machine used.
+    assert counts["remote_operations"] > 0 and counts["polls"] > 0
+    assert counts["hash_passes"] > 0
+    # The fake pod counts the same operations it served.
+    assert len(c.pod.get_log) > gets and len(c.pod.poll_log) > polls
+
+    # A complete clock: the named phases and `unaccounted` sum to the wall.
+    wall = block["wall"]["seconds"]
+    assert wall is not None and wall >= 0
+    assert abs(block["accounted_seconds"] + block["unaccounted"] - wall) < 0.01
+    assert block["stamps"]["job_path_started_at"] <= block["wall"]["end"]
+
+    # The pod's whole job is one span, split into the phases the controller saw.
+    pod = block["pod"]
+    assert pod is not None and pod["phases"] and pod["seconds"] >= 0
+    assert abs(sum(row["seconds"] for row in pod["phases"]) - pod["seconds"]) < 0.01
+    assert [row["phase"] for row in pod["phases"]] == [row["phase"] for row in block["pod_phases"]]
+
+
+def test_one_job_is_three_remote_operations_before_its_result(machine_case, monkeypatch):
+    """SP-4: one archive in, one detached start, one archive out — nothing per file.
+
+    The job's whole cost, as the pod served it: the handoff archive is one
+    request, the detached start is one, and the result arrives inside the one
+    return archive the job built. No per-file request and no read-back exec.
+    """
+    c = machine_case
+    _claim_machine(c)
+    job = c.job()
+    marks: list[tuple[int, int, int, int]] = []
+    original_get = c.pod.get
+
+    def counted_get(remote, local):
+        if remote.endswith("/" + rm.RETURN_ARCHIVE_NAME):
+            marks.append((len(c.pod.put_log), len(c.pod.get_log), len(c.pod.exec_log), len(c.pod.job_log)))
+        return original_get(remote, local)
+
+    monkeypatch.setattr(c.pod, "get", counted_get)
+    fetched = run_on_machine(c.machine, job, destination=job.scratch / "outputs",
+                             cancelled=lambda: False, sleep=lambda s: None,
+                             on_claim=lambda _lease: marks.append(
+                                 (len(c.pod.put_log), len(c.pod.get_log),
+                                  len(c.pod.exec_log), len(c.pod.job_log))))
+    assert [later - earlier for earlier, later in zip(*marks)] == [1, 1, 0, 1]
+    assert [name for name in c.pod.get_log if name.endswith("cpu.png")] == []
+    assert set(fetched["files"]) == {"artifacts/cpu.png", "manifest.json"}
+    assert (job.scratch / "outputs" / "artifacts" / "cpu.png").read_bytes() == b"png-bytes"
+    # Every file the pod kept is either delivered or reported with its digest.
+    assert fetched["not_fetched"] == []
 
 
 def test_job_cannot_change_claim_idle_timeout(machine_case):
@@ -214,24 +400,18 @@ def test_a_failing_runtime_check_keeps_the_verified_machine_for_retry(machine_ca
     assert c.creates == 1 and c.read()["lease"]["last_job"]["outcome"] == "success"
 
 
-def test_diagnostic_read_failure_still_settles_and_never_records_secret(machine_case, monkeypatch):
+def test_diagnostic_read_failure_still_settles_and_never_records_secret(machine_case):
     c = machine_case
     _claim_machine(c)
     c.pod.listed = []
-    secret = "SENTINEL_TOKEN https://private.example/secret"
-    original = c.pod.exec
-
-    def unreadable(command, timeout=600):
-        if command.startswith("tail -c") and command.endswith("/stdout"):
-            raise RuntimeError(secret)
-        return original(command, timeout)
-
-    monkeypatch.setattr(c.pod, "exec", unreadable)
+    # The job's one archive carries its report; a pod that built none leaves the
+    # controller with no diagnostic to read (SP-4).
+    c.pod.drop_report = True
     job = c.job()
     with pytest.raises(rm.MachineError, match="remote failure diagnostic unavailable") as caught:
         run_on_machine(c.machine, job, destination=job.scratch / "outputs", cancelled=lambda: False,
                        sleep=lambda s: None)
-    assert secret not in str(caught.value) and secret not in json.dumps(c.read())
+    assert "private.example" not in str(caught.value) and "private.example" not in json.dumps(c.read())
     assert c.read()["lease"]["state"] == "idle" and c.creates == 1 and c.deletes == []
 
 
@@ -760,24 +940,27 @@ def test_quiesce_voluntary_done_needs_no_containment_evidence(machine_case):
                        expected_machine_id=lease.claim.pod_id)
 
 
-def test_paid_expiry_during_failure_reset_stdout_read_prevents_settlement(machine_case, monkeypatch):
+def test_paid_expiry_during_failure_reset_report_read_prevents_settlement(machine_case, monkeypatch):
     c = machine_case
     _claim_machine(c)
     c.pod.listed = []
-    original = c.pod.exec
+    original = c.pod.get
 
-    def expiry_at_stdout(command, timeout=600):
-        if command.startswith("cat ") and "/stdout" in command and len(c.pod.resets) >= 2:
+    def expiry_at_report(remote, local):
+        if remote.endswith("/" + rm.RETURN_ARCHIVE_NAME):
             c.clock.now = c.read()["lease"]["paid_expires_at"]
-        return original(command, timeout)
+        return original(remote, local)
 
-    monkeypatch.setattr(c.pod, "exec", expiry_at_stdout)
+    monkeypatch.setattr(c.pod, "get", expiry_at_report)
     job = c.job()
     with pytest.raises(rm.MachineError, match="remote generation failed"):
         run_on_machine(c.machine, job, destination=job.scratch / "outputs", cancelled=lambda: False,
                        sleep=lambda s: None)
     assert c.read()["state"] == "cleanup_complete" and c.deletes == ["pod-1"]
-    assert c.read()["lease"]["ended"] == "reset_failed"
+    # The expiry lands on the job's one report read, before the reset: the exact
+    # lease's paid limit is exhausted, so the pod is released and deleted, never
+    # settled warm (the classification `machine.py` reserves for that case).
+    assert c.read()["lease"]["ended"] == "paid_limit_exhausted"
 
 
 def test_lost_reset_start_ack_keeps_exact_job_for_release_reconciliation(machine_case, monkeypatch):
@@ -887,7 +1070,7 @@ def test_cancel_during_shipping_stops_within_one_chunk_and_launches_nothing(mach
         path = metadata["path"]
         assert int(request.url.params["offset"]) == len(c.pod.files[path])
         c.pod.files[path] += request.content
-        if path.endswith(".bin"):
+        if path.endswith("/job-inputs.tar"):
             chunks.append(len(request.content))
             abort.set()  # The first in-flight chunk finishes after force_abort sets its signal.
         size = len(c.pod.files[path])
@@ -1168,7 +1351,7 @@ def test_an_unsafe_manifest_path_is_refused(machine_case, tmp_path):
     c.pod.files[f"{out}/{rm.MANIFEST_NAME}"] = body.encode()
     import hashlib
     stdout = f"{rm.RESULT_MARK}{{}}\n{rm.MANIFEST_MARK}{hashlib.sha256(body.encode()).hexdigest()}\n"
-    c.pod.files[run.directory + "/stdout"] = stdout.encode()
+    c.pod.publish_return_archive(run.remote_root, stdout)
     with pytest.raises(rm.DigestMismatch, match="unsafe path"):
         c.machine.fetch(run, tmp_path / "dest")
     c.machine.release(lease, False)
@@ -2381,7 +2564,12 @@ def test_two_jobs_retain_verified_managed_launch_refresh(machine_case, monkeypat
         payload = {'task_id': job['task_identity'], 'attempt_id': job['attempt_identity'],
                    'evidence': {'producer': {'attempt': {'record': {'managed_engine_preparation': report}}}}}
         path = root + '/out/manifest.json'
-        c.pod.files[path] = json.dumps({'managed_generation_result': payload}).encode()
+        c.pod.files[path] = json.dumps({
+            'outputs': [{'path': 'artifacts/cpu.png', 'name': 'take', 'role': 'result',
+                         'is_primary': True,
+                         'content_hash': 'sha256:' + hashlib.sha256(b'png-bytes').hexdigest(),
+                         'bytes': len(b'png-bytes')}],
+            'managed_generation_result': payload}).encode()
         manifest_path = root + '/out/' + rm.MANIFEST_NAME
         manifest = json.loads(c.pod.files[manifest_path])
         manifest['files']['manifest.json'] = {'sha256': hashlib.sha256(c.pod.files[path]).hexdigest(),
@@ -2409,6 +2597,44 @@ def test_two_jobs_retain_verified_managed_launch_refresh(machine_case, monkeypat
         assert record['lease']['preparation']['installed']['receipt_sha256'] == 'sha256:' + refreshed[-1]
     assert len(refreshed) == 2 and c.creates == 1 and not c.deletes
     c.host.release()
+
+def test_a_warm_second_job_reuses_verified_inputs_without_upload(machine_case, monkeypatch):
+    """Plan 132 CT-10 on R19: a warm job restores verified inputs and re-uploads none."""
+    import hashlib
+    import tarfile
+
+    c = machine_case
+    _claim_machine(c)
+    archives = []
+    put = c.pod.put
+
+    def upload(local, remote):
+        if remote.endswith("/job-inputs.tar"):
+            with tarfile.open(local) as payload:
+                archives.append({member.name for member in payload.getmembers()})
+        put(local, remote)
+
+    monkeypatch.setattr(c.pod, "put", upload)
+    first = c.job(1)
+    run_on_machine(c.machine, first, destination=first.scratch / "outputs", cancelled=lambda: False,
+                   sleep=lambda s: None)
+    # python, companion and source cross once, inside the job's one archive.
+    assert sorted(name for name in archives[0] if name.startswith("in/")) == [
+        "in/companion.vibe.json", "in/python.py", "in/source.json"]
+    second = c.job(2)
+    run_on_machine(c.machine, second, destination=second.scratch / "outputs", cancelled=lambda: False,
+                   sleep=lambda s: None)
+    # The warm job re-uploads no input: each is restored from the claim cache, byte for byte.
+    assert archives[1] == archives[0] - {"in/companion.vibe.json", "in/python.py", "in/source.json"}
+    # The claim cache holds each input's exact bytes under its digest, so the warm job's
+    # restore is byte-identical to what job one uploaded.
+    cached = {path.rsplit("/", 1)[-1]: data for path, data in c.pod.files.items() if "/.inputs/" in path}
+    assert sorted(cached) == sorted(hashlib.sha256(Path(second.inputs[name]).read_bytes()).hexdigest()
+                                    for name in ("python", "companion", "source"))
+    for name in ("python", "companion", "source"):
+        body = Path(second.inputs[name]).read_bytes()
+        assert cached[hashlib.sha256(body).hexdigest()] == body
+    assert c.creates == 1 and not c.deletes  # one warm pod served both jobs
 
 
 def test_machines_setup_failure_names_safe_action_details_never_its_message(monkeypatch, capsys):
@@ -2639,8 +2865,21 @@ def test_remote_storage_refusal_renders_only_bounded_capacity_facts(tmp_path, co
     from astrid.packs.runpod import failure_diagnostics as fd
 
     frame = fd.MARK + json.dumps({'code': code, 'category': 'model', **counts}) + '\n'
+
+    def return_archive(_remote, local):
+        """The pod's one archive out, carrying the report its command printed."""
+        import io
+        import tarfile
+
+        report = frame.encode()
+        with tarfile.open(local, "w") as payload:
+            info = tarfile.TarInfo(rm.REPORT_NAME)
+            info.size = len(report)
+            payload.addfile(info, io.BytesIO(report))
+
     ops = SimpleNamespace(job_poll=lambda _job: {'exit_code': 2},
-                          exec=lambda *_args: (0, frame, 'PRIVATE_PROVIDER_BODY'))
+                          exec=lambda *_args: (0, frame, 'PRIVATE_PROVIDER_BODY'),
+                          get=return_archive)
     lease = SimpleNamespace(state=None, claim=SimpleNamespace(ops=ops))
     run = SimpleNamespace(lease=lease, job_id='job', directory='/job', progress=[],
                           remote_root='/run', scratch=tmp_path, task_id='task-storage')
@@ -2653,3 +2892,56 @@ def test_remote_storage_refusal_renders_only_bounded_capacity_facts(tmp_path, co
     assert str(caught.value) == message
     assert caught.value.code == (code if code == 'insufficient_storage' else None)
     assert getattr(caught.value, 'details', {}) == counts
+
+
+# ----------------------------------------------------------------------------
+# Plan 54 SP-23: the host states the job's download/install work before the claim
+# ----------------------------------------------------------------------------
+
+
+def test_a_job_needing_an_absent_model_is_refused_before_the_claim_is_paid(machine_case, monkeypatch):
+    """The host prices the manifest from the recipe/model lock; an unfetchable row refuses there."""
+    from astrid.core.generation import preflight
+
+    c = machine_case
+    _claim_machine(c)
+    creates, execs = c.creates, len(c.pod.exec_log)
+    monkeypatch.setattr(rm, "_job_manifest_rows",
+                        lambda *a, **k: ({"name": "absent.safetensors", "subdir": "vae"},))
+    monkeypatch.setattr(c.host, "acquire",
+                        lambda *a, **k: pytest.fail("the job acquired a machine it could not provision"))
+    with pytest.raises(preflight.GenerationReadinessError) as caught:
+        c.machine.claim(c.job())
+    issues = caught.value.readiness["issues"]
+    assert [issue["code"] for issue in issues] == ["missing_model"]
+    assert issues[0]["details"]["model"] == "vae/absent.safetensors"
+    assert "astrid generate align" in issues[0]["message"]
+    # Nothing was claimed and nothing was asked of the machine.
+    assert c.creates == creates and len(c.pod.exec_log) == execs
+
+
+def test_a_warm_claim_records_the_job_work_once_and_never_asks_the_machine(machine_case, monkeypatch):
+    """A warm job re-reads the claim's own statement instead of checking the machine."""
+    c = machine_case
+    _claim_machine(c)
+    asset = {"name": "qwen3vl_8b_int8_convrot.safetensors", "subdir": "text_encoders"}
+    monkeypatch.setattr(rm, "_job_manifest_rows", lambda *a, **k: (asset,))
+    statement = c.machine._require().installation.work_plan((asset,))
+    assert statement["download"]["bytes"] > 0 and statement["digest"].startswith("sha256:")
+
+    first = c.job(1)
+    run_on_machine(c.machine, first, destination=first.scratch / "outputs", cancelled=lambda: False,
+                   sleep=lambda s: None)
+    work = c.read()["lease"]["preparation"]["work"]
+    assert work == {"digest": statement["digest"], "download_bytes": statement["download"]["bytes"],
+                    "models": 1}
+
+    jobs, execs = len(c.pod.job_log), list(c.pod.exec_log)
+    second = c.job(2)
+    run_on_machine(c.machine, second, destination=second.scratch / "outputs", cancelled=lambda: False,
+                   sleep=lambda s: None)
+    # Confirmed once per claim: the warm job still runs (its own job and reset) and
+    # leaves the claim's statement unchanged.
+    assert len(c.pod.job_log) == jobs + 2 and c.read()["lease"]["preparation"]["work"] == work
+    # And the machine was never asked about the asset: no command names its file.
+    assert asset["name"] not in " ".join(execs + c.pod.exec_log)

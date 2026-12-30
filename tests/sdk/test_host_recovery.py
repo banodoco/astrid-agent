@@ -675,6 +675,79 @@ def test_registered_windows_host_fails_closed_when_command_observation_is_denied
         host_bootstrap._registered_host_status(state)
 
 
+@pytest.mark.parametrize("failure,expected", [
+    ("image", "stage=executable; reason=access_denied"),
+    ("timeout", "stage=command; reason=cim_timeout"),
+    ("query", "stage=command; reason=cim_failed"),
+    ("no_record", "stage=command; reason=cim_no_process"),
+    ("no_command", "stage=command; reason=cim_no_command"),
+    ("invalid", "stage=command; reason=cim_malformed"),
+    ("after", "stage=identity_after; reason=access_denied"),
+])
+def test_windows_host_observation_failure_is_bounded_and_never_admits(monkeypatch, failure, expected):
+    monkeypatch.setattr(host_bootstrap.sys, "platform", "win32")
+    state = {"pid": 4321, "process_birth_id": "windows-creation:1234",
+             "support_root": r"C:\private", "python_executable": r"C:\private\python.exe"}
+    identity_reads = []
+    commands = []
+
+    def identity(pid):
+        identity_reads.append(pid)
+        if failure == "after" and len(identity_reads) == 2:
+            raise PermissionError("private identity")
+        return {"pid": pid, "birth_id": state["process_birth_id"]}
+
+    def executable(_pid):
+        if failure == "image":
+            raise PermissionError("private executable")
+        return state["python_executable"]
+
+    def query(command, **kwargs):
+        commands.append(command)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("private command", kwargs["timeout"], output=b"private output")
+        if failure == "after":
+            return SimpleNamespace(returncode=0, stdout=host_bootstrap.base64.b64encode(
+                json.dumps({"ProcessId": 4321, "CommandLine": "private command"}).encode()))
+        return SimpleNamespace(returncode={"query": 1, "no_record": 3, "no_command": 4}.get(failure, 0),
+                               stdout=b"private malformed", stderr=b"private error")
+
+    monkeypatch.setattr(host_bootstrap.platform, "process_identity", identity)
+    monkeypatch.setattr(host_bootstrap.platform, "process_executable", executable)
+    monkeypatch.setattr(host_bootstrap.subprocess, "run", query)
+    monkeypatch.setattr(host_bootstrap, "_split_windows_command_line", lambda _line: ["private"])
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as raised:
+        host_bootstrap._registered_host_status(state)
+    assert str(raised.value) == "host native process metadata unavailable; field=registered_host; " + expected
+    assert raised.value.code == "pack_host_bootstrap_failed"
+    assert len(commands) == (0 if failure == "image" else 1)
+
+
+@pytest.mark.parametrize("after,status", [
+    (None, "gone"),
+    ({"birth_id": "windows-creation:5678"}, "reused"),
+    ({"birth_id": "unknown"}, "ambiguous"),
+])
+def test_windows_empty_cim_result_requires_independent_identity_after(monkeypatch, after, status):
+    monkeypatch.setattr(host_bootstrap.sys, "platform", "win32")
+    state = {"pid": 4321, "process_birth_id": "windows-creation:1234",
+             "support_root": r"C:\Astrid", "python_executable": r"C:\Astrid\python.exe"}
+    identities = iter(({"birth_id": state["process_birth_id"]}, after))
+    monkeypatch.setattr(host_bootstrap.platform, "process_identity", lambda pid: next(identities))
+    monkeypatch.setattr(host_bootstrap.platform, "process_executable", lambda pid: state["python_executable"])
+    commands = []
+    monkeypatch.setattr(host_bootstrap.subprocess, "run", lambda command, **kw: (
+        commands.append(command) or SimpleNamespace(returncode=3)))
+    if status == "ambiguous":
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="identity is ambiguous"):
+            host_bootstrap._registered_host_status(state)
+    else:
+        assert host_bootstrap._registered_host_status(state) == status
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="no retained Job custody"):
+            host_bootstrap._terminate_old_host(state, status=status)
+    assert len(commands) == 1
+
+
 def test_windows_live_host_retirement_requires_retained_job(monkeypatch):
     monkeypatch.setattr(host_bootstrap.sys, "platform", "win32")
     monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _state: "gone")
@@ -916,6 +989,8 @@ def test_windows_retirement_consumes_only_matching_supervisor_receipt(monkeypatc
 
 def test_windows_command_observation_uses_read_only_cim_and_validates_pid(monkeypatch):
     calls = []
+    monkeypatch.setenv("pSmOdUlEpAtH", r"C:\pwsh\7\Modules")
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
     payload = json.dumps({
         "ProcessId": 4321,
         "CommandLine": 'python.exe -m astrid.core.execution.generic_host run --support-root "C:\\Astrid é Data\\runtime"',
@@ -936,6 +1011,10 @@ def test_windows_command_observation_uses_read_only_cim_and_validates_pid(monkey
     assert "[Console]::OutputEncoding=$utf8" in calls[0][0][-1]
     assert "[Convert]::ToBase64String" in calls[0][0][-1]
     assert calls[0][1]["capture_output"] is True
+    child_env = calls[0][1].get("env", os.environ)
+    assert not any(key.casefold() == "psmodulepath" for key in child_env)
+    assert child_env.get("SystemRoot", child_env.get("SYSTEMROOT")) == r"C:\Windows"
+    assert os.environ["pSmOdUlEpAtH"] == r"C:\pwsh\7\Modules"
     assert "encoding" not in calls[0][1]
     assert calls[0][1]["timeout"] == 5.0
     assert calls[0][1]["check"] is False

@@ -124,7 +124,7 @@ def test_qwen_canonical_schema_uses_genuine_cpu_classes_and_preserves_missing_mo
     monkeypatch.setenv('VIBECOMFY_MODELS_ROOT', str(tmp_path / 'absent-models'))
     with pytest.raises(WorkflowReconciliationError) as old:
         bundle.compile(schema_provider=get_schema_provider('local'))
-    assert set(old.value.missing_classes) == {'EmptyLatentImage', 'QwenImage21Cache', 'TextEncodeQwenImage21'}
+    assert set(old.value.missing_classes) == {'CFGGuider', 'CLIPLoader', 'EmptyLatentImage', 'KSamplerSelect', 'ManualSigmas', 'QwenImage21Cache', 'RandomNoise', 'SamplerCustomAdvanced', 'SaveImage', 'TextEncodeQwenImage21', 'UNETLoader', 'VAEDecode', 'VAELoader'}
     provider = TargetSchemaProvider.from_object_info(captured_schema, server_url='http://127.0.0.1:8188')
     assert all(provider.get_schema(name) is not None for name in old.value.missing_classes)
     # No model bytes are fabricated: target-backed reconciliation proceeds to

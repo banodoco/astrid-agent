@@ -6,7 +6,7 @@ import pytest
 
 from astrid.sdk.contracts import DomainResult, ErrorObject
 from astrid.sdk.exceptions import CapabilityPreconditionError
-from astrid.sdk.generation import _resolve_invoke_destination
+from astrid.sdk.generation import _resolve_invoke_project
 
 FIRST_PROJECT_NAME = "My first project"
 NOTICE = f'Created and selected project "{FIRST_PROJECT_NAME}" for this generation.'
@@ -52,7 +52,7 @@ def test_no_project_creates_and_selects_first_project(capsys):
     projects = _FakeProjects()
     client = _client(projects)
 
-    out, selected = _resolve_invoke_destination(
+    out, selected = _resolve_invoke_project(
         out="results", project=None, project_root=None, client=client,
     )
 
@@ -72,7 +72,7 @@ def test_existing_unselected_first_project_is_selected_not_duplicated(capsys):
     ])
     client = _client(projects)
 
-    _, selected = _resolve_invoke_destination(
+    _, selected = _resolve_invoke_project(
         out=None, project=None, project_root=None, client=client,
     )
 
@@ -89,7 +89,7 @@ def test_project_holding_starter_slug_under_other_name_is_selected(capsys):
     ])
     client = _client(projects)
 
-    out, selected = _resolve_invoke_destination(
+    out, selected = _resolve_invoke_project(
         out="results", project=None, project_root=None, client=client,
     )
 
@@ -107,7 +107,7 @@ def test_explicit_project_is_untouched(capsys):
     projects = _FakeProjects()
     client = _client(projects)
 
-    out, selected = _resolve_invoke_destination(
+    out, selected = _resolve_invoke_project(
         out=None, project="P-explicit", project_root=None, client=client,
     )
 
@@ -125,7 +125,7 @@ def test_runtime_selected_project_is_untouched(capsys):
     )
     client = _client(projects)
 
-    _, selected = _resolve_invoke_destination(
+    _, selected = _resolve_invoke_project(
         out=None, project=None, project_root=None, client=client,
     )
 
@@ -138,7 +138,7 @@ def test_runtime_selected_project_is_untouched(capsys):
 
 def test_no_runtime_keeps_today_error():
     with pytest.raises(CapabilityPreconditionError) as excinfo:
-        _resolve_invoke_destination(out=None, project=None, project_root=None)
+        _resolve_invoke_project(out=None, project=None, project_root=None)
 
     assert str(excinfo.value) == (
         "project is required for generation; pass --project <project> "
@@ -153,7 +153,7 @@ def test_runtime_that_cannot_create_or_select_keeps_today_error(capsys):
     client = _client(projects)
 
     with pytest.raises(CapabilityPreconditionError, match="project is required for generation"):
-        _resolve_invoke_destination(out=None, project=None, project_root=None, client=client)
+        _resolve_invoke_project(out=None, project=None, project_root=None, client=client)
     assert capsys.readouterr().err == ""
 
 
@@ -170,7 +170,7 @@ def test_other_projects_without_selection_refuse_and_change_nothing(capsys):
     client = _client(projects)
 
     with pytest.raises(CapabilityPreconditionError) as excinfo:
-        _resolve_invoke_destination(out=None, project=None, project_root=None, client=client)
+        _resolve_invoke_project(out=None, project=None, project_root=None, client=client)
 
     assert str(excinfo.value) == (
         "project is required for generation; pass --project <project> "
@@ -190,7 +190,7 @@ def test_refusal_listing_caps_at_five_names(capsys):
     client = _client(projects)
 
     with pytest.raises(CapabilityPreconditionError) as excinfo:
-        _resolve_invoke_destination(out=None, project=None, project_root=None, client=client)
+        _resolve_invoke_project(out=None, project=None, project_root=None, client=client)
 
     detail = str(excinfo.value).splitlines()[1]
     assert detail == ("Projects in this workspace: " + ", ".join(names[:5])
@@ -202,7 +202,7 @@ def test_empty_workspace_creates_and_selects_only_when_it_has_no_projects(capsys
     projects = _FakeProjects()
     client = _client(projects)
 
-    _, selected = _resolve_invoke_destination(
+    _, selected = _resolve_invoke_project(
         out=None, project=None, project_root=None, client=client,
     )
 
@@ -223,7 +223,7 @@ def test_create_that_loses_a_race_reselects_the_starter_without_duplicating(caps
     projects = _RacingProjects()
     client = _client(projects)
 
-    _, selected = _resolve_invoke_destination(
+    _, selected = _resolve_invoke_project(
         out=None, project=None, project_root=None, client=client,
     )
 
@@ -245,7 +245,7 @@ def test_failed_create_without_a_starter_still_raises(capsys):
     client = _client(projects)
 
     with pytest.raises(CapabilityPreconditionError, match="store unavailable"):
-        _resolve_invoke_destination(out=None, project=None, project_root=None, client=client)
+        _resolve_invoke_project(out=None, project=None, project_root=None, client=client)
     assert projects.selects == []
 
 
@@ -253,7 +253,7 @@ def test_dry_run_in_empty_workspace_succeeds_creates_nothing_and_says_what_a_run
     projects = _FakeProjects()
     client = _client(projects)
 
-    out, selected = _resolve_invoke_destination(
+    out, selected = _resolve_invoke_project(
         out="results", project=None, project_root=None, client=client, dry_run=True,
     )
 
@@ -273,7 +273,7 @@ def test_dry_run_reads_an_existing_starter_without_selecting_it(capsys):
     ])
     client = _client(projects)
 
-    _, selected = _resolve_invoke_destination(
+    _, selected = _resolve_invoke_project(
         out=None, project=None, project_root=None, client=client, dry_run=True,
     )
 

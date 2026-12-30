@@ -11,7 +11,7 @@ import pytest
 from astrid.sdk import timeline
 from astrid.sdk.timeline._common import TimelineEditError
 from astrid.sdk.timeline.checkout import Checkout
-from astrid.sdk.timeline.sync import CommitConflict
+from astrid.sdk.timeline.sync import CommitConflict, CommitOutcomeUnknown
 from astrid.sdk.workspace_client import WorkspaceClientError
 from tests.sdk.test_timeline_restructure import restructure_runtime  # noqa: F401
 
@@ -24,14 +24,13 @@ def restructure_inverse_runtime(restructure_runtime, monkeypatch):  # noqa: F811
     env = restructure_runtime
     env.reader_calls = []
 
-    # Bind the public inspection/history calls at the same boundary as the
-    # generated client.  The inherited fixture's two-argument inspection
-    # stand-in predates the revision-pinned route and cannot exercise it.
-    def list_timelines(project_id, *, cursor=None, limit=50):
+    # Record the call, then let the live receiver verify the complete identity.
+    bound_list = env.generated.list_timelines
+
+    def list_timelines(project_id, *, expected_authority, cursor=None, limit=50):
         env.reader_calls.append({"method": "list_timelines", "project_id": project_id,
                                  "cursor": cursor, "limit": limit})
-        page = env.service.list_timelines(project_id, cursor=cursor, limit=limit)
-        return page["items"], page.get("next_cursor")
+        return bound_list(project_id, cursor=cursor, limit=limit, expected_authority=expected_authority)
 
     def inspect_timeline(project_id, timeline_id, options=None):
         env.reader_calls.append({"method": "inspect_timeline", "project_id": project_id,
@@ -405,9 +404,12 @@ def test_fixture_public_restructure_preview_forward_and_exact_retry(
     try:
         sys.settrace(observe)
         checkout = Checkout.open(env.project, "t", client=env.client)
-        with pytest.raises(WorkspaceClientError, match="lost restructure ACK"):
+        with pytest.raises(CommitOutcomeUnknown, match="No reply could be verified") as unknown:
             checkout.publish("Restructure", restructure=True, client=env.client,
                              idempotency_key="inverse-cut")
+        assert unknown.value.code == "timeline_outcome_unknown"
+        assert unknown.value.failure["message"] == "lost restructure ACK"
+        assert 'key="inverse-cut"' in unknown.value.fix
         after = copy.deepcopy(env.document())
         history_after = copy.deepcopy(env.client.timelines.history(env.project, "t", limit=200).data)
         cut = Checkout.open(env.project, "t", client=env.client).publish(

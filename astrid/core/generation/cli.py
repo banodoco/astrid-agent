@@ -6,6 +6,8 @@ import argparse
 import contextlib
 import json
 import logging
+import math
+import os
 import sys
 import tempfile
 import time
@@ -120,9 +122,23 @@ class _NonEmptyRef(_Once):
         super().__call__(parser, namespace, value, option_string)
 
 
+# The boundary B report link is a help-only detail. The requirements subparser
+# carries this placeholder and resolves it while rendering, so building the
+# parser — and the gateway's own census of its subcommands — never imports the
+# admission stack (Plan 54 SP-17).
+_REPORT_LINK = '__ASTRID_REPORT_LINK__'
+
+
 class _GenerationParser(argparse.ArgumentParser):
     json_errors = False
     requirements_errors = False
+
+    def format_help(self) -> str:
+        text = super().format_help()
+        if _REPORT_LINK in text:
+            from astrid.core.generation.requirements_admission import BETA_ISSUE_URL
+            text = text.replace(_REPORT_LINK, BETA_ISSUE_URL)
+        return text
 
     def error(self, message):
         if self.requirements_errors:
@@ -343,6 +359,8 @@ def _parser(
         command.add_argument("--project", help="Project ID or slug; otherwise use the selected project.")
         command.add_argument("--out", help="Caller-local output file or directory (default: ./outputs/<task-id>/).")
         command.add_argument("--dry-run", action="store_true", help="Show the generation plan without running it.")
+        # ``generate video`` already spells ``--timeline`` for a request template.
+        _destination_options(command, timeline=modality != 'video')
         command.add_argument("--edit", "--image-ref", dest="image_ref", action=_NonEmptyRef, help="Reference image for an edit or image-to-video request.")
         if modality == "image":
             command.add_argument("--ref", action="append", default=[], metavar="DIGEST_OR_PATH",
@@ -410,9 +428,22 @@ def _parser(
     command.add_argument("--steps", action=_Once, type=int)
     command.add_argument("--cfg", '--guidance-scale', dest="guidance_scale", action=_Once, type=float)
     command.add_argument("--dry-run", action="store_true")
+    _destination_options(command)
     command.add_argument("--json", action="store_true")
     command.add_argument("--timings", action=_TimingAction, help="Print command stage timings.")
     _common_options(command)
+    command = sub.add_parser('land', help='Place a settled generation on a timeline; retry only the timeline step.',
+                             description='Run only the timeline step of a settled `generate` call whose '
+                                         'destination could not place the result, once. Running it again '
+                                         'adds no second clip.')
+    command.add_argument('task_id', help='Task id of the settled generation.')
+    command.add_argument('--timeline', required=True, help='Timeline to place the result on.')
+    command.add_argument('--track', required=True, help='Track on that timeline.')
+    command.add_argument('--at', dest='at', required=True, type=_at_value, metavar='SECONDS|end',
+                         help="Start time on the track, or 'end' for the end of that track.")
+    command.add_argument('--for', dest='for_seconds', action=_Once, type=float, metavar='SECONDS',
+                         help='Length of the placed clip in seconds.')
+    command.add_argument('--json', action='store_true')
     command = sub.add_parser('align', help='Inspect locked managed assets; apply with explicit user_env consent.')
     selection = command.add_mutually_exclusive_group()
     selection.add_argument('--entry', action=_Once, metavar='ID')
@@ -422,9 +453,9 @@ def _parser(
     command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
     command.add_argument('--json', action='store_true')
     if include_requirements:
-        # The one boundary B label's report link (RS1.5 boundary_status).
-        from .requirements_admission import BETA_ISSUE_URL as BETA_REPORT_URL
-        # Raw epilog: the report link must reach the reader unbroken.
+        # Raw epilog: the report link must reach the reader unbroken. It is the
+        # one boundary B label's report link (RS1.5 boundary_status), resolved
+        # when this help renders rather than when a request is parsed.
         command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file '
                                  '(read-only), or apply an approved plan with --apply DIGEST.',
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -435,7 +466,7 @@ def _parser(
                                         'A failed, restarted or interrupted apply continues with --resume;\n'
                                         'a retry is never a new start.\n'
                                         'On macOS and Windows apply is a beta: the approval protection is not '
-                                        'yet proven there.\nReport problems at ' + BETA_REPORT_URL)
+                                        'yet proven there.\nReport problems at ' + _REPORT_LINK)
         command.add_argument('source', metavar='FILE', help='JSON workflow file (ENTRY and Python are not supported).')
         command.add_argument('--placement', action=_Once, default='auto')
         command.add_argument('--add', action='append', default=[], metavar='URL[@REF]')
@@ -478,13 +509,13 @@ def _parser(
     command.add_argument('--comfy-url', required=True)
     command.add_argument('--apply', metavar='PLAN_SHA256', help='Download exactly the plan with this digest.')
     command.add_argument('--json', action='store_true')
-    from os import environ
-
-    from astrid.core.generation import comfy_portable
+    # The portable installer's package and its file-lock dependency are heavy
+    # and are only needed by the command itself, so its user-local default is
+    # resolved at dispatch, not while building the parser the help path renders
+    # (Plan 54 SP-27).
     command = sub.add_parser('install-comfyui', help='Show, then on confirmation set up, a separate ComfyUI Portable install on this computer.',
                              description='Set up a separate ComfyUI Portable install on this computer at no cost.')
-    command.add_argument('--destination', type=Path,
-                         default=comfy_portable.default_destination(environ, sys.platform))
+    command.add_argument('--destination', type=Path, default=None)
     action = command.add_mutually_exclusive_group()
     action.add_argument('--apply', metavar='OFFER_SHA256', help='Install exactly the offer with this digest.')
     action.add_argument('--restore', metavar='ATTACHMENT_SHA256',
@@ -612,8 +643,124 @@ def _parse_codex_ref(value):
     return descriptor
 
 
-def _controls(parsed):
+def _variant_of_value(value: str) -> Any:
+    """``--variant-of GEN[:VARIANT]`` in the shape :func:`Destination.parse` reads."""
+    text = str(value).strip()
+    if not text:
+        raise argparse.ArgumentTypeError("--variant-of needs a generation id")
+    generation_id, separator, variant_id = text.partition(":")
+    if not generation_id.strip():
+        raise argparse.ArgumentTypeError("--variant-of needs a generation id")
+    if not separator:
+        return generation_id
+    if not variant_id.strip():
+        raise argparse.ArgumentTypeError("--variant-of uses GEN:VARIANT, with a non-empty VARIANT")
+    return {"generation_id": generation_id, "variant_id": variant_id}
+
+
+def _at_value(value: str) -> Any:
+    """``--at SECONDS|end``: a finite number of timeline seconds, or ``end``."""
+    text = str(value).strip()
+    if text == "end":
+        return "end"
+    try:
+        seconds = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--at takes SECONDS or 'end'") from None
+    if not math.isfinite(seconds):
+        raise argparse.ArgumentTypeError("--at takes a finite number of seconds or 'end'")
+    return seconds
+
+
+def _destination_options(command, *, timeline: bool = True) -> None:
+    """The one ``destination`` flag form, shared by every generate subcommand.
+
+    ``timeline=False`` is for ``generate video``, whose ``--timeline`` already
+    names a request template; there a destination is named only by ``--track``
+    and ``--at``.
+    """
+    if timeline:
+        command.add_argument('--timeline', action=_Once, metavar='TL',
+                             help='Timeline to place the result on (with --track and --at).')
+    command.add_argument('--variant-of', dest='variant_of', action=_Once, type=_variant_of_value,
+                         metavar='GEN[:VARIANT]',
+                         help='Append the result as a variant of this generation, optionally naming one variant.')
+    command.add_argument('--promote', action='store_true',
+                         help="Make the new variant its generation's main result.")
+    command.add_argument('--track', action=_Once, metavar='ID',
+                         help='Track on the timeline to place the result on.')
+    command.add_argument('--at', dest='at', action=_Once, type=_at_value, metavar='SECONDS|end',
+                         help="Start time on the track, or 'end' for the end of that track.")
+    command.add_argument('--for', dest='for_seconds', action=_Once, type=float, metavar='SECONDS',
+                         help='Length of the placed clip in seconds.')
+    command.add_argument('--destination-json', dest='destination_json', action=_Once, metavar='FILE',
+                         help='Read the whole destination object from FILE; cannot be combined with the flags above.')
+
+
+def _destination_value(parsed, parser):
+    """The request's ``destination`` object, or ``None``; every form goes through ``Destination.parse``."""
+    from astrid.core.generation import destination as destinations
+    from astrid.sdk.exceptions import AstridSDKError
+
+    variant_of = getattr(parsed, 'variant_of', None)
+    promote = bool(getattr(parsed, 'promote', False))
+    timeline = getattr(parsed, 'timeline', None)
+    track = getattr(parsed, 'track', None)
+    at = getattr(parsed, 'at', None)
+    for_seconds = getattr(parsed, 'for_seconds', None)
+    path = getattr(parsed, 'destination_json', None)
+    # On ``generate video`` ``--timeline`` names a request template unless a
+    # track or time says it is a destination, so the two spellings coexist.
+    timeline_is_destination = timeline is not None and any(
+        value is not None for value in (track, at, for_seconds))
+    if timeline is not None and not timeline_is_destination and getattr(parsed, 'modality', None) != 'video':
+        parser.error('--timeline requires --track and --at')
+    flag_names = [name for name, given in (
+        ('--variant-of', variant_of is not None), ('--promote', promote),
+        ('--timeline', timeline_is_destination), ('--track', track is not None),
+        ('--at', at is not None), ('--for', for_seconds is not None)) if given]
+    if path is not None:
+        if flag_names:
+            parser.error('--destination-json cannot be combined with ' + ', '.join(flag_names))
+        try:
+            value = json.loads(Path(path).expanduser().read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            parser.error(f'--destination-json {path}: {exc}')
+    elif flag_names:
+        value = {}
+        if variant_of is not None:
+            value['variant_of'] = variant_of
+        if promote:
+            value['primary'] = 'promote'
+        if any(name in flag_names for name in ('--timeline', '--track', '--at', '--for')):
+            if not timeline_is_destination or track is None or at is None:
+                parser.error('--timeline, --track and --at must be given together')
+            placement = {'timeline': timeline, 'track': track, 'at': at}
+            if for_seconds is not None:
+                placement['for'] = for_seconds
+            value['timeline'] = placement
+    else:
+        return None
+    try:
+        destinations.parse(value)
+    except AstridSDKError as exc:
+        parser.error(str(exc))
+    return value
+
+
+def _destination_exit_code(payload: Any) -> int:
+    """0 when everything the request named was applied, else the partial-failure code (4)."""
+    block = payload.get('destination') if isinstance(payload, Mapping) else None
+    timeline = block.get('timeline') if isinstance(block, Mapping) else None
+    if isinstance(timeline, Mapping) and timeline.get('status') == 'failed':
+        return 4
+    return 0
+
+
+def _controls(parsed, *, destination=None):
     controls = {}
+    if destination is not None:
+        controls['destination'] = destination
     if parsed.no_wait:
         controls['wait'] = False
     if getattr(parsed, 'resume', False):
@@ -711,7 +858,7 @@ def _workflow_comfy_url(parsed: argparse.Namespace) -> dict[str, str]:
     return {'comfy_url': url} if url else {}
 
 
-def _workflow_command(parsed: argparse.Namespace, *, output=None, parser=None) -> int:
+def _workflow_command(parsed: argparse.Namespace, *, output=None, parser=None, destination=None) -> int:
     """Route authored workflows through the same target admission as entries."""
     output = sys.stdout if output is None else output
     try:
@@ -784,7 +931,7 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None, parser=None) -
             'workflow', str(path), '--as-entry', parsed.as_entry,
             '--placement', parsed.placement or 'auto', *(['--no-run'] if parsed.no_run else [])))]
         saved_code_approvals = authorize_nodes(source_nodes, placement_class=resolved.kind,
-            consent=parsed.consent, entry=previous, retry_argv=retry)
+            consent=parsed.consent, entry=previous, retry_argv=retry, workflow=source_workflow)
     from astrid.core.generation.placement import is_runpod_placement
     if is_runpod_placement(placement_kind) and not parsed.dry_run and not parsed.no_run:
         # Same order as entries: the local dry run (with its preflight) before a claimed machine
@@ -824,10 +971,11 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None, parser=None) -
             return 0
     def generate(client=None):
         facade = _generate_facade()
+        controls = _controls(parsed, destination=destination)
         if not parsed.as_entry:
             return facade.workflow(workflow=path, placement=placement, mode=parsed.mode,
                 inputs=values, dry_run=parsed.dry_run, client=client,
-                project=parsed.project, out=parsed.out, **_controls(parsed))
+                project=parsed.project, out=parsed.out, **controls)
         from astrid.sdk.generation import _explicit_workflow_needs, _load_model_registry
         mode = parsed.mode or (entry['modes'][0] if len(entry['modes']) == 1 else 'workflow')
         selected = entry
@@ -836,7 +984,7 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None, parser=None) -
         return facade._generate_on_target(registry=_load_model_registry(), model=None,
             mode=mode, modality=selected['kind'], placement=placement, execution=None,
             inputs=values, dry_run=False, workflow_entry=selected,
-            client=client, project=parsed.project, out=parsed.out, **_controls(parsed))
+            client=client, project=parsed.project, out=parsed.out, **controls)
     if parsed.dry_run:
         result = generate()
     else:
@@ -851,7 +999,40 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None, parser=None) -
                                task_id=getattr(result, 'kernel_task_id', None))
     payload = result.to_dict() if hasattr(result, "to_dict") else result
     print(json.dumps(payload, indent=2, sort_keys=True), file=output)
-    return 0
+    # A failed timeline step keeps the generation; exit 4 says "saved, not placed".
+    return _destination_exit_code(payload)
+
+
+def _land_command(parsed, *, output=None, parser=None) -> int:
+    """``generate land TASK_ID --timeline … --track … --at …``: retry only the timeline step.
+
+    The generation is already saved; this runs only the placement, idempotent by
+    task id, so running it twice adds no second clip.
+    """
+    from astrid.core.generation import destination as destinations
+    from astrid.core.generation.preflight import generation_error
+    from astrid.sdk.exceptions import AstridSDKError
+
+    output = sys.stdout if output is None else output
+    value = {'timeline': {'timeline': parsed.timeline, 'track': parsed.track, 'at': parsed.at}}
+    if parsed.for_seconds is not None:
+        value['timeline']['for'] = parsed.for_seconds
+    try:
+        destination = destinations.parse(value)
+    except AstridSDKError as exc:
+        parser.error(str(exc))
+    with _open_client() as client:
+        try:
+            block = destinations.land(client, parsed.task_id, destination)
+        except AstridSDKError as exc:
+            raise generation_error(exc, task_id=parsed.task_id) from exc
+    if getattr(parsed, 'json', False):
+        print(json.dumps(block, indent=2, sort_keys=True), file=output)
+    else:
+        from .delivery import print_destination
+        print_destination({'destination': block}, output=output)
+    # 0 once the clip is on the committed head; 4 keeps the retry visible.
+    return 4 if block['timeline']['status'] == 'failed' else 0
 
 
 def _job_command(argv: list[str], *, output=None) -> int:
@@ -963,6 +1144,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         return fetch_models_main(parsed)
     if parsed.modality == 'install-comfyui':
         from astrid.core.generation import comfy_portable
+        if parsed.destination is None:
+            parsed.destination = comfy_portable.default_destination(os.environ, sys.platform)
         return comfy_portable.main(parsed, stderr=sys.stderr)
     if parsed.modality == 'targets':
         return _targets_command(parsed)
@@ -1042,8 +1225,11 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         print(json.dumps(description, indent=2, sort_keys=True) if parsed.json
               else _intent_groups(description) if parsed.intent else _entry_help(description))
         return 0
+    if parsed.modality == 'land':
+        return _land_command(parsed, output=output, parser=parser)
+    destination = _destination_value(parsed, parser)
     if parsed.modality == "workflow":
-        return _workflow_command(parsed, output=output, parser=parser)
+        return _workflow_command(parsed, output=output, parser=parser, destination=destination)
     if parsed.model and parsed.entry and parsed.model != parsed.entry:
         parser.error("--model and --entry select different generation entries")
     if parsed.modality == 'audio' and parsed.mode == 'workflow' and not parsed.entry:
@@ -1061,12 +1247,16 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         parser.error(str(exc))
     codex_inputs = {}
     if parsed.modality == "image" and parsed.execution == "codex":
-        for source, destination in (("model", "codex_model"), ("reasoning", "reasoning")):
+        for source, codex_key in (("model", "codex_model"), ("reasoning", "reasoning")):
             if source in values:
-                codex_inputs[destination] = values.pop(source)
+                codex_inputs[codex_key] = values.pop(source)
     template_source = None
     if parsed.modality == 'video':
-        if not parsed.template and (parsed.set or parsed.from_shot or parsed.timeline or parsed.write):
+        # ``--timeline`` is a destination only with ``--track``/``--at``; alone it
+        # is the request template's timeline, which needs ``--template``.
+        timeline_is_destination = isinstance(destination, dict) and 'timeline' in destination
+        if not parsed.template and (parsed.set or parsed.from_shot or parsed.write
+                                    or (parsed.timeline and not timeline_is_destination)):
             parser.error('--set, --from-shot, --timeline and --write require --template')
         if parsed.template:
             if not parsed.entry:
@@ -1173,7 +1363,7 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         "placement": placement,
         "dry_run": parsed.dry_run,
         **values,
-        **_controls(parsed),
+        **_controls(parsed, destination=destination),
     }
     if parsed.entry:
         kwargs["entry"] = parsed.entry
@@ -1239,7 +1429,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
                 result = generate(client=client, **kwargs)
                 if not parsed.no_wait:
                     from .delivery import deliver_generation
-                    result = deliver_generation(result, client=client, out=parsed.out, project=parsed.project)
+                    result = deliver_generation(result, client=client, out=parsed.out, project=parsed.project,
+                                                output=output if not (parsed.json or parsed.dry_run) else None)
                     if transcribing:
                         transcription_run = _transcription_run_id(client, result)
                 else:
@@ -1285,7 +1476,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
             print(f"transcription run: {payload['run_id']}", file=output)
             media = payload.get('media_id') or '<media-id>'
             print(f"import: astrid timelines transcripts import {media} --project <project> --from-run {payload['run_id']}", file=output)
-    return 0
+    # A failed timeline step keeps the generation; exit 4 says "saved, not placed".
+    return _destination_exit_code(payload)
 
 
 def _transcription_run_id(client, result):
@@ -1422,7 +1614,7 @@ def _import_command(parsed, *, output) -> int:
         print(message, file=sys.stderr)
         return 1
     payload = _redacted_paths(payload, ("bundle_dir", "workflow_path", "then_argv",
-                                        "template_argv", "next_step"))
+                                        "template_argv", "next_step", "fixes"))
     if parsed.json:
         print(json.dumps(payload, indent=2, sort_keys=True), file=output)
     else:
@@ -1481,14 +1673,17 @@ def _main_with_errors(argv: list[str] | None = None) -> int:
     output = _generation_output.get()
     if output is None:
         output = sys.stdout
-    from astrid.core.generation.preflight import generation_error
-    from astrid.sdk.generation import _NO_MACHINE
     before: set[tuple[str | None, int | None]] = set()
-    from astrid.core.generation.placement import is_runpod_placement
     selected = argv[argv.index('--placement') + 1:][:1] if '--placement' in argv else []
     kind = selected[0] if selected else ''
     preview = argv[:1] == ['requirements']
-    runpod = not preview and is_runpod_placement(kind)
+    # Only a named placement needs the placement model, and only a failure needs
+    # the error bridge. Keeping both off the parse/help path is Plan 54 SP-27.
+    runpod = False
+    if kind and not preview:
+        from astrid.core.generation.placement import is_runpod_placement
+
+        runpod = is_runpod_placement(kind)
     if runpod:
         try:
             from astrid.core.generation.placement import _runpod_leases
@@ -1511,6 +1706,9 @@ def _main_with_errors(argv: list[str] | None = None) -> int:
         finally:
             _generation_output.reset(token)
     except (RuntimeError, ValueError, OSError, ImportError) as exc:
+        from astrid.core.generation.preflight import generation_error
+        from astrid.sdk.generation import _NO_MACHINE
+
         if preview:
             from astrid.core.generation.preflight import GenerationReadinessError
             # Only the already-sanitized preview/producer refusal crosses this
