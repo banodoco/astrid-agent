@@ -4,6 +4,7 @@ Run against the Runtime CR-3d tip. The unchanged runtime.lock.json remains the
 orchestrator's integration pin, so the two-tip hosted run is a joined claim.
 """
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ import runtime_protocol
 
 from runtime_protocol.daemon import RuntimeDaemon
 from runtime_protocol.door import DoorConfig
+from runtime_protocol.errors import RuntimeErrorBase
+from runtime_protocol.service import RuntimeService
 from runtime_protocol.store import RealmStore
 from tests.packs.rendering.test_clip_render import _lease
 from tests.packs.rendering.test_clip_render_host import ClipCase
@@ -215,3 +218,123 @@ def test_host_preview_skips_browser_rendered_elements_before_admission(clip_http
         )
     assert admitted == []
     assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+
+
+def test_unadmitted_owner_refusal_is_a_capability_error_and_leaves_eligible_clip_admissible(pack, tmp_path, monkeypatch):
+    from astrid.sdk.exceptions import CapabilityValidationError
+    from astrid.sdk.invocation import invoke_host_clip_preview
+
+    root = tmp_path / "realm"
+    RealmStore.initialize(root).close()
+    service = RuntimeService(root)
+    try:
+        case = ClipCase(service, pack, tmp_path, monkeypatch)
+        refused = copy.deepcopy(case.config["clips"][0])
+        refused.update({"id": "clip-2", "at": 3})
+        refused["elementRef"] = {"packId": "py_fixture_unadmitted", "kind": "effect", "id": "py-square", "revision": "r"}
+        case.config["clips"].append(refused)
+        case.publish("revision-2")
+
+        def preview(clip):
+            return invoke_host_clip_preview(case.client, snapshot=case.snapshot, authority=case.authority,
+                clip=clip, quality="preview", admission_key=f"preview-{clip}", submit=case.submit)
+
+        with pytest.raises(CapabilityValidationError, match="not an admitted source pack") as caught:
+            preview("clip-2")
+        # Runtime's commit and settlement paths only isolate RuntimeErrorBase;
+        # they must also isolate this installed-SDK refusal, which is not one.
+        assert not isinstance(caught.value, RuntimeErrorBase)
+        assert service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+        eligible = preview("clip-1")
+        assert eligible["phase"] == "check" and eligible["task"]["state"] == "queued"
+        assert service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+    finally:
+        service.close()
+
+
+def _tasks(service):
+    return service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+
+
+def _admit_preview(case, *, key="preview-clip-1"):
+    """Advance the automatic element preview one accepted commit schedules.
+
+    The pinned Runtime (989517bdc9) predates its per-commit preview scheduler, so
+    this calls the installed SDK entry such a commit uses, exactly as the accepted
+    R1.1 mitigation drives the real host instead of Runtime's unlanded internals.
+    """
+    from astrid.sdk.invocation import invoke_host_clip_preview
+    return invoke_host_clip_preview(case.client, snapshot=case.snapshot, authority=case.authority,
+        clip="clip-1", quality="preview", admission_key=key, submit=case.submit)
+
+
+def _preview_lookup(case, *, key="preview-clip-1"):
+    """Read that scheduled attempt through the shared lookup path, admitting nothing new."""
+    from astrid.sdk.invocation import invoke_host_clip_render
+    return invoke_host_clip_render(case.client, snapshot=case.snapshot, authority=case.authority,
+        clip="clip-1", quality="preview", submit=case.submit, idempotency_key=key, lookup_only=True)
+
+
+@pytest.fixture
+def preview_case(pack, tmp_path, monkeypatch):
+    root = tmp_path / "realm"
+    RealmStore.initialize(root).close()
+    service = RuntimeService(root)
+    try:
+        yield ClipCase(service, pack, tmp_path, monkeypatch)
+    finally:
+        service.close()
+
+
+def test_host_preview_observes_scheduled_check_and_copy_without_new_tasks(preview_case):
+    case = preview_case
+    # The commit scheduled exactly one preview check. Every later request must
+    # observe that durable task rather than launching a separate check and stopping.
+    scheduled = _admit_preview(case)
+    assert scheduled["phase"] == "check" and scheduled["task"]["state"] == "queued"
+    [row] = case.service.store.conn.execute("SELECT id FROM tasks").fetchall()
+    for seen in (_admit_preview(case), _preview_lookup(case)):
+        assert seen["phase"] == "check" and seen["task"]["task_id"] == row["id"]
+    assert _tasks(case.service) == 1
+    case.run(CLIP_CHECK_CAPABILITY)
+    # A settled check completes a lookup even though no copy exists yet.
+    looked = _preview_lookup(case)
+    assert looked["phase"] == "complete" and looked["copy"] is None
+    assert looked["task"]["capability_id"] == CLIP_CHECK_CAPABILITY
+    # The explicit step follows the current automatic attempt into its copy...
+    copying = _admit_preview(case)
+    assert copying["phase"] == "copy" and copying["copy"] is None
+    assert copying["task"]["capability_id"] == CLIP_COPY_CAPABILITY
+    assert _admit_preview(case)["task"]["task_id"] == copying["task"]["task_id"]
+    assert _tasks(case.service) == 2
+    case.run(CLIP_COPY_CAPABILITY)
+    # ...and both entries settle on the same current copy without a duplicate.
+    for seen in (_preview_lookup(case), _admit_preview(case)):
+        assert seen["phase"] == "complete" and seen["copy"]["current"] is True
+    assert _tasks(case.service) == 2
+
+
+@pytest.mark.parametrize("stage", ["check", "copy"])
+@pytest.mark.parametrize("ending", ["failed", "cancelled"])
+def test_host_preview_follows_scheduled_failure_or_cancellation_without_retry(preview_case, stage, ending):
+    case = preview_case
+    assert _admit_preview(case)["phase"] == "check"
+    if stage == "copy":
+        case.run(CLIP_CHECK_CAPABILITY)
+        assert _admit_preview(case)["phase"] == "copy"
+    claim = case.claim(CLIP_CHECK_CAPABILITY if stage == "check" else CLIP_COPY_CAPABILITY)
+    if ending == "failed":
+        case.service.fail_attempt(claim["attempt_id"], {**_lease(claim),
+            "error": {"code": "executor_failed", "message": "fixture failure"}}, idempotency_key="fail-scheduled")
+    else:
+        case.service.cancel_task_canonical(claim["task_id"], idempotency_key="cancel-scheduled")
+    tasks = _tasks(case.service)
+    for lookup_only in (True, False, False):
+        seen = _preview_lookup(case) if lookup_only else _admit_preview(case)
+        if lookup_only and stage == "copy":
+            # The lookup only reads its settled check; the copy's ending is the explicit step's to report.
+            assert seen["phase"] == "complete" and seen["copy"] is None
+        else:
+            assert seen["task"]["task_id"] == claim["task_id"]
+            assert seen["phase"] == stage and seen["task"]["state"] == ending
+        assert _tasks(case.service) == tasks

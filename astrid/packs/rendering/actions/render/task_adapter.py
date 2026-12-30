@@ -703,18 +703,55 @@ def _isolated_clip(config: Mapping[str, Any], clip: Mapping[str, Any]):
     return isolated, width, height, fps, offset, speed, frames
 
 
+def clip_identity_context(clip: Mapping[str, Any], config: Mapping[str, Any],
+                          registry: Mapping[str, Any]) -> dict[str, Any]:
+    """The timeline-level render context one element clip draws against.
+
+    Only what the renderer can read for this clip enters the identity: the
+    config without its clip list, the clip's own track and the registry assets
+    the clip names. This is the same scope Runtime admits an element preview
+    under, so an edit to another track or an unrelated asset leaves the clip's
+    identity, and therefore its checked identity and copy, unchanged.
+    """
+    context = {key: value for key, value in config.items() if key != "clips"}
+    tracks = context.get("tracks")
+    if isinstance(tracks, list):
+        context["tracks"] = [track for track in tracks
+                             if isinstance(track, Mapping) and track.get("id") == clip.get("track")]
+    named: set[str] = set()
+    pending: list[Any] = [clip]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            named.add(value)
+        elif isinstance(value, Mapping):
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    scoped = dict(registry) if isinstance(registry, Mapping) else {}
+    assets = scoped.get("assets")
+    if isinstance(assets, Mapping):
+        scoped["assets"] = {key: value for key, value in assets.items() if key in named}
+    context["registry"] = scoped
+    return context
+
+
 def _clip_identity(binding: Mapping[str, Any], clip_id: str, prepared: Any,
-                   quality: str = "full") -> str:
+                   quality: str = "full", *, clip: Mapping[str, Any],
+                   config: Mapping[str, Any], registry: Mapping[str, Any]) -> str:
     from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
 
-    # The ref hashes the original, unmaterialized resolved config and registry.
-    # Neither machine-local paths nor an earlier film export enter this key.
+    # Identity is the timeline, the clip as authored and the context it draws
+    # against, never the whole snapshot or the revision that froze it: an
+    # unrelated edit must leave a settled check usable for its copy, and an
+    # identical clip in another timeline is a different copy. Neither
+    # machine-local paths nor an earlier film export enter this key.
     data = {
-        "contract": "astrid.clip-copy.v1",
-        "snapshot": binding["ref"]["digest"],
+        "contract": "astrid.clip-copy.v2",
         "timeline": binding["ref"]["timeline_id"],
-        "revision": binding["ref"]["revision_id"],
         "clip": clip_id,
+        "declaration": clip,
+        "context": clip_identity_context(clip, config, registry),
         "renderer": python_adapter.renderer_digest(),
         "checked_sources": prepared.identity,
     }
@@ -838,7 +875,8 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
         with python_adapter.prepare_window(
             isolated, elements=[definition], assets=assets, assets_dir=assets_registry.parent,
         ) as prepared:
-            identity = _clip_identity(binding, clip_id, prepared, quality)
+            identity = _clip_identity(binding, clip_id, prepared, quality,
+                                      clip=clip, config=config, registry=assets)
             if mode == "check":
                 _write_json(out / "clip-identity.json", {"identity": identity, "quality": quality})
                 capability = CLIP_CHECK_CAPABILITY

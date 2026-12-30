@@ -1309,18 +1309,6 @@ def _prepare_clip_render_inputs(
             "clip must name a renderer-owned element; use timelines show --clip "
             "or timelines render --range for native clips"
         )
-    # Resolved renderer eligibility, before any task is admitted: an elementRef
-    # naming a pack is not enough, since a browser-rendered element has no pack
-    # runner and would only fail later inside the admitted check.
-    try:
-        pack_runner = clip_renders_in_pack_runner(config, clip)
-    except Exception as exc:  # noqa: BLE001 - an unresolvable renderer is never an eligible one
-        raise CapabilityValidationError(f"clip renderer cannot be resolved: {exc}") from exc
-    if not pack_runner:
-        raise CapabilityValidationError(
-            "clip is rendered in the browser and has no renderer-owned copy; "
-            "use timelines show --clip or timelines render --range"
-        )
     from astrid.core.foundation.paths import REPO_ROOT
     from astrid.core.pack.discovery import discover_pack_metadata
     from astrid.core.pack.identity import pack_digest
@@ -1330,6 +1318,18 @@ def _prepare_clip_render_inputs(
                   if row.id == owner and row.source_kind in {"source", "local"}]
     if len(discovered) != 1:
         raise CapabilityValidationError(f"clip renderer owner {owner!r} is not an admitted source pack")
+    # Resolved renderer eligibility, before any task is admitted: an admitted
+    # pack is not enough, since a browser-rendered element has no pack runner and
+    # would otherwise be admitted and only fail later inside the render.
+    try:
+        pack_runner = clip_renders_in_pack_runner(config, clip)
+    except Exception as exc:  # noqa: BLE001 - an unresolvable renderer is never an eligible one
+        raise CapabilityValidationError(f"clip renderer cannot be resolved: {exc}") from exc
+    if not pack_runner:
+        raise CapabilityValidationError(
+            "clip is rendered in the browser and has no renderer-owned copy; "
+            "use timelines show --clip or timelines render --range"
+        )
     return {
         "clip": clip_id, "quality": quality, "renderer_pack": owner,
         "renderer_pack_digest": pack_digest(discovered[0].pack_dir),
@@ -1405,9 +1405,12 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
         identity = values.get("expected_identity")
         # A newer admission of a different identity fences out an old result
         # that had not yet settled; an already settled earlier copy survives failure.
-        if any(other_values.get("expected_identity") != identity
-               and str(other.get("created_at") or "") < str(row.get("updated_at") or "")
-               for other, other_values, _ in candidates[:index]):
+        # The identity being asked for is current whatever was admitted between
+        # (A to B to A): equal identity is equal content, so it is never stale.
+        if identity != render_identity and any(
+                other_values.get("expected_identity") != identity
+                and str(other.get("created_at") or "") < str(row.get("updated_at") or "")
+                for other, other_values, _ in candidates[:index]):
             continue
         outputs = _verified_clip_outputs(client, row, {"clip_copy", "contact_sheet"})
         if outputs is not None:

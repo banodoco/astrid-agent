@@ -264,6 +264,76 @@ def test_preview_and_full_share_trimmed_frames_and_reuse_only_matching_quality(c
         assert frames[-1].getpixel((14, 20))[3] <= 2
 
 
+def test_unrelated_edit_keeps_the_checked_identity_and_reuses_the_settled_copy(clip_case):
+    case = clip_case
+    case.request("first")
+    identity, _ = case.run(CLIP_CHECK_CAPABILITY)
+    case.request("first")
+    case.run(CLIP_COPY_CAPABILITY)
+    # A different track and an unrelated clip change the saved revision and the
+    # whole snapshot, but nothing this clip draws against.
+    case.config["tracks"].append({"id": "other", "kind": "visual", "label": "Other"})
+    case.config["clips"].append(_clip("clip-2", 2, track="other"))
+    case.publish("revision-2")
+    assert case.request("second")["phase"] == "check"
+    again, _ = case.run(CLIP_CHECK_CAPABILITY)
+    assert again == identity
+    reused = case.request("second")
+    assert reused["revision_id"] == "revision-2"
+    assert reused["phase"] == "complete" and reused["copy"]["current"] is True
+    assert reused["copy"]["render_identity"] == identity
+
+
+def test_a_change_to_the_clip_itself_changes_its_checked_identity(clip_case):
+    case = clip_case
+    case.request("first")
+    identity, _ = case.run(CLIP_CHECK_CAPABILITY)
+    case.config["clips"][0]["params"]["color"] = [1, 2, 3, 255]
+    case.publish("revision-2")
+    case.request("second")
+    changed, _ = case.run(CLIP_CHECK_CAPABILITY)
+    assert changed != identity
+
+
+def test_last_verified_copy_survives_revisions_and_is_never_returned_for_a_failed_check(clip_case):
+    from astrid.sdk.invocation import lookup_clip_copy
+
+    case = clip_case
+    case.request("old")
+    case.run(CLIP_CHECK_CAPABILITY)
+    case.request("old")
+    identity, _ = case.run(CLIP_COPY_CAPABILITY)
+    first = case.request("old")
+    assert first["phase"] == "complete" and first["copy"]["current"] is True
+    where = dict(timeline_id="timeline-1", clip_id="clip-1", render_identity="0" * 64)
+
+    case.config["clips"][0]["params"]["size"] = 21
+    case.publish("revision-2")
+    pending = case.request("new", lookup=True)
+    assert pending["phase"] == "check" and pending["copy"] is None
+    failing = case.claim(CLIP_CHECK_CAPABILITY, worker="worker-b")
+    case.service.fail_attempt(failing["attempt_id"], {**_lease(failing),
+        "error": {"code": "executor_failed", "message": "fixture failure"}}, idempotency_key="fail-check")
+    failed = case.request("new", lookup=True)
+    assert failed["task"]["state"] == "failed" and failed["phase"] == "check" and failed["copy"] is None
+    # The failed check leaves the verified copy in place for a later revision.
+    kept = lookup_clip_copy(case.client, project=case.project, **where)
+    assert kept["render_identity"] == identity and kept["current"] is False
+
+    case.config["clips"][0]["params"]["size"] = 22
+    case.publish("revision-3")
+    assert case.request("newer", lookup=True)["copy"] is None
+    case.run(CLIP_CHECK_CAPABILITY)
+    found = case.request("newer", lookup=True)
+    assert found["phase"] == "complete" and found["revision_id"] == "revision-3"
+    assert found["copy"]["render_identity"] == identity and found["copy"]["current"] is False
+
+    other = case.service.create_project({"slug": "other", "name": "Other"}, idempotency_key="other")["id"]
+    assert lookup_clip_copy(case.client, project=other, **where) is None
+    assert lookup_clip_copy(case.client, project=case.project, **{**where, "clip_id": "clip-2"}) is None
+    assert lookup_clip_copy(case.client, project=case.project, **{**where, "timeline_id": "timeline-2"}) is None
+
+
 @pytest.mark.parametrize("quality", ["unknown", "", None, 1, True, []])
 def test_host_refuses_unknown_quality_before_admission(clip_case, quality):
     from astrid.sdk.exceptions import CapabilityValidationError
