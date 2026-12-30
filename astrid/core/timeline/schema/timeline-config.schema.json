@@ -32,8 +32,13 @@
           "label": {
             "type": "string"
           },
-          "status": {
-            "$ref": "#/definitions/TimelineStatus"
+          "role": {
+            "type": "string",
+            "enum": [
+              "output",
+              "source"
+            ],
+            "default": "output"
           },
           "scale": {
             "type": "number"
@@ -189,31 +194,9 @@
       "additionalProperties": { "$ref": "#/definitions/MetaNamespaceValue" },
       "description": "Optional bounded namespace map. Canonical byte and depth limits are provider-enforced."
     },
-    "TimelineStatus": {
-      "description": "Open timeline status: a built-in status or an x- prefixed custom status. No default; an absent status inherits.",
-      "anyOf": [
-        {
-          "type": "string",
-          "enum": [
-            "output",
-            "reference",
-            "previs",
-            "guide",
-            "draft"
-          ]
-        },
-        {
-          "type": "string",
-          "pattern": "^x-[a-z0-9][a-z0-9-]*$"
-        }
-      ]
-    },
     "TimelineClip": {
       "type": "object",
       "properties": {
-        "status": {
-          "$ref": "#/definitions/TimelineStatus"
-        },
         "id": {
           "type": "string"
         },
