@@ -7,6 +7,9 @@
  * - `# Title` on the first line titles the document, but only when the text also
  *   uses `## ` headings; without them the line stays in the text;
  * - `## ` starts a card; with no `## ` headings, a blank line does;
+ * - a card's heading numbers it when the numbering is unmistakable — `## 4b. The
+ *   vice`, or a bare `## 4` where four is the place the card would take anyway —
+ *   and then the number becomes the card's label instead of being read twice;
  * - a heading inside a card titles that card, and a second heading in the same
  *   card is kept as a line rather than dropped;
  * - `- `, `* ` or `• ` starts a speaking point;
@@ -100,6 +103,12 @@ export interface PasteOptions {
   readonly title?: string;
   /** The number the first card is labelled with; the next is one more. Default 1. */
   readonly firstCard?: number;
+  /**
+   * The labels the script being pasted into already uses. A heading whose number one
+   * of them has taken is left whole, so a paste never lands on a label that is there,
+   * and pasted cards are numbered from `firstCard` as usual.
+   */
+  readonly takenLabels?: readonly string[];
 }
 
 export type PasteResult =
@@ -177,7 +186,11 @@ export function pasteIntoScript(
   options: { readonly at?: number } = {},
 ): PasteIntoResult {
   const at = options.at ?? script.cards.length;
-  const parsed = parseScriptText(text, { title: script.title, firstCard: at + 1 });
+  const parsed = parseScriptText(text, {
+    title: script.title,
+    firstCard: at + 1,
+    takenLabels: script.cards.map((card) => card.label),
+  });
   if (parsed.status === 'refused') return parsed;
   const room = PASTE_LIMITS.cards - script.cards.length;
   if (parsed.cards.length > room) {
@@ -278,7 +291,7 @@ function readDraft(text: string, options: PasteOptions, firstCard: number): Draf
   }
   const body = naming ? rows.filter((row) => row !== naming) : rows;
   const cards: DraftCard[] = [];
-  const used = new Set<string>();
+  const used = new Set<string>(options.takenLabels ?? []);
   for (const block of blocksOf(body, staged)) {
     const card = readCard(block, notes);
     if (card === null) continue;
@@ -408,26 +421,45 @@ function readCard(block: readonly Row[], notes: PasteNote[]): ReadCard | null {
 /**
  * The label a card is stored with, and the title that goes with it.
  *
- * A heading that numbers itself — `## 4b The vice` — already carries the card's
- * label, and the panel shows a card's label beside its title, so a heading left as
- * it was is read twice: `4b 4b The vice`. The number is taken out and used as the
- * label instead.
+ * A heading that numbers itself carries the card's label, and the panel shows a
+ * card's label beside its title, so a heading left as it was is read twice: `4b 4b
+ * The vice`. The number is taken out and used as the label instead — but only when
+ * the numbering is unmistakable, because most numbers at the front of a heading are
+ * the first words of a sentence:
  *
- * Nothing is lost for it. A number with no words after it is not a label, and
- * neither is one another card has already taken: in both cases the heading stays
- * exactly as it was pasted and the card keeps its place in the script.
+ * - punctuation after the number is a writer numbering their script: `4b. The vice`,
+ *   `4) Bar`, `4: Opening`, `4 - Opening`;
+ * - a bare number is one only when it is the place this card would take anyway, or
+ *   that place with a letter after it: `## 1 Opening` as the first card, `## 2b`
+ *   as the second, and not `## 15 seconds just to queue` or `## 3 reasons packs
+ *   break`, whose numbers are left in the title;
+ * - a number another card has taken is not a label either — neither a card in the
+ *   script being pasted into, nor one this same paste already made.
+ *
+ * Nothing is lost to make a label: a number with no words after it, an ambiguous
+ * one and a taken one all keep their heading exactly as pasted, and the card keeps
+ * the place in the script it would have had.
+ *
+ * One case is genuinely ambiguous and is read as numbering: a first card heading
+ * `## 1 reason packs break` gives label `1` and title `reason packs break`, because
+ * `1` is the place that card is going to take. A writer who means "one reason"
+ * writes it without a heading, and the words are not lost either way.
  */
 function labelFrom(
   title: string,
   used: ReadonlySet<string>,
   place: string,
 ): { readonly label: string; readonly title: string } {
-  // A number, or a number and a letter, then the words it numbers.
-  const numbered = /^(\d{1,3}[a-z]?)\s*[.):\-—–]?\s+(\S.*)$/i.exec(title);
+  // A number, or a number and a letter, then the words it numbers, separated either
+  // by punctuation or by a space alone.
+  const numbered = /^(\d{1,3}[a-z]?)(\s*[.):\-—–]\s*|\s+)(\S.*)$/i.exec(title);
   if (numbered === null) return { label: place, title };
   const label = numbered[1]!;
-  const rest = collapse(numbered[2]!);
+  const rest = collapse(numbered[3]!);
   if (rest === '' || used.has(label)) return { label: place, title };
+  const punctuated = /[.):\-—–]/.test(numbered[2]!);
+  const withoutLetter = label.replace(/[a-z]$/i, '');
+  if (!punctuated && label !== place && withoutLetter !== place) return { label: place, title };
   return { label, title: rest };
 }
 
