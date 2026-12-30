@@ -1,0 +1,33 @@
+schema_version: 3
+id: recorder
+name: Astrid Recorder
+version: 1.0.0
+status: active
+domain: media
+stability: experimental
+support: core
+description: Write a script in the editor, rehearse it, and keep takes and pickups
+  beside it.
+keywords:
+- recorder
+- script
+- take
+- pickup
+- rehearsal
+documentation:
+  kind: skill
+  path: docs/SKILL.md
+ui:
+  recorder:
+    type: editor
+    entry: ui/recorder/extension.tsx
+    target: video-editor
+    compatibility:
+      sdk: '1'
+    resources:
+    - kind: support
+      path: ui/recorder/RecorderPanel.tsx
+extensions:
+  astrid:
+    skills:
+      default: true
