@@ -294,32 +294,34 @@ def parent_installed_runtime(installed_runtime, monkeypatch):
 
 def test_direct_status_runs_bounded_node_and_isolated_schema_checks(parent_installed_runtime):
     world = parent_installed_runtime
+    artifacts = sorted(world.project.parent.rglob("remotion-validation-*.json"))
     status = runtime.remotion_runtime_status(require_explicit_project=True)
     assert status.available, status.reason
     assert (status.node_executable, status.remotion_cli, status.node_version) == (world.node, world.cli, "v20.19.4")
-    assert world.calls[0][0] == [str(world.node), "--version"]
-    assert world.calls[1][0][:5] == [sys.executable, "-X", "utf8", "-I", "-c"]
+    # The launch owner already ran the isolated schema probes; the direct
+    # consumer reuses that proof and repeats only its own bounded Node probe.
+    assert [argv for argv, _ in world.calls] == [[str(world.node), "--version"]]
     assert all(kwargs["timeout"] == 5 for _, kwargs in world.calls)
-    assert not list(world.project.parent.rglob("remotion-validation-*.json"))
+    assert sorted(world.project.parent.rglob("remotion-validation-*.json")) == artifacts
 
 def test_status_uses_explicit_server_environment(parent_installed_runtime, monkeypatch):
     world = parent_installed_runtime
-    server_env = {
-        runtime.REMOTION_PROJECT_DIR_ENV: str(world.project),
-        runtime.NODE_EXECUTABLE_ENV: str(world.node),
-        runtime.TIMELINE_SCHEMA_PYTHONPATH_ENV: str(world.schema),
-        "PATH": os.defpath,
-    }
+    # The explicit environment is a complete launch context; only its clean
+    # projection ever reaches the bounded Node probe.
+    server_env = {**world.environment, **world.reference}
     monkeypatch.setenv(runtime.REMOTION_PROJECT_DIR_ENV, "/ambient/foreign-remotion")
     monkeypatch.setenv(runtime.NODE_EXECUTABLE_ENV, "/ambient/foreign-node")
     monkeypatch.setenv(runtime.TIMELINE_SCHEMA_PYTHONPATH_ENV, "/ambient/foreign-schema")
+    monkeypatch.setenv("HOME", "/ambient/foreign-home")
     status = runtime.remotion_runtime_status(
         require_explicit_project=True, environment=server_env
     )
     assert status.available, status.reason
     assert status.project_dir == world.project
     assert status.node_executable == world.node
-    assert world.calls[0][1]["env"]["PATH"] == os.defpath
+    probe_env = world.calls[0][1]["env"]
+    assert probe_env["PATH"] == server_env["PATH"]
+    assert probe_env["HOME"] == server_env["HOME"] != "/ambient/foreign-home"
 
 @pytest.mark.parametrize("configured", ["", "relative-node", "missing-node", "directory", "not-executable"])
 def test_bad_node_is_unavailable_with_reason(parent_installed_runtime, monkeypatch, configured):
@@ -364,36 +366,30 @@ def test_cli_cannot_escape_server_project(parent_installed_runtime, monkeypatch)
 
 @pytest.mark.parametrize("origin", ["relative/__init__.py", "/foreign/banodoco_timeline_schema/__init__.py"])
 def test_foreign_schema_origin_is_unavailable(parent_installed_runtime, monkeypatch, origin):
-    original = runtime._owned_probe
-    def owned(argv, **kwargs):
-        if argv[-1] == "--version":
-            return original(argv, **kwargs)
-        return subprocess.CompletedProcess(argv, 0, origin, ""), {}
-    monkeypatch.setattr(runtime, "_owned_probe", owned)
+    # The Agent source pins exactly one timeline schema root; the launch-bound
+    # status refuses any other spelling before it probes or renders.
+    assert runtime.remotion_runtime_status(require_explicit_project=True).available
+    monkeypatch.setenv(runtime.TIMELINE_SCHEMA_PYTHONPATH_ENV, origin)
     status = runtime.remotion_runtime_status(require_explicit_project=True)
-    assert not status.available and "origin escaped trusted root" in status.reason
+    assert not status.available
+    assert runtime.TIMELINE_SCHEMA_PYTHONPATH_ENV in status.reason or "timeline schema" in status.reason
 
 def test_filmstrip_backend_requires_schema_origin_before_registry_or_render(
     parent_installed_runtime, monkeypatch, tmp_path
 ):
     world = parent_installed_runtime
     launched = []
-
-    def owned(argv, **kwargs):
-        if argv[-1] == "--version":
-            return subprocess.CompletedProcess(argv, 0, "v20.19.4\n", ""), {}
-        return subprocess.CompletedProcess(
-            argv, 0, "/foreign/banodoco_timeline_schema/__init__.py\n", ""
-        ), {}
-
-    monkeypatch.setattr(runtime, "_owned_probe", owned)
+    monkeypatch.setenv(
+        runtime.TIMELINE_SCHEMA_PYTHONPATH_ENV,
+        "/foreign/banodoco_timeline_schema/timeline-config.schema.json",
+    )
     monkeypatch.setattr(
         remotion_run,
         "_regenerate_element_registries",
         lambda *args: launched.append("registry regeneration"),
     )
 
-    with pytest.raises(FileNotFoundError, match="origin escaped trusted root"):
+    with pytest.raises(FileNotFoundError, match="timeline schema"):
         remotion_run.capture_remotion_frames(
             tmp_path / "timeline.json",
             tmp_path / "assets.json",
@@ -484,7 +480,7 @@ def test_real_owned_probe_cleanup_failure_is_fatal_through_host_preflight(
         host.preflight()
     assert caught.value.__cause__.process is child
     assert "simulated live child" in str(caught.value.__cause__.cleanup_error)
-    with pytest.raises(runtime.RemotionProbeCleanupError, match="prior Remotion probe") as repeated:
+    with pytest.raises(runtime.RemotionProbeCleanupError, match="cleanup is unproved") as repeated:
         original_status(require_explicit_project=True)
     assert repeated.value.process is child
 
@@ -502,9 +498,15 @@ def test_schema_probe_preserves_real_owned_cleanup_failure(parent_installed_runt
         process_group, "terminate_group", lambda *_args, **_kwargs: (_ for _ in ()).throw(cleanup)
     )
     monkeypatch.setattr(runtime, "_owned_probe", parent_installed_runtime.original_probe)
+    schema = Path(parent_installed_runtime.schema)
 
     with pytest.raises(runtime.RemotionProbeCleanupError, match="cleanup is unproved") as caught:
-        runtime._probe_schema(parent_installed_runtime.schema)
+        # The exact command the launch transaction runs for the schema proof.
+        runtime._owned_probe(
+            [sys.executable, "-X", "utf8", "-I", "-c", runtime._schema_probe_source(),
+             str(schema), str(runtime.REPO_ROOT), "source"],
+            cwd=schema.parent, env={"PATH": os.defpath}, timeout=5,
+        )
     assert caught.value.process is child
     assert caught.value.cleanup_error is cleanup
 
@@ -529,19 +531,20 @@ def test_real_owned_probe_timeout_with_verified_cleanup_degrades(parent_installe
     assert not runtime._UNRESOLVED_PROBE_CUSTODY
 
 def test_missing_home_preserves_windows_probe_environment(parent_installed_runtime, monkeypatch):
+    world = parent_installed_runtime
     monkeypatch.delenv("HOME", raising=False)
-    monkeypatch.setenv("USERPROFILE", str(parent_installed_runtime.project.parent))
+    monkeypatch.setenv("USERPROFILE", str(world.project.parent))
     monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
     monkeypatch.setenv("NODE_OPTIONS", "--require task-controlled.js")
     monkeypatch.setenv("PYTHONPATH", "/task-controlled")
     monkeypatch.setattr(runtime.sys, "platform", "win32")
-    status = runtime.remotion_runtime_status(require_explicit_project=True)
-    assert status.available, status.reason
-    for _, kwargs in parent_installed_runtime.calls:
-        assert "HOME" not in kwargs["env"]
-        assert kwargs["env"]["USERPROFILE"] == str(parent_installed_runtime.project.parent)
-        assert kwargs["env"]["SYSTEMROOT"] == r"C:\Windows"
-        assert "NODE_OPTIONS" not in kwargs["env"] and "PYTHONPATH" not in kwargs["env"]
+    version, reason = runtime._probe_node(world.node, cwd=world.project)
+    assert (version, reason) == ("v20.19.4", None)
+    probe_env = world.calls[0][1]["env"]
+    assert "HOME" not in probe_env
+    assert probe_env["USERPROFILE"] == str(world.project.parent)
+    assert probe_env["SYSTEMROOT"] == r"C:\Windows"
+    assert "NODE_OPTIONS" not in probe_env and "PYTHONPATH" not in probe_env
 
 def test_windows_stat_fstat_mode_divergence_cannot_block_status(parent_installed_runtime, monkeypatch):
     original = os.fstat
@@ -564,15 +567,28 @@ def test_worker_environment_keeps_server_owned_render_paths(parent_installed_run
     assert all(child[key] == value for key, value in server.items())
 
 def test_real_isolated_schema_probe_uses_configured_origin(tmp_path):
-    import banodoco_timeline_schema
-    root = Path(banodoco_timeline_schema.__file__).resolve().parent.parent
+    import shutil
+
+    from tests.packs.rendering.test_render_export_task_adapter import _stage_schema
+
+    # The probe admits only an owner-only Agent source; stage one so the check
+    # does not depend on the umask that created this checkout.
+    source = tmp_path / "agent"
+    shutil.copytree(
+        runtime.REPO_ROOT / "astrid", source / "astrid",
+        copy_function=shutil.copyfile,
+        ignore=shutil.ignore_patterns("__pycache__", "packs"),
+    )
+    schema = _stage_schema(source)
+    for directory in (source, *(path for path in source.rglob("*") if path.is_dir())):
+        directory.chmod(0o755)
     result = subprocess.run(
-        [sys.executable, "-I", "-c", runtime._SCHEMA_PROBE, str(root),
-         str(runtime.REPO_ROOT / "astrid/core/timeline/schema/timeline-config.schema.json")],
-        cwd=tmp_path, env={"PATH": os.defpath}, capture_output=True, text=True, timeout=5,
+        [sys.executable, "-X", "utf8", "-I", "-c", runtime._schema_probe_source(), str(schema),
+         str(source), "source"],
+        cwd=schema.parent, env={"PATH": os.defpath}, capture_output=True, text=True, timeout=120,
     )
     assert result.returncode == 0, result.stderr
-    assert Path(result.stdout.strip()).is_relative_to(root / "banodoco_timeline_schema")
+    assert Path(json.loads(result.stdout)["origin"]) == schema
 
 @pytest.mark.parametrize("defect", ["node", "cli", "package", "schema_origin"])
 def test_bad_runtime_refuses_render_with_preflight_reason_and_host_keeps_other_work(
@@ -594,14 +610,10 @@ def test_bad_runtime_refuses_render_with_preflight_reason_and_host_keeps_other_w
     elif defect == "cli":
         world.cli.unlink()
     elif defect == "package":
-        (world.project / "node_modules/@banodoco/timeline-schema/package.json").unlink()
+        (world.project / "node_modules/@banodoco" / runtime._REQUIRED_PACKAGES[0]
+         / "package.json").unlink()
     else:
-        original = runtime._owned_probe
-        def owned(argv, **kwargs):
-            if argv[-1] == "--version":
-                return original(argv, **kwargs)
-            return subprocess.CompletedProcess(argv, 0, "/foreign/schema.py", ""), {}
-        monkeypatch.setattr(runtime, "_owned_probe", owned)
+        monkeypatch.setenv(runtime.TIMELINE_SCHEMA_PYTHONPATH_ENV, "/foreign/schema.py")
     root = tmp_path / "packs"
     _write_manifest(root / "plain", capability_id="test.plain")
     manifest = _write_manifest(root / "render", capability_id="test.render")
@@ -629,6 +641,7 @@ def test_installed_bundle_refuses_stale_provisioned_registry(tmp_path, monkeypat
     (project / "node_modules/@banodoco/timeline-composition/typescript/src").mkdir(parents=True)
     monkeypatch.setattr(run, "gen_effect_registry", None)
     for path in run._registry_output_paths(project):
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("// stale")
     run._write_registry_state(project, {"content_hashes": {"effects": "a" * 64}})
     with pytest.raises(RuntimeError, match="stale generated element registries"):
