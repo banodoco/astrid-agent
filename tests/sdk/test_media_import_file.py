@@ -13,11 +13,13 @@ default idempotency key comes from the file's identity and path.
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 from PIL import Image
 
 from astrid.sdk.remote import RemoteMedia
+from astrid.sdk.workspace_client import WorkspaceClientError
 
 
 class _Client:
@@ -116,3 +118,42 @@ def test_missing_source_is_a_typed_failure(tmp_path: Path) -> None:
     assert not result.ok
     assert result.error.code == "not_found"
     assert client.calls == []
+
+
+class _CloneClient:
+    """A clone-capable Runtime: it refuses a source that is not absolute.
+
+    ``runtime_protocol.service.import_media_clone`` checks ``os.path.isabs``
+    before it opens anything and raises ``validation_error`` (422) — a code
+    that is not a typed clone refusal, so nothing streams for it.
+    """
+
+    def __init__(self, *, digest: str) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.digest = digest
+
+    def clone_project_media(self, project_id, path, identity, media_type, **kwargs):
+        self.calls.append(("media-imports/clones", {"project": project_id, "path": path, **kwargs}))
+        if not os.path.isabs(path):
+            raise WorkspaceClientError(422, "validation_error", "clone source must be an absolute path")
+        return _placeable(Path(path), self.digest)
+
+    def import_project_media(self, project_id, data, **kwargs):
+        self.calls.append(("media-imports", {"project": project_id, **kwargs}))
+        return _placeable(Path(kwargs["filename"]), self.digest)
+
+
+def test_a_relative_path_clones_the_absolute_file_the_caller_named(tmp_path: Path, monkeypatch) -> None:
+    path, digest = _png(tmp_path / "clip.png")
+    client = _CloneClient(digest=digest)
+    monkeypatch.chdir(tmp_path)
+
+    result = RemoteMedia(client).import_media_file(project="demo", path=Path("./clip.png"))
+
+    assert result.ok, result.error
+    assert [route for route, _ in client.calls] == ["media-imports/clones"]
+    sent = client.calls[0][1]["path"]
+    assert os.path.isabs(sent)
+    assert os.path.samefile(sent, path)
+    assert result.data["transfer"] == "cloned"
+    assert result.data["variant_id"] == "var-1"

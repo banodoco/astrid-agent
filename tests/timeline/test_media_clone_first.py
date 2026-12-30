@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -270,6 +271,30 @@ def test_timeline_add_streams_once_on_a_typed_refusal(tmp_path):
     assert catalog.calls[1][1]["expected_digest"] == _digest(path)
     assert pin["variant_id"] == "var-1"
     assert verified["transfer"] == "streamed"
+
+
+class _AbsoluteOnlyCatalog(_TimelineCatalog):
+    """The real Runtime refuses a clone source that is not an absolute path."""
+
+    def clone_project_media(self, project_id, path, identity, media_type, **kwargs):
+        if not os.path.isabs(path):
+            raise WorkspaceClientError(422, "validation_error", "clone source must be an absolute path")
+        return super().clone_project_media(project_id, path, identity, media_type, **kwargs)
+
+
+def test_timeline_add_clones_a_relative_source_by_its_absolute_path(tmp_path, monkeypatch):
+    path = _png(tmp_path / "picture.png")
+    catalog = _AbsoluteOnlyCatalog()
+    monkeypatch.chdir(tmp_path)
+
+    pin, verified = media_add._selection(_session(catalog), {}, path.name)
+
+    assert [route for route, _ in catalog.calls] == ["media-imports/clones"]
+    sent = catalog.calls[0][1]["path"]
+    assert os.path.isabs(sent)
+    assert os.path.samefile(sent, path)
+    assert pin["variant_id"] == "var-1"
+    assert verified["transfer"] == "cloned"
 
 
 def test_the_agent_client_posts_the_clone_route_with_the_stat_identity(tmp_path):
