@@ -346,17 +346,33 @@ def test_a_companion_child_keeps_its_bundle_subpath_through_update_and_rollback(
     assert read_pin(root / "steerable_motion/PIN")["source"] == bundle.bare.as_uri()
 
 
+#: The audited predecessor whose reader the rollback test runs. The unit shard and the
+#: focused-proof job fetch it (see "Fetch release-0 Agent archive for installer rollback
+#: tests" in .github/workflows); a checkout without it cannot run this test.
+PREDECESSOR = "20a90665a9f9c14fa14efca9e54fde4ef38cec4a"
+
+
 def _earlier_executable(tmp_path):
-    """The audited predecessor's astrid package, exactly as committed."""
+    """The audited predecessor's astrid package, exactly as committed.
+
+    ``pyproject.toml`` comes from the same commit: the package it ships reads its own
+    version from the metadata beside the tree, so an extracted ``astrid/`` alone cannot
+    be imported (``astrid/version.py::_source_version``) and the test could never run.
+    """
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[3]
-    commit = "20a90665a9f9c14fa14efca9e54fde4ef38cec4a"
-    if subprocess.run(["git", "-C", str(root), "cat-file", "-e", commit + "^{commit}"], capture_output=True).returncode:
-        pytest.skip("the audited predecessor commit is not in this checkout's history")
+    commit = PREDECESSOR
+    missing = subprocess.run(["git", "-C", str(root), "cat-file", "-e", commit + "^{commit}"],
+                             capture_output=True)
+    if missing.returncode:
+        pytest.fail(
+            f"the audited predecessor commit {commit} is not in this checkout: fetch it with "
+            f"`git fetch --no-tags --depth=1 origin {commit}` (the CI jobs that run this test do)")
     target = tmp_path / "earlier-executable"
     target.mkdir()
-    archive = subprocess.run(["git", "-C", str(root), "archive", commit, "astrid"], capture_output=True, check=True)
+    archive = subprocess.run(["git", "-C", str(root), "archive", commit, "astrid", "pyproject.toml"],
+                             capture_output=True, check=True)
     subprocess.run(["tar", "-x", "-C", str(target)], input=archive.stdout, check=True)
     return target
 
