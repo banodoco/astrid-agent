@@ -197,6 +197,13 @@ def test_host_preview_skips_browser_rendered_elements_before_admission(clip_http
         return host_clip_preview_eligible(clip=case.snapshot["config"]["clips"][0], snapshot=config)
 
     assert eligible() is True
+    config = {key: value for key, value in case.snapshot["config"].items() if key != "clips"}
+    config["registry"] = case.snapshot["registry"]
+    live = {"id": "clip-1", "clipType": "text-card", "track": "V1", "at": 0, "hold": 1}
+    native = {"id": "clip-1", "clipType": "media", "track": "V1", "at": 0, "hold": 1,
+              "elementRef": {"packId": "rendering", "kind": "effect", "id": "text-card"}}
+    assert host_clip_preview_eligible(clip=live, snapshot=config) is False
+    assert host_clip_preview_eligible(clip=native, snapshot=config) is False
     _browser_rendered(case)
     assert eligible() is False
     admitted = []

@@ -1565,10 +1565,19 @@ def host_clip_preview_eligible(*, clip: Mapping[str, Any], snapshot: Mapping[str
     eligible; a browser-rendered element, an unresolved element or renderer
     raises or answers False, and Runtime schedules no task for it.
     """
-    from astrid.packs.rendering.actions.render.task_adapter import clip_renders_in_pack_runner
+    from astrid.packs.rendering.actions.render.task_adapter import (
+        RenderExportRefused, clip_renders_in_pack_runner, select_clip,
+    )
 
     config = {key: value for key, value in snapshot.items() if key != "registry"}
     config["clips"] = [clip]
+    try:
+        select_clip(config, clip.get("id"))
+    except RenderExportRefused:
+        return False  # a native clip has no renderer-owned copy
+    ref = clip.get("elementRef")
+    if not isinstance(ref, Mapping) or not isinstance(ref.get("packId"), str) or not ref["packId"]:
+        return False  # a live clip names no renderer-owned element
     return clip_renders_in_pack_runner(config, clip)
 
 
