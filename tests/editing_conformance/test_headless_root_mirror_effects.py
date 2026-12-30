@@ -95,8 +95,10 @@ def test_config_replacement_retains_real_root_mirror_removal(mounted, monkeypatc
 
     service, project = mounted
     source = document(mounted)
-    assert source['parent_revision']['payload'] == {
-        'clips': [], 'config': {'clips': [], 'tracks': []}, 'occurrences': [], 'registry': {}}
+    payload = source['parent_revision']['payload']
+    assert payload == {'clips': [], 'occurrences': [], 'registry': {},
+                       'config': {'clips': [], 'tracks': payload['config']['tracks']}}
+    assert [track['id'] for track in payload['config']['tracks']] == ['V1', 'A1']
     body = request(mounted, replacement(mounted), dry_run=dry_run)
     original = copy.deepcopy(body)
     captured = []

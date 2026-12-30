@@ -24,6 +24,7 @@
           "variantId": "variant-c"
         },
         "reserved-new": {
+          "duration": 6,
           "generationId": "generation-new",
           "media_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
           "opaque": {
@@ -117,6 +118,7 @@
           "variantId": "variant-c"
         },
         "reserved-new": {
+          "duration": 6,
           "generationId": "generation-new",
           "media_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
           "opaque": {
@@ -235,6 +237,7 @@
           "variantId": "variant-c"
         },
         "reserved-new": {
+          "duration": 6,
           "generationId": "generation-new",
           "media_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
           "opaque": {
@@ -328,6 +331,7 @@
           "variantId": "variant-c"
         },
         "reserved-new": {
+          "duration": 6,
           "generationId": "generation-new",
           "media_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
           "opaque": {

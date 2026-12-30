@@ -575,7 +575,11 @@ class CommitPatch:
                             ids = identities(value.get('value'), identity_key(ref, path), ref=ref, path=path)
                             item = {'kind': 'collection', 'ref': ref, 'path': path, 'members': sorted(ids), 'order': ids}
                         except (CommandError, KeyError):
-                            item = {'kind': 'scope', 'ref': ref, 'path': []}
+                            # An absent owner's collection is guarded by that
+                            # owner's own absence, never by its whole container.
+                            item = ({'kind': 'field', 'ref': ref, 'path': path, 'state': copy.deepcopy(read['state'])}
+                                    if read['state'] == ABSENT and path else
+                                    {'kind': 'scope', 'ref': ref, 'path': []})
                     elif ref == 'timeline' or not path:
                         item = {'kind': 'scope', 'ref': ref, 'path': []}
                     else:
@@ -1131,7 +1135,12 @@ def _materialization_sites(entry, old_images, old_rows, new_images, new_rows, re
                                 step is not None
                                 and boundary.get('publication_id') in source_publications
                                 and boundary.get('step_id') == step.get('id')
-                                and boundary.get('command_ordinals') == step.get('command_ordinals')
+                                # The stage names the source publication's command
+                                # ordinals; validate_nested_history authenticated
+                                # them against that publication. They are not the
+                                # ordinals of this publication's step.
+                                and isinstance(boundary.get('command_ordinals'), list)
+                                and boundary['command_ordinals']
                                 and before_owner is not None and after_owner is not None
                                 and target_ref == ref
                                 and source_owners

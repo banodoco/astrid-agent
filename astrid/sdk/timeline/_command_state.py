@@ -352,9 +352,13 @@ class State:
         if isinstance(source, dict) and shot == source.get('shot_id'):
             # Shared placement reopens the exact physical image, without adding
             # its newly created owner to the immutable batch-input document.
-            image = one(document['shot_revisions'], 'revision_id', source.get('revision_id'))
-            internal = one(document['internal_timeline_revisions'], 'revision_id',
-                           image['internal_timeline_revision_id'])
+            image = one(document['shot_revisions'], 'revision_id', source.get('revision_id'), optional=True)
+            internal = None if image is None else one(
+                document['internal_timeline_revisions'], 'revision_id',
+                image['internal_timeline_revision_id'], optional=True)
+            if image is None or internal is None:
+                # The batch-input document no longer carries this source image.
+                raise CommandError('shot item source changed', kind='identity_conflict', ref=ref)
             expected = {'shot_id': image['shot_id'], 'revision_id': image['revision_id'],
                         'content_digest': image['content_digest'],
                         'internal_timeline_id': internal['timeline_id'],
