@@ -1465,7 +1465,7 @@ def _prepare_clip_render_inputs(
     # pack is not enough, since a browser-rendered element has no pack runner and
     # would otherwise be admitted and only fail later inside the render.
     try:
-        pack_runner = clip_renders_in_pack_runner(config, clip)
+        pack_runner = clip_renders_in_pack_runner(config, clip, root)
     except Exception as exc:  # noqa: BLE001 - an unresolvable renderer is never an eligible one
         raise CapabilityValidationError(f"clip renderer cannot be resolved: {exc}") from exc
     if not pack_runner:
