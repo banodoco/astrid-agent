@@ -1,0 +1,8 @@
+description: One author entry that binds two or more explicit native implementations by qualified entry reference.
+version: 1
+min_supported: 1
+side: agent
+cardinality: many
+effects_allowed: [none]
+protocol: data
+schema: grouped_entries.schema.json

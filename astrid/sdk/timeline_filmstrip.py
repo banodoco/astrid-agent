@@ -916,6 +916,12 @@ def prepare_filmstrip(
         # against managed render admission so every asset is authorized and
         # materializable before Remotion runs, but send the projection itself:
         # Runtime admits a capture only when its registry equals that projection.
+        # The one exception is shared by construction: both this check and
+        # Runtime's capture projector prune assets no clip selects (through
+        # any spelling) that admission refuses on shape alone, so the pruned
+        # snapshot registry still equals Runtime's authoritative projection
+        # (banodoco/astrid-dev#1238). An invalid asset a clip uses is kept
+        # here and refuses below, naming that clip.
         from astrid.packs.rendering.actions.render.managed_timeline import (
             _runtime_snapshot_registry,
         )
@@ -924,10 +930,19 @@ def prepare_filmstrip(
         ) else client
         # This registry goes to the generic host unchanged, and the host
         # refuses every locator, so do not drop redundant object routes here.
-        _runtime_snapshot_registry(
+        validated_registry = _runtime_snapshot_registry(
             registry, project_ref=canonical_project, client=registry_client, config=config,
-            drop_redundant_object_routes=False,
+            drop_redundant_object_routes=False, prune_unused_invalid=True,
         )
+        _validated_assets = validated_registry.get('assets') if isinstance(validated_registry, Mapping) else None
+        _original_assets = registry.get('assets') if isinstance(registry, Mapping) else None
+        if isinstance(_validated_assets, Mapping) and isinstance(_original_assets, Mapping):
+            _pruned_keys = set(_original_assets) - set(_validated_assets)
+            if _pruned_keys:
+                registry = {**dict(registry), 'assets': {
+                    key: deepcopy(value) for key, value in _original_assets.items()
+                    if key not in _pruned_keys
+                }}
         parent_revision = (
             closure.get('parent_revision_id')
             or capture_row.get('head_revision_id')

@@ -234,6 +234,23 @@ def _select_capability(
     )
 
 
+def _declares_output_container(profiles: Sequence[Any], container: str) -> bool:
+    """Whether a renderer's declared output profiles name *container*.
+
+    Profiles are declared as MIME types (``video/mp4``, ``audio/wav``) or as a
+    bare container (``mp4``). A request names only the container, so compare
+    the bare form and every declared profile's MIME subtype instead of
+    assuming a ``video/`` prefix (which hid audio-only profiles).
+    """
+
+    for declared in profiles:
+        if not isinstance(declared, str):
+            continue
+        if declared == container or declared.rsplit("/", 1)[-1] == container:
+            return True
+    return False
+
+
 class RenderService:
     """Resolve, invoke, validate, finalize, and publish one timeline render.
 
@@ -362,6 +379,11 @@ class RenderService:
                 raise ValueError("verified source authority is unavailable or replaced")
             if parsed.verified_source is not None:
                 parsed.verified_source.validate(parsed.timeline_path, parsed.assets_registry_path)
+            # The legacy selector always muxed audio, including silence for
+            # empty/title-only films. Preserve that default using the normal
+            # audio contract while resolution/invocation goes through FFmpeg.
+            if selector == "rendering.threejs" and parsed.audio is None:
+                parsed = replace(parsed, audio=AudioOwnership.RENDERED)
             normalized_name = self._validate_output_name(parsed)
             if normalized_name != parsed.output_name:
                 parsed = replace(parsed, output_name=normalized_name)
@@ -896,13 +918,9 @@ class RenderService:
 
             if request.profile is not None:
                 profiles = capabilities.get("output_profiles")
-                expected_profiles = {
-                    request.profile.container,
-                    f"video/{request.profile.container}",
-                }
                 if not isinstance(profiles, list):
                     reasons.append("renderer does not declare static output profiles")
-                elif expected_profiles.isdisjoint(profiles):
+                elif not _declares_output_container(profiles, request.profile.container):
                     reasons.append(
                         f"output container {request.profile.container!r} is not statically supported"
                     )
@@ -1404,7 +1422,7 @@ class RenderService:
             native_request = replace(
                 request,
                 window=segment.window,
-                output_name=f"segment-{index:04d}.mp4",
+                output_name=f"segment-{index:04d}.{response.profile.container}",
             )
             segment_request, materialized_hashes = self._segment_request(
                 native_request,

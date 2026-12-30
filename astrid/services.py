@@ -34,8 +34,44 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
     state = read_state()
     kernel_host = None
     managed = bool(state and state.get("runtime_service_launch_id"))
+    # A registration bound to a different Runtime instance is a predecessor
+    # hand-over only with positive supersession evidence: the registration
+    # records its owner's instance but no owner pid, so consistency of the
+    # registration/ready pair alone (which every real host satisfies) proves
+    # nothing. The selected owner must be the live owner positively named by
+    # both owner publications (discovery.json and instance.lock agreeing on
+    # pid, birth and instance, with that incarnation alive); only then has a
+    # new Runtime superseded the recorded one in this support root. Anything
+    # else -- a live foreign owner, or absent/disagreeing publications --
+    # still refuses before effects.
+    def _selected_owner_published_alive() -> bool:
+        discovery = hosts._read_object(support_root / "discovery.json")
+        owner_lock = hosts._read_object(support_root / "instance.lock")
+        if discovery is None or owner_lock is None:
+            return False
+        pid, birth = discovery.get("pid"), discovery.get("process_birth_id")
+        if (type(pid) is not int or pid <= 0 or not isinstance(birth, str) or not birth
+                or discovery.get("runtime_instance_id") != runtime_instance_id
+                or owner_lock.get("pid") != pid
+                or owner_lock.get("process_birth_id") != birth
+                or owner_lock.get("runtime_instance_id") != runtime_instance_id):
+            return False
+        observed = platform.process_identity(pid)
+        return bool(observed and observed.get("birth_id")
+                    and platform.process_birth_matches(birth, str(observed["birth_id"])) is True)
+
+    ready = hosts._read_object(support_root / "generic-host.ready.json") if state is not None else None
+    predecessor = bool(
+        state is not None and runtime_instance_id
+        and state.get("runtime_instance_id") != runtime_instance_id
+        and ready is not None
+        and ready.get("runtime_instance_id") == state.get("runtime_instance_id")
+        and str(ready.get("pid")) == str(state.get("pid"))
+        and str(ready.get("process_birth_id")) == str(state.get("process_birth_id"))
+        and _selected_owner_published_alive())
     if state is not None:
-        if (not runtime_instance_id or state.get("runtime_instance_id") != runtime_instance_id
+        if (not runtime_instance_id
+                or (state.get("runtime_instance_id") != runtime_instance_id and not predecessor)
                 or state.get("support_root") != str(support_root)
                 or state.get("source_checkout") != str(source_checkout.resolve())):
             raise hosts.PackHostBootstrapError("pack host registration differs from the selected Runtime owner")
@@ -74,9 +110,13 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
             if state is not None:
                 if hosts._registered_host_status(state) == "foreign":
                     raise hosts.PackHostBootstrapError("registered process changed during Runtime shutdown")
-                if managed:
+                if managed and not predecessor:
                     # Runtime owns the supervised Job. Its next foreground
                     # service owns consumption of the existing drain receipt.
+                    # A predecessor's supervisor is gone with its owner
+                    # Runtime, so nobody will reap it: the selected owner
+                    # retires it below like an unmanaged host (which still
+                    # refuses on Windows without retained Job custody).
                     verify_exit()
                 else:
                     hosts._terminate_old_host(state)

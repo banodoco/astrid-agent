@@ -30,7 +30,7 @@ from astrid.core.execution.machine_attempts import (  # noqa: E402
 )
 from astrid.core.execution.machine_host import _PaidCallJournal  # noqa: E402
 from astrid.core.execution.machine_run import MachineJob, MachineRunError  # noqa: E402
-from astrid.packs.cloud_tools import transport  # noqa: E402
+from astrid.packs.cloud_tools import reference_pricing, transport  # noqa: E402
 from astrid.packs.cloud_tools.transport import (  # noqa: E402
     CallState,
     ResultFormatError,
@@ -51,12 +51,21 @@ PRICED = {
     "storage_usd_micros": 0, "transfer_usd_micros": 0, "max_run_seconds": 100,
 }
 PRICE_KEYS = ("usd_micros_per_second", "setup_usd_micros", "storage_usd_micros", "transfer_usd_micros")
+#: This world's pack reference for the same GPU: the pinned card's own prices, so the two operands
+#: agree and every transport test here keeps its calibrated 100-micro approval.
+REFERENCE_CARD = {name: PRICED[name] for name in PRICE_KEYS}
+#: The pack's shipped reference, captured before the ``pin`` fixture mirrors it for this world: a test
+#: that wants the real table reads these rather than the module attribute the fixture replaced.
+PACK_REFERENCE_CARDS = {gpu: dict(card) for gpu, card in reference_pricing.PRICE_CARDS.items()}
+PACK_MAX_RUN_SECONDS = reference_pricing.MAX_RUN_SECONDS
 #: The lookups every submission makes: the pinned function, its image and the approved cache volume.
 LOOKUPS = ["FunctionGet", "FunctionGetById", "VolumeGetOrCreate"]
 #: The public reads that resolve the deployed function's own limits (M6), after the lookups.
 LIMIT_READS = ["FunctionGetById", "FunctionGetSchedulingParams"]
 #: The host's paid-call boundary: the driver crosses it once, immediately before the provider.
 PAID_BOUNDARY = lambda: None  # noqa: E731
+#: The widest argument the deployed stand-in accepts inline (1 GiB); see ``Stub._handle_metadata``.
+MAX_INLINE_OBJECT_BYTES = 1 << 30
 
 
 class Stub:
@@ -103,9 +112,24 @@ class Stub:
         scaler = pb.AutoscalerSettings(min_containers=self.min_containers, max_containers=self.max_containers,
                                        scaledown_window=self.scaledown_window)
         return pb.FunctionGetResponse(
-            function_id="fu-1", handle_metadata=pb.FunctionHandleMetadata(app_id="ap-1"),
+            function_id="fu-1", handle_metadata=self._handle_metadata(),
             function=pb.FunctionData(ranked_functions=[pb.FunctionData.RankedFunction(function=self._function())],
                                      timeout_secs=self.timeout_secs, autoscaler_settings=scaler))
+
+    def _handle_metadata(self):
+        """The deployment's own handle metadata, as a real control plane states it.
+
+        ``MAX_INLINE_OBJECT_BYTES`` is the one limit an offline stand-in must state for itself:
+        the SDK uploads an argument over ``max_object_size_bytes`` — or, for the async ``spawn``
+        this deployment's CPU check uses, over the far narrower ``max_async_object_size_bytes``
+        (8 KiB) — to a blob and then PUTs it to a provider URL, which no stand-in can serve. A
+        deployment that declares a limit wider than every job this suite ships keeps every spawn
+        on the inline path, where the payload arrives with ``FunctionPutInputs`` exactly as the
+        worker's envelope.
+        """
+        return pb.FunctionHandleMetadata(
+            app_id="ap-1", max_object_size_bytes=MAX_INLINE_OBJECT_BYTES,
+            max_async_object_size_bytes=MAX_INLINE_OBJECT_BYTES)
 
     def _function(self):
         """The deployed function: its image, its one GPU request and the retries it would repeat."""
@@ -178,10 +202,16 @@ def stub(monkeypatch):
 
 @pytest.fixture
 def pin(monkeypatch):
-    """The registry loads the entry as its own module; pin that copy's deployment record."""
+    """The registry loads the entry as its own module; pin that copy's deployment record and price world.
+
+    The spend boundary prices a call from the pin's card beside the pack's own reference, so this
+    world pins both: the reference is the same GPU's card at the same prices.
+    """
     entry = load_machine()
     module = sys.modules[type(entry._entry).__module__]
     monkeypatch.setattr(module, "DEPLOYMENT", {**module.DEPLOYMENT, **PRICED})
+    monkeypatch.setattr(module.reference_pricing, "PRICE_CARDS", {"L40S": REFERENCE_CARD})
+    monkeypatch.setattr(module.reference_pricing, "MAX_RUN_SECONDS", PRICED["max_run_seconds"])
     return module
 
 
@@ -394,3 +424,35 @@ def test_the_shipped_unpinned_deployment_refuses_and_names_the_missing_pin():
         "usd_micros_per_second", "setup_usd_micros", "storage_usd_micros", "transfer_usd_micros"))
     with pytest.raises(module.UnknownPriceError, match="modal deployment pin has no complete price card"):
         module.conservative_ceiling(module.DEPLOYMENT)
+
+
+# -- the spend boundary prices the call from the pack's own reference (Plan 146 RS1.1) --------------
+
+
+def test_a_zeroed_registry_card_cannot_lower_the_enforced_ceiling(setup, stub, monkeypatch):
+    """RS1.1: the admitted paid path enforces ``max(pinned, reference)``, so an edited card cannot slip.
+
+    The pin's card is zeroed — an agent wrote it under the runtime data root — while the approval
+    covers less than the pack's own reference for the same GPU. Without the reference the call would
+    fit the approval and run; with it the call is refused above the approved maximum before any
+    upload or spawn, and the same call passes once the approval covers the reference.
+    """
+    s = setup
+    module = s.pin
+    # The pack's shipped table: what production reads, not this world's mirrored reference.
+    monkeypatch.setattr(module.reference_pricing, "PRICE_CARDS", PACK_REFERENCE_CARDS)
+    monkeypatch.setattr(module.reference_pricing, "MAX_RUN_SECONDS", PACK_MAX_RUN_SECONDS)
+    monkeypatch.setattr(module, "DEPLOYMENT", {**module.DEPLOYMENT, **dict.fromkeys(PRICE_KEYS, 0)})
+
+    reference = module.deployment_pricing(module.DEPLOYMENT)
+    assert reference["priced"] is True
+    approved = s.approver.issue()  # 100 micros, well under the pack's reference for this GPU
+    monkeypatch.setitem(s.policy, "approval_ref", approved)
+    with pytest.raises(module.CostOverageError, match="above the approved 100"):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert stub.spawns == 0 and stub.uploads == []
+
+    covered = s.approver.issue(max_usd_micros=reference["conservative_ceiling_usd_micros"])
+    monkeypatch.setitem(s.policy, "approval_ref", covered)
+    assert s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY) == "fc-1"
+    assert stub.spawns == 1

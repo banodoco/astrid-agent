@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://astrid.haus/schemas/installer-reasons/v1",
+  "title": "Astrid installer reason table (astrid-installer-reasons/v1)",
+  "description": "The one table of installer reasons: the stable wire codes the Agent can emit and their line of copy. outcome.reasons_json() serializes REASONS into this document; the App reads this schema to check its own reason table against it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "reasons"],
+  "properties": {
+    "format": {
+      "const": "astrid-installer-reasons/v1"
+    },
+    "reasons": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "enum": [
+          "acknowledgement-unknown",
+          "autostart-off",
+          "busy",
+          "consent-required",
+          "declined",
+          "disk-space",
+          "error",
+          "installer-bug",
+          "legacy-update-record",
+          "needs-repair",
+          "other-runtime-running",
+          "pinokio-managed",
+          "recovered-previous-version",
+          "refused",
+          "runtime-not-running",
+          "self-update-too-old",
+          "source-checkout",
+          "unsupported-service-manager",
+          "windows-upgrade-unsupported"
+        ]
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

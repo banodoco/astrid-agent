@@ -120,6 +120,148 @@ def test_hivemind_item_invokes_get_item_and_renders_artifact_json(
     }]
 
 
+def test_hivemind_search_human_output_surfaces_paging(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from astrid.core.gateway.hivemind import dispatch
+    from astrid.sdk.client import AstridClient
+
+    payload = {
+        "results": [
+            {"item_id": "1", "title": "first hit"},
+            {"item_id": "2", "title": "second hit"},
+        ],
+        "count": 2,
+        "total": 150,
+        "has_more": True,
+        "page": 1,
+        "pages": 75,
+        "next_offset": 2,
+    }
+
+    class FakeClient:
+        media = SimpleNamespace(read_bytes=lambda digest: json.dumps(payload).encode())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def invoke_result(self, capability_id, **kwargs):
+            return SimpleNamespace(to_dict=lambda: {
+                "ok": True,
+                "run_id": "run-1",
+                "capability_id": capability_id,
+                "outputs": {"artifacts": [{"name": "results", "digest": "abc"}]},
+                "raw_result": {},
+            })
+
+    monkeypatch.setattr(AstridClient, "open_from_launcher", lambda: FakeClient())
+    assert dispatch("hivemind", ["search", "H3 dialogue", "--limit", "2"]) == 0
+
+    out = capsys.readouterr().out
+    # Executor already computed the ranked-pool total and next page; the
+    # gateway human view must not drop them (issue #768: six loose rows
+    # with no way to get the next ones / how many were left out).
+    assert out.splitlines()[0] == "Showing 1-2 of 150 result(s)"
+    assert "Next page: --limit 2 --offset 2" in out.splitlines()
+    assert "first hit" in out
+
+
+def _run_hivemind_search(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    payload: dict, argv: list[str],
+) -> str:
+    import json
+    from types import SimpleNamespace
+
+    from astrid.core.gateway.hivemind import dispatch
+    from astrid.sdk.client import AstridClient
+
+    class FakeClient:
+        media = SimpleNamespace(read_bytes=lambda digest: json.dumps(payload).encode())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def invoke_result(self, capability_id, **kwargs):
+            return SimpleNamespace(to_dict=lambda: {
+                "ok": True,
+                "run_id": "run-1",
+                "capability_id": capability_id,
+                "outputs": {"artifacts": [{"name": "results", "digest": "abc"}]},
+                "raw_result": {},
+            })
+
+    monkeypatch.setattr(AstridClient, "open_from_launcher", lambda: FakeClient())
+    assert dispatch("hivemind", argv) == 0
+    return capsys.readouterr().out
+
+
+def test_hivemind_search_single_page_keeps_bare_count(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    payload = {
+        "results": [
+            {"item_id": "1", "title": "first hit"},
+            {"item_id": "2", "title": "second hit"},
+        ],
+        "count": 2,
+        "total": 2,
+        "has_more": False,
+        "page": 1,
+        "pages": 1,
+        "next_offset": None,
+    }
+    out = _run_hivemind_search(monkeypatch, capsys, payload, ["search", "H3 dialogue"])
+    assert out.splitlines()[0] == "2 result(s)"
+    assert not any(line.startswith("Next page:") for line in out.splitlines())
+
+
+def test_hivemind_search_empty_result_prints_zero_count(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    payload = {
+        "results": [],
+        "count": 0,
+        "total": 0,
+        "has_more": False,
+        "page": 0,
+        "pages": 0,
+        "next_offset": None,
+    }
+    out = _run_hivemind_search(monkeypatch, capsys, payload, ["search", "H3 dialogue"])
+    assert out.splitlines()[0] == "0 result(s)"
+
+
+def test_hivemind_search_missing_next_offset_prints_no_next_page(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    payload = {
+        "results": [
+            {"item_id": "1", "title": "first hit"},
+            {"item_id": "2", "title": "second hit"},
+        ],
+        "count": 2,
+        "total": 150,
+        "has_more": True,
+        "page": 1,
+        "pages": 75,
+    }
+    out = _run_hivemind_search(
+        monkeypatch, capsys, payload, ["search", "H3 dialogue", "--limit", "2"],
+    )
+    assert out.splitlines()[0] == "Showing 1-2 of 150 result(s)"
+    assert not any(line.startswith("Next page:") for line in out.splitlines())
+
+
 def test_undeclared_pack_operation_is_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
     from astrid.core.gateway.hivemind import dispatch
 
@@ -150,5 +292,5 @@ def test_public_generate_audio_uses_audio_parser_and_admits_runpod_sfx(
     assert gateway.main([
         "generate", "audio", "waves", "--mode", "sfx", "--placement", "runpod", "--dry-run", "--json",
     ]) == 0
-    assert calls and calls[0]["mode"] == "sfx" and calls[0]["placement"] == "runpod"
+    assert calls and calls[0]["mode"] == "sfx" and calls[0]["placement"] == {"kind": "runpod"}
     capsys.readouterr()

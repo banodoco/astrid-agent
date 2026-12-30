@@ -510,9 +510,9 @@ def inspect_project_pack(realm: str, project: str, *, client=None, collection='d
     return result
 
 
-def admit_project_pack(realm: str, project: str, *, client=None, collection='default') -> dict[str, Any]:
+def admit_project_pack(realm: str, project: str, *, client=None, collection='default', dry_run: bool=False) -> dict[str, Any]:
     if client is None:
-        with _open_client() as connected:return admit_project_pack(realm,project,client=connected,collection=collection)
+        with _open_client() as connected:return admit_project_pack(realm,project,client=connected,collection=collection,dry_run=dry_run)
     document_id,row=_read_document(client,realm,project,collection)
     if row is None:raise ValueError('Project pack binding is not initialized; run project-pack init')
     content=row['content'];location=_location(realm,project,content,document_id,row['version']);root=Path(location['packRoot'])
@@ -533,8 +533,8 @@ def admit_project_pack(realm: str, project: str, *, client=None, collection='def
     components=[definition.component.relative_to(root).as_posix() for definition,_ in definitions]
     if any(_compiled_path(component) in resources for component in components):raise ValueError("Compiled element path collides with a source file")
     snapshots=artifact_root()/realm/project/entry.definition.id/"snapshots"
-    snapshots.mkdir(parents=True,exist_ok=True)
-    staging=Path(tempfile.mkdtemp(prefix="capture-",dir=snapshots))
+    if not dry_run:snapshots.mkdir(parents=True,exist_ok=True)
+    staging=Path(tempfile.mkdtemp(prefix="capture-",dir=None if dry_run else snapshots))
     try:
         for relative,handle in sorted(resources.items()):
             target=staging/relative;target.parent.mkdir(parents=True,exist_ok=True)
@@ -556,6 +556,16 @@ def admit_project_pack(realm: str, project: str, *, client=None, collection='def
             if any('compiled' not in a and a['snapshot_digest']!=source_digest for a in matching):
                 raise ValueError('Legacy selected pack admission source closure changed; restore its original pack resources before re-admitting')
         closure_hash=_closure_digest(files)
+        if dry_run:
+            pending=[]
+            for definition,_ in definitions:
+                descriptor=_element_descriptor(definition)
+                component=definition.component.relative_to(root).as_posix()
+                pending.append({'id':descriptor['id'],'kind':descriptor['kind'],'revision':descriptor['revision'],
+                    'componentPath':f"external/{entry.definition.id}/{closure_hash}/{component}"})
+            return {'ok':True,'dryRun':True,'packId':entry.definition.id,'projectId':project,
+                'closureDigest':closure_hash,'sourceDigest':source_digest,'elements':pending,
+                'instruction':'Dry run only: validated and compiled the declared elements without writing a Runtime document, CAS snapshot, manifest or index. Re-run without --dry-run to admit.'}
         snapshot_root=snapshots/closure_hash
         if snapshot_root.exists():
             for item in files:
@@ -893,8 +903,21 @@ def resolve_admitted_element(realm: str, project: str, reference: dict[str,str],
     return {**record,'binding':_index(realm,project,document_id,row['version'],row['content'],[])['binding']}
 
 
-def configured_realm() -> str:
-    """Read public launcher discovery, never credentials or preference prose."""
+def configured_realm(client=None) -> str:
+    """Resolve the realm from the connected Runtime, else launcher discovery.
+
+    A caller already talking to one Runtime gets that Runtime's realm from
+    its authenticated handshake identity; the discovery file is only a
+    fallback for callers without a client. Explicit ``--realm`` values are
+    validated against the client identity downstream in ``_read_document``.
+    """
+    if client is not None:
+        try:
+            realm = client.documents._identity().get('realm_id')
+        except (AttributeError, TypeError, KeyError, ValueError):
+            realm = None
+        if isinstance(realm, str) and realm:
+            return _identity(realm)
     discovery=os.environ.get('ASTRID_WORKSPACE_DISCOVERY')
     if not discovery:raise ValueError('Pass --realm or configure ASTRID_WORKSPACE_DISCOVERY')
     value=json.loads(Path(discovery).read_text())

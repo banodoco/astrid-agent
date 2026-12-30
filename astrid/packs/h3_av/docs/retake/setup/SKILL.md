@@ -24,8 +24,14 @@ reconstruct it. Show the listed documents with `astrid documents show ID
 show returns `not_found`, list again and check the exact ID before you create
 anything. Only if the verified list has no checklist for this scene, copy the
 installed `checklist.md` template to a new local file, title it with the scene
-name and fill in the project and timeline. Create it once with
+name and fill in the Scene and Timeline header cells before creating. Create
+derives the document ID from the project, Timeline and Scene header, so two
+agents creating the same scene converge on one document while different
+scenes keep different documents. Create it once with
 `astrid documents create --project P --kind h3_av.recast-checklist --file FILE`.
+If that create reports a conflict (another agent won the race) or its response
+is lost, do not create another copy: list by kind again, show the document
+whose Scene and Timeline header matches this scene, and reopen that one.
 Record the returned document ID in its header: check it out to a separate,
 new working path with `astrid documents checkout ID --project P --file WORK`,
 edit it, then save with `astrid documents checkin WORK`. Keep the working file

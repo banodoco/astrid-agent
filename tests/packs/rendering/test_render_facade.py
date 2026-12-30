@@ -335,13 +335,19 @@ def test_review_metadata_is_render_only(fake_service, tmp_path, review):
     assert (timeline.read_bytes(), assets.read_bytes()) == before
 
 
-def test_ffmpeg_review_rejects_in_support_before_render(tmp_path):
+def test_ffmpeg_review_accepts_the_pinned_context_before_render(tmp_path):
+    # CR-8 replaces the interim blanket refusal with assembled review output.
     import json
     from astrid.packs.rendering.rendering.renderers.ffmpeg.run import support
+    (tmp_path / 'timeline.json').write_text(json.dumps({
+        'theme': 'banodoco-default', 'tracks': [], 'clips': [],
+        'theme_overrides': {'visual': {'canvas': {'width': 320, 'height': 180, 'fps': 30}}},
+    }))
     request = RenderRequest.from_dict({'schema_version': 1, 'timeline_path': str(tmp_path / 'timeline.json'), 'output_name': 'review.mp4', 'metadata': {'review': json.dumps({'shots': []})}})
     report = support(request, workspace=tmp_path)
-    assert not report.supported
-    assert 'Review overlay requires' in report.reasons[0]
+    assert report.supported, report.reasons
+    assert report.features['review_overlay'] is True
+    assert not (tmp_path / 'outputs').exists()
 
 
 def test_remotion_lock_handoff_keeps_review_context(monkeypatch, tmp_path):

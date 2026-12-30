@@ -173,3 +173,51 @@ def test_an_until_layer_in_the_last_cut_keeps_its_moment():
     tl.clip("c2.plate").extend(1.0)
     tl.retime()
     assert tl.clip("c2.card").end == pytest.approx(6.4)  # the moment, not the new film end (9.0)
+
+
+def cut_last_window() -> dict:
+    """The last shot's picture ends 3 s into it, but its window was opened cut at 2500 ms (Plan 136 SWN-3a)."""
+    data = tiny()
+    plate = next(c for c in data["shots"]["B"]["internal_timeline"]["clips"] if c["id"] == "b-plate")
+    plate["hold"] = 3.0
+    next(p for p in data["placements"] if p["shot_id"] == "B")["duration_ms"] = 2500
+    return data
+
+
+def test_a_last_window_opened_cut_survives_sync_save_and_reopen(tmp_path: Path):
+    tl = Checkout(cut_last_window())
+    assert tl._sync_film_length() == []
+    assert placement(tl, "B") == 2500
+    target = tmp_path / "film.json"
+    tl.save(target, quiet=True)
+    saved = json.loads(target.read_text(encoding="utf-8"))
+    assert int(next(p for p in saved["placements"] if p["shot_id"] == "B")["duration_ms"]) == 2500
+    reopened = Checkout.load(target)
+    assert placement(reopened, "B") == 2500
+    assert reopened._sync_film_length() == []
+    reopened.save(target, quiet=True)
+    assert placement(Checkout.load(target), "B") == 2500
+    assert placement(reopened, "A") == 4000
+    assert not any("the film now runs" in note for note in tl.notes + reopened.notes)
+
+
+def test_a_cut_last_window_is_never_grown_by_a_longer_picture():
+    tl = Checkout(cut_last_window())
+    tl.clip("c2.plate").extend(1.0)
+    tl.retime()
+    assert placement(tl, "B") == 2500
+
+
+def test_a_cut_last_window_shrinks_when_its_picture_now_ends_before_it():
+    tl = Checkout(cut_last_window())
+    tl.clip("c2.plate").extend(-1.0)
+    tl.retime()
+    assert placement(tl, "B") == 2000
+
+
+def test_a_last_window_opened_longer_than_its_picture_still_follows_it():
+    data = tiny()
+    next(p for p in data["placements"] if p["shot_id"] == "B")["duration_ms"] = 5000
+    tl = Checkout(data)
+    assert tl._sync_film_length()
+    assert placement(tl, "B") == 4000

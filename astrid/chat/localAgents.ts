@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { readFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, win32 } from 'node:path';
+import { basename, dirname, isAbsolute, join, win32 } from 'node:path';
 
 export const localAgentIdSchema = z.enum(['astrid', 'claude-code', 'codex', 'hermes']);
 export type LocalAgentId = z.infer<typeof localAgentIdSchema>;
@@ -17,13 +17,32 @@ export function formatAstridSignInLine(root: string, platform = process.platform
   return `Run \`'${launcher}'\`, then enter \`/login\` in Astrid.`;
 }
 
+/** The run-from-source form of the installed launcher (docs/setup/run-from-source.md). */
+const SOURCE_SIGN_IN_LINE = 'Run `python -m astrid`, then enter `/login` in Astrid.';
+
+/** Program root when the service python sits in an installed tree (`versions/<v>/py/bin|Scripts`), else undefined. */
+function installedRootFromServicePython(servicePython: string, paths: Pick<typeof win32, 'basename' | 'dirname'>): string | undefined {
+  const bin = paths.dirname(servicePython);
+  if (!['bin', 'Scripts'].includes(paths.basename(bin))) return undefined;
+  const py = paths.dirname(bin);
+  if (paths.basename(py) !== 'py') return undefined;
+  const versions = paths.dirname(paths.dirname(py));
+  if (paths.basename(versions) !== 'versions') return undefined;
+  return paths.dirname(versions);
+}
+
 export function astridSignInLine(env: NodeJS.ProcessEnv = process.env, platform = process.platform): string {
-  const paths = platform === 'win32' ? win32 : { dirname, isAbsolute, join };
+  const paths = platform === 'win32' ? win32 : { basename, dirname, isAbsolute, join };
   const configuredRoot = env.ASTRID_INSTALL_PROGRAM_ROOT;
   const servicePython = env.ASTRID_SERVICE_PYTHON;
   const fromService = servicePython && paths.isAbsolute(servicePython)
-    ? [1, 2, 3, 4, 5].reduce(path => paths.dirname(path), servicePython)
+    ? installedRootFromServicePython(servicePython, paths)
     : undefined;
+  // A source setup sets no install program root: its service python is a venv interpreter
+  // outside an installed tree (or the checkout is named directly), so no run-astrid
+  // launcher exists to name. Name the source launcher instead.
+  if (!configuredRoot && (env.ASTRID_CHECKOUT && paths.isAbsolute(env.ASTRID_CHECKOUT)
+    || servicePython && paths.isAbsolute(servicePython) && !fromService)) return SOURCE_SIGN_IN_LINE;
   const home = env.USERPROFILE || env.HOME || '.';
   const defaultRoot = platform === 'win32'
     ? paths.join(env.LOCALAPPDATA || paths.join(home, 'AppData', 'Local'), 'Astrid')

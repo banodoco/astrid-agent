@@ -297,9 +297,11 @@ class Clip(_Suggest):
 
         ``id`` is the stable identity of the right half; the original clip ID
         stays on the left. This uses the native split command, which requires
-        registry-backed media, an interior cut, and an explicit source window
-        for moving media. It refuses timing dependencies or animation and any
-        parent transitions. The command also refuses ID collisions atomically.
+        registry-backed media (or a world clip with an explicit source window
+        bounded by its scene's manifest duration), an interior cut, and an
+        explicit source window for moving media. It refuses timing dependencies
+        or animation and any parent transitions. The command also refuses ID
+        collisions atomically.
         """
         if self.shot_id not in (PARENT_SHOT, "parent"):
             raise TimelineEditError("split is available for attached parent media clips")
@@ -497,6 +499,10 @@ class Clip(_Suggest):
         duration = (raw_duration if type(raw_duration) is int else _num(raw_duration)) or _store.media_seconds(
             str(self._tl.bundle.get("project_id") or ""), entry)
         if duration is None or duration <= 0:
+            if _media_kind(entry) == "image":
+                raise TimelineEditError(f"{self.address}: cannot read the source file's duration to validate this edit: "
+                                        f"still images have no intrinsic duration; set its length with hold= "
+                                        f"(e.g. clip.hold_for(2) / add(..., hold=2))")
             raise TimelineEditError(f"{self.address}: cannot read the source file's duration to validate this edit")
         return duration
 

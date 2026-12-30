@@ -163,6 +163,22 @@ actions:
       pack_id: wan2gp
       runtime_file: actions/generate_video/run.py
       runtime_module: astrid.packs.wan2gp.actions.generate_video.run
+      generation_entry:
+        id: wan2gp.generate_video
+        kind: video
+        modes:
+          - t2v
+        inputs:
+          - prompt
+          - model
+          - negative_prompt
+          - resolution
+          - frames
+          - fps
+          - seed
+          - guidance_scale
+          - steps
+          - loras
   validate_settings:
     name: Wan2GP Validate Settings
     version: 0.1.0
