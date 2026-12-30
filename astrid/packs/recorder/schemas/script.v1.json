@@ -1,0 +1,134 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Recorder script",
+  "description": "One recording script: what it belongs to, its cards of lines and direction, the visual beside a card, and the pickups an agent may offer. The pack checks what this schema cannot: that every id names one item, that every pickup's line_id names a line, that a visual's range starts before it ends, and the ranges of the seconds fields.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "subject", "title", "cards", "pickups", "archived_at"],
+  "properties": {
+    "schema": {
+      "description": "Content marker: <pack_id>.<format>/v<format_version>, exactly as pack.yaml declares it.",
+      "const": "recorder.script/v1"
+    },
+    "subject": {
+      "description": "What this script belongs to: a typed reference, {kind, id}.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": { "enum": ["project", "record", "media", "clip", "shot"] },
+        "id": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "title": { "type": "string", "maxLength": 200 },
+    "cards": {
+      "description": "The script's cards, in the creator's order. A card's id and a line's id are the pack's own job, not JSON Schema's.",
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "label", "title", "lines", "points", "direction", "target_seconds", "visual"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+          "label": { "type": "string", "maxLength": 32 },
+          "title": { "type": "string", "maxLength": 200 },
+          "lines": {
+            "description": "What is said on this card, in order.",
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "label", "text"],
+              "properties": {
+                "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+                "label": { "type": "string", "maxLength": 32 },
+                "text": { "type": "string", "maxLength": 2000 }
+              }
+            }
+          },
+          "points": {
+            "description": "What to land on this card.",
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "text", "emphasis"],
+              "properties": {
+                "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+                "text": { "type": "string", "maxLength": 500 },
+                "emphasis": { "type": ["string", "null"], "maxLength": 200 }
+              }
+            }
+          },
+          "direction": { "type": ["string", "null"], "maxLength": 1000 },
+          "target_seconds": { "type": ["number", "null"] },
+          "visual": {
+            "description": "A note, or a note plus a fixed range of one video. media, from and to are given together or all null.",
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["note", "media", "from", "to"],
+            "properties": {
+              "note": { "type": "string", "maxLength": 2000 },
+              "media": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "required": ["kind", "id"],
+                "properties": {
+                  "kind": { "enum": ["project", "record", "media", "clip", "shot"] },
+                  "id": { "type": "string", "minLength": 1, "maxLength": 200 }
+                }
+              },
+              "from": { "type": ["number", "null"] },
+              "to": { "type": ["number", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "pickups": {
+      "description": "Alternative reads offered beside the script. A pickup replaces one line and never closes when an attempt is recorded.",
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "line_id", "title", "text_override", "points", "direction", "target_seconds", "status"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+          "line_id": {
+            "description": "The line this pickup replaces; the pack checks that the script has it.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "title": { "type": "string", "maxLength": 200 },
+          "text_override": { "type": ["string", "null"], "maxLength": 2000 },
+          "points": {
+            "type": ["array", "null"],
+            "maxItems": 50,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "text", "emphasis"],
+              "properties": {
+                "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+                "text": { "type": "string", "maxLength": 500 },
+                "emphasis": { "type": ["string", "null"], "maxLength": 200 }
+              }
+            }
+          },
+          "direction": { "type": ["string", "null"], "maxLength": 1000 },
+          "target_seconds": { "type": ["number", "null"] },
+          "status": { "enum": ["open", "recorded", "dismissed"] }
+        }
+      }
+    },
+    "archived_at": {
+      "description": "Null while the script is in use; otherwise when it was archived.",
+      "type": ["string", "null"],
+      "maxLength": 40
+    }
+  }
+}
