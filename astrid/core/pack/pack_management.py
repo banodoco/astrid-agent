@@ -6,6 +6,7 @@ the managed-helper pattern (``astrid.installer.pack_management``). This module
 owns the operation, and the helper is only the entry point:
 
 * ``view``    — the PK-1 relationship projection over the admitted collection.
+* ``choices`` — the release offer and explicit restorations, before a decision.
 * ``preview`` — the lock-free add/remove impact of one proposed companion
   selection, at the collection revision and staged identities a confirmation
   must carry back.
@@ -38,10 +39,11 @@ from astrid.core.pack.install import PackInstallError
 PACK_MANAGEMENT_VERSION = 1
 
 VIEW = "view"
+CHOICES = "choices"
 PREVIEW = "preview"
 COMMIT = "commit"
 CANCEL = "cancel"
-ACTIONS = (VIEW, PREVIEW, COMMIT, CANCEL)
+ACTIONS = (VIEW, CHOICES, PREVIEW, COMMIT, CANCEL)
 SELECTION_ACTIONS = (PREVIEW, COMMIT)
 
 # The change permission the Runtime door requires before it dispatches this
@@ -56,6 +58,7 @@ _MAX_IDENTITIES = 64
 
 # The fixed envelope: exactly these fields, per action, and nothing else.
 _FIELDS = {
+    CHOICES: frozenset({"version", "action"}),
     VIEW: frozenset({"version", "action"}),
     PREVIEW: frozenset({"version", "action", "revision", "selected", "declined", "restored"}),
     COMMIT: frozenset({"version", "action", "revision", "selected", "declined", "restored", "identities", "review", "attempt_id"}),
@@ -136,7 +139,7 @@ def _payload(request: object) -> dict[str, Any]:
         raise PackInstallError("invalid_request", "pack management version must be 1")
     action = request.get("action")
     if action not in ACTIONS:
-        raise PackInstallError("invalid_request", "pack management action must be view, preview, commit or cancel")
+        raise PackInstallError("invalid_request", "pack management action must be view, choices, preview, commit or cancel")
     if set(request) - _FIELDS[action]:
         raise PackInstallError("invalid_request", "pack management request has an unexpected field")
     payload: dict[str, Any] = {"version": PACK_MANAGEMENT_VERSION, "action": action}
@@ -202,16 +205,7 @@ def view(*, packs_root: str | Path | None = None, registry: Any = None,
             "view": build_relationship_view(registry=_registry(registry), packs_root=root, index=index)}
 
 
-def _staged_changes(manifest: Mapping[str, Any], root: Path,
-                    packages: Mapping[str, str], payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Run the real release planning with a declining consent: nothing is published."""
-    from astrid.core.pack.release_manifest import install_release_manifest
-    seen: dict[str, Any] = {}
-
-    def capture(changes: Mapping[str, Any]) -> bool:
-        seen.update(json.loads(json.dumps(changes)))
-        return False
-
+def _companion_choice(manifest: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
     from astrid.core.pack.defaults import _default_pins
     _, commit, _, digests = _default_pins(manifest)
     selected, declined, restored = payload["selected"], payload["declined"], payload["restored"]
@@ -225,6 +219,41 @@ def _staged_changes(manifest: Mapping[str, Any], root: Path,
               "declined": {key: digests[key] for key in declined}}
     if restored:
         choice["restored"] = {key: digests[key] for key in restored}
+    return choice
+
+
+def choices(*, packs_root: str | Path | None = None, manifest: Mapping[str, Any] | None = None,
+            python_packages: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Discover the actual offer without guessing a decision or changing the installed view.
+
+    This explicit request may fetch and validate a release. Never do that on a
+    passive relationship read. Only a separate, complete preview can produce
+    a review, and the same transaction still checks that review at commit.
+    """
+    root = Path(packs_root) if packs_root is not None else _collection_root()
+    packages = _packages() if python_packages is None else dict(python_packages)
+    changes = _staged_changes(_release_manifest(manifest), root, packages, None)
+    plan = changes.get("default_addons")
+    if not plan:
+        raise PackInstallError("no-release-manifest", "This release has no managed pack offer.")
+    return {"version": PACK_MANAGEMENT_VERSION, "choices": {
+        "revision": plan["group_revision"],
+        "offered": sorted(plan["offered"]),
+        "restorable": sorted(plan.get("restorable", {})),
+    }}
+
+
+def _staged_changes(manifest: Mapping[str, Any], root: Path,
+                    packages: Mapping[str, str], payload: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Run the real release planning with a declining consent: nothing is published."""
+    from astrid.core.pack.release_manifest import install_release_manifest
+    seen: dict[str, Any] = {}
+
+    def capture(changes: Mapping[str, Any]) -> bool:
+        seen.update(json.loads(json.dumps(changes)))
+        return False
+
+    choice = _companion_choice(manifest, payload) if payload is not None else None
     try:
         install_release_manifest(manifest=manifest, packs_root=root, python_packages=packages,
                                  companions=choice, consent=capture)
@@ -356,6 +385,8 @@ def handle(request: object, *, packs_root: str | Path | None = None,
     action = payload["action"]
     if action == VIEW:
         return view(packs_root=packs_root, registry=registry, index=index)
+    if action == CHOICES:
+        return choices(packs_root=packs_root, manifest=manifest, python_packages=python_packages)
     if action == PREVIEW:
         return preview(payload, packs_root=packs_root, manifest=manifest, python_packages=python_packages)
     if action == COMMIT:
@@ -367,12 +398,14 @@ __all__ = [
     "ACTIONS",
     "CANCEL",
     "CHANGE_PERMISSION",
+    "CHOICES",
     "COMMIT",
     "PACK_MANAGEMENT_VERSION",
     "PREVIEW",
     "SELECTION_ACTIONS",
     "VIEW",
     "cancel",
+    "choices",
     "commit",
     "handle",
     "preview",

@@ -4,7 +4,7 @@ The selected installation's Python imports this module and calls ``main``: the
 Runtime door writes the fixed pack-management v1 payload to stdin and reads the
 JSON reply from stdout, exactly as it drives ``astrid.installer.update_job``.
 The door requires the ``packs:manage`` change permission before it dispatches
-and answers cancellation locally, so this entry only serves ``view``,
+and answers cancellation locally, so this entry only serves ``view``, ``choices``,
 ``preview`` and ``commit``.
 
 Support is omitted when this file is absent: the Runtime then reports pack
