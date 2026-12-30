@@ -12,9 +12,8 @@ here says anything about motion quality, seams or recovered-audio quality. Two l
 where they occur: the lane cannot install torchaudio (``testkit/torchaudio_lane.py``), and the kit's Dial Rack
 adapter replaces ``server``, ``aiohttp.web`` and ``comfy_extras.nodes_minimax_h3`` (``testkit/dial_rack.py``).
 
-Known gap, outside this task: a pass record may set only seed, steps, sampler and scheduler, so a compiled
-two-pass job cannot yet carry the second pass's ``denoise.start``. The schedule that pass would use is proved
-through HP-2's own entry point, and the job's other pass fields compile as declared.
+The job declares the second pass's ``denoise.start`` (0.55), which lowers to that pass's own schedule; the
+truncated schedule the start predicts is checked against HP-2's reviewed oracle.
 """
 from __future__ import annotations
 
@@ -46,7 +45,7 @@ from astrid.packs.h3_av.shared.timing import SampledClock, hold_map_frame_map
 from astrid.packs.h3_av.shared.verify import verify_world_ownership
 from tests.fixtures.h3_mainodes_derope import support
 from tests.packs.h3_av.test_hp_1 import _compile
-from tests.packs.h3_av.test_hp_2 import _api as _generation_api, _one, _oracle_basic_scheduler
+from tests.packs.h3_av.test_hp_2 import _oracle_basic_scheduler
 
 pytestmark = pytest.mark.engine_deps
 
@@ -361,6 +360,7 @@ def _world_audio():
 def _passes(max_frames=345, max_calls=12):
     return [{'id': 'pass-1'},
             {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'}, 'sampling': {'seed': 12},
+             'denoise': {'start': 0.55},
              'budget': {'max_frames': max_frames, 'max_model_calls': max_calls},
              'actions': [{'id': 'jerk', 'action': JERK, 'after': 'pass-1', 'emits': 'hold_map'}]}]
 
@@ -461,10 +461,12 @@ def test_the_derope_job_compiles_with_a_bounded_second_pass_and_a_dry_run(tmp_pa
     assert media[AUDIO]['exactness'] == 'soft' and media[EXACT]['exactness'] == media[SMEAR]['exactness'] == 'exact'
 
 
-def test_the_second_pass_schedule_comes_from_denoise_start():
-    api = _generation_api(denoise={'start': 0.55})
-    schedule = _one(api, 'BasicScheduler')
-    assert schedule['inputs']['denoise'] == 0.55
+def test_the_second_pass_schedule_comes_from_denoise_start(tmp_path, monkeypatch):
+    # the job itself declares the second pass's start, and it lowers to that pass's own schedule
+    assert _passes()[1]['denoise'] == {'start': 0.55}
+    _, graph = _compiled(tmp_path, monkeypatch)
+    assert graph['schedule']['inputs']['denoise'] == 1.0
+    assert graph['schedule::pass-2']['inputs']['denoise'] == 0.55
     truncated = _oracle_basic_scheduler(12.0, 8, 0.55)
     full = _oracle_basic_scheduler(12.0, 8, 1.0)
     assert len(truncated) == len(full) == 9 and truncated[0] < full[0] == pytest.approx(1.0)

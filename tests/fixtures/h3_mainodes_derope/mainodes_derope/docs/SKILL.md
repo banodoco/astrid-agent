@@ -8,7 +8,7 @@ The four steps run beside the compiled graph, as plain functions in `runners.py`
 
 True Clock and DyRoPE are not exposed: they patch the model class, which the pack test kit refuses. Model profiles come from the pinned `data/model_profile.json`, never from an environment variable, a user registry, a sidecar or a dump directory.
 
-**Limits.** A pass record can set only seed, steps, sampler and scheduler today, so a compiled job cannot yet carry the second pass's `denoise.start`; the schedule that start gives is built by H3's generation entry and proved there. Nothing here is a live run: the samplers in the proof are stand-ins, and motion quality, seams and recovered-audio quality are for a separately authorized check.
+**Limits.** A pass record may set seed, steps, sampler, scheduler and a bounded `denoise` (`start`, or manual `knots`), so a compiled job carries the second pass's `denoise.start` and lowers it to that pass's own schedule. Nothing here is a live run: the samplers in the proof are stand-ins, and motion quality, seams and recovered-audio quality are for a separately authorized check.
 
 ## Jerk Oracle
 

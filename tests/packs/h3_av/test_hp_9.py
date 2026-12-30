@@ -10,15 +10,10 @@ refused when it is out of range, and declared passes still refuse an edit of pla
 What it does not prove: nothing is sampled. The dry run builds and compiles graphs on CPU; motion quality, seams,
 recovered-audio quality and GPU behaviour are not measured here (HP-8 runs the pinned steps on CPU stand-in samplers).
 
-Known gap: ``schemas/request.v2.json`` is byte-pinned by ``test_spec.py`` (``SCHEMA_DIGESTS``), so the request reader
-admits ``passes`` but the published schema does not list it yet; a schema validator rejects a recipe request.
-
-Not delivered, blocked in the donor, with the refusal each one raises:
-
-* edit-then-extend: ``declared passes cannot compose with masked edit evidence`` (pinned below);
-* a Dials time curve across passes: a provider that binds an asset in its sampler-phase lowering may be named by
-  one pass only, and ``compile`` evaluates clock-typed parameters on the job's one frame map, not on each pass's
-  composed clock.
+The published schema lists ``passes`` too: ``schemas/request.v2.json`` carries the optional top-level field
+(HP-9c), so a request validator accepts a recipe request as well as the reader. Two follow-ups the plan cut are
+delivered, each proved in its own file: ``h3:edit-then-extend`` composes a masked edit with declared passes
+(``test_hp_9a.py``), and a Dials time curve lands at the same real time in both passes (``test_hp_9b.py``).
 """
 from __future__ import annotations
 
@@ -127,7 +122,7 @@ def test_an_external_provider_fits_without_editing_h3():
 @pytest.mark.parametrize('name', sorted(FILLS))
 def test_each_recipe_fills_and_is_admitted_by_the_request_reader(name):
     request = _filled(name)
-    # request.v2.json is byte-pinned by test_spec.py, so the schema does not list passes; the reader admits them.
+    # the reader admits the declared passes; the published schema lists them too (HP-9c; validated in test_spec.py).
     normalized = normalize_request(request)
     assert [row['id'] for row in normalized.value['passes']] == ['base', name if name == 'refine' else 'derope']
     assert normalized.digest != normalize_request({key: val for key, val in request.items() if key != 'passes'}).digest
