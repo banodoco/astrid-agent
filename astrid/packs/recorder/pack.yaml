@@ -58,6 +58,11 @@ ui:
       path: ui/recorder/clock.ts
     - kind: support
       path: ui/recorder/localTakes.ts
+    # Writes a recording's length into a WebM file (and reads an MP4's), a slice at a time.
+    - kind: support
+      path: ui/recorder/ebml.ts
+    - kind: support
+      path: ui/recorder/webmLength.ts
     # The three views of one script, and the pieces they are built from.
     - kind: support
       path: ui/recorder/views/start/StartView.tsx
