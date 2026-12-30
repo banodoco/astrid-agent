@@ -1282,6 +1282,33 @@ class PackValidator:
                 document.get("schema"),
                 location=f"documents.{key}.schema",
             )
+            self._validate_document_format_version(key, document)
+
+    def _validate_document_format_version(self, key: str, document: dict[str, Any]) -> None:
+        """The declared ``format_version`` must be the version of the schema's marker constant.
+
+        A marker is a top-level property whose ``const`` is ``<pack_id>.<format>/v<N>`` for
+        this very format. A schema with no such constant is not required to have one.
+        """
+        schema = document.get("schema")
+        if isinstance(schema, str):
+            try:
+                schema = load_manifest_payload(self.pack_root / schema, manifest_kind="JSON Schema")
+            except ManifestParseError:
+                return
+        properties = schema.get("properties") if isinstance(schema, dict) else None
+        if not isinstance(properties, dict) or "format_version" not in document:
+            return
+        kind = f"{(self._pack_data or {}).get('id')}.{key}"
+        declared = document["format_version"]
+        for name, definition in properties.items():
+            marker = definition.get("const") if isinstance(definition, dict) else None
+            match = _re.fullmatch(_re.escape(kind) + r"/v(\d+)", marker) if isinstance(marker, str) else None
+            if match is not None and match[1] != str(declared):
+                self.errors.append(
+                    f"documents.{key}: format_version {declared} disagrees with the version in the schema's "
+                    f"{name!r} marker {marker!r}; change format_version to {match[1]} or the marker to v{declared}"
+                )
 
     def _mapping_items(self, section: str) -> list[tuple[str, dict[str, Any]]]:
         if self._pack_data is None:
