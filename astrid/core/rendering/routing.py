@@ -60,9 +60,9 @@ def choose_renderer(config: Mapping[str, Any], *, remotion_ok: bool) -> tuple[st
         claims = _clip_claims(config, lookup)
         # Use the same resolved claims (including staged project definitions)
         # for the structural overlap check and the fallback decision.
-        adapters = {id(clip): claim.id for clip, claim in claims}
+        claims_by_id = {id(clip): claim for clip, claim in claims}
         reasons = structural_reasons(config, allow_audio_reactive=False, allow_elements=True,
-                                     element_adapter=lambda clip: adapters[id(clip)])
+                                     element_claim=lambda clip: claims_by_id[id(clip)])
         # Each bound runner states its own refusals, once per family and
         # without launching anything.
         runner_reasons: list[str] = []
