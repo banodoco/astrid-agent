@@ -37,12 +37,19 @@ class Pair:
     owner_status: str | None = None
 
 
-# The 21 real duplicate observations are assigned to the approved 38-15 carry
-# for Release 18; no legacy closed row owns these residues. This checked-in
-# owner-status snapshot must be changed to `closed` when the owner record closes;
-# the guard then fails until the residue is removed or reassigned. The ten
-# declarative entries are path strings, not measuring
-# logic, and intentionally have no owner or due release.
+# Every identity primitive and source-closure observation under `astrid/` and
+# `scripts/` is accounted for here. The identity residues (PRIMITIVES plus the
+# /proc stat read) are duplicates awaiting the approved 38-15 migration onto the
+# single reviewed provider home, `runtime_protocol/`: 38-09 pinned 21 of them
+# with owner_status `carry-approved`, and 38-LAND-F2 recorded three
+# release/19/main arrivals (RunPod warm attestation boot identity, RunPod warm
+# attestation process observation, RunPod worker birth-scope format) against the
+# same named owner with owner_status `open`, because that owner has not accepted
+# them yet. This checked-in owner-status snapshot must be changed to `closed`
+# when the owner record closes; the guard then fails until the residue is
+# removed or reassigned. The declarative entries are source-path strings in data
+# or prose, not measuring logic, and intentionally have no owner or due release;
+# 38-LAND-F2 recorded three release/19/main arrivals of that kind.
 PAIRS = (
     Pair("astrid/console.py", PROC_STAT, 1, "duplicate-pending-38-15",
          "console.py::process_started_at retains its /proc self-stat observer.",
@@ -80,6 +87,12 @@ PAIRS = (
     Pair("astrid/core/generation/engine_custody.py", "SO_PEERCRED", 1,
          "duplicate-pending-38-15", "Engine peer credential observation remains pending migration.",
          "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/packs/runpod/attestation.py", "kernel/random/boot_id", 1,
+         "duplicate-pending-38-15", "RunPod warm-attestation pod boot identity observation remains pending migration to the runtime_protocol provider home.",
+         "38-15", "Release 18", "open"),
+    Pair("astrid/packs/runpod/attestation.py", PROC_STAT, 1,
+         "duplicate-pending-38-15", "RunPod warm-attestation process start identity observation remains pending migration to the runtime_protocol provider home.",
+         "38-15", "Release 18", "open"),
     Pair("astrid/packs/runpod/worker_process.py", PROC_STAT, 1,
          "duplicate-pending-38-15", "RunPod worker process identity observation remains pending migration.",
          "38-15", "Release 18", "carry-approved"),
@@ -89,6 +102,9 @@ PAIRS = (
     Pair("astrid/packs/runpod/worker_process.py", "pidfd_send_signal(", 1,
          "duplicate-pending-38-15", "RunPod worker pidfd signalling remains pending migration.",
          "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/packs/runpod/worker_process.py", "proc-start-ticks:", 1,
+         "duplicate-pending-38-15", "RunPod worker birth-scope format description remains pending migration to the runtime_protocol provider home.",
+         "38-15", "Release 18", "open"),
     Pair("astrid/sdk/host_bootstrap.py", "windows-creation:", 3,
          "duplicate-pending-38-15", "Windows process creation identity encoding remains pending migration.",
          "38-15", "Release 18", "carry-approved"),
@@ -107,6 +123,12 @@ PAIRS = (
     Pair("scripts/pinokio_platform_adapter.py", PROC_STAT, 1,
          "duplicate-pending-38-15", "Pinokio platform adapter process observer remains pending migration.",
          "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/execution/managed_step_support.py",
+         "astrid/core/execution/generic_host.py", 1, "declarative-reference",
+         "managed_step_support.py docstring names the composition module beside it; prose, not an identity measurement."),
+    Pair("astrid/core/execution/measured_hivemind_custody.py",
+         "astrid/core/execution/generic_host.py", 1, "declarative-reference",
+         "measured_hivemind_custody.py docstring names the composition module beside it; prose, not an identity measurement."),
     Pair("astrid/core/generation/engine_bootstrap.py", "astrid/__init__.py", 1,
          "declarative-reference", "engine_bootstrap.py::_FILES declares a source path string."),
     Pair("astrid/core/generation/engine_bootstrap.py", "astrid/version.py", 1,
@@ -115,6 +137,8 @@ PAIRS = (
          "declarative-reference", "_local_schema.py::READER_INPUTS declares a source path string."),
     Pair("astrid/core/rendering/_registry_origin.py", "astrid/__init__.py", 1,
          "declarative-reference", "_registry_origin.py::carrier_origins declares a source path string."),
+    Pair("astrid/packs/cloud_tools/modal_worker.py", "astrid/version.py", 1,
+         "declarative-reference", "modal_worker.py comment explains pyproject.toml as a repo input by naming the module that reads it; prose, not an identity measurement."),
     Pair("scripts/check_core_pack_boundary.py", "astrid/omp_agent.py", 1,
          "declarative-reference", "check_core_pack_boundary.py blocklist declares a source path string."),
     Pair("scripts/ci_windows_journey.py", "astrid/core/execution/generic_host.py", 2,
@@ -131,9 +155,12 @@ PAIRS = (
 
 
 CLAIMS_LEFT = (
-    "38-15 (approved Release 18 carry): migrate the 21 listed duplicate observations "
-    "to their single provider home. The ten declarative path references are not "
-    "identity measurements and remain outside that migration claim."
+    "38-15 (approved Release 18 carry): migrate the listed duplicate observations "
+    "to their single provider home. The declarative path references are not "
+    "identity measurements and remain outside that migration claim. 38-LAND-F2 "
+    "reconciled this inventory with release/19/main: three arrivals carry the same "
+    "named owner with owner_status `open` until 38-15 accepts them, and three are "
+    "declarative path references."
 )
 
 
@@ -199,8 +226,8 @@ def _assert_inventory_current(
 
 
 def test_exact_inventory_has_no_new_or_stale_pairs():
-    assert len([p for p in PAIRS if p.kind == "duplicate-pending-38-15"]) == 21
-    assert len([p for p in PAIRS if p.kind == "declarative-reference"]) == 10
+    assert len([p for p in PAIRS if p.kind == "duplicate-pending-38-15"]) == 24
+    assert len([p for p in PAIRS if p.kind == "declarative-reference"]) == 13
     assert CLAIMS_LEFT.startswith("38-15 (approved Release 18 carry)")
     _assert_inventory_current(scan(REPO))
 
