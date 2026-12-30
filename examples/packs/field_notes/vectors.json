@@ -1,0 +1,191 @@
+{
+  "comment": "Shared examples for one pack format. Python (jsonschema) and TypeScript (Ajv 6.15) both read this file and must agree on every case. For data, a case is valid or invalid under schema_path and, when invalid, names the field path that fails. For schemas, a case is supported or refused under subset_path.",
+  "pack_id": "field_notes",
+  "format_key": "note",
+  "kind": "field_notes.note",
+  "format_version": 1,
+  "marker": "field_notes.note/v1",
+  "schema_path": "schemas/note.schema.json",
+  "subset_path": "schemas/draft7-subset.json",
+  "field_path_convention": "dotted path of the failing value, with list indices in brackets, e.g. items[0].id; a property that is missing or unexpected is named after the object it belongs to",
+  "data": [
+    {
+      "name": "note with no items",
+      "expect": "valid",
+      "document": {
+        "schema": "field_notes.note/v1",
+        "subject": { "kind": "project", "id": "project-1" },
+        "archived_at": null,
+        "title": "Mains wiring",
+        "body": "The breaker for the west wall is behind the panel.",
+        "items": []
+      }
+    },
+    {
+      "name": "note with items, an archive time and a record subject",
+      "expect": "valid",
+      "document": {
+        "schema": "field_notes.note/v1",
+        "subject": { "kind": "record", "id": "document:script-1" },
+        "archived_at": "2026-12-30T12:00:00Z",
+        "title": "Studio tour, first pass",
+        "body": "Written after moving the desk.",
+        "items": [
+          { "id": "i1", "text": "Check the breaker", "done": true },
+          { "id": "i2", "text": "Photograph the panel", "done": false }
+        ]
+      }
+    },
+    {
+      "name": "wrong field type: title is a number",
+      "expect": "invalid",
+      "path": "title",
+      "document": {
+        "schema": "field_notes.note/v1",
+        "subject": { "kind": "project", "id": "project-1" },
+        "archived_at": null,
+        "title": 7,
+        "body": "The breaker for the west wall is behind the panel.",
+        "items": []
+      }
+    },
+    {
+      "name": "missing id: the first item has no id",
+      "expect": "invalid",
+      "path": "items[0].id",
+      "document": {
+        "schema": "field_notes.note/v1",
+        "subject": { "kind": "project", "id": "project-1" },
+        "archived_at": null,
+        "title": "Mains wiring",
+        "body": "The breaker for the west wall is behind the panel.",
+        "items": [{ "text": "Check the breaker", "done": false }]
+      }
+    },
+    {
+      "name": "extra field: the note carries a property the format does not declare",
+      "expect": "invalid",
+      "path": "colour",
+      "document": {
+        "schema": "field_notes.note/v1",
+        "subject": { "kind": "project", "id": "project-1" },
+        "archived_at": null,
+        "title": "Mains wiring",
+        "body": "The breaker for the west wall is behind the panel.",
+        "items": [],
+        "colour": "red"
+      }
+    },
+    {
+      "name": "wrong marker: the content marker has no version",
+      "expect": "invalid",
+      "path": "schema",
+      "document": {
+        "schema": "field_notes.note",
+        "subject": { "kind": "project", "id": "project-1" },
+        "archived_at": null,
+        "title": "Mains wiring",
+        "body": "The breaker for the west wall is behind the panel.",
+        "items": []
+      }
+    },
+    {
+      "name": "unknown version: the pack declares version 1 only",
+      "expect": "invalid",
+      "path": "schema",
+      "document": {
+        "schema": "field_notes.note/v2",
+        "subject": { "kind": "project", "id": "project-1" },
+        "archived_at": null,
+        "title": "Mains wiring",
+        "body": "The breaker for the west wall is behind the panel.",
+        "items": []
+      }
+    },
+    {
+      "name": "wrong kind: another pack's format",
+      "expect": "invalid",
+      "path": "schema",
+      "document": {
+        "schema": "recorder.script/v1",
+        "subject": { "kind": "project", "id": "project-1" },
+        "archived_at": null,
+        "title": "Mains wiring",
+        "body": "The breaker for the west wall is behind the panel.",
+        "items": []
+      }
+    }
+  ],
+  "schemas": [
+    {
+      "name": "the pack's own schema",
+      "expect": "supported",
+      "schema_path": "schemas/note.schema.json"
+    },
+    {
+      "name": "every keyword in the subset, including a list type and a null",
+      "expect": "supported",
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "A small pack record",
+        "description": "Uses only keywords the subset names.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "tags"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", "minLength": 1, "maxLength": 64 },
+          "tags": { "type": "array", "minItems": 1, "maxItems": 5, "items": { "enum": ["rough", "final"] } },
+          "winner": { "type": ["string", "null"] },
+          "state": { "const": "open" }
+        }
+      }
+    },
+    {
+      "name": "unsupported keyword: uniqueItems",
+      "expect": "refused",
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "array",
+        "uniqueItems": true,
+        "items": { "type": "string" }
+      }
+    },
+    {
+      "name": "unsupported keyword: if and then",
+      "expect": "refused",
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "if": { "required": ["kind"] },
+        "then": { "required": ["id"] }
+      }
+    },
+    {
+      "name": "another dialect: draft 2020-12",
+      "expect": "refused",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object"
+      }
+    },
+    {
+      "name": "external $ref",
+      "expect": "refused",
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": { "subject": { "$ref": "https://example.com/subject.schema.json" } }
+      }
+    },
+    {
+      "name": "internal $ref",
+      "expect": "refused",
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": { "subject": { "$ref": "#/definitions/subject" } },
+        "definitions": { "subject": { "type": "object" } }
+      }
+    }
+  ]
+}

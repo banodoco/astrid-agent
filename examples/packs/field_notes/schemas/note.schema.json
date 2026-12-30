@@ -1,0 +1,45 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Field notes note",
+  "description": "One field note: what it belongs to, a title, a body, and a list of items with fixed ids.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "subject", "archived_at", "title", "body", "items"],
+  "properties": {
+    "schema": {
+      "description": "Content marker: <pack_id>.<format>/v<format_version>, exactly as pack.yaml declares it.",
+      "const": "field_notes.note/v1"
+    },
+    "subject": {
+      "description": "What this note belongs to.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": { "enum": ["project", "record", "person"] },
+        "id": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "archived_at": {
+      "description": "Null while the note is in use; otherwise when it was archived.",
+      "type": ["string", "null"]
+    },
+    "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "body": { "type": "string" },
+    "items": {
+      "description": "The note's lines, in the author's order. Ids are the pack's own job, not JSON Schema's.",
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "text", "done"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+          "text": { "type": "string", "minLength": 1, "maxLength": 2000 },
+          "done": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}
