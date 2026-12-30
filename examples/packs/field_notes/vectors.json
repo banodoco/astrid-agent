@@ -1,5 +1,5 @@
 {
-  "comment": "Shared examples for one pack format. Python (jsonschema) and TypeScript (Ajv 6.15) both read this file and must agree on every case. For data, a case is valid or invalid under schema_path and, when invalid, names the field path that fails. For schemas, a case is supported or refused under subset_path.",
+  "comment": "Shared examples for one pack format. Python (jsonschema) and TypeScript (Ajv 6.15) both read this file and must agree on every case. For data, a case is valid or invalid under schema_path. For schemas, a case is supported or refused under subset_path. An invalid or refused case names the field path that fails: data paths point into the document, schema paths point into the schema, using the same convention.",
   "pack_id": "field_notes",
   "format_key": "note",
   "kind": "field_notes.note",
@@ -77,6 +77,19 @@
       }
     },
     {
+      "name": "wrong subject kind: a kind the format does not allow",
+      "expect": "invalid",
+      "path": "subject.kind",
+      "document": {
+        "schema": "field_notes.note/v1",
+        "subject": { "kind": "person", "id": "person-1" },
+        "archived_at": null,
+        "title": "Mains wiring",
+        "body": "The breaker for the west wall is behind the panel.",
+        "items": []
+      }
+    },
+    {
       "name": "wrong marker: the content marker has no version",
       "expect": "invalid",
       "path": "schema",
@@ -143,6 +156,7 @@
     {
       "name": "unsupported keyword: uniqueItems",
       "expect": "refused",
+      "path": "uniqueItems",
       "schema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "array",
@@ -153,6 +167,7 @@
     {
       "name": "unsupported keyword: if and then",
       "expect": "refused",
+      "path": "if",
       "schema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -163,6 +178,7 @@
     {
       "name": "another dialect: draft 2020-12",
       "expect": "refused",
+      "path": "$schema",
       "schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object"
@@ -171,6 +187,7 @@
     {
       "name": "external $ref",
       "expect": "refused",
+      "path": "properties.subject.$ref",
       "schema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -180,11 +197,51 @@
     {
       "name": "internal $ref",
       "expect": "refused",
+      "path": "properties.subject.$ref",
       "schema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
         "properties": { "subject": { "$ref": "#/definitions/subject" } },
         "definitions": { "subject": { "type": "object" } }
+      }
+    },
+    {
+      "name": "wrong shape: additionalProperties is a schema",
+      "expect": "refused",
+      "path": "additionalProperties",
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "additionalProperties": { "type": "string" }
+      }
+    },
+    {
+      "name": "wrong shape: items is a list of schemas",
+      "expect": "refused",
+      "path": "items",
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "array",
+        "items": [{ "type": "string" }]
+      }
+    },
+    {
+      "name": "wrong shape: a boolean schema in properties",
+      "expect": "refused",
+      "path": "properties.done",
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": { "done": true }
+      }
+    },
+    {
+      "name": "wrong shape: type is an empty list",
+      "expect": "refused",
+      "path": "type",
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": []
       }
     }
   ]

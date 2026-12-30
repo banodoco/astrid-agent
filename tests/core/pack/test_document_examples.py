@@ -51,7 +51,13 @@ def _failing_paths(error: Any) -> list[str]:
 
 
 def _subset_problems(schema: Any, location: str = "") -> list[str]:
-    """Paths where a schema leaves the published subset; empty means supported."""
+    """Paths where a schema leaves the published subset; empty means supported.
+
+    The shapes checked here are the ones ``schemas/draft7-subset.json`` states:
+    ``items`` is one schema, ``additionalProperties`` is true or false,
+    ``properties`` is an object of schemas, ``required`` is a list of names, and
+    ``type`` is one name or a non-empty list of them.
+    """
     if not isinstance(schema, dict):
         return [location or "<root>"]
     problems: list[str] = []
@@ -60,17 +66,31 @@ def _subset_problems(schema: Any, location: str = "") -> list[str]:
         if keyword not in SUBSET["keywords"]:
             problems.append(here)
             continue
-        if keyword == "$schema" and value != SUBSET["dialect"]:
-            problems.append(here)
+        if keyword == "$schema":
+            if value != SUBSET["dialect"]:
+                problems.append(here)
         elif keyword == "type":
             names = value if isinstance(value, list) else [value]
-            if not names or any(name not in SUBSET["type_names"] for name in names):
+            if not names or any(
+                not isinstance(name, str) or name not in SUBSET["type_names"] for name in names
+            ):
                 problems.append(here)
         elif keyword == "properties":
+            if not isinstance(value, dict):
+                problems.append(here)
+                continue
             for name, child in value.items():
                 problems.extend(_subset_problems(child, f"{here}.{name}"))
         elif keyword == "items":
             problems.extend(_subset_problems(value, here))
+        elif keyword == "additionalProperties":
+            if not isinstance(value, bool):
+                problems.append(here)
+        elif keyword == "required":
+            if not isinstance(value, list) or not value or any(
+                not isinstance(name, str) for name in value
+            ):
+                problems.append(here)
     return problems
 
 
@@ -122,6 +142,7 @@ def test_schema_vector(case: dict[str, Any]) -> None:
         return
     assert case["expect"] == "refused"
     assert problems, f"{case['name']} was accepted"
+    assert case["path"] in problems, f"{case['name']} was refused at {problems}"
 
 
 def test_every_schema_vector_refuses_a_dialect_or_a_reference_outside_the_pack() -> None:

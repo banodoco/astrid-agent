@@ -11,12 +11,12 @@
       "const": "field_notes.note/v1"
     },
     "subject": {
-      "description": "What this note belongs to.",
+      "description": "What this note belongs to: a typed reference, {kind, id}.",
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "id"],
       "properties": {
-        "kind": { "enum": ["project", "record", "person"] },
+        "kind": { "enum": ["project", "record", "media", "clip", "shot"] },
         "id": { "type": "string", "minLength": 1, "maxLength": 200 }
       }
     },
