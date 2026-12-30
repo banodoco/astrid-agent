@@ -156,7 +156,20 @@ def s2_slice():
          'occurrence.create', 'clip.swap-media')]
     previous = baseline('agent-frozen-s2-26ef2bbb')
     assert candidate['$defs']['Intent']['properties']['ownership']['enum'].pop() == 'parent'
-    candidate['$defs']['ClipSetArgs']['description'] = previous['$defs']['ClipSetArgs']['description']
+    # The approved appearance extensions (clip.set fit/position/size/crop/opacity,
+    # track.set blendMode/fit/opacity/scale and clip.set-element placement) postdate
+    # frozen S2; strip them to recover the historical slice.
+    element = candidate['$defs']['ClipSetElementArgs']
+    assert element['properties'].pop('placement') == {'const': 'place'}
+    retained_description = previous['$defs']['ClipSetElementArgs']['description']
+    introduction, separator, remainder = retained_description.partition('. ')
+    assert element['description'] == (
+        introduction + separator
+        + 'Explicit placement may initially bind a known built-in effect clip to an admitted project effect. '
+        + remainder)
+    element['description'] = retained_description
+    candidate['$defs']['ClipSetArgs'] = copy.deepcopy(previous['$defs']['ClipSetArgs'])
+    candidate['$defs']['TrackSetArgs'] = copy.deepcopy(previous['$defs']['TrackSetArgs'])
     return candidate
 
 
