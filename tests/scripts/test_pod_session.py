@@ -761,7 +761,7 @@ def test_exhausted_capacity_wait_can_advance(tmp_path):
 
 
 def test_https_bootstrap_sdk_serialization_roundtrips():
-    from runpod.api.mutations.pods import generate_pod_deployment_mutation
+    from runpod_lifecycle.graphql import generate_pod_deployment_mutation
     from runpod_lifecycle.https import agent_bootstrap
 
     arguments = agent_bootstrap("synthetic-offline-token-not-a-credential")["docker_args"]
@@ -1695,7 +1695,7 @@ def test_reused_workdir_cannot_retain_stale_storage_observation(tmp_path, video,
     monkeypatch.setattr(pod, "execute_command", execute)
     session = ps.Session(args, cli=pod.cli, transport_factory=pod.factory, http_status=pod.http_status,
                          agent_root=agent, sleep=lambda _: None, say=lambda _: None)
-    assert not artifact.exists()
+    assert artifact.exists()  # constructing a Session leaves a reused workdir alone; run() clears it under the workdir lock
     assert session.run() == 1 and session.released
     assert not artifact.exists()
     assert json.loads((workdir / "pod-session-progress.json").read_text())["storage_diagnostic"] is None
