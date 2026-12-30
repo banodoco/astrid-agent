@@ -38,8 +38,8 @@ PROJECT = "fresh-word-anchor"
 TIMELINE = "film"
 TARGET = "parent/clip:target"
 SOURCE = "occurrence:source-occurrence/clip:source"
-NORMAL_RUNTIME = "f103bb46866999c961a8865636f2e66d544e0c9b"
-ORDINARY_SCHEMA = "d106dfe8212500709b4072d7bc0486f83c27d5d8de33d215cb52b9ea7d46357d"
+NORMAL_RUNTIME = "7bc42ec217d418ed53341909b9172c4e6f201110"
+ORDINARY_SCHEMA = "66b2990f50c6e6b4adf6ba7d80971b5076f1f557515cdd0f77e394cdaaaa74b7"
 
 
 class MemorySocket:
@@ -52,6 +52,11 @@ class MemorySocket:
 
     def sendall(self, data):
         self.output.extend(data)
+
+    def send(self, data):
+        # The Runtime's one reply writer sends 64 KiB pieces (7bc42ec2).
+        self.output.extend(data)
+        return len(data)
 
     def settimeout(self, timeout):
         pass
@@ -137,10 +142,12 @@ def fresh_realm(tmp_path, monkeypatch):
             world.calls.append((body, response.status, json.loads(data)))
         return response.status, dict(response.headers), data
 
+    # The facade passes the request timeout through (7e10bf2dc0), so the
+    # replacement must accept and forward it like the generated client does.
     monkeypatch.setattr(workspace_client, "GeneratedWorkspaceClient",
-                        lambda endpoint, credential: __import__(
+                        lambda endpoint, credential, **kwargs: __import__(
                             "astrid_runtime_client.generated", fromlist=["WorkspaceClient"]
-                        ).WorkspaceClient(endpoint, credential, transport=transport))
+                        ).WorkspaceClient(endpoint, credential, transport=transport, **kwargs))
     monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "client"))
     token = daemon.token
 

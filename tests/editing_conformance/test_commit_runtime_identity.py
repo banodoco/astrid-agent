@@ -37,6 +37,10 @@ def identity(request, tmp_path, monkeypatch):
     try:
         service._timeline_commits()[0].install_verified_baseline(
             edit.project, edit.timeline, authorize=lambda: None)
+        # The fixture realm is a migrated pre-cut capture, so Runtime fences
+        # every request and fresh pin until this process registers the command
+        # provider and completes the v33 activation.
+        service.register_timeline_commit_provider(load_timeline_commit_provider("astrid"))
         original = edit.document()
         parent = copy.deepcopy(original["parent_revision"]["payload"])
         _, source_shot, source_internal = occurrence_image(original, "occurrence-1")
@@ -62,7 +66,7 @@ def identity(request, tmp_path, monkeypatch):
         foreign = service.create_project({"slug": "foreign", "name": "Foreign"},
                                          idempotency_key="foreign")["id"]
         timelines = [(edit.project, edit.timeline)]
-        # Seed valid unrelated films before activating the command provider.
+        # Seed valid unrelated films through the store's trusted acceptance.
         for project, tag in ((edit.project, "neighbour"), (foreign, "foreign")):
             timeline = tag + "-film"
             occupied = request.param == ("same-project" if project == edit.project else "other-project")
@@ -93,7 +97,6 @@ def identity(request, tmp_path, monkeypatch):
                 "internal_timeline_revisions": [other_internal], "shot_revisions": [other_shot],
             }, idempotency_key=tag + "-publication")
             timelines.append((project, timeline))
-        service.register_timeline_commit_provider(load_timeline_commit_provider("astrid"))
         yield SimpleNamespace(edit=edit, rows=rows, destination=destination, timelines=timelines,
                               mode=request.param, provider=load_timeline_commit_provider)
     finally:

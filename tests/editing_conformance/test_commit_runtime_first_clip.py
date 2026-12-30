@@ -87,10 +87,16 @@ def test_empty_bootstrap_first_clip_client_commit_exact_reload_inverse_redo(
     assert opened.ok, opened.as_dict()
     assert opened.data['bundle']['parent']['clips'] == []
     track = capture_track_create(opened.data['bundle'], 'parent', {
-        'id': 'first-track', 'kind': 'visual', 'role': 'output', 'opaque': [None, False]})
+        'id': 'first-track', 'kind': 'visual', 'role': 'output'})
     tracked = commit([track], 'create-track')
     before = reload_document(tracked)
     row = literal_row(**({'speed': None} if nullable_speed else {}))
+    # ``literal_row``'s legacy Main spellings are not part of the readers' clip
+    # vocabulary: since the provider projects every candidate as the readers do
+    # (86031e920e), a clip carrying them turns a readable timeline into one no
+    # reader can open, and is refused. The row's opaque JSON canaries stay in
+    # the namespaces the readers accept (``app``, ``params``, ``opaque``).
+    del row['nullable'], row['sourceURL']
     add = capture_clip_add(bundle_from_document(before), 'parent', row)
     created = commit([add], 'create-first-clip')
     document = reload_document(created)
