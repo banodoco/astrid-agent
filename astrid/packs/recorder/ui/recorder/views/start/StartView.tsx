@@ -8,11 +8,20 @@
  * everything that cannot come across, before anything is created: Create or
  * Cancel. The files are only read.
  *
+ * Once the files have been read the form is behind us: the panel shows what the
+ * import would make — with Create and Cancel at the top of it, where they can be
+ * pressed — and no longer offers a paste box nobody is going to use.
+ *
+ * What cannot come across is said the way a person would say it, worst first, and
+ * only the details that matter to them are on show. The field names and the pack's
+ * own reasons for dropping them are folded away underneath, there for whoever
+ * needs them and in nobody's way otherwise.
+ *
  * The pasted text and the files are held here, so a refusal keeps them: nothing
  * a person typed or chose is lost because the pack said no.
  */
 import { useId, useState } from 'react';
-import type { CueDrop } from '../../cueImport';
+import type { CueDrop, CueDropKind } from '../../cueImport';
 
 /** What an import will make, card by card, before any of it is created. */
 export interface ImportPreview {
@@ -38,6 +47,22 @@ export interface StartViewProps {
   readonly onCreate: () => void;
   readonly onCancel: () => void;
 }
+
+/**
+ * What a person loses, in their words, per kind of thing the pack dropped. Only the
+ * first three are news; the rest are the mechanics of the format and are folded away.
+ */
+const LOSS: Record<CueDropKind, { readonly text: string; readonly minor: boolean }> = {
+  cuts: { text: 'Cuts, and the long and short versions of a stage, are not carried over', minor: false },
+  order: { text: 'The order the sections are read in is not carried over', minor: false },
+  section: { text: 'Section headings and the notes on a section are not carried over', minor: false },
+  stage: { text: 'Stage details a card has no field for are dropped', minor: true },
+  pickup: { text: 'Pickup ids and phrases are dropped — each pickup is given its own', minor: true },
+  unknown: { text: 'Fields nothing here recognises are dropped', minor: true },
+};
+
+/** The order the losses are read in, worst first. */
+const LOSS_ORDER: readonly CueDropKind[] = ['cuts', 'order', 'section', 'stage', 'pickup', 'unknown'];
 
 export function StartView({ busy, preview, back, onBack, onMakeScript, onFiles, onCreate, onCancel }: StartViewProps) {
   const pasteField = useId();
@@ -74,72 +99,81 @@ export function StartView({ busy, preview, back, onBack, onMakeScript, onFiles, 
   }
 
   const said = refused;
+  const read = [names.cues, names.pickups].filter((name) => name !== null);
 
   return (
-    <div className="flex flex-col gap-3 px-3 py-3" data-testid="astrid-recorder-start">
+    <div
+      className={`mx-auto flex w-full flex-col gap-3 px-3 py-3 ${preview === null ? '' : 'max-w-[48rem]'}`}
+      data-testid="astrid-recorder-start"
+    >
       {back === null ? null : (
         <button
           type="button"
           onClick={onBack}
-          className="self-start rounded-sm px-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="self-start rounded-sm px-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           Back to {back.title === '' ? 'the script' : `“${back.title}”`}
         </button>
       )}
-      <label className="text-xs" htmlFor={pasteField}>
-        Paste a script
-      </label>
-      <textarea
-        id={pasteField}
-        rows={7}
-        value={text}
-        onChange={(event) => setText(event.target.value)}
-        placeholder={'## 1 Open on the bench\nOne line per row under the heading.'}
-        className="w-full rounded-sm border border-border bg-background p-1.5 text-xs leading-snug focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      />
-      <button
-        type="button"
-        onClick={() => void make()}
-        className="self-start rounded-sm bg-primary px-2 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        Make script
-      </button>
 
-      <div className="flex flex-col gap-1 border-t border-border pt-3 text-[11px] text-muted-foreground">
-        <p>Import cue files</p>
-        <label className="flex items-center gap-2">
-          <span className="w-14 shrink-0">Cues</span>
-          <input
-            type="file"
-            accept="application/json,.json"
-            aria-label="Cue file"
-            onChange={(event) => void choseCues(event.target.files?.[0])}
-            className="w-full text-[11px] file:mr-2 file:rounded-sm file:border file:border-border file:bg-background file:px-1 file:text-[11px] file:text-foreground"
+      {preview === null ? (
+        <>
+          <label className="text-xs" htmlFor={pasteField}>
+            Paste a script
+          </label>
+          <textarea
+            id={pasteField}
+            rows={7}
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            placeholder={'## 1 Open on the bench\nOne line per row under the heading.'}
+            className="w-full rounded-sm border border-border bg-background p-1.5 text-xs leading-snug focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           />
-        </label>
-        <label className="flex items-center gap-2">
-          <span className="w-14 shrink-0">Pickups</span>
-          <input
-            type="file"
-            accept="application/json,.json"
-            aria-label="Pickups file"
-            onChange={(event) => void chosePickups(event.target.files?.[0])}
-            className="w-full text-[11px] file:mr-2 file:rounded-sm file:border file:border-border file:bg-background file:px-1 file:text-[11px] file:text-foreground"
-          />
-        </label>
-        <p>
-          {names.cues === null && names.pickups === null
-            ? 'Both files are read only. Nothing is created until you say so.'
-            : `Read ${[names.cues, names.pickups].filter((name) => name !== null).join(' and ')}. Nothing is created until you say so.`}
-        </p>
-      </div>
+          <button
+            type="button"
+            onClick={() => void make()}
+            className="self-start rounded-sm bg-primary px-2 py-1 text-xs font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Make script
+          </button>
 
-      <p className="text-[11px] leading-relaxed text-muted-foreground">
-        Your agent can write this script too — ask it to fill in the cards, or to change them later.
-      </p>
+          <div className="flex flex-col gap-1 border-t border-border pt-3 text-xs text-muted-foreground">
+            <p>Import cue files</p>
+            <label className="flex items-center gap-2">
+              <span className="w-14 shrink-0">Cues</span>
+              <input
+                type="file"
+                accept="application/json,.json"
+                aria-label="Cue file"
+                onChange={(event) => void choseCues(event.target.files?.[0])}
+                className="w-full text-xs file:mr-2 file:rounded-sm file:border file:border-border file:bg-background file:px-1 file:text-xs file:text-foreground"
+              />
+            </label>
+            <label className="flex items-center gap-2">
+              <span className="w-14 shrink-0">Pickups</span>
+              <input
+                type="file"
+                accept="application/json,.json"
+                aria-label="Pickups file"
+                onChange={(event) => void chosePickups(event.target.files?.[0])}
+                className="w-full text-xs file:mr-2 file:rounded-sm file:border file:border-border file:bg-background file:px-1 file:text-xs file:text-foreground"
+              />
+            </label>
+            <p>
+              {read.length === 0
+                ? 'Both files are read only. Nothing is created until you say so.'
+                : `Read ${read.join(' and ')}. Nothing is created until you say so.`}
+            </p>
+          </div>
+
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            Your agent can write this script too — ask it to fill in the cards, or to change them later.
+          </p>
+        </>
+      ) : null}
 
       {said.length > 0 ? (
-        <ul className="list-disc pl-4 text-[11px] text-destructive">
+        <ul className="list-disc pl-4 text-xs text-muted-foreground">
           {said.map((problem) => (
             <li key={problem}>{problem}</li>
           ))}
@@ -149,11 +183,48 @@ export function StartView({ busy, preview, back, onBack, onMakeScript, onFiles, 
       {preview === null ? null : (
         <section className="rounded-md border border-border bg-card p-2" data-testid="astrid-recorder-import-preview">
           <p className="text-xs">This will make one script: {preview.title}</p>
-          <p className="mt-1 text-[11px] text-muted-foreground">
+          <p className="mt-1 text-xs text-muted-foreground">
             {preview.cards.length} card{preview.cards.length === 1 ? '' : 's'} · {preview.pickups} pickup
             {preview.pickups === 1 ? '' : 's'}
+            {read.length === 0 ? '' : ` · read from ${read.join(' and ')}`}
           </p>
-          <ul className="mt-2 flex flex-col gap-0.5 text-[11px]">
+
+          {/* Above the lists on purpose: the decision comes first, the detail after. */}
+          <div className="mt-2 flex items-center gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onCreate}
+              className="rounded-sm bg-primary px-2 py-1 text-xs font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              Create
+            </button>
+            <button
+              type="button"
+              onClick={onCancel}
+              className="rounded-sm border border-border px-2 py-1 text-xs text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              Cancel
+            </button>
+            <p className="ml-auto text-xs text-muted-foreground">Nothing is created until you say so.</p>
+          </div>
+
+          {/* The pickups file is the optional one and is often chosen second, so the
+              preview keeps a way to add it rather than making the person cancel. */}
+          {names.pickups === null ? (
+            <label className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
+              <span className="w-14 shrink-0">Pickups</span>
+              <input
+                type="file"
+                accept="application/json,.json"
+                aria-label="Pickups file"
+                onChange={(event) => void chosePickups(event.target.files?.[0])}
+                className="w-full text-xs file:mr-2 file:rounded-sm file:border file:border-border file:bg-background file:px-1 file:text-xs file:text-foreground"
+              />
+            </label>
+          ) : null}
+
+          <ul className="mt-3 flex flex-col gap-0.5 text-xs">
             {preview.cards.map((card, index) => (
               <li key={`${card.label}-${index}`}>
                 <span className="text-muted-foreground">{card.label}</span> {card.title}
@@ -163,35 +234,63 @@ export function StartView({ busy, preview, back, onBack, onMakeScript, onFiles, 
             ))}
           </ul>
 
-          <div className="mt-2 text-[11px] text-muted-foreground">
-            <p>{preview.dropped.length === 0 ? 'Nothing was left out.' : 'Left out:'}</p>
-            <ul className="mt-0.5 list-disc pl-4">
-              {preview.dropped.map((drop, index) => (
-                <li key={`${drop.path}-${index}`}>
-                  {drop.count > 1 ? `${drop.count} × ` : ''}
-                  {drop.reason} <span className="opacity-70">{drop.path}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-
-          <div className="mt-2 flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onCreate}
-              className="rounded-sm bg-primary px-2 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              Create
-            </button>
-            <button
-              type="button"
-              onClick={onCancel}
-              className="rounded-sm border border-border px-2 py-1 text-[11px] hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              Cancel
-            </button>
-          </div>
+          <LeftOut dropped={preview.dropped} />
         </section>
+      )}
+    </div>
+  );
+}
+
+/**
+ * What the import leaves behind, worst first, in a person's words. The field names
+ * and the pack's own reasons are folded away underneath: they are why the code did
+ * it, not what the person is losing.
+ */
+function LeftOut({ dropped }: { readonly dropped: readonly CueDrop[] }) {
+  const counted = LOSS_ORDER.map((kind) => ({
+    kind,
+    ...LOSS[kind],
+    count: dropped.filter((drop) => drop.kind === kind).reduce((total, drop) => total + drop.count, 0),
+  })).filter((loss) => loss.count > 0);
+  const news = counted.filter((loss) => !loss.minor);
+  const small = counted.filter((loss) => loss.minor);
+  if (counted.length === 0) {
+    return <p className="mt-2 text-xs text-muted-foreground">Everything in the file comes across.</p>;
+  }
+  return (
+    <div className="mt-2 text-xs text-muted-foreground" data-testid="astrid-recorder-import-left-out">
+      <p>Not carried over:</p>
+      <ul className="mt-0.5 list-disc pl-4">
+        {news.map((loss) => (
+          <li key={loss.kind}>
+            {loss.text}
+            {loss.count > 1 ? ` (${loss.count})` : ''}
+          </li>
+        ))}
+      </ul>
+      {small.length === 0 ? null : (
+        <details className="mt-1">
+          <summary className="cursor-pointer rounded-sm px-1 text-xs hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            Show {small.length} smaller detail{small.length === 1 ? '' : 's'}
+          </summary>
+          <ul className="mt-0.5 list-disc pl-4">
+            {small.map((loss) => (
+              <li key={loss.kind}>
+                {loss.text}
+                {loss.count > 1 ? ` (${loss.count})` : ''}
+                <ul className="pl-4 opacity-80">
+                  {dropped
+                    .filter((drop) => drop.kind === loss.kind)
+                    .map((drop, index) => (
+                      <li key={`${drop.path}-${index}`}>
+                        {drop.path} — {drop.reason}
+                      </li>
+                    ))}
+                </ul>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
     </div>
   );

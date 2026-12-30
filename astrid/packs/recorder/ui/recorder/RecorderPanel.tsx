@@ -10,7 +10,7 @@
  * There is no recording in this version: no camera, no microphone, no takes, and
  * nothing here offers or promises any.
  */
-import type { ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import type { PanelRenderProps } from '@astrid/editor-sdk';
 import { ConflictBox } from './ConflictBox';
 import { useRecorderSession, type RecorderSession, type View } from './session';
@@ -23,8 +23,8 @@ import { StartView } from './views/start/StartView';
 // Semantic Astrid tokens only: this panel ships inside the editor surface and
 // must follow the app's light and dark themes without its own palette.
 const ICON_BUTTON = 'flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
-const QUIET_BUTTON = 'rounded-sm px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
-const FIELD = 'rounded-sm border border-border bg-background px-1 py-0.5 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+const QUIET_BUTTON = 'rounded-sm px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+const FIELD = 'rounded-sm border border-border bg-background px-1 py-0.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
 
 const VIEWS: readonly { readonly key: View; readonly label: string }[] = [
   { key: 'script', label: 'Script' },
@@ -46,15 +46,41 @@ export interface RecorderPanelProps extends PanelRenderProps {
 export function RecorderPanel({ documents, projectId, fullscreen, visible }: RecorderPanelProps) {
   const session = useRecorderSession({ documents, projectId, visible });
   const inFullscreen = fullscreen?.active === true;
+  const panel = useRef<HTMLDivElement | null>(null);
+  // Where the keyboard was before full screen. The host fills the page with this
+  // panel and focuses its first control — usually "New script", which nobody asked
+  // for — so the panel puts the focus back where the person left it.
+  const wasFocused = useRef<HTMLElement | null>(null);
+  const rehearsing = session.script !== null && !session.starting && session.view === 'rehearse';
+
+  useEffect(() => {
+    if (!inFullscreen) return;
+    const previous = wasFocused.current;
+    if (previous === null) return;
+    if (!previous.isConnected || panel.current?.contains(previous) === false) return;
+    previous.focus({ preventScroll: true });
+  }, [inFullscreen]);
 
   return (
     <div
-      className="flex h-full min-h-0 w-full flex-col bg-background text-foreground"
+      ref={panel}
+      onFocusCapture={(event) => {
+        // Only remembered outside full screen: the host's own focus on entering is
+        // not where the person was.
+        if (!inFullscreen) wasFocused.current = event.target as HTMLElement;
+      }}
+      className="flex h-full min-h-0 w-full flex-col bg-background font-sans text-foreground"
       data-testid="astrid-recorder-panel"
       data-fullscreen={inFullscreen ? 'true' : undefined}
     >
       <Header session={session} fullscreen={fullscreen} inFullscreen={inFullscreen} />
-      <main className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <main
+        tabIndex={-1}
+        // Full screen: the host looks for this first, so it lands on the page rather
+        // than on a button. Rehearse names its own area, which is the useful answer there.
+        data-autofocus={inFullscreen && !rehearsing ? 'true' : undefined}
+        className="flex min-h-0 flex-1 flex-col overflow-y-auto focus-visible:outline-none"
+      >
         {session.documents === undefined ? (
           <p className="px-3 py-3 text-xs leading-relaxed text-muted-foreground">
             This editor has not given the Recorder anywhere to keep scripts, so there is nothing to read or
@@ -68,12 +94,12 @@ export function RecorderPanel({ documents, projectId, fullscreen, visible }: Rec
                 <p className="text-xs">
                   {session.broken.title === '' ? 'That script' : `“${session.broken.title}”`} cannot be opened.
                 </p>
-                <ul className="mt-1 list-disc pl-4 text-[11px] text-muted-foreground">
+                <ul className="mt-1 list-disc pl-4 text-xs text-muted-foreground">
                   {session.broken.problems.map((problem) => (
                     <li key={problem}>{problem}</li>
                   ))}
                 </ul>
-                <p className="mt-1 text-[11px] text-muted-foreground">
+                <p className="mt-1 text-xs text-muted-foreground">
                   It has been left exactly as it is: nothing here writes over a script it cannot read.
                 </p>
               </section>
@@ -85,7 +111,7 @@ export function RecorderPanel({ documents, projectId, fullscreen, visible }: Rec
                 onUseTheirs={() => void session.useTheirs()}
               />
             )}
-            <Content session={session} />
+            <Content session={session} big={inFullscreen} />
           </>
         )}
       </main>
@@ -123,7 +149,9 @@ function Header({
               </option>
             ))}
           </select>
-        ) : (
+        ) : inFullscreen ? null : (
+          // The editor's full-screen frame already names the panel, so the panel's own
+          // title is not repeated there.
           <h2 className="min-w-0 truncate text-xs font-medium">Recorder</h2>
         )}
         {session.documents === undefined || session.starting ? null : (
@@ -159,7 +187,7 @@ function Header({
                 onClick={() => session.showView(key)}
                 className={
                   session.view === key
-                    ? 'rounded-sm bg-accent px-1.5 py-0.5 text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+                    ? 'rounded-sm bg-accent px-1.5 py-0.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
                     : QUIET_BUTTON
                 }
               >
@@ -167,7 +195,7 @@ function Header({
               </button>
             ))}
           </nav>
-          <p className="ml-auto text-[11px] text-muted-foreground" data-testid="astrid-recorder-save">
+          <p className="ml-auto text-xs text-muted-foreground" data-testid="astrid-recorder-save">
             {saveWord}
           </p>
         </div>
@@ -177,16 +205,23 @@ function Header({
 }
 
 function Messages({ session }: { readonly session: RecorderSession }) {
+  // Nothing was read at all, so the person is told that the editor is not answering
+  // rather than left with the panel's own vocabulary for it.
+  const notAnswering = session.summaries === null && session.problems.length > 0;
   return (
     <>
       {session.notice === null ? null : (
-        <p className="px-3 pt-2 text-[11px] leading-relaxed text-muted-foreground" data-testid="astrid-recorder-notice">
+        <p className="px-3 pt-2 text-xs leading-relaxed text-muted-foreground" data-testid="astrid-recorder-notice">
           {session.notice}
         </p>
       )}
-      {session.problems.length > 0 ? (
-        <ProblemBox problems={session.problems} onRetry={() => void session.refresh()} />
-      ) : null}
+      {session.problems.length === 0 ? null : (
+        <ProblemBox
+          problems={session.problems}
+          {...(notAnswering ? { headline: 'Astrid is not answering.' } : {})}
+          onRetry={() => void session.refresh()}
+        />
+      )}
       {session.save.kind === 'failed' ? (
         <ProblemBox
           problems={session.save.problems}
@@ -198,7 +233,7 @@ function Messages({ session }: { readonly session: RecorderSession }) {
   );
 }
 
-function Content({ session }: { readonly session: RecorderSession }): ReactNode {
+function Content({ session, big }: { readonly session: RecorderSession; readonly big: boolean }): ReactNode {
   if (session.starting || session.script === null) {
     return (
       <StartView
@@ -215,13 +250,20 @@ function Content({ session }: { readonly session: RecorderSession }): ReactNode 
   }
   if (session.view === 'rehearse') {
     return (
-      <RehearseView script={session.script} visible={session.visible} spot={session.spot} onSpot={session.showSpot} />
+      <RehearseView
+        script={session.script}
+        visible={session.visible}
+        big={big}
+        spot={session.spot}
+        onSpot={session.showSpot}
+      />
     );
   }
   if (session.view === 'pickups') {
     return (
       <PickupsView
         script={session.script}
+        big={big}
         onEdit={session.edit}
         focused={session.focusedPickup}
       />
@@ -230,6 +272,7 @@ function Content({ session }: { readonly session: RecorderSession }): ReactNode 
   return (
     <ScriptView
       script={session.script}
+      big={big}
       onEdit={session.edit}
       onPaste={session.paste}
       onPickup={session.pickup}
@@ -252,24 +295,39 @@ function pickerChoices(session: RecorderSession) {
   return choices;
 }
 
+/**
+ * What went wrong, in the order a person reads it: the plain fact first, then the
+ * detail quietly, so the panel never opens on a wall of red — red on a dark theme
+ * is the hardest text on the page to read.
+ */
 function ProblemBox({
   problems,
+  headline,
   said,
   onRetry,
 }: {
   readonly problems: readonly string[];
+  readonly headline?: string;
   readonly said?: string;
   readonly onRetry: () => void;
 }) {
   return (
-    <section className="m-3 rounded-md border border-border bg-card p-2" data-testid="astrid-recorder-problem">
-      {said === undefined ? null : <p className="text-[11px] text-muted-foreground">{said}</p>}
-      <ul className="list-disc pl-4 text-[11px] text-destructive">
+    <section
+      className="m-3 rounded-md border border-destructive/60 bg-card p-2"
+      data-testid="astrid-recorder-problem"
+    >
+      {said === undefined ? null : <p className="text-xs text-muted-foreground">{said}</p>}
+      {headline === undefined ? null : <p className="text-xs font-medium text-foreground">{headline}</p>}
+      <ul className="mt-0.5 list-disc pl-4 text-xs text-muted-foreground">
         {problems.map((problem) => (
           <li key={problem}>{problem}</li>
         ))}
       </ul>
-      <button type="button" className={`${QUIET_BUTTON} mt-1`} onClick={onRetry}>
+      <button
+        type="button"
+        className="mt-2 rounded-sm border border-border px-1.5 py-0.5 text-xs text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={onRetry}
+      >
         Try again
       </button>
     </section>

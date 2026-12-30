@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BROKEN,
   FULLSCREEN_BUTTON,
+  IMPORT_LEFT_OUT,
   IMPORT_PREVIEW,
   PANEL,
   PROBLEM,
@@ -139,12 +140,21 @@ describe('the cue-file import', () => {
     expect(words(preview)).toContain('1 card');
     expect(words(preview)).toContain('2 lines');
     expect(words(preview)).toContain('1 pickup');
-    // The cuts, and the section and stage details a card has no field for, are
-    // named rather than left behind in silence.
-    expect(words(preview)).toContain('Left out:');
-    expect(words(preview)).toMatch(/cuts/);
-    expect(words(preview)).toMatch(/heading|leadIn|part/);
+    // What does not come across is said in plain words rather than in field names,
+    // and the format's own bookkeeping is folded away until it is asked for.
+    expect(words(preview)).toContain('Not carried over:');
+    expect(words(preview)).toContain('Cuts, and the long and short versions of a stage, are not carried over');
+    expect(words(preview)).toMatch(/Show \d+ smaller details/);
     expect((await mounted.documents.list(SCRIPT_KIND, {})).items).toHaveLength(0);
+
+    // The files have been read, so the form is behind us and the decision is above
+    // the detail: nothing worth pressing is below a list of thirteen stages.
+    expect(document.querySelector('textarea')).toBeNull();
+    // The optional file is still offered, since it is usually chosen second.
+    expect(document.querySelector('[aria-label="Pickups file"]')).toBeNull();
+    const leftOut = find(IMPORT_LEFT_OUT);
+    expect(byText('button', 'Create').compareDocumentPosition(leftOut) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(byText('button', 'Cancel').compareDocumentPosition(leftOut) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     click(byText('button', 'Create'));
     await settle();

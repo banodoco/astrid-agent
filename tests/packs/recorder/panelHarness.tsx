@@ -46,6 +46,8 @@ export const CONFLICT = '[data-testid="astrid-recorder-conflict"]';
 export const PROBLEM = '[data-testid="astrid-recorder-problem"]';
 export const BROKEN = '[data-testid="astrid-recorder-broken"]';
 export const IMPORT_PREVIEW = '[data-testid="astrid-recorder-import-preview"]';
+export const IMPORT_LEFT_OUT = '[data-testid="astrid-recorder-import-left-out"]';
+export const REHEARSE_AREA = '[data-testid="astrid-recorder-rehearse"]';
 export const FULLSCREEN_BUTTON = '[aria-label="Full screen Recorder"]';
 export const EXIT_BUTTON = '[aria-label="Back to sidebar"]';
 export const SAVE_WORD = '[data-testid="astrid-recorder-save"]';

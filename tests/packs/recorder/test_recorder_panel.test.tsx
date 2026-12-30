@@ -23,6 +23,7 @@ import recorderExtension, {
 import {
   FULLSCREEN_BUTTON,
   EXIT_BUTTON,
+  REHEARSE_AREA,
   NOTICE,
   PANEL,
   PANEL_KEY,
@@ -113,6 +114,15 @@ describe('recorder pack panel', () => {
     expect(document.querySelector(FULLSCREEN_BUTTON)).toBeNull();
     expect(find('[data-panel-key]')).toHaveAttribute('data-fullscreen', 'true');
     expect(words(START)).toContain('Paste a script');
+    // The frame already names the panel, so the panel's own title is not repeated,
+    // and the page itself is in the interface font rather than the host's serif.
+    expect(words(PANEL)).not.toContain('Recorder');
+    expect(find(PANEL).className).toContain('font-sans');
+    // The host fills the page with this panel and looks for its first control. Left
+    // to itself that is "New script", with the ring around it; the panel says which
+    // element should answer instead, and it is the page, not a button.
+    expect(document.activeElement?.tagName).toBe('MAIN');
+    expect(document.activeElement?.getAttribute('data-autofocus')).toBe('true');
 
     mounted.exitFullscreen();
 
@@ -181,6 +191,35 @@ describe('starting another script', () => {
     expect(words(PROBLEM)).toContain('the server is not answering');
     expect(field('Paste a script').value).toBe('# Bench\n\nOne line.');
     expect(byText('button', 'Try again')).not.toBeNull();
+  });
+
+  it('says the editor is not answering when nothing could be read, and keeps the detail quiet', async () => {
+    const documents = fakeDocuments();
+    vi.spyOn(documents, 'list').mockRejectedValue(new Error('the server is not answering'));
+    mounted = mountPanel({ documents });
+    await settle();
+
+    expect(words(PROBLEM)).toContain('Astrid is not answering.');
+    expect(words(PROBLEM)).toContain('the server is not answering');
+    // Nothing is still pretending to load: the failure is the only thing said.
+    expect(words(PANEL)).not.toMatch(/reading your scripts/i);
+  });
+
+  it('reads the rehearsal at full size when it fills the editor, and from the page rather than a button', async () => {
+    const documents = fakeDocuments();
+    seedScript(documents, sampleScript(), 'document:one');
+    mounted = mountPanel({ documents });
+    await settle();
+
+    click(byText('button', 'Rehearse'));
+    expect(find(REHEARSE_AREA)).toHaveAttribute('data-size', 'sidebar');
+
+    mounted.fullscreen();
+
+    // The words are read from across a room, so everything in the view is a size
+    // larger, and the keyboard starts on the rehearsal itself.
+    expect(find(REHEARSE_AREA)).toHaveAttribute('data-size', 'full');
+    expect(document.activeElement).toBe(find(REHEARSE_AREA));
   });
 });
 

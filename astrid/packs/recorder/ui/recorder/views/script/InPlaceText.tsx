@@ -136,7 +136,7 @@ export function InPlaceText({
       <span className="block min-w-0 flex-1">
         {multiline ? <textarea ref={asText} rows={3} {...field} /> : <input ref={asInput} type="text" {...field} />}
         {problems.length > 0 ? (
-          <ul className="mt-1 list-disc pl-4 text-[11px] text-destructive">
+          <ul className="mt-1 list-disc pl-4 text-xs text-destructive">
             {problems.map((problem) => (
               <li key={problem}>{problem}</li>
             ))}
@@ -180,25 +180,25 @@ function Choice({
       data-testid="astrid-recorder-text-conflict"
       className="mt-1 rounded-sm border border-border bg-card p-1.5"
     >
-      <p className="text-[11px]">These words changed while you were typing them. Nothing has been written.</p>
-      <p className="mt-1 text-[11px] text-muted-foreground">
+      <p className="text-xs">These words changed while you were typing them. Nothing has been written.</p>
+      <p className="mt-1 text-xs text-muted-foreground">
         Yours: <span className="text-foreground">{mine}</span>
       </p>
-      <p className="text-[11px] text-muted-foreground">
+      <p className="text-xs text-muted-foreground">
         Stored: <span className="text-foreground">{theirs}</span>
       </p>
       <div className="mt-1 flex items-center gap-2">
         <button
           type="button"
           onClick={onKeepMine}
-          className="rounded-sm bg-primary px-1.5 py-0.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="rounded-sm bg-primary px-1.5 py-0.5 text-xs font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           {KEEP_MINE_LABEL}
         </button>
         <button
           type="button"
           onClick={onUseTheirs}
-          className="rounded-sm border border-border px-1.5 py-0.5 text-[11px] hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="rounded-sm border border-border px-1.5 py-0.5 text-xs hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           {USE_THEIRS_LABEL}
         </button>
