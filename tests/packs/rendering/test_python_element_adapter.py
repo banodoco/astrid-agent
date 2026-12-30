@@ -6,6 +6,7 @@ import copy
 import json
 import shutil
 import subprocess
+import sys
 import textwrap
 from dataclasses import replace
 from pathlib import Path
@@ -296,9 +297,12 @@ def test_missing_function_or_entry_is_refused(pack) -> None:
 def test_catalog_reports_python_final_render_supported(pack) -> None:
     from astrid.core.element.catalog import _renderability
 
-    status = _renderability(_load(pack))
-    assert status["workerExport"] == "supported"
-    assert status["preview"] != "supported" and status["browserExport"] != "supported"
+    # Exact three-field descriptor (RS1.8 / EA-2c): CR-3b moved the Python
+    # preview from stage-1 "blocked" to "rendered"; exports are unchanged.
+    # Equality rejects wrong, unknown, and proxy-as-export values alike.
+    assert _renderability(_load(pack)) == {
+        "preview": "rendered", "browserExport": "blocked", "workerExport": "supported",
+    }
 
 
 # -- grouping ----------------------------------------------------------------
@@ -383,6 +387,8 @@ def test_element_only_timeline_renders_over_black(pack, workspace, monkeypatch) 
     monkeypatch.setattr(ffmpeg_run, "_element_runtime_problem", lambda: "Remotion is unavailable here")
     timeline = _element_only_timeline(_clip("a", 0, track="video", hold=2, color=[0, 0, 255, 128]),
                                       _clip("b", 2, track="video", hold=1, color=[0, 255, 0, 255]))
+    # Pin black explicitly: the built-in theme background is #050814.
+    timeline["theme_overrides"]["visual"]["background"] = "#000000"
     request = _request(workspace, timeline, assets={"assets": {}})
     report = ffmpeg_run.support(request, workspace=workspace)
     assert report.supported, report.reasons
@@ -415,6 +421,32 @@ def test_unresolved_pinned_element_is_reported_not_passed_off_as_remotion(pack, 
     assert any("the registry holds" in reason for reason in report.reasons), report.reasons
     # And it is not misreported as the Remotion pass being unavailable.
     assert not any("Remotion is unavailable here" in reason for reason in report.reasons), report.reasons
+
+
+def test_legacy_element_registry_error_is_reported_not_guessed_as_remotion(pack, workspace, monkeypatch) -> None:
+    clip = _clip("broken-legacy", 0, track="video")
+    assert "elementRef" not in clip
+
+    def broken_lookup(self, clip):
+        raise OSError("registry read failed")
+
+    monkeypatch.setattr(elements._ElementLookup, "find", broken_lookup)
+    monkeypatch.setattr(ffmpeg_run, "_element_runtime_problem",
+                        lambda: pytest.fail("unresolved clip was passed off as Remotion"))
+    request = _request(workspace, _element_only_timeline(clip), assets={"assets": {}})
+    report = ffmpeg_run.support(request, workspace=workspace)
+    assert not report.supported
+    assert any("'broken-legacy'" in reason and "OSError: registry read failed" in reason
+               for reason in report.reasons), report.reasons
+    with pytest.raises(ValueError, match="OSError: registry read failed"):
+        elements.clip_adapter(clip)
+
+    from astrid.core.rendering.routing import choose_renderer
+
+    for remotion_ok in (True, False):
+        with pytest.raises(ValueError, match="Clip 'broken-legacy': OSError: registry read failed") as error:
+            choose_renderer(_element_only_timeline(clip), remotion_ok=remotion_ok)
+        assert isinstance(error.value.__cause__, OSError)
 
 
 def test_window_mov_has_alpha_and_exact_frame_count(pack, workspace) -> None:
@@ -552,7 +584,149 @@ def test_cache_hits_on_second_render_and_misses_on_params_or_source(pack, worksp
         first[0]["cache_key"], fourth[0]["cache_key"]}
 
 
+@pytest.mark.parametrize("suffix", [".mjs", ".js", ".json"])
+@pytest.mark.parametrize("pack_renderer", [False, True])
+def test_cache_covers_shared_non_asset_code(pack, workspace, suffix, pack_renderer) -> None:
+    if pack_renderer:
+        _declare_renderer(pack, "shared-code")
+    # Outside the element directory and its assets, including code not named
+    # by sourceClosureSha256: the admitted pack digest must cover these bytes.
+    shared = pack / "rendering/python" / f"shared{suffix}"
+
+    def code(revision):
+        value = json.dumps({"revision": revision})
+        return value + "\n" if suffix == ".json" else f"export default {value};\n"
+
+    shared.write_text(code(1))
+    clear_default_registry_cache()
+    timeline = _timeline(_clip("shared", 1))
+    _, first = _resolve(workspace, timeline)
+    _, unchanged = _resolve(workspace, timeline)
+    assert first[0]["cache_hit"] is False
+    assert unchanged[0]["cache_hit"] is True
+    assert unchanged[0]["cache_key"] == first[0]["cache_key"]
+
+    shared.write_text(code(2))
+    _, changed = _resolve(workspace, timeline)
+    _, repeated = _resolve(workspace, timeline)
+    assert changed[0]["cache_hit"] is False
+    assert changed[0]["cache_key"] != first[0]["cache_key"]
+    assert repeated[0]["cache_hit"] is True
+    assert repeated[0]["cache_key"] == changed[0]["cache_key"]
+
+
+@pytest.mark.parametrize("pack_renderer", [False, True])
+def test_child_environment_and_cache_ignore_unrelated_host_changes(pack, workspace, monkeypatch, pack_renderer) -> None:
+    source = textwrap.dedent('''
+        import hashlib
+        import json
+        import os
+        from pathlib import Path
+
+        def check():
+            return hashlib.sha256(json.dumps(dict(os.environ), sort_keys=True).encode()).hexdigest()
+
+        def record(path):
+            # Record the full environment's fingerprint, never host secrets.
+            Path(path).write_text(json.dumps({
+                "digest": check(), "noise": os.environ.get("ASTRID_EA2B_HOST_NOISE"),
+                "lang": os.environ.get("LANG"), "locale": os.environ.get("LC_ALL"),
+                "tz": os.environ.get("TZ"),
+            }))
+    ''')
+    if pack_renderer:
+        _declare_renderer(pack, "fixed-env", source=source + textwrap.dedent('''
+            def render(job):
+                record(job.params["environment_path"])
+                return (bytes(job.width * job.height * 4) for _ in range(job.frame_count))
+        '''))
+    else:
+        (pack / "rendering/python/square.py").write_text(source + textwrap.dedent('''
+            def render(params, *, width, height, fps, frames, assets, media):
+                record(params["environment_path"])
+                return (bytes(width * height * 4) for _ in range(frames))
+        '''))
+    clear_default_registry_cache()
+    witness = workspace / "child-environment.json"
+    timeline = _timeline(_clip("environment", 1, environment_path=str(witness)))
+    check_versions = []
+    preflight = python_adapter._preflight
+
+    def observe_check(*args, **kwargs):
+        version = preflight(*args, **kwargs)
+        check_versions.append(version)
+        monkeypatch.setenv("ASTRID_EA2B_HOST_NOISE", "host changed between check and render")
+        return version
+
+    monkeypatch.setattr(python_adapter, "_preflight", observe_check)
+    monkeypatch.setenv("ASTRID_EA2B_HOST_NOISE", "first host value")
+    monkeypatch.setenv("LANG", "C")
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("TZ", "Pacific/Honolulu")
+    _, first = _resolve(workspace, timeline)
+    observed = json.loads(witness.read_text())
+    assert first[0]["cache_hit"] is False
+    assert observed["digest"] == check_versions[0]
+    assert observed["noise"] is None
+    assert (observed["lang"], observed["locale"], observed["tz"]) == ("C.UTF-8", "C.UTF-8", "UTC")
+
+    monkeypatch.setenv("ASTRID_EA2B_HOST_NOISE", "second host value")
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    _, second = _resolve(workspace, timeline)
+    assert second[0]["cache_hit"] is True
+    assert second[0]["cache_key"] == first[0]["cache_key"]
+
+    # A hit alone cannot prove the render child's environment. Render again
+    # with unchanged inputs and compare what the real child observed.
+    entry = elements.cache_root() / first[0]["cache_key"]
+    video = entry / "window.mov"
+    manifest = entry / "entry.json"
+    assert video.is_file() and manifest.is_file()
+    metadata = json.loads(manifest.read_text())
+    assert metadata["key"] == first[0]["cache_key"]
+    assert metadata["bytes"] == video.stat().st_size > 0
+    video.unlink()
+    witness.unlink()
+    _, uncached = _resolve(workspace, timeline)
+    assert uncached[0]["cache_hit"] is False
+    assert uncached[0]["cache_key"] == first[0]["cache_key"]
+    assert json.loads(witness.read_text()) == observed
+    assert check_versions == [observed["digest"]] * 3
+
+
 # -- failures ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pack_renderer", [False, True])
+def test_early_encoder_failure_names_ffmpeg_and_stderr_tail(pack, workspace, monkeypatch, pack_renderer) -> None:
+    if pack_renderer:
+        _declare_renderer(pack, "encoder-failure")
+        clear_default_registry_cache()
+    encoder = workspace / "failing-ffmpeg"
+    encoder.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stderr.write('discarded encoder log prefix\\n' + 'x' * 5000 + "
+        "'\\nfixture encoder cannot start\\n')\n"
+        "sys.exit(1)\n"
+    )
+    encoder.chmod(0o755)
+    which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: str(encoder) if name == "ffmpeg" else which(name, *a, **k))
+    with pytest.raises(python_adapter.PythonAdapterError) as caught:
+        _resolve(workspace, _timeline(_clip("encoder-clip", 1)))
+    message = str(caught.value)
+    assert "ffmpeg failed to encode" in message
+    assert "exit code 1" in message
+    assert "fixture encoder cannot start" in message
+    assert "discarded encoder log prefix" not in message
+    assert "'py-square'" in message and "'encoder-clip'" in message
+    assert "produced more frames than requested" not in message
+    assert not list(elements.cache_root().rglob("*.mov"))
+    assert not list(elements.cache_root().rglob("entry.json"))
+    assert not list((workspace / "element-pass").rglob("element-window.mov"))
 
 
 @pytest.mark.parametrize("element, message", [
@@ -567,7 +741,8 @@ def test_bad_frames_and_crashes_fail_naming_clip_and_element(pack, workspace, el
     text = str(caught.value)
     assert f"'{element}'" in text and "'bad-clip'" in text, text
     assert message in text, text
-    assert not list((workspace.parent / "cache").glob("*.mov")), "a failed window must not be cached"
+    assert not list(elements.cache_root().rglob("*.mov")), "a failed window must not be cached"
+    assert not list(elements.cache_root().rglob("entry.json")), "a failed window must not be published"
 
 
 def test_timeout_kills_a_hanging_entry(pack, workspace, monkeypatch) -> None:

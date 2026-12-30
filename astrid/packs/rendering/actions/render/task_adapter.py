@@ -639,12 +639,18 @@ __all__ = [
 
 CLIP_CHECK_CAPABILITY = "rendering.clip_check"
 CLIP_COPY_CAPABILITY = "rendering.clip_copy"
+CLIP_QUALITIES = ("full", "preview")
 CLIP_OUTPUTS = {"clip_copy": "clip.webm", "contact_sheet": "contact-sheet.png"}
+# Still-only limitation for Safari: a managed copy is exactly one VP9-alpha WebM
+# plus the contact sheet. No HEVC-alpha MOV variant is encoded or declared, so
+# the App's `hevc-alpha-mov` branch is never selected for managed output and
+# Safari shows the contact-sheet still. Adding the variant requires a managed
+# MOV output here and a real WebKit run decoding it through TimelineRenderer.
 # An approved copy is declared, never inferred from a filename.  One managed
 # copy takes the registry shape an archive carries (``managedCopy`` names the
 # archive member by content digest) and carries the copy binding naming the
 # saved-revision identity it was approved under (``declare_clip_copy``).
-CLIP_COPY_CONTRACT = "astrid.clip-copy.v1"
+CLIP_COPY_CONTRACT = "astrid.clip-copy.v2"
 CLIP_COPY_MEDIA_TYPE = "video/webm"
 COPY_STATUSES = ("current", "stale", "reopened")
 _SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -669,8 +675,27 @@ def select_clip(config: Mapping[str, Any], clip_id: str) -> Mapping[str, Any]:
     return clip
 
 
+def clip_renders_in_pack_runner(config: Mapping[str, Any], clip: Mapping[str, Any]) -> bool:
+    """Whether the clip's resolved renderer is a pack runner, the only kind that draws a copy.
+
+    A browser-rendered (Remotion) element names a pack but has no renderer
+    here, so its elementRef alone does not make it eligible. An element or
+    renderer that cannot be resolved raises rather than answering.
+    """
+    from astrid.core.rendering.project_elements import selections, stage_project_elements
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
+
+    with tempfile.TemporaryDirectory(prefix=".clip-eligibility-") as scratch:
+        registry = None
+        if selections(config):
+            registry, _ = stage_project_elements(config, Path(scratch) / "project-elements")
+        lookup = elements._ElementLookup(None, registry=registry)
+        definition, _ = lookup.find(clip)
+        return lookup.renderers.renderer_for(clip, definition).runner == "pack"
+
+
 def _isolated_clip(config: Mapping[str, Any], clip: Mapping[str, Any]):
-    """Give the pack a source-frame clock; cut the timeline interval afterwards."""
+    """Keep the authored canvas and source-frame clock at every copy quality."""
     import copy
     import math
 
@@ -700,20 +725,64 @@ def _isolated_clip(config: Mapping[str, Any], clip: Mapping[str, Any]):
     return isolated, width, height, fps, offset, speed, frames
 
 
-def _clip_identity(binding: Mapping[str, Any], clip_id: str, prepared: Any) -> str:
+def clip_identity_context(clip: Mapping[str, Any], config: Mapping[str, Any],
+                          registry: Mapping[str, Any]) -> dict[str, Any]:
+    """The timeline-level render context one element clip draws against.
+
+    Only what the renderer can read for this clip enters the identity: the
+    config without its clip list, the clip's own track and the registry assets
+    the clip names. This is the same scope Runtime admits an element preview
+    under, so an edit to another track or an unrelated asset leaves the clip's
+    identity, and therefore its checked identity and copy, unchanged.
+    """
+    context = {key: value for key, value in config.items() if key != "clips"}
+    tracks = context.get("tracks")
+    if isinstance(tracks, list):
+        context["tracks"] = [track for track in tracks
+                             if isinstance(track, Mapping) and track.get("id") == clip.get("track")]
+    named: set[str] = set()
+    pending: list[Any] = [clip]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            named.add(value)
+        elif isinstance(value, Mapping):
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    scoped = dict(registry) if isinstance(registry, Mapping) else {}
+    assets = scoped.get("assets")
+    if isinstance(assets, Mapping):
+        scoped["assets"] = {key: value for key, value in assets.items() if key in named}
+    context["registry"] = scoped
+    return context
+
+
+def _clip_identity(binding: Mapping[str, Any], clip_id: str, prepared: Any,
+                   quality: str = "full", *, clip: Mapping[str, Any],
+                   config: Mapping[str, Any], registry: Mapping[str, Any]) -> str:
     from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
 
-    # The ref hashes the original, unmaterialized resolved config and registry.
-    # Neither machine-local paths nor an earlier film export enter this key.
+    # Identity is the timeline, the clip as authored and the context it draws
+    # against, never the whole snapshot or the revision that froze it: an
+    # unrelated edit must leave a settled check usable for its copy, and an
+    # identical clip in another timeline is a different copy. Neither
+    # machine-local paths nor an earlier film export enter this key.
     data = {
         "contract": CLIP_COPY_CONTRACT,
-        "snapshot": binding["ref"]["digest"],
         "timeline": binding["ref"]["timeline_id"],
-        "revision": binding["ref"]["revision_id"],
         "clip": clip_id,
+        "declaration": clip,
+        "context": clip_identity_context(clip, config, registry),
         "renderer": python_adapter.renderer_digest(),
         "checked_sources": prepared.identity,
     }
+    # Full is the original CR-3 identity domain; only preview adds a dimension.
+    # This preserves the identity of already-settled manual full copies.
+    if quality not in CLIP_QUALITIES:
+        raise RenderExportRefused("Unknown clip render quality")
+    if quality != "full":
+        data["quality"] = quality
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -721,7 +790,7 @@ def declare_clip_copy(*, identity: Any, authority: Any, clip_id: Any,
                       copy_digest: Any, task_id: str, attempt_id: Any) -> dict[str, Any]:
     """One managed copy plus the copy binding that makes it an approved copy.
 
-    ``identity`` is the ``astrid.clip-copy.v1`` identity the copy was rendered
+    ``identity`` is the ``astrid.clip-copy.v2`` identity the copy was rendered
     and verified under and ``copy_digest`` the verified content digest of its
     ``clip_copy`` output; ``authority`` is the settled task's own saved-revision
     authority.  The entry is registry-ready: ``media_id`` and ``managedCopy``
@@ -771,7 +840,7 @@ def copy_binding_problem(managed_copy: Mapping[str, Any]) -> str | None:
     if not isinstance(binding, Mapping):
         return "managed copy is carried without a declared copy binding"
     if binding.get("contract") != CLIP_COPY_CONTRACT:
-        return "copy binding is not astrid.clip-copy.v1"
+        return f"copy binding is not {CLIP_COPY_CONTRACT}"
     identity = binding.get("identity")
     if not isinstance(identity, str) or not _CLIP_IDENTITY.fullmatch(identity):
         return "copy binding declares no clip render identity"
@@ -822,23 +891,31 @@ def _clip_ffmpeg(prepared: Any, workspace: Path, *args: str) -> None:
     code, _, stderr = python_adapter._communicate_owned(
         [prepared.ffmpeg, "-nostdin", "-y", "-v", "error", *args],
         cwd=str(workspace), payload=b"", timeout=python_adapter.timeout_seconds(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, environment=prepared.environment,
     )
     if code:
         raise RenderExportRefused("Clip encoding failed: " + (stderr or b"").decode(errors="replace")[-2000:])
 
 
 def _encode_clip_copy(prepared: Any, source: Path, out: Path, workspace: Path,
-                      *, fps: int, offset: int, speed: float, frames: int) -> None:
+                      *, fps: int, offset: int, speed: float, frames: int, quality: str = "full") -> None:
     from PIL import Image
 
     # Decode the intermediate's alpha and encode with libvpx; the native VP9
     # decoder does not expose the alpha plane, so use libvpx for stills too.
+    # This is the only motion format emitted (see CLIP_OUTPUTS): no MOV variant.
     video = out / CLIP_OUTPUTS["clip_copy"]
+    # Keep the adapter, authored geometry and source clock identical. Reduce
+    # only the settled copy resolution, after the exact same frame selection.
+    scale = ""
+    if quality == "preview":
+        width = max(1, (prepared.width + 1) // 2)
+        height = max(1, (prepared.height + 1) // 2)
+        scale = f",scale={width}:{height}:flags=area"
     _clip_ffmpeg(
         prepared, workspace, "-i", str(source), "-an",
         "-vf", f"trim=start_frame={offset},setpts=(PTS-STARTPTS)/{speed:g},"
-               f"fps={fps},tpad=stop_mode=clone:stop_duration=1",
+               f"fps={fps},tpad=stop_mode=clone:stop_duration=1{scale}",
         "-frames:v", str(frames), "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
         "-auto-alt-ref", "0", "-b:v", "0", "-crf", "18", str(video),
     )
@@ -862,7 +939,8 @@ def _encode_clip_copy(prepared: Any, source: Path, out: Path, workspace: Path,
 
 
 def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, out: Path,
-                      mode: str, expected_identity: str | None = None) -> str:
+                      mode: str, expected_identity: str | None = None,
+                      quality: str = "full") -> str:
     """A managed check or render, consuming only the host's verified revision."""
     from datetime import datetime, timezone
 
@@ -872,6 +950,8 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
     from astrid.pack_api import build_manifest, write_manifest
     from astrid.packs.rendering.rendering.renderers.ffmpeg import elements, python_adapter
 
+    if quality not in CLIP_QUALITIES:
+        raise RenderExportRefused("Unknown clip render quality")
     source = inherited_source(timeline, assets_registry)
     if source is None:
         raise RenderExportRefused("Clip rendering requires a Runtime-admitted frozen timeline revision")
@@ -890,7 +970,7 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
         if selections(config):
             registry, _ = stage_project_elements(config, workspace / "project-elements")
         lookup = elements._ElementLookup(None, registry=registry)
-        definition, _ = lookup.find(clip)
+        definition, label = lookup.find(clip)
         # Registry discovery names the original pack; a portable host capture
         # binds execution to its verified relocated copy. Resolve the same
         # relative element path inside that exact selected root.
@@ -917,9 +997,10 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
         with python_adapter.prepare_window(
             isolated, elements=[definition], assets=assets, assets_dir=assets_registry.parent,
         ) as prepared:
-            identity = _clip_identity(binding, clip_id, prepared)
+            identity = _clip_identity(binding, clip_id, prepared, quality,
+                                      clip=clip, config=config, registry=assets)
             if mode == "check":
-                _write_json(out / "clip-identity.json", {"identity": identity})
+                _write_json(out / "clip-identity.json", {"identity": identity, "quality": quality})
                 capability = CLIP_CHECK_CAPABILITY
                 outputs = [{"name": "clip_identity", "path": "clip-identity.json",
                             "type": "file", "artifact_type": "metadata/provenance",
@@ -930,13 +1011,35 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
                 prepared.verify()
                 request = RenderRequest(SCHEMA_VERSION, str(timeline), "clip.webm",
                                         assets_registry_path=str(assets_registry))
-                with _scoped_env("ASTRID_RENDER_INHERIT_PROCESS_GROUP", "1"):
-                    intermediate = python_adapter.render_window(
-                        request, isolated, workspace=workspace, config={},
+                # The window identity carries the requested quality, so a
+                # preview never aliases the full-quality intermediate, and the
+                # shared derived cache — not this task — owns reuse. Regenerating
+                # the copy keeps the retained window.
+                window_key = elements.window_identity(
+                    isolated,
+                    asset_digests=elements.referenced_asset_digests(
+                        [clip], assets, assets_path=assets_registry),
+                    # The admitted, host-relocated definition is what renders;
+                    # never re-resolve it through the installed registry here.
+                    element_digests={label: python_adapter.python_source_digest(definition)},
+                    theme_digest=None,
+                    renderer_digest=python_adapter.renderer_digest(),
+                    adapter=elements.PYTHON_ADAPTER, prepared=prepared, quality=quality,
+                )
+
+                def produce(directory: Path) -> Path:
+                    return python_adapter.render_window(
+                        request, isolated, workspace=directory, config={},
                         elements=[definition], prepared=prepared,
                     )
+
+                with _scoped_env("ASTRID_RENDER_INHERIT_PROCESS_GROUP", "1"):
+                    intermediate, _reused = elements.cached_window(
+                        elements._WindowCache(), window_key, window_dir=workspace / "window",
+                        produce=produce, verify=prepared.verify,
+                    )
                     _encode_clip_copy(prepared, intermediate, out, workspace, fps=fps,
-                                      offset=offset, speed=speed, frames=frames)
+                                      offset=offset, speed=speed, frames=frames, quality=quality)
                 prepared.verify()
                 capability = CLIP_COPY_CAPABILITY
                 outputs = [
@@ -947,7 +1050,7 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
                 ]
             else:
                 raise RenderExportRefused("Unknown clip task mode")
-    manifest = build_manifest(kind=capability, inputs={"clip": clip_id, "identity": identity},
+    manifest = build_manifest(kind=capability, inputs={"clip": clip_id, "identity": identity, "quality": quality},
                               outputs=outputs, created=datetime.now(timezone.utc).isoformat())
     write_manifest(out / "manifest.json", manifest)
     return identity
@@ -960,10 +1063,12 @@ def _clip_task_main(argv: list[str]) -> int:
     parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument("--clip", required=True)
     parser.add_argument("--expected-identity")
+    parser.add_argument("--quality", choices=CLIP_QUALITIES, default="full")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     execute_clip_task(timeline=args.timeline, assets_registry=args.assets, clip_id=args.clip,
-                      out=args.out, mode=args.clip_mode, expected_identity=args.expected_identity)
+                      out=args.out, mode=args.clip_mode, expected_identity=args.expected_identity,
+                      quality=args.quality)
     return 0
 
 
