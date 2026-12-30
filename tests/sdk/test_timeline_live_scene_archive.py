@@ -46,7 +46,7 @@ def _scene(*, html: str = HTML, entry: dict | None = None, duration: float = 100
             "packageBody": body, "html": html}
 
 
-def _bundle(scene: dict | None = None) -> dict:
+def _bundle(scene: dict | None = None, *, music_bytes: bytes = MP3) -> dict:
     path = Path(__file__).parents[1] / "editing_scenarios" / "fixtures" / "empty.json"
     bundle = json.loads(path.read_text(encoding="utf-8"))
     bundle["project_id"] = "source-project"
@@ -57,20 +57,21 @@ def _bundle(scene: dict | None = None) -> dict:
     music = {"id": "music", "clipType": "media", "track": "A1", "at": 0, "from": 0, "to": 30, "asset": "music"}
     bundle["parent"]["clips"] = [clip, music]
     bundle["parent"]["config"]["clips"] = copy.deepcopy([clip, music])
-    bundle["parent"]["registry"] = {"assets": {"music": {"media_id": "sha256:" + MP3_HEX}}}
+    bundle["parent"]["registry"] = {"assets": {"music": {"media_id": "sha256:" + _digest(music_bytes)}}}
     return bundle
 
 
-def _legacy_archive(path: Path, bundle: dict, *, declared=()) -> Path:
+def _legacy_archive(path: Path, bundle: dict, *, declared=(), music_bytes: bytes = MP3) -> Path:
     """The tires-maple-hollow shape: manifest lists only the MP3; the scene is inline."""
-    media = [{"sha256": MP3_HEX, "size": len(MP3), "media_type": "audio/mpeg", "original_name": "score.mp3"}]
+    music_hex = _digest(music_bytes)
+    media = [{"sha256": music_hex, "size": len(music_bytes), "media_type": "audio/mpeg", "original_name": "score.mp3"}]
     media += [{k: v for k, v in row.items() if k != "bytes"} for row in declared]
     manifest = {"format": "astrid.timeline/1", "name": "Tires", "media": media,
                 "elements": inventory_elements(bundle), "transcripts": []}
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
         archive.writestr("manifest.json", json.dumps(manifest))
         archive.writestr("timeline.json", json.dumps(bundle))
-        archive.writestr(f"media/{MP3_HEX}", MP3)
+        archive.writestr(f"media/{music_hex}", music_bytes)
         for row in declared:
             archive.writestr(f"media/{row['sha256']}", row["bytes"])
     return path
@@ -520,8 +521,12 @@ def test_first_and_repeat_import_receipts_are_coherent(tmp_path):
 
 # --- preparation never rewrites an embedded scene --------------------------------------------------------
 
-def _placed_scene_bundle(scene, *, shot_id="A"):
-    """The empty fixture's one placed shot, carrying the scene in its internal timeline."""
+def _placed_scene_bundle(scene, *, shot_id="A", alias=False):
+    """The empty fixture's one placed shot, carrying the scene in its internal timeline.
+
+    ``alias`` writes the child the way Runtime's open child schema also allows:
+    ``local_clips`` for ``clips`` and ``clip_type`` for ``clipType``.
+    """
     path = Path(__file__).parents[1] / "editing_scenarios" / "fixtures" / "empty.json"
     text = path.read_text(encoding="utf-8")
     if shot_id != "A":
@@ -532,8 +537,25 @@ def _placed_scene_bundle(scene, *, shot_id="A"):
     internal["clips"] = [{"id": "scene", "clipType": "haus.astrid.liveScene", "track": "plate", "at": 0, "from": 0, "to": 2,
                           "app": {"liveScene": scene}}]
     internal["registry"] = {"assets": {}}
+    bundle["parent"]["registry"] = {"assets": {}}
+    if alias:
+        (clip,) = internal.pop("clips")
+        internal["local_clips"] = [{("clip_type" if key == "clipType" else key): value for key, value in clip.items()}]
     bundle["shots"][shot_id]["base_internal_timeline"] = copy.deepcopy(internal)
+    # A saved occurrence names its lane, speed and source offset, which Runtime reads back when it admits the head.
+    rows = [bundle["placements"][0], *bundle["base_placements"].values(), *bundle["source_mapping"]["placements"].values()]
+    for row in rows:
+        row.update(track="V1", speed=1, source_offset=0)
     return bundle
+
+
+def _placed_archive(path: Path, bundle: dict) -> Path:
+    manifest = {"format": "astrid.timeline/1", "name": "Placed", "media": [], "transcripts": [],
+                "elements": inventory_elements(bundle)}
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+        archive.writestr("manifest.json", json.dumps(manifest))
+        archive.writestr("timeline.json", json.dumps(bundle))
+    return path
 
 
 def _prepare(bundle):
@@ -588,10 +610,85 @@ def test_preparation_that_alters_a_scene_is_refused(monkeypatch):
         _prepare(bundle)
 
 
+def test_a_placed_childs_alias_spelled_scene_is_found_and_survives_preparation():
+    from astrid.sdk.timeline_live_scenes import publication_scene_objects
+
+    scene = _scene()
+    bundle = _placed_scene_bundle(scene, alias=True)
+    assert "clips" not in bundle["shots"]["A"]["internal_timeline"]
+    assert len(live_scene_objects(bundle)) == 2
+    prepared = _prepare(bundle)
+    assert publication_scene_objects(prepared["publication"]) == live_scene_objects(bundle)
+
+
+def test_a_child_reads_clips_before_local_clips_and_never_config_clips():
+    real, other = _scene(), _scene(html="<html>read by nobody</html>")
+    bundle = _placed_scene_bundle(real)
+    internal = bundle["shots"]["A"]["internal_timeline"]
+    # Runtime reads ``clips`` once the key exists, so the alias list and config twin are not read
+    internal["local_clips"] = [_clip(other)]
+    internal["config"] = {"clips": [_clip(other)]}
+    assert {item.digest for item in live_scene_objects(bundle).values()} == {
+        item.digest for item in live_scene_objects(_bundle(real)).values()}
+    # the parent's own config.clips is read as before, and must agree with its clips
+    bundle["parent"]["config"] = {"clips": [_clip(other)]}
+    assert len(live_scene_objects(bundle)) == 4
+
+
+def test_a_literal_shot_id_inside_opaque_extension_data_is_not_remapped():
+    scene = _scene()
+    bundle = _placed_scene_bundle(scene)
+    opaque = {"shot": "A", "placed": ["A", "occ-A"], "nested": {"A": "A"}}
+    bundle["parent"]["extension_fields"] = {"urn:vendor:feature": copy.deepcopy(opaque)}
+    bundle["parent"]["extensions"] = {"urn:vendor:other": copy.deepcopy(opaque), "plain": {"shot": "A"}}
+    bundle["shots"]["A"]["internal_timeline"]["extension_fields"] = {"urn:vendor:feature": copy.deepcopy(opaque)}
+    parent = _prepare(bundle)["publication"]["parent_composition"]
+    assert parent["extension_fields"] == {"urn:vendor:feature": opaque}
+    assert parent["extensions"]["urn:vendor:other"] == opaque
+    # a string outside declared opaque data is still a reference, and still follows its shot
+    assert parent["extensions"]["plain"]["shot"] != "A"
+
+
+def test_a_literal_shot_id_inside_a_placed_childs_opaque_data_is_not_remapped():
+    bundle = _placed_scene_bundle(_scene())
+    opaque = {"shot": "A", "placed": ["A"]}
+    bundle["shots"]["A"]["internal_timeline"]["extension_fields"] = {"urn:vendor:feature": copy.deepcopy(opaque)}
+    bundle["shots"]["A"]["base_internal_timeline"] = copy.deepcopy(bundle["shots"]["A"]["internal_timeline"])
+    (revision,) = _prepare(bundle)["publication"]["internal_timeline_revisions"]
+    assert revision["payload"]["extension_fields"] == {"urn:vendor:feature": opaque}
+
+
+def _unused_twins(scene, tampered):
+    """Scene-shaped data in every place Runtime never reads: the archive's only scene is a twin."""
+    bundle = _placed_scene_bundle(_scene(html="<html>placed, scene-free stand-in</html>"))
+    shots = bundle["shots"]
+    shots["A"]["internal_timeline"]["clips"] = []
+    shots["A"]["internal_timeline"]["config"] = {"clips": [_clip(tampered)]}  # a child's config.clips twin
+    shots["A"]["base_internal_timeline"] = {"clips": [_clip(tampered)]}  # a stale baseline
+    shots["unplaced"] = {"internal_timeline": {"clips": [_clip(scene)]}}  # a shot no placement uses
+    bundle["base_parent_payload"] = {"clips": [_clip(scene)]}
+    bundle["parent"]["clips"] = []
+    return bundle
+
+
+def test_an_archive_whose_only_scene_twins_are_unused_authorizes_no_upload_and_no_dependency(tmp_path):
+    scene, tampered = _scene(), _tampered_html()
+    bundle = _unused_twins(scene, tampered)
+    assert live_scene_objects(bundle) == {}
+    # not even the unused scene's element identity is a dependency of the archive
+    assert inventory_elements(bundle) == []
+    client, events = _target()
+    receipt = timeline_import.import_timeline(client, _placed_archive(tmp_path / "unused.astrid", bundle), "target")
+    assert _uploads(events) == {} and receipt["scene_objects"]["count"] == 0
+    assert events[-1][0] == "commit"
+
+
+def test_a_used_scene_is_the_one_dependency_an_archive_names():
+    bundle = _placed_scene_bundle(_scene(), alias=True)
+    assert [row["id"] for row in inventory_elements(bundle)] == ["haus.astrid.liveScene"]
+
+
 # --- against a real, isolated Runtime ---------------------------------------------------------------------
-
-V39 = Path("/tmp/tires-maple-hollow-v39.astrid")
-
 
 def _connect(daemon):
     """A client that has verified health and handshake, so bound enumerations carry ``expected_authority``."""
@@ -662,17 +759,19 @@ def _scene_ids(scene):
     return sorted("sha256:" + item.digest for item in live_scene_objects(_bundle(scene)).values())
 
 
-@pytest.mark.integration
-@pytest.mark.skipif(not V39.exists(), reason="the tires-maple-hollow v39 archive is not on this machine")
-def test_the_actual_v39_archive_imports_and_admits_a_canonical_render(realm):
-    with zipfile.ZipFile(V39) as archive:
+V39 = Path("/tmp/tires-maple-hollow-v39.astrid")
+
+
+def _imports_twice_and_admits_a_canonical_render(realm, archive_path: Path, project_name: str) -> None:
+    """One scene-bearing archive through two imports, both managed objects and a canonical render admission."""
+    with zipfile.ZipFile(archive_path) as archive:
         timeline = json.loads(archive.read("timeline.json"))
         music = [row["sha256"] for row in json.loads(archive.read("manifest.json"))["media"]]
     scene_ids = sorted("sha256:" + digest for digest in live_scene_objects(timeline))
     assert len(scene_ids) == 2 and len(music) == 1
 
-    project_id = _project(realm.client, "v39")
-    first = timeline_import.import_timeline(realm.client, V39, project_id)
+    project_id = _project(realm.client, project_name)
+    first = timeline_import.import_timeline(realm.client, archive_path, project_id)
     assert first["media"]["count"] == 1 and first["media"]["uploaded"] == 1
     assert first["scene_objects"]["count"] == first["scene_objects"]["uploaded"] == 2
     types = {}
@@ -682,7 +781,7 @@ def test_the_actual_v39_archive_imports_and_admits_a_canonical_render(realm):
         types[object_id] = location["media_type"]
     assert sorted(types[object_id] for object_id in scene_ids) == ["application/json", "text/html"]
     # the same archive again: every object is reused and verified, nothing is uploaded
-    again = timeline_import.import_timeline(realm.client, V39, project_id)
+    again = timeline_import.import_timeline(realm.client, archive_path, project_id)
     assert again["media"]["uploaded"] == again["scene_objects"]["uploaded"] == 0
     assert again["scene_objects"]["count"] == 2 and again["media"]["count"] == 1
     realm.daemon.stop()
@@ -691,6 +790,34 @@ def test_the_actual_v39_archive_imports_and_admits_a_canonical_render(realm):
     assert set(scene_ids) | {"sha256:" + music[0]} <= set(spec["input_object_ids"])
     (frozen,) = spec["spec"]["inputs"]["timeline_authority"]["scene_objects"]
     assert {frozen["package_object_id"], frozen["entry_object_id"]} == set(scene_ids)
+
+
+def _tires_shaped_archive(path: Path) -> Path:
+    """An archive of the v39 shape and size, built from fixed bytes: a ~1 MB scene, a ~1.7 MB score, stale twins."""
+    html = "<!doctype html><html><body>" + "".join(
+        f"<p id='row{n}'>deterministic scene row {n} \u2014 caf\u00e9</p>\n" for n in range(20000)) + "</body></html>"
+    assert len(html.encode()) > 900_000
+    score = b"ID3" + b"".join(hashlib.sha256(str(n).encode()).digest() for n in range(55_000))
+    assert len(score) > 1_700_000
+    bundle = _bundle(_scene(html=html, duration=67), music_bytes=score)
+    # v39 also carries its parent twice more, as stale baselines
+    bundle["base_parent_payload"]["clips"] = copy.deepcopy(bundle["parent"]["clips"])
+    bundle["base_parent"]["clips"] = copy.deepcopy(bundle["parent"]["clips"])
+    return _legacy_archive(path, bundle, music_bytes=score)
+
+
+@pytest.mark.integration
+def test_a_large_tires_shaped_archive_imports_twice_and_admits_a_canonical_render(tmp_path, realm):
+    archive = _tires_shaped_archive(tmp_path / "tires-shaped.astrid")
+    assert archive.stat().st_size > 5_000_000
+    _imports_twice_and_admits_a_canonical_render(realm, archive, "tires-shaped")
+
+
+@pytest.mark.integration
+@pytest.mark.workstation
+def test_the_actual_v39_archive_imports_and_admits_a_canonical_render(realm):
+    assert V39.exists(), "the workstation lane needs the tires-maple-hollow v39 archive at " + str(V39)
+    _imports_twice_and_admits_a_canonical_render(realm, V39, "v39")
 
 
 @pytest.mark.integration
@@ -806,35 +933,81 @@ def test_agent_and_runtime_agree_on_which_package_spellings_render(tmp_path, spe
         assert {"sha256:" + digest for digest in objects} >= {package_id}
 
 
+def _held_digests(realm, project_id) -> set[str]:
+    return {row["digest"].removeprefix("sha256:") for row in realm.daemon.service.list_project_objects(project_id)["items"]}
+
+
 @pytest.mark.integration
-def test_export_plan_action_exports_an_inline_only_head_and_it_reimports_twice(tmp_path, realm, monkeypatch):
-    """The real action, on the worker connection it is given, through export, a new project and a repeat import."""
-    from astrid.packs.rendering.actions.timeline_export_plan.run import build_export_plan_artifacts
-    from astrid.packs.rendering.actions.timeline_transfer_common import open_worker_runtime_client
+def test_the_worker_hosted_export_plan_exports_a_genuinely_inline_only_head(tmp_path, realm):
+    """Runtime's own import command saves a head whose scene objects were never stored; the hosted action exports it."""
+    from tests.helpers.hosted_actions import hosted_actions
+
+    from astrid.sdk.timeline_import_prepare import prepare_import
 
     scene = _scene(html="<!doctype html><html><body>exported inline scene</body></html>")
+    bundle = _bundle(scene)
+    by_role = {item.role: item.digest for item in live_scene_objects(bundle).values()}
+    package_digest, entry_digest = by_role["package"], by_role["entry"]
+
+    # Establish the head: only the playable music is stored; the prepared head is saved by Runtime's import command.
     source = _project(realm.client, "source")
-    imported = timeline_import.import_timeline(
-        realm.client, _legacy_archive(tmp_path / "legacy.astrid", _bundle(scene)), source)
+    _ingest(realm.client, source, MP3, "audio/mpeg", "score.mp3", "source-music")
+    manifest = {"format": "astrid.timeline/1", "name": "Inline only", "media": [], "transcripts": [],
+                "elements": inventory_elements(bundle)}
+    prepared = prepare_import(bundle, manifest, [], source)
+    committed = realm.client.timelines.import_timeline(source, {**prepared, "source": {"via": "cli"}}, idempotency_key="inline-head")
+    assert committed.ok, committed.error
+    timeline_id = prepared["timeline_id"]
 
-    monkeypatch.setenv("ASTRID_RUNTIME_ENDPOINT", realm.daemon.endpoint)
-    monkeypatch.setenv("ASTRID_RUNTIME_CREDENTIAL", realm.daemon.token)
-    worker = open_worker_runtime_client()
-    assert worker._transport.expected_authority() is not None
-    summary = build_export_plan_artifacts(worker, source, imported["timeline_id"], tmp_path / "plan")
-    assert summary["media_count"] == 3  # the music and both scene objects, though only the music is publication media
-    plan = json.loads((tmp_path / "plan" / "plan.json").read_text(encoding="utf-8"))
+    # Neither standalone scene object exists in Runtime, so only the inline bytes can supply them.
+    held = _held_digests(realm, source)
+    assert MP3_HEX in held and not {package_digest, entry_digest} & held
+    for digest in (package_digest, entry_digest):
+        with pytest.raises(Exception):
+            realm.client._transport.get_project_object_location(source, "sha256:" + digest)
 
-    exported = tmp_path / "exported.astrid"
-    export_timeline(worker, source, imported["timeline_id"], exported, selection=plan)
+    with hosted_actions(realm.daemon, tmp_path / "host", "rendering.timeline_export_plan",
+                        client_name="inline-only-export-test") as hosted:
+        # The host leases this task with the worker credential, never the owner's.
+        assert realm.daemon.worker_token != realm.daemon.token
+        exported = hosted.invoke("rendering.timeline_export_plan", {"project": source, "timeline": timeline_id})
+        plan = json.loads(hosted.client.media.read_bytes(exported.output("plan")["digest"]))
+        summary = json.loads(hosted.client.media.read_bytes(exported.output("result")["digest"]))
+    assert summary["media_count"] == 3  # the music and both scene objects, though only the music is stored
+    assert {row["sha256"] for row in plan["media"]} == {MP3_HEX, package_digest, entry_digest}
+    assert not {package_digest, entry_digest} & _held_digests(realm, source)  # exporting stores nothing
+
+    archive_path = tmp_path / "exported.astrid"
+    export_timeline(realm.client, source, timeline_id, archive_path, selection=plan)
+    with zipfile.ZipFile(archive_path) as archive:
+        assert archive.read(f"media/{entry_digest}") == scene["html"].encode()
+        assert archive.read(f"media/{package_digest}") == scene["packageBody"].encode()
 
     target = _project(realm.client, "target")
-    first = timeline_import.import_timeline(realm.client, exported, target)
+    first = timeline_import.import_timeline(realm.client, archive_path, target)
     assert first["media"]["uploaded"] == 1 and first["scene_objects"]["uploaded"] == 2
-    repeat = timeline_import.import_timeline(realm.client, exported, target)
+    repeat = timeline_import.import_timeline(realm.client, archive_path, target)
     assert repeat["media"]["uploaded"] == repeat["scene_objects"]["uploaded"] == 0
     assert repeat["media"]["count"] == first["media"]["count"] == 1
     assert repeat["scene_objects"]["count"] == first["scene_objects"]["count"] == 2
     realm.daemon.stop()
     spec = _admit_canonical_render(realm.root, target, first["timeline_id"])["task"]["spec"]
     assert set(_scene_ids(scene)) <= set(spec["input_object_ids"])
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("alias", [False, True], ids=["canonical", "alias"])
+def test_a_placed_childs_scene_imports_and_admits_a_canonical_render(tmp_path, realm, alias):
+    """``local_clips`` and ``clip_type`` spell a placed child Runtime reads; its scene must travel and render."""
+    scene = _scene(html="<!doctype html><html><body>an aliased child scene</body></html>")
+    project_id = _project(realm.client, "aliased")
+    archive = _placed_archive(tmp_path / "aliased.astrid", _placed_scene_bundle(scene, alias=alias))
+    receipt = timeline_import.import_timeline(realm.client, archive, project_id)
+    assert receipt["scene_objects"]["count"] == receipt["scene_objects"]["uploaded"] == 2
+    again = timeline_import.import_timeline(realm.client, archive, project_id)
+    assert again["scene_objects"]["uploaded"] == 0 and again["scene_objects"]["count"] == 2
+    realm.daemon.stop()
+    spec = _admit_canonical_render(realm.root, project_id, receipt["timeline_id"])["task"]["spec"]
+    assert set(_scene_ids(scene)) <= set(spec["input_object_ids"])
+    (frozen,) = spec["spec"]["inputs"]["timeline_authority"]["scene_objects"]
+    assert {frozen["package_object_id"], frozen["entry_object_id"]} == set(_scene_ids(scene))

@@ -87,7 +87,8 @@ export type SceneStatus = {
 };
 
 const SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/;
-const ENTRY_NAME = /^[\w./-]+\.html$/;
+/** Runtime's ``[\w./-]+\.html``: Python's ``\w`` is any Unicode letter or number plus ``_``. */
+const ENTRY_NAME = /^[\p{L}\p{N}_./-]+\.html$/u;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -188,7 +189,7 @@ function requireMetadata(value: unknown, label: string): ProjectObjectMetadata {
     || typeof value.digest !== 'string' || !SHA256_DIGEST.test(value.digest)
     || typeof value.media_type !== 'string' || !value.media_type
     || typeof value.size !== 'number' || !Number.isSafeInteger(value.size) || value.size < 0
-    || (value.filename !== undefined && (typeof value.filename !== 'string' || !value.filename))) {
+    || (value.filename != null && (typeof value.filename !== 'string' || !value.filename))) {
     throw Error(`Invalid ${label} project object metadata`);
   }
   return Object.freeze({
@@ -196,7 +197,8 @@ function requireMetadata(value: unknown, label: string): ProjectObjectMetadata {
     digest: value.digest,
     media_type: value.media_type,
     size: value.size,
-    ...(value.filename === undefined ? {} : { filename: value.filename }),
+    // Runtime admits an absent or null filename; it names nothing the surface reads.
+    ...(typeof value.filename === 'string' ? { filename: value.filename } : {}),
   });
 }
 

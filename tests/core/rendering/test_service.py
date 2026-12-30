@@ -1813,6 +1813,29 @@ def test_window_slice_audio_without_hold_keeps_hold_absent() -> None:
     assert "hold" not in sliced
 
 
+def test_window_slice_of_a_held_media_clip_keeps_its_hold_as_the_source_span() -> None:
+    # media on an audio track, hold 8 over to 8, double speed: [1, 2) s plays source [2, 4)
+    clip = _audio_clip(clipType="media", **{"from": 0, "to": 8, "hold": 8, "speed": 2})
+    sliced = _window_audio(clip, start=10, end=20)
+
+    assert (sliced["from"], sliced["to"], sliced["hold"]) == (2.0, 4.0, 2.0)
+
+
+def test_window_slice_of_a_hold_only_media_clip_on_an_audio_track_advances_its_source() -> None:
+    clip = _audio_clip(clipType="media", at=1, hold=4, speed=2)
+    sliced = _window_audio(clip, start=20, end=30)  # timeline [2, 3) s: source [2, 4)
+
+    assert (sliced["at"], sliced["from"], sliced["to"], sliced["hold"]) == (0.0, 2.0, 4.0, 2.0)
+
+
+def test_window_slice_of_a_still_on_a_picture_track_stays_a_still() -> None:
+    timeline = {"tracks": [{"id": "v1", "kind": "visual"}],
+                "clips": [{"id": "still", "track": "v1", "clipType": "media", "asset": "img", "at": 0, "hold": 4}]}
+    (sliced,) = RenderService._window_timeline(timeline, _window(start=30, end=60))["clips"]
+
+    assert sliced["hold"] == 1.0 and "from" not in sliced and "to" not in sliced
+
+
 def test_audio_clip_end_agrees_with_and_without_hold() -> None:
     held = _audio_clip(at=3, **{"from": 10, "to": 20, "hold": 6, "speed": 2})
     unheld = _audio_clip(at=3, **{"from": 10, "to": 16, "speed": 2})

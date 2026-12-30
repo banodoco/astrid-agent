@@ -1165,13 +1165,19 @@ class RenderService:
         # prune-to-used-tracks behavior byte-for-byte.
         allowlist = set(tracks) if tracks is not None else None
 
+        audio_tracks = frozenset(
+            track.get("id") for track in raw_tracks
+            if isinstance(track, Mapping) and track.get("kind") == "audio"
+        )
         clips: list[dict[str, Any]] = []
         for raw_clip in raw_clips:
             if not isinstance(raw_clip, Mapping):
                 raise TypeError("timeline clips must contain objects")
             if allowlist is not None and raw_clip.get("track") not in allowlist:
                 continue
-            clipped = cls._window_clip(raw_clip, start=start, end=end, window=window)
+            clipped = cls._window_clip(
+                raw_clip, start=start, end=end, window=window, audio_tracks=audio_tracks,
+            )
             if clipped is not None:
                 clips.append(clipped)
         # An allowlisted track survives even when it has no clips in the
@@ -1199,6 +1205,28 @@ class RenderService:
         }
         return result
 
+    @staticmethod
+    def _window_clip_id(clip: Mapping[str, Any], window: FrameWindow) -> str:
+        """The id the slicer gives the cut of ``clip`` for ``window``."""
+        return f"{clip.get('id', 'clip')}_{window.start_frame}_{window.end_frame}"
+
+    @classmethod
+    def _window_origins(
+        cls, timeline_data: Mapping[str, Any], window: FrameWindow,
+    ) -> dict[str, Mapping[str, Any]]:
+        """The original clip behind each cut ``_window_timeline`` can emit, by the cut's id.
+
+        The caller that slices keeps this beside the slice, so a renderer can
+        recover a cut clip's original timing (for a fade phase) from the host's
+        own record. Clip data, including any authored ``app`` field, never says
+        which clip it was cut from.
+        """
+        return {
+            cls._window_clip_id(clip, window): clip
+            for clip in timeline_data.get("clips", [])
+            if isinstance(clip, Mapping)
+        }
+
     @classmethod
     def _window_clip(
         cls,
@@ -1207,6 +1235,7 @@ class RenderService:
         start: Fraction,
         end: Fraction,
         window: FrameWindow,
+        audio_tracks: frozenset[Any] = frozenset(),
     ) -> dict[str, Any] | None:
         clip_start = cls._timeline_number(clip.get("at", 0), "clip.at")
         clip_end = cls._clip_end(clip, clip_start=clip_start)
@@ -1216,48 +1245,36 @@ class RenderService:
             return None
 
         result = dict(clip)
-        # The slice rewrites at/from/to, so a fade would restart at the cut.
-        # Record the original source phase (host-owned; overwrites any
-        # authored value) for the audio envelope to translate against.
-        params = clip.get("params")
-        app = clip.get("app")
-        if isinstance(app, Mapping) and "astrid_slice_origin" in app:
-            result["app"] = {k: v for k, v in app.items() if k != "astrid_slice_origin"}
-        if isinstance(params, Mapping) and (params.get("fadeIn") or params.get("fadeOut")):
-            result["app"] = {
-                **(result["app"] if isinstance(result.get("app"), Mapping) else {}),
-                "astrid_slice_origin": {
-                    "id": clip.get("id"),
-                    "at": clip.get("at", 0),
-                    "from": clip.get("from", 0),
-                    "to": clip.get("to"),
-                    # A held clip's length is its hold, not ``to``; the original
-                    # span is needed to place the fade-out.
-                    **({"hold": clip["hold"]} if isinstance(clip.get("hold"), (int, float))
-                       and not isinstance(clip.get("hold"), bool) else {}),
-                },
-            }
         result["at"] = float(visible_start - start)
-        result["id"] = (
-            f"{clip.get('id', 'clip')}_{window.start_frame}_{window.end_frame}"
-        )
+        result["id"] = cls._window_clip_id(clip, window)
+        held = cls._numeric_hold(clip)
         if cls._plays_source_window(clip):
             speed = cls._timeline_number(clip.get("speed", 1), "clip.speed")
             if speed <= 0:
                 raise ValueError("clip.speed must be positive")
-            source_from = cls._timeline_number(clip.get("from", 0), "clip.from")
-            source_from += (visible_start - clip_start) * speed
-            result["from"] = float(source_from)
-            result["to"] = float(
-                source_from + (visible_end - visible_start) * speed
+            source_span = (visible_end - visible_start) * speed
+            # A still image held on a picture track has no source clock to
+            # advance; every other source-playing clip resumes where the cut starts.
+            still = (
+                held is not None and "from" not in clip and "to" not in clip
+                and clip.get("clipType", "media") == "media" and clip.get("track") not in audio_tracks
             )
-            if clip.get("clipType", "media") != "media" and "hold" in result:
-                result["hold"] = float((visible_end - visible_start) * speed)
-        elif isinstance(clip.get("hold"), (int, float)) and not isinstance(
-            clip.get("hold"), bool
-        ):
+            if not still:
+                source_from = cls._timeline_number(clip.get("from", 0), "clip.from")
+                source_from += (visible_start - clip_start) * speed
+                result["from"] = float(source_from)
+                result["to"] = float(source_from + source_span)
+            if held is not None:
+                # A numeric hold is the source span the clip plays and wins over ``to``.
+                result["hold"] = float(source_span)
+        elif held is not None:
             result["hold"] = float(visible_end - visible_start)
         return result
+
+    @staticmethod
+    def _numeric_hold(clip: Mapping[str, Any]) -> Any:
+        hold = clip.get("hold")
+        return hold if isinstance(hold, (int, float)) and not isinstance(hold, bool) else None
 
     @staticmethod
     def _plays_source_window(clip: Mapping[str, Any]) -> bool:
@@ -1275,7 +1292,7 @@ class RenderService:
         cls, clip: Mapping[str, Any], *, clip_start: Fraction
     ) -> Fraction:
         if cls._plays_source_window(clip):
-            if clip.get("clipType", "media") != "media" and isinstance(clip.get("hold"), (int, float)):
+            if cls._numeric_hold(clip) is not None:
                 speed = cls._timeline_number(clip.get("speed", 1), "clip.speed")
                 if speed <= 0:
                     raise ValueError("clip.speed must be positive")

@@ -17,7 +17,9 @@ from astrid.core.timeline.authoring_bundle import compile_authoring_candidate
 from astrid.core.timeline.banodoco_schema import BUILTIN_CLIP_TYPES
 from astrid.sdk.client import SCHEMA_DIGEST
 from astrid.sdk.pagination import paged_rows
-from astrid.sdk.timeline_live_scenes import live_scene_objects
+from astrid.sdk.timeline_live_scenes import child_authority, live_scene_objects
+from astrid.sdk.timeline_opaque import is_opaque as _opaque
+from astrid.sdk.timeline_restructure import STRUCTURE_KEY
 from astrid.version import ASTRID_VERSION
 
 __all__ = ["export_plan", "export_timeline", "inventory_elements"]
@@ -55,18 +57,6 @@ def _data(result: Any, what: str) -> Mapping[str, Any]:
 
 _REFERENCES_SCHEMA = "media.transcript.references/v1"
 _ASSOCIATION_FIELDS = ("assetId", "documentId", "mediaId", "sourceId")
-# A named extension namespace is a URI such as ``urn:vendor:feature``.
-_NAMESPACE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
-
-
-def _opaque(parent_key: str, key: str) -> bool:
-    """True when ``key`` under ``parent_key`` starts authored extension data.
-
-    ``extension_fields`` (the authoring bundle's opaque fields) and each named
-    namespace of an ``extensions`` object are carried verbatim: never stripped,
-    normalized, followed, or inventoried.
-    """
-    return key == "extension_fields" or (parent_key == "extensions" and bool(_NAMESPACE.match(key)))
 
 
 def _pointer(path: tuple[Any, ...]) -> str:
@@ -194,13 +184,74 @@ def _catalog_descriptors(elements: Any = None) -> dict[tuple[str, str, str], Map
     return result
 
 
-def inventory_elements(timeline_bundle: Mapping[str, Any], *, elements: Any = None, include_opaque: bool = False) -> list[dict[str, Any]]:
-    """Inventory every effect-like clip/reference/pin in parent and child timelines.
+def _spelled(clips: Any) -> Any:
+    """Clips as Runtime's occurrence expansion reads them: ``clip_type`` is ``clipType``."""
+    if not isinstance(clips, list):
+        return clips
+    return [{**clip, "clipType": clip["clip_type"]} if isinstance(clip, Mapping) and "clipType" not in clip and "clip_type" in clip
+            else clip for clip in clips]
 
-    Authored extension data (``extension_fields`` and named ``extensions``
+
+def _child_view(internal: Mapping[str, Any]) -> dict[str, Any]:
+    """A placed child without the clip lists Runtime does not read."""
+    authority = child_authority(internal)
+    unread = {"clips", "local_clips"} - {authority}
+    view = {key: child for key, child in internal.items() if key not in unread}
+    if authority in view:
+        view[authority] = _spelled(view[authority])
+    config = view.get("config")
+    if isinstance(config, Mapping):
+        view["config"] = {key: child for key, child in config.items() if key != "clips"}
+    return view
+
+
+def _parent_view(parent: Mapping[str, Any]) -> dict[str, Any]:
+    view = {**parent, "clips": _spelled(parent.get("clips"))} if "clips" in parent else dict(parent)
+    config = view.get("config")
+    if isinstance(config, Mapping) and "clips" in config:
+        view["config"] = {**config, "clips": _spelled(config["clips"])}
+    return view
+
+
+def _reachable(bundle: Any) -> Any:
+    """The part of a saved bundle a render can reach, read the way Runtime reads it.
+
+    Stale ``base_*`` baselines and shots no placement uses are never rendered, so
+    they hold no dependency. A placed child's clips come from ``clips`` (else
+    ``local_clips``) alone; its ``config.clips`` is never read.
+    """
+    if not isinstance(bundle, Mapping):
+        return bundle
+    stored = bundle.get(STRUCTURE_KEY)
+    if isinstance(stored, Mapping):
+        return {**bundle, STRUCTURE_KEY: _reachable(stored)}
+    placements = bundle.get("placements")
+    placed = {str(row.get("shot_id")) for row in placements if isinstance(row, Mapping)} if isinstance(placements, list) else set()
+    view = {key: child for key, child in bundle.items() if key != "shots" and not str(key).startswith("base_")}
+    if isinstance(view.get("parent"), Mapping):
+        view["parent"] = _parent_view(view["parent"])
+    shots = bundle.get("shots")
+    if isinstance(shots, Mapping):
+        view["shots"] = {}
+        for shot_id, shot in shots.items():
+            if str(shot_id) not in placed or not isinstance(shot, Mapping):
+                continue
+            row = {key: child for key, child in shot.items() if not str(key).startswith("base_")}
+            if isinstance(row.get("internal_timeline"), Mapping):
+                row["internal_timeline"] = _child_view(row["internal_timeline"])
+            view["shots"][shot_id] = row
+    return view
+
+
+def inventory_elements(timeline_bundle: Mapping[str, Any], *, elements: Any = None, legacy_recount: bool = False) -> list[dict[str, Any]]:
+    """Inventory every effect-like clip/reference/pin in the parent and the placed child timelines.
+
+    Only what a render can reach is a dependency (see ``_reachable``), and
+    authored extension data (``extension_fields`` and named ``extensions``
     namespaces) is skipped: its ``clipType`` or ``transition`` keys are not
-    dependencies. With ``include_opaque`` the extension data is walked too;
-    import uses that only to recount legacy manifests that counted it.
+    dependencies. With ``legacy_recount`` the whole bundle, extension data and
+    stale baselines included, is walked; import uses that only to recount
+    legacy manifests that counted all of it.
     """
     catalog = _catalog_descriptors(elements)
     found: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -283,13 +334,13 @@ def inventory_elements(timeline_bundle: Mapping[str, Any], *, elements: Any = No
             for key, child in value.items():
                 # Authored extension data is never a dependency (no phantom packs),
                 # except in a legacy recount that includes it (see docstring).
-                if include_opaque or not _opaque(parent_key, str(key)):
+                if legacy_recount or not _opaque(parent_key, str(key)):
                     walk(child, str(key))
         elif isinstance(value, list):
             for child in value:
                 walk(child, parent_key)
 
-    walk(timeline_bundle)
+    walk(timeline_bundle if legacy_recount else _reachable(timeline_bundle))
     return sorted(found.values(), key=lambda row: (row["packId"], row["kind"], row["id"]))
 
 

@@ -180,13 +180,14 @@ def _crosscheck_inventory(bundle: Mapping[str, Any], manifest: Mapping[str, Any]
     if matches(actual_rows, declared_rows):
         return actual
     # Legacy archives counted elements from opaque extension data
-    # (``extension_fields`` / URI-named ``extensions``) before export stopped:
+    # (``extension_fields`` / URI-named ``extensions``), stale baselines and
+    # unplaced shots before export stopped:
     # accept only an exact recount of that legacy inventory, and still
     # return the strict inventory above as the dependency list.
     from astrid.sdk.timeline_export import inventory_elements
 
     try:
-        legacy_rows = normalized(inventory_elements(bundle, elements=elements, include_opaque=True))
+        legacy_rows = normalized(inventory_elements(bundle, elements=elements, legacy_recount=True))
     except (TypeError, ValueError, TimelineEditError):
         legacy_rows = None
     if legacy_rows is None or not matches(legacy_rows, declared_rows):

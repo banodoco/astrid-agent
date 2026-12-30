@@ -86,7 +86,7 @@ def scene_objects(scene: object, path: str = "app.liveScene") -> tuple[LiveScene
 
 
 def _agreed(clips: object, configured: object, path: str) -> list[Any]:
-    """The canonical clip list of one composition, as the Runtime's ``agreed_clips`` reads it."""
+    """The canonical clip list of a parent composition, as the Runtime's ``agreed_clips`` reads it."""
     clips = clips if isinstance(clips, list) else []
     configured = configured if isinstance(configured, list) else []
     if clips and configured and clips != configured:
@@ -94,18 +94,40 @@ def _agreed(clips: object, configured: object, path: str) -> list[Any]:
     return clips or configured
 
 
-def _composition_clips(composition: object, path: str) -> list[Any]:
+def _parent_clips(composition: object, path: str) -> list[Any]:
+    """The parent reads ``clips`` and ``config.clips``, which must agree when both are present."""
     if not isinstance(composition, Mapping):
         return []
     config = composition.get("config")
     return _agreed(composition.get("clips"), config.get("clips") if isinstance(config, Mapping) else None, path)
 
 
+def child_authority(body: Mapping[str, Any]) -> str:
+    """The key holding a child's clips: ``clips``, or ``local_clips`` only when ``clips`` is absent.
+
+    Runtime reads ``body.get("clips", body.get("local_clips", []))`` and never
+    a child's ``config.clips``.
+    """
+    return "clips" if "clips" in body else "local_clips"
+
+
+def _child_clips(body: object) -> list[Any]:
+    if not isinstance(body, Mapping):
+        return []
+    clips = body.get(child_authority(body))
+    return clips if isinstance(clips, list) else []
+
+
+def _clip_type(clip: Mapping[str, Any]) -> object:
+    """Runtime's occurrence expansion: ``clipType``, else its ``clip_type`` spelling."""
+    return clip["clipType"] if "clipType" in clip else clip.get("clip_type")
+
+
 def _collect(sources: Iterable[tuple[str, list[Any]]]) -> dict[str, LiveSceneObject]:
     found: dict[str, LiveSceneObject] = {}
     for path, clips in sources:
         for index, clip in enumerate(clips):
-            if not isinstance(clip, Mapping) or clip.get("clipType") != LIVE_SCENE:
+            if not isinstance(clip, Mapping) or _clip_type(clip) != LIVE_SCENE:
                 continue
             app = clip.get("app")
             scene = app.get("liveScene") if isinstance(app, Mapping) else None
@@ -123,9 +145,10 @@ def _collect(sources: Iterable[tuple[str, list[Any]]]) -> dict[str, LiveSceneObj
 def live_scene_objects(timeline: object) -> dict[str, LiveSceneObject]:
     """Every managed object the *reachable* live-scene clips of ``timeline`` need, keyed by bare digest.
 
-    Reachable means the authored parent clips and the internal-timeline clips
-    of the shots the parent actually places. Opaque extension data, stale
-    ``base_*`` baselines and unplaced shots are never searched, so an object
+    Reachable means the authored parent clips (``clips``/``config.clips``) and
+    the clips (``clips``, else ``local_clips``) of the internal timelines of the
+    shots the parent actually places, with Runtime's ``clip_type`` spelling.
+    Opaque extension data, stale ``base_*`` baselines and unplaced shots are never searched, so an object
     shaped like a scene there neither authorizes an upload nor refuses an import.
 
     Raises ``ValueError`` for a live-scene clip whose inline envelope is missing,
@@ -137,12 +160,12 @@ def live_scene_objects(timeline: object) -> dict[str, LiveSceneObject]:
         return {}
     shots = root.get("shots") if isinstance(root.get("shots"), Mapping) else {}
     placements = root.get("placements") if isinstance(root.get("placements"), list) else []
-    sources: list[tuple[str, list[Any]]] = [("parent.clips", _composition_clips(root.get("parent"), "parent"))]
+    sources: list[tuple[str, list[Any]]] = [("parent.clips", _parent_clips(root.get("parent"), "parent"))]
     for shot_id in dict.fromkeys(str(row.get("shot_id")) for row in placements if isinstance(row, Mapping)):
         shot = shots.get(shot_id)
         internal = shot.get("internal_timeline") if isinstance(shot, Mapping) else None
         if isinstance(internal, Mapping):
-            sources.append((f"shots[{shot_id}].internal_timeline.clips", _composition_clips(internal, f"shots[{shot_id}].internal_timeline")))
+            sources.append((f"shots[{shot_id}].internal_timeline.{child_authority(internal)}", _child_clips(internal)))
     return _collect(sources)
 
 
@@ -150,12 +173,13 @@ def publication_scene_objects(publication: object) -> dict[str, LiveSceneObject]
     """The same set, read back from a compiled publication (parent composition and its child revisions)."""
     if not isinstance(publication, Mapping):
         return {}
-    sources = [("publication.parent_composition.clips", _composition_clips(publication.get("parent_composition"), "publication.parent_composition"))]
+    sources = [("publication.parent_composition.clips", _parent_clips(publication.get("parent_composition"), "publication.parent_composition"))]
     for revision in publication.get("internal_timeline_revisions") or []:
         if isinstance(revision, Mapping):
             label = f"publication.internal_timeline_revisions[{revision.get('revision_id')}].payload"
-            sources.append((f"{label}.clips", _composition_clips(revision.get("payload"), label)))
+            payload = revision.get("payload")
+            sources.append((f"{label}.{child_authority(payload) if isinstance(payload, Mapping) else 'clips'}", _child_clips(payload)))
     return _collect(sources)
 
 
-__all__ = ["LiveSceneObject", "live_scene_objects", "publication_scene_objects", "scene_objects"]
+__all__ = ["LiveSceneObject", "child_authority", "live_scene_objects", "publication_scene_objects", "scene_objects"]

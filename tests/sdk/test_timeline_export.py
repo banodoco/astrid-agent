@@ -23,6 +23,7 @@ def test_inventory_covers_effect_pins_animations_and_transitions():
         }, "entrance": {"id": "fade-in", "revision": "sha256:" + "b" * 64},
         "exit": "fade-out", "continuous": {"id": "pulse"}, "animations": [{"id": "slide"}],
         "transition": {"packId": "astrid_motion", "kind": "transition", "id": "wipe"}}]},
+        "placements": [{"shot_id": "s", "occurrence_id": "occ-s"}],
         "shots": {"s": {"internal_timeline": {"tracks": [], "clips": [{"clipType": "am-title"}]}}},
     }
     catalog = [
@@ -912,6 +913,8 @@ def _arc4_bundle(associations=(_ARC4_ASSOCIATION,)):
             }},
             "extension_fields": {_ARC4_NS: copy.deepcopy(_ARC4_OPAQUE)},
         },
+        "placements": [{"shot_id": "shot-arc2-0", "occurrence_id": "occ-arc2-0"},
+                       {"shot_id": "shot-arc2-1", "occurrence_id": "occ-arc2-1"}],
         "shots": {
             "shot-arc2-0": {"notes": _ARC4_NOTES, "internal_timeline": {"clips": []}},
             "shot-arc2-1": {"internal_timeline": {"clips": [{
@@ -1054,8 +1057,8 @@ def test_arc4_r3_bare_extension_lookalike_refuses_by_name(monkeypatch, tmp_path)
 
 # A document without extension data exports exactly as before ARC-4: any
 # absolute source/media is stripped and any loopback object URL is
-# normalized wherever it sits, and elements under params or base_* copies
-# are still dependencies. EXPECTED was produced by the pre-ARC-4 exporter.
+# normalized wherever it sits, and elements under params are still
+# dependencies; a stale base_* copy is carried but is no dependency.
 _ARC4_PLAIN = {
     "parent": {
         "revision_id": "parent-1",
@@ -1086,5 +1089,4 @@ def test_arc4_document_without_extension_data_exports_as_before(monkeypatch):
     _transport, client = _arc4_client(monkeypatch, _ARC4_PLAIN)
     plan = export_plan(client, "slug", "main")
     assert plan["timeline"] == _ARC4_PLAIN_EXPECTED
-    assert {(row["kind"], row["id"]) for row in plan["manifest"]["elements"]} == {
-        ("effect", "am-base"), ("effect", "am-glow"), ("transition", "wipe")}
+    assert {(row["kind"], row["id"]) for row in plan["manifest"]["elements"]} == {("effect", "am-glow")}

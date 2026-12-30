@@ -16,6 +16,8 @@ import { LIVE_SCENE_CLIP_TYPE_ID, THREEJS_LIVE_EDITOR_EXTENSION_ID } from './ide
 
 const SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/;
 const ENTRY_NAME = /^[\w./-]+\.html$/;
+/** Runtime's ``[\w./-]+\.html`` for a package it already admitted: Python's ``\w`` is any Unicode letter or number plus ``_``. */
+const PERSISTED_ENTRY_NAME = /^[\p{L}\p{N}_./-]+\.html$/u;
 const PACKAGE_FILENAME = 'scene.package.json';
 const PACKAGE_MEDIA_TYPE = 'application/json';
 
@@ -193,7 +195,7 @@ function validateManifest(value: unknown, persisted = false): SceneManifest {
   if (!isRecord(value)
     || value.formatVersion !== 1
     || typeof value.entry !== 'string'
-    || !ENTRY_NAME.test(value.entry)
+    || !(persisted ? PERSISTED_ENTRY_NAME : ENTRY_NAME).test(value.entry)
     || value.entry.split('/').includes('..')
     || typeof value.duration !== 'number'
     || !Number.isFinite(value.duration)
@@ -213,6 +215,11 @@ function validateManifest(value: unknown, persisted = false): SceneManifest {
     duration: value.duration,
     authoredFps: value.authoredFps,
   });
+}
+
+/** The exact text of persisted bytes: a leading UTF-8 BOM stays, so what is hashed and rendered is what is stored. */
+function decodeExact(bytes: Uint8Array): string {
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 }
 
 function metadata(value: unknown, label: string): Omit<ProjectObjectMetadata, 'object_id'> {
@@ -433,7 +440,7 @@ async function ingestPackage(
       revision: packageObject.digest,
       source: { objectId: packageObject.object_id, revision: packageObject.digest },
       packageBody: body,
-      html: new TextDecoder().decode(input.entry.bytes),
+      html: decodeExact(input.entry.bytes),
     },
   };
 }
@@ -457,7 +464,7 @@ export async function loadLiveSceneSource(
   if (await digestBytes(bytes) !== revision) fail('Stored world failed integrity verification');
   let packageBody: string;
   try {
-    packageBody = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    packageBody = decodeExact(bytes);
   } catch {
     return fail('Stored world package is not valid UTF-8');
   }
@@ -468,7 +475,7 @@ export async function loadLiveSceneSource(
   if (!Array.isArray(body.assets) || body.assets.length !== 0) fail('Stored world package must contain assets: []');
   const manifest = validateManifest(body.manifest, true);
   const entry = persistedEntry(body.entry);
-  const html = new TextDecoder('utf-8', { fatal: true }).decode(await readVerified(storage, entry));
+  const html = decodeExact(await readVerified(storage, entry));
   return {
     liveScene: {
       revision,
@@ -609,7 +616,7 @@ function mapleKnotSpans(payload: string): readonly MapleKnotSpan[] {
 
 function prepareMapleCameraEdit(input: LiveScenePackageInput): LiveScenePackageInput {
   validatePackageInput(input);
-  const html = new TextDecoder('utf-8', { fatal: true }).decode(input.entry.bytes);
+  const html = decodeExact(input.entry.bytes);
   const script = mapleJourneyScript(html);
   let journey: unknown;
   try { journey = JSON.parse(script.payload); }
