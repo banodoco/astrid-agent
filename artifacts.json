@@ -45,9 +45,9 @@
     "astrid/packs/local/rendering/elements/effects/vibe-comfy-bumper/element.yaml": "sha256:f134e11545c2104db341b6c40c34394797e9b7c2889480017dbc3d8b22f3a958",
     "astrid/packs/local/rendering/elements/seam-intent.ts": "sha256:00dcfa82b5378637b7e9da00685e6ea38f077ce729b179491df3691116d4abc2",
     "astrid/packs/local/shared/readiness-image.tsx": "sha256:353c117886d9dcc0932ae16e25ca4b85e2433919ceaebff7834a96142441dd99",
-    "astrid/packs/rendering/editor/catalog.ts": "sha256:f4fa4077339b35ec91482ca7e6cd51dc79edc21969500122688b040ee500c94d",
+    "astrid/packs/rendering/editor/catalog.ts": "sha256:3b97ef6d7ecd71d9e00a652ffd5fbe05ff8d15b68d2fc464c629641a1ddc374d",
     "astrid/packs/rendering/elements/catalog.ts": "sha256:ba52e657246bca69563e8b0efc1acd0d1306a884af813b1724e5c3ec05077123",
-    "astrid/packs/rendering/pack.yaml": "sha256:3db6a6d8289b5e88003dd2311a291641f6f5846db2a3ec98ccfe0599c59e625a",
+    "astrid/packs/rendering/pack.yaml": "sha256:c560235cbae5b20de5150fc6c49a37cfe0bb3bafe1123da54c3cf0422df3b6bd",
     "astrid/packs/rendering/rendering/elements/animations/fade-up/element.yaml": "sha256:cb1d70d85ec4112b684fee0db140d7643cb6ae1a8de9a0f1d5780bfe343db553",
     "astrid/packs/rendering/rendering/elements/animations/fade/element.yaml": "sha256:4f99f4507aaa992c9d5d1ba3501c2073f8c5f6a6ad213be0fda76938742d6138",
     "astrid/packs/rendering/rendering/elements/animations/scale-in/element.yaml": "sha256:5e0b8d36adcc55c5dd372f5313f155147dc93bdb09c78161c7f84c08ea088cb4",
@@ -92,7 +92,7 @@
     "astrid/packs/rendering/ui/transcript/TranscriptPanel.tsx": "sha256:2f315298851f579bce16c9a72253d1df37c0f772e05833d5f151f6d5c034dea4",
     "astrid/packs/rendering/ui/transcript/extension.tsx": "sha256:870ef0dadec02b41246161fdd74653756a26fc5d53c4458d7221af67202bee1e",
     "astrid/packs/rendering/ui/video-editor/entry.json": "sha256:ae53de8e3eb3b8fe6157a18f7bdaabda7d0f6886a120f45482e05c982a6523b0",
-    "astrid/tools/catalog.json": "sha256:c5513b6fc41777af7a44b1dd0cf1245d8f70fce52e94053f60fc62a3fcdb1083",
+    "astrid/tools/catalog.json": "sha256:6c9e5e1627502bd081bbe27e8bf54b2c1c6aa9d932210810160b9a5c525b026d",
     "cli-surface.json": "sha256:3bebaa2dac6abcbf395697c98d50f0cb26d7bc630fdf133a687f42d10f702324",
     "remotion/public/fonts/DepartureMono-Regular.woff2": "sha256:5b4fed1daa90708aa9c6ee1190abca9dc22164a1c1def0020386e46b61038cfb",
     "remotion/public/fonts/FONT_PROVENANCE.md": "sha256:f67cf424fcb63d4fc17e5cef0e4dbeea837aae1eb3f1eb1e081170c5822e2eec",
@@ -115,5 +115,5 @@
     "schemas/public-boundary/fixtures/redaction.json": "sha256:d827821a8b1c1bd9b50fa695550deeb770175e283b9949635d1c85ee03bece46"
   },
   "producer": "astrid-agent",
-  "version": "sha256:1103b5d8a8ba4abe0dab4f6f3cc54f64316f215b6055c051ff68751deda4dcef"
+  "version": "sha256:ce7e17ea22a22546788bb1cdf97ca80c54cdbcec5b70f9600a7bfd33710be1cb"
 }

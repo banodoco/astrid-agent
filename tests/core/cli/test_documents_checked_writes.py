@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -105,8 +106,9 @@ def client(pack_root: Path) -> tuple[AstridClient, Runtime]:
     return AstridClient(remote=RemoteAstridClient(runtime)), runtime
 
 
-def _install_pack(root: Path, pack_id: str, schema: Any, *, schema_name: str = "note.schema.json") -> Path:
-    """A pack that declares ``<pack_id>.note`` with *schema* written as given."""
+def _install_pack(root: Path, pack_id: str, schema: Any, *, schema_name: str = "note.schema.json",
+                  format_keys: tuple[str, ...] = ("note",)) -> Path:
+    """A pack that declares ``<pack_id>.<format>`` for each key, with *schema* as given."""
     pack = root / pack_id
     (pack / "schemas").mkdir(parents=True)
     (pack / "pack.yaml").write_text(
@@ -116,7 +118,7 @@ def _install_pack(root: Path, pack_id: str, schema: Any, *, schema_name: str = "
             "name": pack_id,
             "version": "0.1.0",
             "pack_api": "2.3",
-            "documents": {"note": {"format_version": 1, "schema": f"schemas/{schema_name}"}},
+            "documents": {key: {"format_version": 1, "schema": f"schemas/{schema_name}"} for key in format_keys},
         }),
         encoding="utf-8",
     )
@@ -302,6 +304,74 @@ def test_an_unrelated_broken_pack_does_not_stop_a_write(pack_root, tmp_path):
     assert _create(c, VALID_DOCUMENT).ok
     assert _create(c, {"anything": True}, kind="pack.brief", document_id="document:brief").ok
     assert runtime.rows["document:brief"]["content"] == {"anything": True}
+
+
+def test_a_pack_cannot_declare_astrids_own_kind(pack_root):
+    """A pack called `media` may not refuse, or take over, Astrid's own transcript kind."""
+    _install_pack(pack_root, "media", {"type": "object", "required": ["never"]},
+                  format_keys=("transcript", "note"))
+    runtime = Runtime()
+    c = AstridClient(remote=RemoteAstridClient(runtime))
+
+    transcript = {"media_id": "sha256:" + "5" * 64, "source_id": "astrid.narration", "segments": []}
+    own = c.documents.create(kind="media.transcript", content=transcript, project="slug-a")
+    assert own.ok, own.error
+    assert runtime.rows[own.data["document_id"]]["content"] == transcript
+
+    # Only Astrid's own kinds are skipped: the same pack's own kind is still checked.
+    refused = _create(c, {"anything": True}, kind="media.note", document_id="document:media-note")
+    assert not refused.ok and "at never:" in refused.error.message
+    assert "document:media-note" not in runtime.rows
+
+
+def test_a_duplicated_pack_refuses_only_its_own_kind(pack_root, tmp_path, monkeypatch):
+    """A collection with one duplicated pack still writes every other kind."""
+    first, second = tmp_path / "one", tmp_path / "two"
+    first.mkdir()
+    second.mkdir()
+    _install_pack(first, "dup_pack", {"type": "object"})
+    _install_pack(second, "dup_pack", {"type": "object"})
+    monkeypatch.setenv("ASTRID_PACKS_PATH", os.pathsep.join((str(first), str(second))))
+    runtime = Runtime()
+    c = AstridClient(remote=RemoteAstridClient(runtime))
+
+    # The duplicated pack's own kind cannot be resolved, so it is refused by name.
+    duplicated = _create(c, {}, kind="dup_pack.note", document_id="document:dup")
+    assert not duplicated.ok
+    assert duplicated.error.code == "validation_error"
+    assert str(first / "dup_pack" / "pack.yaml") in duplicated.error.message
+    assert str(second / "dup_pack" / "pack.yaml") in duplicated.error.message
+    assert "document:dup" not in runtime.rows
+
+    # Astrid's own kind, and a kind no pack declares, are written as before.
+    transcript = {"media_id": "sha256:" + "6" * 64, "source_id": "astrid.narration"}
+    assert c.documents.create(kind="media.transcript", content=transcript, project="slug-a").ok
+    unrelated = _create(c, {"anything": True}, kind="notes.note", document_id="document:notes")
+    assert unrelated.ok and runtime.rows["document:notes"]["content"] == {"anything": True}
+
+    # A kind whose pack is readable is still checked, not skipped.
+    refused = _create(c, {**VALID_DOCUMENT, "colour": "red"})
+    assert not refused.ok and "at colour:" in refused.error.message
+    assert _create(c, copy.deepcopy(VALID_DOCUMENT)).ok
+
+
+def test_a_failure_at_the_document_root_is_named_as_root(pack_root):
+    """A root failure is named, and its raw path stays the one the App reports."""
+    from astrid.core.pack.document_schema import check_document
+
+    _install_pack(pack_root, "checked_notes", {"type": "object"})
+    runtime = Runtime()
+    c = AstridClient(remote=RemoteAstridClient(runtime))
+
+    problem = check_document({"type": "object"}, [1, 2])
+    assert (problem.path, problem.display_path) == ("", "<root>")
+
+    refused = _create(c, [1, 2], kind="checked_notes.note")
+
+    assert not refused.ok
+    assert "at <root>: " in refused.error.message, refused.error.message
+    assert refused.error.details["path"] == "<root>"
+    assert runtime.rows == {}
 
 
 def test_a_stale_version_names_the_current_one_and_writes_nothing(client):

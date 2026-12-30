@@ -241,7 +241,8 @@ data the same way.
   names the keyword.
 - **A bad value names its field.** The refusal reports the failing value by
   the shared field-path convention (`items[0].id`, or the property itself for
-  a missing or unexpected one) and says what was expected there.
+  a missing or unexpected one, and `<root>` for the document itself) and says
+  what was expected there.
 - **The stored kind decides the schema.** The kind is read from the document
   being replaced, never from a marker inside the submitted content, so a
   caller cannot choose which pack's schema its write is checked against.
@@ -253,9 +254,15 @@ data the same way.
   named; a kind whose pack was set aside during discovery refuses the same
   way. It never reads as an undeclared kind, because a silent pass would write
   unchecked data.
-- **Everything else is unchanged.** A kind no pack declares — including
-  Astrid's own kinds — is written exactly as before, with no schema and no
-  extra check.
+- **One broken pack does not refuse another pack's data.** When the pack
+  collection itself cannot be read — a duplicated pack id, say — Astrid reads
+  the manifests one at a time instead, so only a kind whose own pack is the
+  broken one is refused. Every other kind is still checked against its own
+  pack's schema, and a kind no pack declares is still written as before.
+- **Astrid's own kinds are never checked.** `media.transcript`,
+  `h3_av.recast-checklist`, `astrid.project-pack` and `astrid.preferences` are
+  Astrid's, so no pack schema applies to them: a pack may be called `media`,
+  `h3_av` or `astrid` without being able to refuse Astrid's own writes.
 
 The worked example is the field-notes pack in
 [`examples/packs/field_notes`](../../examples/packs/field_notes): its manifest,
