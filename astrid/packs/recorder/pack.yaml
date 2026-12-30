@@ -81,6 +81,17 @@ ui:
       path: ui/recorder/ebml.ts
     - kind: support
       path: ui/recorder/webmLength.ts
+    # The recording engine: one for the editor session, outside the panel's view, and
+    # what it is made of — tab locks, the voice-only WAV writer, and every browser
+    # object it uses with its real default.
+    - kind: support
+      path: ui/recorder/engine.ts
+    - kind: support
+      path: ui/recorder/engineDeps.ts
+    - kind: support
+      path: ui/recorder/captureLocks.ts
+    - kind: support
+      path: ui/recorder/voiceCapture.ts
     # The three views of one script, and the pieces they are built from.
     - kind: support
       path: ui/recorder/views/start/StartView.tsx
