@@ -18,6 +18,14 @@ if sys.pycache_prefix is None:
     sys.pycache_prefix = str(_pycache_prefix)
     atexit.register(lambda: shutil.rmtree(_pycache_prefix, ignore_errors=True))
 
+# source_setup imports atomic_io, which imports runtime_protocol.platform. Select
+# the explicit producer before Python can cache a different installed Runtime.
+if os.environ.get("ASTRID_RUNTIME_CHECKOUT"):
+    from tests.helpers.runtime import locate_runtime
+
+    if (_runtime_root := locate_runtime()) is not None:
+        sys.path.insert(0, str(_runtime_root))
+
 from astrid.core.foundation import project_paths as paths
 from astrid.core.pack import source_setup
 from astrid.core.subprocess_env import (

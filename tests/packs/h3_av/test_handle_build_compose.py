@@ -112,7 +112,7 @@ def test_h3_digest_handle_reaches_real_build_state_and_composition(tmp_path: Pat
     _generated(generated)
 
     from astrid.sdk import generation
-    monkeypatch.setattr(generation, "_resolve_invoke_destination",
+    monkeypatch.setattr(generation, "_resolve_invoke_project",
                         lambda **_kwargs: (None, "h3-handle-project"))
     admission: dict = {}
     job_dir = tmp_path / "actual-h3-job"
@@ -340,7 +340,7 @@ def test_bridge_digest_handles_reach_public_build_and_exact_av_finish(tmp_path, 
     _, generated_pcm = _bridge_media_fixture(generated, 273, 101)
     job_dir = tmp_path / "public-bridge-job"
     observed = {}
-    monkeypatch.setattr(generation, "_resolve_invoke_destination", lambda **kwargs: (None, "h3-handle-project"))
+    monkeypatch.setattr(generation, "_resolve_invoke_project", lambda **kwargs: (None, "h3-handle-project"))
 
     def build_and_finish(self, **kwargs):
         inputs = kwargs["inputs"]
@@ -421,7 +421,7 @@ def test_native_insert_digest_handle_reaches_build_and_exact_av_delivery(tmp_pat
              "at": {"frame": 51}, "range": [{"frame": 7}, {"frame": 46}]}]}))
     job_dir = tmp_path / "insert-job"
     admission = {}
-    monkeypatch.setattr(generation, "_resolve_invoke_destination", lambda **_kwargs: (None, "h3-handle-project"))
+    monkeypatch.setattr(generation, "_resolve_invoke_project", lambda **_kwargs: (None, "h3-handle-project"))
 
     def build_and_finish(self, **kwargs):
         inputs = kwargs["inputs"]
@@ -526,7 +526,7 @@ def test_cc8_digest_stills_reach_actual_build_finish_and_exact_av(tmp_path, monk
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(request))
     from astrid.sdk import generation
-    monkeypatch.setattr(generation, "_resolve_invoke_destination", lambda **kwargs: (None, "h3-stills-project"))
+    monkeypatch.setattr(generation, "_resolve_invoke_project", lambda **kwargs: (None, "h3-stills-project"))
     captured = {}
     job_dir = tmp_path / "actual-still-job"
 

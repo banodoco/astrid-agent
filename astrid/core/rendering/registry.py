@@ -31,7 +31,7 @@ from astrid.core.pack.discovery import DiscoveredPack, discover_pack_metadata
 from astrid.core.pack.manifest import load_manifest_mapping
 from astrid.core.registry import CapabilityRegistry, RegistryError
 
-from .contracts import FinalizerManifest, PlannerManifest, RendererManifest
+from .contracts import RENDERER_ALIASES, FinalizerManifest, PlannerManifest, RendererManifest
 
 ManifestT = TypeVar("ManifestT", RendererManifest, PlannerManifest, FinalizerManifest)
 
@@ -441,7 +441,12 @@ class _RenderingRegistry(CapabilityRegistry[str, RenderingCandidate[ManifestT]],
 
 @dataclass(frozen=True)
 class ClipRendererClaim:
-    """One runtime id, one owner, one runner family (no executable imports)."""
+    """One runtime id, one owner, one internal runner family (no executable imports).
+
+    ``runner`` names the family bound by
+    ``astrid.packs.rendering.rendering.renderers.clip_runner``; the claim
+    itself stays data and never imports the code it names.
+    """
 
     id: str
     runner: str
@@ -495,7 +500,10 @@ class ClipRendererRegistry:
         runtime = getattr(element, "runtime", None)
         adapter = runtime.get("adapter") if isinstance(runtime, Mapping) else None
         adapter = adapter or "remotion"
-        if adapter in ("remotion", "python"):
+        # A plain runtime id names an already claimed runner (built-in or
+        # lookup-supplied) directly; only a qualified id is resolved through
+        # its owning pack.
+        if isinstance(adapter, str) and adapter in self._claims:
             return self.resolve(adapter)
         if not isinstance(adapter, str) or "." not in adapter:
             raise RendererRegistryError(f"clip {clip.get('id')!r}: unknown clip renderer {adapter!r}")
@@ -587,6 +595,7 @@ def load_default_registries(
         pack_trust=pack_trust,
         registry=renderers,
         error_type=RendererRegistryError,
+        programmatic_aliases=RENDERER_ALIASES.items(),
     )
     planner_resolver, planner_inspection_resolver = _build_alias_resolvers(
         discovered,
@@ -664,6 +673,11 @@ def _load_candidates(
                 },
             ) from exc
 
+        # Retired whole-film names resolve only as aliases. The three.js
+        # capture module remains a built-in element renderer, never another
+        # film renderer that can bypass the assembler.
+        if registry.capability_kind == "renderer" and manifest.id in RENDERER_ALIASES:
+            continue
         eligibility = _candidate_eligibility(
             discovered.pack,
             manifest.required_permissions,

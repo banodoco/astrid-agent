@@ -35,23 +35,43 @@ def existing_selectors(transport, project, digest):
     return matches[0] if len(matches) == 1 else None
 
 
+def _media_kind(source, verified):
+    """The media kind for a local source, from the verified pin or the file name."""
+    media_type = verified.get('media_type')
+    if not isinstance(media_type, str) or '/' not in media_type:
+        import mimetypes
+
+        media_type = mimetypes.guess_type(Path(source).name)[0] or ''
+    return media_type.split('/', 1)[0]
+
+
 def _with_local_dimensions(verified, source, metadata=None):
-    """Carry probed still dimensions into capture when Runtime omits them."""
+    """Carry probed still dimensions into capture when Runtime omits them.
+
+    A visual file whose resolution cannot be determined is refused rather than
+    registered without one: a resolution-less image or video clip later renders
+    as "property resolution is missing or invalid".
+    """
     width, height = verified.get('width'), verified.get('height')
     if (type(width) is int and type(height) is int and width > 0 and height > 0):
         return verified
+    probe_error = None
     if metadata is None:
         from astrid.core.media import MediaProbeError
         from astrid.sdk.authoring_media import _metadata
 
         try:
             metadata = _metadata(source)
-        except (MediaProbeError, OSError, ValueError):
-            return verified
-    width, height = metadata.get('width'), metadata.get('height')
-    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
-        return verified
-    return {**verified, 'width': width, 'height': height}
+        except (MediaProbeError, OSError, ValueError) as exc:
+            metadata, probe_error = None, exc
+    width, height = (metadata or {}).get('width'), (metadata or {}).get('height')
+    if type(width) is int and type(height) is int and width > 0 and height > 0:
+        return {**verified, 'width': width, 'height': height}
+    if _media_kind(source, verified) in ('image', 'video'):
+        detail = f': {probe_error}' if probe_error is not None else ''
+        raise TimelineEditError(f'cannot determine the resolution of {str(source)!r}{detail}; '
+                                'use a readable image or video file')
+    return verified
 
 
 def _selection(session, bundle, source):
@@ -132,8 +152,13 @@ def _selection(session, bundle, source):
 
 
 def _placement_commands(bundle, pin, verified, *, on, duration, track, clip_id, values=None,
-                        asset_alias=None, label=None):
-    """Build the shared native track and media placement recipe."""
+                        asset_alias=None, create_track=True, label=None):
+    """Build the shared native track and media placement recipe.
+
+    ``create_track`` lets a caller that already checked the track exists (a
+    generation destination) refuse instead of quietly creating it, so a track
+    deleted while a run was in flight is a reported failure, not a stray lane.
+    """
     kind = verified['media_type'].split('/', 1)[0]
     if kind not in ('image', 'video', 'audio'):
         raise TimelineEditError('verified media must be an image, video, or audio file')
@@ -176,6 +201,8 @@ def _placement_commands(bundle, pin, verified, *, on, duration, track, clip_id, 
         row.update({'from': 0, 'to': duration, 'speed': 1})
     commands = []
     if lane is None:
+        if not create_track:
+            raise TimelineEditError(f'track {track!r} does not exist on this timeline')
         commands.append({'schema_version': 1, 'op': 'track.create', 'version': '1',
                          'select': 'parent', 'args': {'row': stamp_new_track_appearance(
                              {'id': track, 'kind': expected_lane, 'label': track})}})
@@ -185,7 +212,7 @@ def _placement_commands(bundle, pin, verified, *, on, duration, track, clip_id, 
 
 
 def add_media(session, source, *, on, duration, track, clip_id, values,
-              idempotency_key, dry_run, via):
+              idempotency_key, dry_run, via, create_track=True):
     """Capture once, including IDs/import selection, then retry the original request.
 
     The editor's empty drop authors a parent clip, not a synthetic shot. A missing
@@ -225,7 +252,8 @@ def add_media(session, source, *, on, duration, track, clip_id, values,
     local_source = not isinstance(source, Mapping) and Path(source).expanduser().is_file()
     pin, verified = _selection(session, bundle, source)
     commands = _placement_commands(bundle, pin, verified, on=on, duration=duration,
-                                   track=track, clip_id=clip_id, values=values)
+                                   track=track, clip_id=clip_id, values=values,
+                                   create_track=create_track)
     # Capture/validate the entire batch before persisting its input descriptor.
     from .commands import execute
 

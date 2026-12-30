@@ -739,3 +739,23 @@ def test_orphan_sweep_after_a_crashed_host_with_a_reaped_leader(linux, monkeypat
     else:
         assert sent == [] and json.loads(journal.read_text()) != []
         assert any("unchecked" in note for note in notes)
+@pytest.mark.parametrize("loss", ["external", "cached", "flag"])
+def test_foreground_scope_requires_the_original_wait(loss):
+    process = subprocess.Popen([PY, "-I", "-c", "import sys; sys.stdin.buffer.read()"],
+                               stdin=subprocess.PIPE, start_new_session=True)
+    try:
+        task_scope.retain_foreground_wait(process)
+        process.stdin.close()
+        if loss == "external":
+            assert os.waitpid(process.pid, 0) == (process.pid, 0)
+        elif loss == "cached":
+            assert process.wait(timeout=5) == 0
+        else:
+            process._runtime_retained_wait_ownership_lost = True
+        with pytest.raises((ChildProcessError, RuntimeError)):
+            task_scope.poll(process)
+        assert not process._astrid_foreground_wait.settled
+        assert process._astrid_foreground_wait.code is None
+    finally:
+        process.stdin.close()
+        process.wait(timeout=5)

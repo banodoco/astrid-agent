@@ -103,6 +103,8 @@ def test_staging_rejects_injected_and_stale_receipts(tmp_path):
 
 
 def test_task_clears_previous_capture_before_failed_start(monkeypatch, tmp_path):
+    # The journey switches the process to installed. Restore the caller's profile at teardown.
+    monkeypatch.setenv("ASTRID_HOST_EXECUTION_PROFILE", "source")
     evidence = tmp_path / "evidence" / "fresh"
     evidence.mkdir(parents=True)
     for phase in ("before-cleanup", "after-cleanup"):

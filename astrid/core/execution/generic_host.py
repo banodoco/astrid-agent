@@ -103,6 +103,7 @@ from astrid.core.execution import (
     measured_hivemind_custody,
     rented_render,
     retained_scratch,
+    terminal_publication as _terminal_publication,
 )
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
 from astrid.core.execution.storage_envelope import (
@@ -274,8 +275,7 @@ from astrid.core.execution.provider_route_grant import (
     ProviderRouteGrantError,
 )
 from astrid.core.execution.task_scope import TaskScopeUnresolved
-from astrid.core.execution.task_scope import spawn as spawn_task_scope
-from astrid.core.execution.terminal_publication import publish_before_cleanup
+from astrid.core.execution.task_scope import spawn_for_host as spawn_task_scope
 from astrid.core.execution.terminal_result import serialize_terminal_result
 from astrid.core.execution.thumbnails import (
     THUMBNAIL_RECIPE_VERSION,
@@ -347,16 +347,17 @@ class _RuntimeOperationFailure(Protocol):
     runtime_operation: str
 
 
-def _runtime_authority_refusal(error: BaseException, *, operation: str) -> str | None:
-    """Only a typed refusal of this authority is a lifecycle verdict."""
-    if isinstance(error, HostLeaseLost):
-        return str(error)
-    operation = getattr(error, "runtime_operation", operation)
-    code = getattr(error, "code", None)
-    if code in {"lease_fenced", "unauthorized", "forbidden"} or (
-            code == "not_found" and operation in {"task", "heartbeat", "settle", "fail"}):
-        return f"Runtime refused {operation}: {code}"
-    return None
+def _renew_after_task_read_fault(exc, renew_progress, lease_transport_fault, lifetime, force_abort) -> bool:
+    """Renew the lease on a transport read fault; True to re-read, False after aborting."""
+    if lease_transport_fault("task_read_exception", exc):
+        try:
+            renew_progress(liveness=True)
+            return True
+        except BaseException as renew_exc:  # noqa: BLE001 - a renew fault is a lifecycle verdict
+            if lease_transport_fault("heartbeat_exception", renew_exc):
+                return True
+    force_abort("timeout" if lifetime.expired() else "lease_lost")
+    return False
 
 
 class TerminalPublicationRejected(HostError):
@@ -3130,9 +3131,9 @@ def _interactive_review_authority(
                 validate()
             except Exception as exc:
                 unknown = (observe_fault("interactive_authority_exception", exc) if observe_fault
-                           else _runtime_authority_refusal(exc, operation="task") is None)
+                           else _terminal_publication.runtime_authority_refusal(exc, operation="task") is None)
                 if not unknown:
-                    raise HostLeaseLost(_runtime_authority_refusal(exc, operation="task")) from exc
+                    raise HostLeaseLost(_terminal_publication.runtime_authority_refusal(exc, operation="task")) from exc
             else:
                 if observe_fault:
                     observe_fault("interactive_authority_recovered", None)
@@ -5779,7 +5780,7 @@ class RuntimeProtocolClient(RuntimeTaskWaitMixin):
                         return self._verify_terminal_evidence_readback(task_id, expected_result, None)
                     except Exception:
                         pass
-                reason = _runtime_authority_refusal(exc, operation=operation)
+                reason = _terminal_publication.runtime_authority_refusal(exc, operation=operation)
                 if reason is not None:
                     refusal = HostLeaseLost(reason)
                     refusal.code = getattr(exc, "code", None)
@@ -6996,8 +6997,8 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             raise
 
     def _track_process(self, process: subprocess.Popen) -> None:
-        with self._process_lock:
-            self._active_processes.add(process)
+        from astrid.sdk.host_bootstrap import track_owned_helper
+        track_owned_helper(process, self._active_processes, self._process_lock)
         # A signal can arrive between Popen and registration in the set.  Do
         # not let that small window leave an owned child running after host
         # shutdown has begun.
@@ -7005,18 +7006,18 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             _terminate_process_group(process)
 
     def _untrack_process(self, process: subprocess.Popen) -> None:
-        with self._process_lock:
-            self._active_processes.discard(process)
+        from astrid.sdk.host_bootstrap import untrack_owned_helper
+        untrack_owned_helper(process, self._active_processes, self._process_lock)
 
     def _track_host_lifetime_process(self, process: subprocess.Popen) -> None:
-        with self._process_lock:
-            self._host_lifetime_processes.add(process)
+        from astrid.sdk.host_bootstrap import track_owned_helper
+        track_owned_helper(process, self._host_lifetime_processes, self._process_lock)
         if self._shutdown.is_set():
             raise HostError("host shutdown began during renderer child acquisition")
 
     def _untrack_host_lifetime_process(self, process: subprocess.Popen) -> None:
-        with self._process_lock:
-            self._host_lifetime_processes.discard(process)
+        from astrid.sdk.host_bootstrap import untrack_owned_helper
+        untrack_owned_helper(process, self._host_lifetime_processes, self._process_lock)
 
     def _renderer_scratch_account(self, root: Path) -> None:
         observed = self.execution_policy.evidence_bytes(root)
@@ -10639,7 +10640,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 process._astrid_process_birth = process_birth_identity(process.pid)
                 process._astrid_review_launch_nonce = review_nonce
             guards_due = 0.0
-            while process.poll() is None:
+            while _task_scope.poll(process) is None:
                 if render_scope:
                     observe_tree(process)
                 if review_session:
@@ -10970,7 +10971,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             if remotion_lease is not None:
                 remotion_lease.launched()
             guards_due = 0.0
-            while process.poll() is None:
+            while _task_scope.poll(process) is None:
                 if render_scope:
                     observe_tree(process)
                 if time.monotonic() >= guards_due:
@@ -11422,8 +11423,8 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             try:
                 result = self._handoff_settlement_call(operation, *args, **kwargs)
             except Exception as exc:
-                if _runtime_authority_refusal(exc, operation=("settle" if operation == self.client.settle else "fail")):
-                    record_publication_refusal(exc)
+                if refusals.record_authority_refusal(
+                        exc, operation=("settle" if operation == self.client.settle else "fail")):
                     raise terminal["error"] from exc
                 # The protocol adapter classifies mutation errors itself. Its
                 # raw errors may come from readback, which cannot prove rejection.
@@ -11569,13 +11570,10 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             except Exception:  # noqa: BLE001 - diagnostics must not change attempt behavior
                 pass
 
-        def record_publication_refusal(error):
-            reason = _runtime_authority_refusal(error, operation="settle")
-            record_lease_diagnostic("publication_refused", error=error, verdict="lease_lost")
-            terminal.update(recorded=True, status="failed", settled=False, retain_spool=True,
-                            error=HostLeaseLost(reason), disposition="authority_refused")
-            terminal.pop("publication_pending", None)
-            terminal.pop("evidence_pending", None)
+        # Coded Runtime refusals of the frozen publication stay bounded (RS1.3b).
+        refusals = _terminal_publication.RefusalCustody(
+            terminal, record_lease_diagnostic, self._handoff_settlement_call, self.client.fail,
+            data, lease_token, exact_attempt, exact_fence)
 
         def ensure_failure(error):
             if (terminal.get("recorded") or terminal.get("evidence_pending")
@@ -11636,7 +11634,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             record_lease_diagnostic(category if error is not None else "observing",
                                     current=current, error=error, condition=condition)
             operation = "heartbeat" if category.startswith("heartbeat") else "task"
-            refused = _runtime_authority_refusal(error, operation=operation) is not None
+            refused = _terminal_publication.runtime_authority_refusal(error, operation=operation) is not None
             if refused and not terminal.get("publication_pending"):
                 force_abort("timeout" if lifetime.expired() else "lease_lost")
             return not refused
@@ -11864,10 +11862,9 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 except BaseException as exc:
                     task_read_wait = time.monotonic() - task_read_started
                     log_lease_pump_event("task_read_gate", reason="read_failed", wait_seconds=task_read_wait)
-                    log_lease_pump_event("heartbeat_skipped", reason="task_read_failed")
-                    if lease_transport_fault("task_read_exception", exc):
+                    if _renew_after_task_read_fault(
+                            exc, renew_progress, lease_transport_fault, lifetime, force_abort):
                         continue
-                    force_abort("timeout" if lifetime.expired() else "lease_lost")
                     return
                 task_read_wait = time.monotonic() - task_read_started
                 if terminal.get("publication_pending") and (
@@ -12073,10 +12070,11 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                                             settled=terminal.get("pending_status") == "succeeded",
                                             settlement=response)
                 except Exception as exc:  # noqa: BLE001 - retain custody through Runtime outages
-                    if _runtime_authority_refusal(exc, operation="task"):
-                        record_publication_refusal(exc)
+                    if refusals.record_authority_refusal(exc):
                         break
                     terminal["reporting_error"] = exc
+                    if refusals.note_refusal(exc):
+                        break
                 if not terminal.get("recorded"):
                     time.sleep(delay)
                     delay = min(delay * 2, 5.0)
@@ -13735,7 +13733,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                     _terminal["ensure_failure"](_terminal["error"])
                 except BaseException as reporting_error:
                     _terminal["reporting_error"] = reporting_error
-            publish_before_cleanup(self._write_task_result, _terminal, pump_stop, pump_thread, cleanup_errors)
+            _terminal_publication.publish_before_cleanup(self._write_task_result, _terminal, pump_stop, pump_thread, cleanup_errors)
             if child_bridge is not None:
                 child_bridge.revoke()
                 with self._process_lock:
