@@ -1261,7 +1261,9 @@ def _prepare_clip_render_inputs(
     _frozen: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     from astrid.packs.rendering.actions.render.managed_timeline import resolve_managed_render_snapshot
-    from astrid.packs.rendering.actions.render.task_adapter import CLIP_QUALITIES, RenderExportRefused, select_clip
+    from astrid.packs.rendering.actions.render.task_adapter import (
+        CLIP_QUALITIES, RenderExportRefused, clip_renders_in_pack_runner, select_clip,
+    )
 
     if client is None:
         raise CapabilityInvocationError("clip rendering requires a connected Runtime")
@@ -1316,6 +1318,18 @@ def _prepare_clip_render_inputs(
                   if row.id == owner and row.source_kind in {"source", "local"}]
     if len(discovered) != 1:
         raise CapabilityValidationError(f"clip renderer owner {owner!r} is not an admitted source pack")
+    # Resolved renderer eligibility, before any task is admitted: an admitted
+    # pack is not enough, since a browser-rendered element has no pack runner and
+    # would otherwise be admitted and only fail later inside the render.
+    try:
+        pack_runner = clip_renders_in_pack_runner(config, clip)
+    except Exception as exc:  # noqa: BLE001 - an unresolvable renderer is never an eligible one
+        raise CapabilityValidationError(f"clip renderer cannot be resolved: {exc}") from exc
+    if not pack_runner:
+        raise CapabilityValidationError(
+            "clip is rendered in the browser and has no renderer-owned copy; "
+            "use timelines show --clip or timelines render --range"
+        )
     return {
         "clip": clip_id, "quality": quality, "renderer_pack": owner,
         "renderer_pack_digest": pack_digest(discovered[0].pack_dir),
@@ -1391,9 +1405,12 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
         identity = values.get("expected_identity")
         # A newer admission of a different identity fences out an old result
         # that had not yet settled; an already settled earlier copy survives failure.
-        if any(other_values.get("expected_identity") != identity
-               and str(other.get("created_at") or "") < str(row.get("updated_at") or "")
-               for other, other_values, _ in candidates[:index]):
+        # The identity being asked for is current whatever was admitted between
+        # (A to B to A): equal identity is equal content, so it is never stale.
+        if identity != render_identity and any(
+                other_values.get("expected_identity") != identity
+                and str(other.get("created_at") or "") < str(row.get("updated_at") or "")
+                for other, other_values, _ in candidates[:index]):
             continue
         outputs = _verified_clip_outputs(client, row, {"clip_copy", "contact_sheet"})
         if outputs is not None:
@@ -1541,6 +1558,30 @@ def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
         idempotency_key=idempotency_key, submit=submit, project_root=project_root,
         lookup_only=lookup_only,
     )
+
+
+def host_clip_preview_eligible(*, clip: Mapping[str, Any], snapshot: Mapping[str, Any]) -> bool:
+    """Resolved renderer eligibility of one frozen element clip, for Runtime's scheduler.
+
+    ``snapshot`` is the frozen config without its clips plus its registry, as
+    Runtime sees it. Only a clip whose resolved renderer is a pack runner is
+    eligible; a browser-rendered element, an unresolved element or renderer
+    raises or answers False, and Runtime schedules no task for it.
+    """
+    from astrid.packs.rendering.actions.render.task_adapter import (
+        RenderExportRefused, clip_renders_in_pack_runner, select_clip,
+    )
+
+    config = {key: value for key, value in snapshot.items() if key != "registry"}
+    config["clips"] = [clip]
+    try:
+        select_clip(config, clip.get("id"))
+    except RenderExportRefused:
+        return False  # a native clip has no renderer-owned copy
+    ref = clip.get("elementRef")
+    if not isinstance(ref, Mapping) or not isinstance(ref.get("packId"), str) or not ref["packId"]:
+        return False  # a live clip names no renderer-owned element
+    return clip_renders_in_pack_runner(config, clip)
 
 
 def invoke_host_clip_preview(client: Any, *, snapshot: Mapping[str, Any],
