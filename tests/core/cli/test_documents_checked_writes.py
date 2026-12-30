@@ -28,6 +28,7 @@ from astrid.sdk.workspace_client import WorkspaceClientError
 REPO = Path(__file__).resolve().parents[3]
 EXAMPLE_PACK = REPO / "examples" / "packs" / "field_notes"
 VECTORS = json.loads((EXAMPLE_PACK / "vectors.json").read_text(encoding="utf-8"))
+PORTABLE_CASES = json.loads((EXAMPLE_PACK / "schemas/portable-vectors.json").read_text(encoding="utf-8"))
 
 KIND = VECTORS["kind"]
 MARKER = VECTORS["marker"]
@@ -142,6 +143,40 @@ def _create(client: AstridClient, content: Any, *, kind: str = KIND, document_id
 
 def _case_id(case: dict[str, Any]) -> str:
     return case["name"]
+
+
+@pytest.mark.parametrize("case", PORTABLE_CASES, ids=_case_id)
+def test_portable_schema_writes(pack_root, client, case):
+    """Check the same serialized values as the panel, including unconstrained fields."""
+    c, runtime = client
+    _install_pack(pack_root, "checked_notes", case["schema"])
+    kind = "checked_notes.note"
+    submitted = json.dumps(case["document"])
+    created = _create(c, json.loads(submitted), kind=kind)
+    if case["expect"] == "valid":
+        assert created.ok, created.error
+        assert json.dumps(runtime.rows[DOCUMENT_ID]["content"]) == submitted
+    else:
+        assert not created.ok and not runtime.writes
+        runtime.rows[DOCUMENT_ID] = {
+            "project_id": "project-a", "document_id": DOCUMENT_ID, "kind": kind, "version": 1, "content": {},
+        }
+
+    updated = c.documents.update(DOCUMENT_ID, content=json.loads(submitted), expected_version=1, project="slug-a")
+    if case["expect"] == "valid":
+        assert updated.ok, updated.error
+        assert json.dumps(updated.data["content"]) == submitted
+        assert runtime.rows[DOCUMENT_ID]["version"] == 2
+        return
+
+    assert not updated.ok and not runtime.writes
+    for result in (created, updated):
+        assert result.error.code == "validation_error"
+        message = result.error.message
+        assert f"at {case['path'] or '<root>'}:" in message, message
+        assert ("outside the supported draft-07 subset" in message) == (case["expect"] == "refused")
+        if case["path"] == "pattern":
+            assert case["schema"]["pattern"] in message and "[0-9]" in message
 
 
 @pytest.mark.parametrize("case", DATA_CASES, ids=_case_id)
