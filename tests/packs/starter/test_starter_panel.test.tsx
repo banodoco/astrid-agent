@@ -10,7 +10,6 @@
  */
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -31,7 +30,8 @@ let NotesPanel: typeof NotesPanelComponent;
 
 beforeAll(async () => {
   if (!process.env.ASTRID_CHECKOUT) throw new Error('Run with ASTRID_CHECKOUT set to the Astrid source checkout.');
-  workspace = mkdtempSync(path.join(tmpdir(), 'starter-panel-'));
+  // Inside the checkout, because the App's dev server only serves the App and the Astrid source.
+  workspace = mkdtempSync(path.join(CHECKOUT, 'tests', 'packs', 'starter', '.generated-'));
   const python = process.env.ASTRID_PYTHON ?? path.join(CHECKOUT, '.venv', 'bin', 'python');
   const made = spawnSync(python, ['-m', 'astrid.core.pack.cli', 'new', PACK_ID, '--role', 'ui', '--destination', path.join(workspace, PACK_ID)], {
     cwd: CHECKOUT,
