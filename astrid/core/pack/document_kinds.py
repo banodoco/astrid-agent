@@ -21,8 +21,15 @@ import yaml
 from jsonschema.exceptions import SchemaError
 from jsonschema.validators import validator_for
 
+from astrid.core.pack._common import PackValidationError
 from astrid.core.pack.definition import PackDefinition
-from astrid.core.pack.loader import PackScan, QuarantinedPack, scan_configured_packs
+from astrid.core.pack.loader import (
+    PackScan,
+    QuarantinedPack,
+    load_pack_manifest,
+    pack_manifest_path,
+    scan_configured_packs,
+)
 from astrid.core.pack.manifest import ManifestParseError, load_manifest_payload
 
 __all__ = ["DeclaredDocumentKind", "DocumentKindError", "find_document_kind"]
@@ -60,7 +67,59 @@ def find_document_kind(
     once per command, so repeated lookups do not re-read every manifest.
     """
     roots = tuple(str(Path(root).expanduser().resolve()) for root in extra_pack_roots)
-    return _resolve_document_kind(kind, _configured_scan(roots))
+    try:
+        return _resolve_document_kind(kind, _configured_scan(roots))
+    except PackValidationError:
+        # One duplicated or unreadable pack refuses the whole collection at once, which
+        # would refuse writes to kinds that have nothing to do with it. Read the same
+        # roots one manifest at a time instead: a pack that cannot be read is
+        # quarantined, so only a kind in that pack's own namespace is refused.
+        return _resolve_document_kind(kind, _readable_scan(roots))
+
+
+def _readable_scan(extra_pack_roots: tuple[str, ...]) -> PackScan:
+    """Read each configured root one directory at a time, refusing nothing.
+
+    A pack that cannot be read becomes a quarantined record, which still refuses a
+    write to a kind in its namespace. Managed installs are read like the configured
+    scan reads them; an inventory that cannot be read at all contributes no packs.
+    """
+    from astrid.core.pack.loader import _default_pack_roots
+    from astrid.core.pack.source_setup import active_source_inventory
+
+    try:
+        sources = active_source_inventory().sources
+    except PackValidationError:
+        sources = ()
+    managed = {Path(source.pack_root).resolve(): source.pack_id for source in sources}
+    roots = (*_default_pack_roots(), *(Path(source.pack_root) for source in sources),
+             *(Path(root) for root in extra_pack_roots))
+    packs: list[PackDefinition] = []
+    quarantined: list[QuarantinedPack] = []
+    for root in dict.fromkeys(Path(root).expanduser().resolve() for root in roots):
+        try:
+            children = (root,) if (root / "pack.yaml").is_file() else tuple(sorted(root.iterdir()))
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir() or child.name.startswith(".") or child.name == "__pycache__":
+                continue
+            manifest_path: Path | None = None
+            try:
+                manifest_path = pack_manifest_path(child)
+                if manifest_path is None:
+                    continue
+                packs.append(load_pack_manifest(manifest_path, expected_pack_id=managed.get(child.resolve())))
+            except PackValidationError as exc:
+                quarantined.append(
+                    QuarantinedPack(
+                        pack_id=child.name,
+                        pack_dir=child,
+                        manifest_path=manifest_path or (child / "pack.yaml"),
+                        error=" ".join(str(exc).split()),
+                    )
+                )
+    return PackScan(tuple(packs), tuple(quarantined))
 
 
 def _configured_scan(extra_pack_roots: tuple[str, ...]) -> PackScan:

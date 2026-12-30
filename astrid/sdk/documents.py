@@ -33,6 +33,17 @@ def stable_document_id(project_id: str, kind: str, name: str = "default") -> str
 
 RECAST_CHECKLIST_KIND = "h3_av.recast-checklist"
 
+# The kinds Astrid itself writes, each named by its owning module. None of them is a
+# pack declaration, so they never enter the pack lookup: a pack may be called "media",
+# "h3_av" or "astrid" (its kind's first segment), and a broken one must not be able to
+# refuse, or hijack the schema of, Astrid's own writes.
+ASTRID_DOCUMENT_KINDS = frozenset({
+    "media.transcript",      # astrid/sdk/media_transcript.py, astrid/sdk/whisper_transcript.py
+    RECAST_CHECKLIST_KIND,   # this module
+    "astrid.project-pack",   # astrid/core/element/project_packs.py
+    "astrid.preferences",    # this module: the Preferences family
+})
+
 
 def recast_checklist_document_id(project_id: str, timeline: str, scene: str) -> str:
     """Stable ID for one scene's recast checklist in one project and timeline."""
@@ -77,15 +88,17 @@ _VERSION_CONFLICT_CODES = frozenset({"conflict", "version_conflict"})
 def _content_refusal(kind: str, content: Any) -> DomainResult | None:
     """Refuse *content* unless the pack that declares *kind* accepts it.
 
-    ``None`` means the write may proceed: either no pack declares the kind (leaving
-    it exactly as it was) or the declaring pack's schema accepts the content. A
-    declaration that cannot produce exactly one usable schema, or a pack scan that
-    fails, refuses the write rather than letting unchecked data land.
+    ``None`` means the write may proceed: Astrid's own kind, no pack declaring the
+    kind (leaving it exactly as it was), or a declaring pack's schema that accepts the
+    content. A declaration that cannot produce exactly one usable schema refuses the
+    write rather than letting unchecked data land.
     """
     from astrid.core.pack import PackValidationError
     from astrid.core.pack.document_kinds import DocumentKindError, find_document_kind
     from astrid.core.pack.document_schema import content_problem, schema_problem
 
+    if kind in ASTRID_DOCUMENT_KINDS:
+        return None
     try:
         declared = find_document_kind(kind)
     except (DocumentKindError, PackValidationError) as exc:
@@ -98,7 +111,7 @@ def _content_refusal(kind: str, content: Any) -> DomainResult | None:
         return _failure(
             "validation_error",
             f"pack {declared.pack.id!r} declares kind {kind!r} with a schema outside the "
-            f"supported draft-07 subset at {unsupported.path}: {unsupported.expected}",
+            f"supported draft-07 subset at {unsupported.display_path}: {unsupported.expected}",
             **details,
         )
     problem = content_problem(declared.schema, content)
@@ -107,9 +120,9 @@ def _content_refusal(kind: str, content: Any) -> DomainResult | None:
     return _failure(
         "validation_error",
         f"content for kind {kind!r} does not match the schema pack {declared.pack.id!r} "
-        f"declares, at {problem.path}: {problem.expected}",
+        f"declares, at {problem.display_path}: {problem.expected}",
         **details,
-        path=problem.path,
+        path=problem.display_path,
     )
 
 

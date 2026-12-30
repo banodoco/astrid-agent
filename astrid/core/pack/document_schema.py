@@ -21,6 +21,7 @@ from jsonschema import Draft7Validator
 from jsonschema.exceptions import ValidationError
 
 __all__ = [
+    "ROOT_PATH",
     "SUBSET",
     "DocumentProblem",
     "check_document",
@@ -30,6 +31,10 @@ __all__ = [
     "schema_problem",
     "subset_problems",
 ]
+
+# How a failure at the document or schema root is named, in the message and in the
+# App's own schema refusals.
+ROOT_PATH = "<root>"
 
 SUBSET: dict[str, Any] = {
     "dialect": "http://json-schema.org/draft-07/schema#",
@@ -69,6 +74,15 @@ class DocumentProblem:
     path: str
     expected: str
 
+    @property
+    def display_path(self) -> str:
+        """The path to show: ``<root>`` for a failure at the document itself.
+
+        ``path`` stays the raw empty string a validator reports at the root, so it
+        is the same value the App's checker returns for the same case.
+        """
+        return self.path or ROOT_PATH
+
 
 def field_path(parts: Iterable[Any]) -> str:
     """Render a validator path (or its parts) as the shared dotted, bracketed path."""
@@ -102,7 +116,7 @@ def subset_problems(schema: Any, location: str = "") -> list[str]:
     ``type_names`` or a non-empty list of them.
     """
     if not isinstance(schema, dict):
-        return [location or "<root>"]
+        return [location or ROOT_PATH]
     problems: list[str] = []
     for keyword, value in schema.items():
         here = f"{location}.{keyword}" if location else keyword
