@@ -1,6 +1,7 @@
 """HP-5: actions after a pass, per-pass budget ceilings and consent."""
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 
 import pytest
@@ -63,21 +64,21 @@ def planned(tmp_path, monkeypatch, record, provider=None):
 
 
 def test_dry_run_lists_each_pass_ceiling_and_the_work_providers_declare(tmp_path, monkeypatch):
-    budget = planned(tmp_path, monkeypatch, passes(budget={'max_frames': 345, 'max_model_calls': 5}))
+    budget = planned(tmp_path, monkeypatch, passes(budget={'max_frames': 345, 'max_model_calls': 12}))
     first, second = budget['passes']
     base = first['planned']['frames']
-    # An ordinary pass is its own ceiling: one sampler run, no declared work.
-    assert (first['declared'], first['ceiling']) == (False, {'max_frames': base, 'max_model_calls': 1})
-    assert first['planned'] == {'frames': base, 'windows': 0, 'model_calls': 1, 'pixels': 0, 'tiles': 0,
+    # An ordinary pass is its own ceiling: one model call per sampler step (8), no declared work.
+    assert (first['declared'], first['ceiling']) == (False, {'max_frames': base, 'max_model_calls': 8})
+    assert first['planned'] == {'frames': base, 'windows': 0, 'model_calls': 8, 'pixels': 0, 'tiles': 0,
                                 'scratch_bytes': 0}
     # The hold-map pass is planned at its consented ceiling; the action reads pass 1's frames.
-    assert (second['declared'], second['ceiling']) == (True, {'max_frames': 345, 'max_model_calls': 5})
-    assert second['planned'] == {'frames': 345, 'windows': 2, 'model_calls': 3, 'pixels': base * 100 * 2,
+    assert (second['declared'], second['ceiling']) == (True, {'max_frames': 345, 'max_model_calls': 12})
+    assert second['planned'] == {'frames': 345, 'windows': 2, 'model_calls': 10, 'pixels': base * 100 * 2,
                                  'tiles': base * 4 * 2, 'scratch_bytes': 1000}
     assert second['actions'] == [{**JERK, 'provider': 'fixture.jerk'}]
     assert second['models'] == [MODEL] == budget['models']
     assert budget['totals']['frames'] == base + 345
-    assert budget['totals']['model_calls'] == 4
+    assert budget['totals']['model_calls'] == 18
     assert budget['consent']['ceilings'] == {'pass-1': first['ceiling'], 'pass-2': second['ceiling']}
     assert len(budget['consent']['digest']) == 64
 
@@ -90,21 +91,21 @@ def test_the_dry_run_view_lists_per_pass_ceilings_and_consent(tmp_path, monkeypa
         'media': [{'id': 'portrait', 'asset': 'portrait', 'role': 'reference', 'modality': 'image'}],
         'settings': {'turbo': {'enabled': False}},
     }), asset_map={'portrait': str(portrait)})
-    prepared['job']['passes'] = passes(budget={'max_frames': 345, 'max_model_calls': 5})
+    prepared['job']['passes'] = passes(budget={'max_frames': 345, 'max_model_calls': 12})
     _admit_fixture(prepared, inputs(monkeypatch, action_provider()))
     prepared['job_digest'] = stable_digest({key: prepared[key] for key in (
         'job', 'occurrence_bindings', 'measurements', 'intent', 'intent_digest')})
     view = _resolved_job_view(prepared, compile_preparation(prepared, out_dir=tmp_path / 'compiled'))
     assert [row['id'] for row in view['passes']] == ['pass-1', 'pass-2']
-    assert view['passes'][1]['budget'] == {'max_frames': 345, 'max_model_calls': 5}
+    assert view['passes'][1]['budget'] == {'max_frames': 345, 'max_model_calls': 12}
     assert view['passes'][1]['actions'] == [JERK]
-    assert view['budget']['consent']['ceilings']['pass-2'] == {'max_frames': 345, 'max_model_calls': 5}
+    assert view['budget']['consent']['ceilings']['pass-2'] == {'max_frames': 345, 'max_model_calls': 12}
     assert view['budget']['models'] == [MODEL]
 
 
 def test_consent_digest_follows_the_declared_ceilings(tmp_path, monkeypatch):
-    one = planned(tmp_path / 'a', monkeypatch, passes(budget={'max_frames': 345, 'max_model_calls': 5}))
-    two = planned(tmp_path / 'b', monkeypatch, passes(budget={'max_frames': 345, 'max_model_calls': 6}))
+    one = planned(tmp_path / 'a', monkeypatch, passes(budget={'max_frames': 345, 'max_model_calls': 12}))
+    two = planned(tmp_path / 'b', monkeypatch, passes(budget={'max_frames': 345, 'max_model_calls': 13}))
     assert one['consent']['digest'] != two['consent']['digest']
 
 
@@ -119,17 +120,18 @@ def test_a_hold_map_action_needs_a_declared_ceiling(tmp_path, monkeypatch):
 
 
 def test_work_above_the_consented_ceiling_is_refused_before_claim(tmp_path, monkeypatch):
-    with pytest.raises(CompilationError, match='pass-2: planned 3 model calls exceed the consented ceiling of 2'):
-        planned(tmp_path, monkeypatch, passes(budget={'max_frames': 345, 'max_model_calls': 2}))
+    with pytest.raises(CompilationError, match=r'pass-2: planned 10 model calls exceed the consented ceiling of 9 '
+                                               r'\(8 sampler steps \+ 0 provider evaluations \+ 2 declared workload calls\)'):
+        planned(tmp_path, monkeypatch, passes(budget={'max_frames': 345, 'max_model_calls': 9}))
     with pytest.raises(CompilationError, match=r'pass-2: planned \d+ frames exceed the consented ceiling of 4'):
         planned(tmp_path / 'frames', monkeypatch,
-                passes(budget={'max_frames': 4, 'max_model_calls': 5}, actions=(), second={'providers': []}),
+                passes(budget={'max_frames': 4, 'max_model_calls': 12}, actions=(), second={'providers': []}),
                 provider=action_provider())
 
 
 def test_unbounded_work_is_refused(tmp_path, monkeypatch):
     with pytest.raises(CompilationError, match='action jerk: fixture.jerk declares no workload, so its work is unbounded'):
-        planned(tmp_path, monkeypatch, passes(budget={'max_frames': 345, 'max_model_calls': 5}),
+        planned(tmp_path, monkeypatch, passes(budget={'max_frames': 345, 'max_model_calls': 12}),
                 provider=action_provider(workload={}))
     for loop in (0, None, 'unbounded', True):
         with pytest.raises(ValueError, match='invalid H3 contribution at workload.windows'):
@@ -142,20 +144,71 @@ def test_unbounded_work_is_refused(tmp_path, monkeypatch):
 
 def test_a_loop_provider_in_a_pass_must_declare_its_workload():
     loop = _socket_provider('loop')
-    document = {'providers': [{'id': loop.id, 'fields': loop.fields}], 'selected': [loop.id]}
-    declared = resolve_declared_passes([{'id': 'pass-1'}, {'id': 'pass-2', 'providers': [loop.id]}], {})
+    document = {'providers': [{'id': loop.id, 'fields': loop.fields}], 'selected': [loop.id],
+                'footprints': {loop.id: {'cost': [0.0] * 8}}}
+    declared = resolve_declared_passes([{'id': 'pass-1'}, {'id': 'pass-2', 'providers': [loop.id]}], {'steps': 8})
     with pytest.raises(ValueError, match='pass pass-2: fixture.loop declares no workload, so its work is unbounded'):
         plan_pass_budgets(declared, document, frames=39)
     bounded = {**loop.fields, 'workload': {**WORKLOAD, 'windows': 3}}
     document['providers'][0]['fields'] = bounded
     row = plan_pass_budgets(declared, document, frames=39)['passes'][1]
-    assert row['planned']['windows'] == 3 and row['planned']['model_calls'] == 4
+    assert row['planned']['windows'] == 3 and row['planned']['model_calls'] == 11
+
+
+def _costed(cost, *, steps):
+    """One pass naming one provider whose footprint declares ``cost`` evaluations per job step."""
+    provider = _socket_provider('loop')
+    fields = {**provider.fields, 'workload': {**WORKLOAD, 'windows': 1, 'model_calls': 0}}
+    document = {'providers': [{'id': provider.id, 'fields': fields}], 'selected': [provider.id],
+                'footprints': {provider.id: {'cost': cost}}}
+    return document, lambda sampling_steps, budget=None: resolve_declared_passes(
+        [{'id': 'pass-0'}, {'id': 'pass-1', 'sampling': {'steps': sampling_steps}, 'providers': [provider.id],
+                            **({'budget': budget} if budget else {})}], {'steps': steps})
+
+
+def test_planned_model_calls_scale_with_the_pass_steps_and_include_provider_cost():
+    document, declare = _costed([2.0] * 8, steps=8)
+    for steps in (8, 20, 200):
+        _, row = plan_pass_budgets(declare(steps), document, frames=39)['passes']
+        # one evaluation per sampler step plus the provider's two extra evaluations per step
+        assert row['planned']['model_calls'] == 3 * steps
+        assert row['sampler'] == {'steps': steps, 'extra_evaluations': 2 * steps, 'model_calls': 3 * steps}
+        assert row['ceiling']['max_model_calls'] == 3 * steps
+    # a per-step schedule is read at the same point of a pass with another step count
+    document, declare = _costed([0, 0, 0, 0, 4, 4, 4, 4], steps=8)
+    _, row = plan_pass_budgets(declare(16), document, frames=39)['passes']
+    assert row['sampler'] == {'steps': 16, 'extra_evaluations': 32, 'model_calls': 48}
+    # a fractional cost rounds up, so the bound never undercounts
+    document, declare = _costed([0.25] * 8, steps=8)
+    _, row = plan_pass_budgets(declare(10), document, frames=39)['passes']
+    assert row['sampler']['extra_evaluations'] == 3
+
+
+def test_raising_steps_past_the_ceiling_is_refused_before_claim(tmp_path, monkeypatch):
+    document, declare = _costed([1.0] * 8, steps=8)
+    budget = {'max_frames': 345, 'max_model_calls': 40}
+    assert plan_pass_budgets(declare(20, budget), document, frames=39)['passes'][1]['planned']['model_calls'] == 40
+    with pytest.raises(ValueError, match=r'pass-1: planned 42 model calls exceed the consented ceiling of 40 '
+                                         r'\(21 sampler steps \+ 21 provider evaluations \+ 0 declared workload calls\)'):
+        plan_pass_budgets(declare(21, budget), document, frames=39)
+    # the same refusal through a full compile, before anything is claimed
+    record = passes(budget={'max_frames': 345, 'max_model_calls': 12}, second={'sampling': {'steps': 11}})
+    with pytest.raises(CompilationError, match=r'pass-2: planned 13 model calls exceed the consented ceiling of 12 '
+                                               r'\(11 sampler steps'):
+        planned(tmp_path, monkeypatch, record)
+
+
+def test_a_provider_without_a_recorded_footprint_is_unbounded():
+    document, declare = _costed([0.0] * 8, steps=8)
+    document['footprints'] = {}
+    with pytest.raises(ValueError, match='fixture.loop: the admitted snapshot records no footprint'):
+        plan_pass_budgets(declare(8), document, frames=39)
 
 
 def test_an_action_must_be_declared_by_a_selected_provider(tmp_path, monkeypatch):
     other = action_provider('fixture.other')
     with pytest.raises(CompilationError, match='pass-2: action jerk names fixture.jerk, which no selected provider declares'):
-        planned(tmp_path, monkeypatch, passes(budget={'max_frames': 345, 'max_model_calls': 5}), provider=other)
+        planned(tmp_path, monkeypatch, passes(budget={'max_frames': 345, 'max_model_calls': 12}), provider=other)
 
 
 @pytest.mark.parametrize('record, match', [
@@ -177,7 +230,7 @@ def test_pass_budget_and_action_records_are_validated(record, match):
 def test_an_action_may_read_any_earlier_pass_not_only_the_previous_one(tmp_path, monkeypatch):
     record = [{'id': 'pass-1'}, {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}},
               {'id': 'pass-3', 'init': {'pass': 'pass-2', 'output': 'latent'},
-               'budget': {'max_frames': 345, 'max_model_calls': 5}, 'actions': [{**JERK, 'emits': 'data'}]}]
+               'budget': {'max_frames': 345, 'max_model_calls': 12}, 'actions': [{**JERK, 'emits': 'data'}]}]
     budget = planned(tmp_path, monkeypatch, record)
     assert [row['pass'] for row in budget['passes']] == ['pass-1', 'pass-2', 'pass-3']
     third = budget['passes'][2]
@@ -213,8 +266,8 @@ def stretch(factor, *, calls=1, windows=2):
 
 
 def runtime_plan(tmp_path, monkeypatch, ceiling):
-    budget = planned(tmp_path, monkeypatch, passes(budget={'max_frames': ceiling, 'max_model_calls': 5}))
-    return budget, resolve_declared_passes(passes(budget={'max_frames': ceiling, 'max_model_calls': 5}), {})
+    budget = planned(tmp_path, monkeypatch, passes(budget={'max_frames': ceiling, 'max_model_calls': 12}))
+    return budget, resolve_declared_passes(passes(budget={'max_frames': ceiling, 'max_model_calls': 12}), {'steps': 8})
 
 
 def test_an_action_after_pass_one_emits_the_hold_map_pass_two_consumes(tmp_path, monkeypatch):
@@ -278,12 +331,24 @@ def test_a_missing_runner_or_output_is_refused(tmp_path, monkeypatch):
 
 def test_guard_bounds_any_measured_pass_including_a_media_stretch(tmp_path, monkeypatch):
     budget, _ = runtime_plan(tmp_path, monkeypatch, 345)
-    guard_pass_start(budget, 'pass-2', frames=345, model_calls=5)
+    guard_pass_start(budget, 'pass-2', frames=345, model_calls=12)
     with pytest.raises(ValueError, match='measured stretch of 346 frames'):
         guard_pass_start(budget, 'pass-2', frames=346)
-    with pytest.raises(ValueError, match='6 model calls exceed the accepted ceiling of 5'):
-        guard_pass_start(budget, 'pass-2', frames=10, model_calls=6)
+    with pytest.raises(ValueError, match='13 model calls exceed the accepted ceiling of 12'):
+        guard_pass_start(budget, 'pass-2', frames=10, model_calls=13)
     with pytest.raises(ValueError, match='pass-3: pass has no budget'):
         guard_pass_start(budget, 'pass-3', frames=10)
     with pytest.raises(ValueError, match='positive integer'):
         guard_pass_start(budget, 'pass-2', frames=0)
+
+
+def test_run_time_counts_the_sampler_steps_and_provider_cost_against_the_ceiling(tmp_path, monkeypatch):
+    budget, declared = runtime_plan(tmp_path, monkeypatch, 345)
+    assert budget['passes'][1]['sampler'] == {'steps': 8, 'extra_evaluations': 0, 'model_calls': 8}
+    tight = copy.deepcopy(budget)
+    tight['passes'][1]['ceiling']['max_model_calls'] = 9
+    # 8 sampler steps + the action's 2 measured calls is 10: refused before the sampler is dispatched
+    driver = Driver(tight, declared, {'fixture.jerk': stretch(2, calls=2)})
+    with pytest.raises(ValueError, match='pass-2: 10 model calls exceed the accepted ceiling of 9'):
+        driver.run()
+    assert driver.dispatched == ['pass-1']

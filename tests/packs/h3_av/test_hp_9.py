@@ -48,7 +48,7 @@ STEPS = ('jerk_oracle', 'time_smear', 'exact_recover', 'audio_recover')
 JERK = 'mainodes_derope.jerk_oracle'
 FILLS = {
     'de-rope': {'duration': 5, 'prompt': 'A runner sprints along a beach, waves behind, surf and footsteps.',
-                'denoise_start': 0.55, 'max_frames': 345, 'max_model_calls': 5},
+                'denoise_start': 0.55, 'max_frames': 345, 'max_model_calls': 12},
     'refine': {'duration': 5, 'prompt': 'A runner sprints along a beach, waves behind, surf and footsteps.',
                'denoise_start': 0.55, 'refine_seed': 7},
 }
@@ -157,7 +157,7 @@ def test_the_derope_recipe_dry_runs_with_the_external_provider(tmp_path, monkeyp
     view = _view(result)
     second = view['passes'][1]
     assert second['actions'] == [{'id': 'jerk', 'action': JERK, 'after': 'base', 'emits': 'hold_map'}]
-    assert second['budget'] == {'max_frames': 345, 'max_model_calls': 5}
+    assert second['budget'] == {'max_frames': 345, 'max_model_calls': 12}
     assert {row['id'] for row in view['providers']} >= {f'mainodes_derope.{step}' for step in STEPS}
 
 
@@ -190,8 +190,8 @@ def test_a_cold_reader_follows_the_skill_to_a_derope_dry_run_and_reports_cost_an
     budget, transforms = view['budget'], view['media_transforms']
     report = {row['pass']: {'ceiling': row['ceiling'], 'planned_frames': row['planned']['frames'],
                             'model_calls': row['planned']['model_calls']} for row in budget['passes']}
-    assert report == {'base': {'ceiling': {'max_frames': 124, 'max_model_calls': 1}, 'planned_frames': 124, 'model_calls': 1},
-                      'derope': {'ceiling': {'max_frames': 345, 'max_model_calls': 5}, 'planned_frames': 345, 'model_calls': 1}}
+    assert report == {'base': {'ceiling': {'max_frames': 124, 'max_model_calls': 8}, 'planned_frames': 124, 'model_calls': 8},
+                      'derope': {'ceiling': {'max_frames': 345, 'max_model_calls': 12}, 'planned_frames': 345, 'model_calls': 8}}
     assert budget['totals']['frames'] == 469 and budget['consent']['ceilings']['derope'] == report['derope']['ceiling']
     soft = [row['provider'] for row in transforms if row['exactness'] == 'soft']
     exact = sorted(row['provider'] for row in transforms if row['exactness'] == 'exact')

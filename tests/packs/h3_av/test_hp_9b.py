@@ -51,7 +51,7 @@ CURVE = {'occurrence': 'curve'}
 DIAL = {'contribution': 'dial_library.sample', 'entry': 'synthetic'}
 SECONDS, WORLD = 2, 48
 FILL = {'duration': SECONDS, 'prompt': 'A rider turns and pedals on, tyres hissing.', 'denoise_start': 0.55,
-        'max_frames': 345, 'max_model_calls': 5}
+        'max_frames': 345, 'max_model_calls': 12}
 # one real-time moment (frame 10) is held ten times, so the second pass samples a longer run on the model grid
 HOLDS = [1] * 10 + [10] + [1] * (WORLD - 11)
 POINTS = (0, 5, 9, 10, 11, 23, 47)
@@ -213,7 +213,7 @@ def test_a_clock_typed_graph_literal_cannot_follow_a_retimed_pass(tmp_path, monk
     inputs = ProviderInputs(contributions=(model, jerk), selected=(model.id, jerk.id), admitted_actions=(JERK,),
                             parameters={**base.parameters, jerk.id: {}})
     stretched = {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'}, 'providers': [model.id],
-                 'budget': {'max_frames': 345, 'max_model_calls': 5},
+                 'budget': {'max_frames': 345, 'max_model_calls': 12},
                  'actions': [{'id': 'jerk', 'action': JERK, 'after': 'pass-1', 'emits': 'hold_map'}]}
     with pytest.raises(CompilationError, match="pass 'pass-2' is retimed by the hold map of action 'jerk'.*"
                                                "clock-typed parameter 'at'.*Carry the curve as audio"):
@@ -227,7 +227,7 @@ def test_a_rack_curve_cannot_restart_in_every_window_of_a_repeated_pass(tmp_path
     # one job-length curve would be read from its start by each window, contrary to HP-7
     records = [{'id': 'base', 'providers': ['dials.rack']},
                {'id': 'again', 'init': {'pass': 'base', 'output': 'decoded'}, 'providers': ['dials.rack'],
-                'budget': {'max_frames': 345, 'max_model_calls': 5}, 'repeat': {'count': 2, 'carry': 0}}]
+                'budget': {'max_frames': 345, 'max_model_calls': 40}, 'repeat': {'count': 2, 'carry': 0}}]
     job, prepared = _job(tmp_path, rack, records)
     with pytest.raises(CompilationError, match="pass 'again' cannot repeat: .*provider dials.rack carries curve "
                                                "audio .*one job-length input that would restart in every window"):
@@ -236,7 +236,7 @@ def test_a_rack_curve_cannot_restart_in_every_window_of_a_repeated_pass(tmp_path
 
 def _stretched(provider):
     return {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'}, 'providers': [provider],
-            'budget': {'max_frames': 345, 'max_model_calls': 5},
+            'budget': {'max_frames': 345, 'max_model_calls': 12},
             'actions': [{'id': 'jerk', 'action': JERK, 'after': 'pass-1', 'emits': 'hold_map'}]}
 
 

@@ -358,7 +358,7 @@ def _world_audio():
             'sample_rate': RATE}
 
 
-def _passes(max_frames=345, max_calls=5):
+def _passes(max_frames=345, max_calls=12):
     return [{'id': 'pass-1'},
             {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'}, 'sampling': {'seed': 12},
              'budget': {'max_frames': max_frames, 'max_model_calls': max_calls},
@@ -450,10 +450,10 @@ def test_the_derope_job_compiles_with_a_bounded_second_pass_and_a_dry_run(tmp_pa
     assert len(samplers) == 2 and result['capabilities']['pass_count'] == 2
     budget = result['capabilities']['budget']
     first, second = budget['passes']
-    assert second['ceiling'] == {'max_frames': 345, 'max_model_calls': 5} and second['declared'] is True
+    assert second['ceiling'] == {'max_frames': 345, 'max_model_calls': 12} and second['declared'] is True
     assert second['actions'] == [{'id': 'jerk', 'action': JERK, 'after': 'pass-1', 'emits': 'hold_map', 'provider': JERK}]
-    # the oracle reads a latent and runs no model: it adds one window and no model call to the pass's own sampler
-    assert second['planned']['windows'] == 1 and second['planned']['model_calls'] == 1
+    # the oracle reads a latent and runs no model: it adds one window and no model call to the pass's own eight sampler steps
+    assert second['planned']['windows'] == 1 and second['planned']['model_calls'] == 8
     assert second['planned']['scratch_bytes'] == 536870912 and first['declared'] is False
     assert budget['consent']['ceilings']['pass-2'] == second['ceiling']
     media = {row['provider']: row for row in result['socket_assembly']['media']}

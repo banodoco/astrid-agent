@@ -39,7 +39,7 @@
       {
         "name": "max_model_calls",
         "type": "integer",
-        "help": "The most model calls the second pass may make; this is the ceiling you consent to.",
+        "help": "The most model evaluations the second pass may make, which you consent to: one per sampler step, plus the extra evaluations each provider the pass names declares per step, plus its actions' declared calls. The dry run shows the planned total; a job whose plan is above this is refused before it starts, so raise it if you raise the steps.",
         "source": {
           "set": "max_model_calls"
         }

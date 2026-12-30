@@ -7,14 +7,17 @@ measured value is compared with the same ceilings before the next sampler runs.
 
 ``plan_pass_budgets`` is the dry run: per pass, the most frames and model calls
 a pass may use (its consented ceiling), what the admitted providers' workload
-declarations add to it, and the extra models they need. ``run_pass_actions``
-and ``guard_pass_start`` are its run-time halves.
+declarations add to it, and the extra models they need. A model call is one
+model evaluation: a sampler run makes one per step, and each provider named by
+the pass adds its declared ``footprint.cost`` evaluations per step on top.
+``run_pass_actions`` and ``guard_pass_start`` are its run-time halves.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
@@ -34,6 +37,19 @@ def _workload(owner: str, fields: Mapping[str, Any], what: str) -> Mapping[str, 
     return workload
 
 
+def _extra_evaluations(owner: str, footprints: Mapping[str, Any], steps: int) -> int:
+    """Evaluations a provider's declared footprint cost adds to a pass of ``steps`` steps.
+
+    Cost is declared per step of the job, as one scalar or one value per job
+    step; a pass with another step count reads the value at the same point of
+    the schedule. A fractional total rounds up, so the bound never undercounts.
+    """
+    if owner not in footprints:
+        raise ValueError(f'{owner}: the admitted snapshot records no footprint, so its model evaluations are unbounded')
+    cost = footprints[owner]['cost']
+    return math.ceil(sum(cost[index * len(cost) // steps] for index in range(steps)))
+
+
 def plan_pass_budgets(passes: Sequence[DeclaredPass], document: Mapping[str, Any], *, frames: int) -> dict[str, Any]:
     """Bound each declared pass before claim, or refuse the job.
 
@@ -41,6 +57,12 @@ def plan_pass_budgets(passes: Sequence[DeclaredPass], document: Mapping[str, Any
     frame count of an ordinary pass. A pass that consumes an action's hold map
     cannot know its length until the action has run, so it must declare
     ``budget.max_frames`` and is planned at that ceiling.
+
+    A pass's model calls are counted as evaluations: one per sampler step
+    (``sampling.steps``), plus the extra evaluations the footprint cost of each
+    provider the pass names adds per step, plus each action's declared calls.
+    Raising a pass's steps therefore raises its planned calls and can push it
+    past ``budget.max_model_calls``, which refuses the job before claim.
 
     A pass that declares ``repeat`` runs ``count`` windows of ``frames`` each, so
     its own work and every workload it pulls in are multiplied by ``count``
@@ -50,6 +72,7 @@ def plan_pass_budgets(passes: Sequence[DeclaredPass], document: Mapping[str, Any
     """
     providers = {row['id']: row['fields'] for row in document['providers']}
     selected = set(document['selected'])
+    footprints = document.get('footprints', {})
     owners: dict[str, str] = {}
     for identifier in sorted(selected):
         for action in providers.get(identifier, {}).get('actions', ()):
@@ -70,7 +93,14 @@ def plan_pass_budgets(passes: Sequence[DeclaredPass], document: Mapping[str, Any
             repeat = plan_windows(declared.repeat.count, declared.repeat.carry, size, declared.sampling['seed'],
                                   path=f'pass {declared.id}.repeat')
         work = dict.fromkeys(WORK_KEYS, 0)
-        work['frames'], work['model_calls'] = size, 1  # the pass's own sampler run
+        steps = declared.sampling['steps']  # one model evaluation per step of the pass's own sampler run
+        extra = 0
+        for owner in declared.providers:
+            if owner not in selected:
+                raise ValueError(f'{declared.id}: provider {owner} is not selected')
+            extra += _extra_evaluations(owner, footprints, steps)
+        sampler = {'steps': steps, 'extra_evaluations': extra, 'model_calls': steps + extra}
+        work['frames'], work['model_calls'] = size, sampler['model_calls']
         models: dict[str, Any] = {}
         sources = []
 
@@ -89,8 +119,6 @@ def plan_pass_budgets(passes: Sequence[DeclaredPass], document: Mapping[str, Any
             sources.append({'provider': owner, 'for': what, 'workload': {key: load[key] for key in WORK_LOAD_KEYS}})
 
         for owner in declared.providers:
-            if owner not in selected:
-                raise ValueError(f'{declared.id}: provider {owner} is not selected')
             add(owner, size, f'pass {declared.id}', bounded=True)
         resolved = []
         for action in declared.actions:
@@ -114,14 +142,17 @@ def plan_pass_budgets(passes: Sequence[DeclaredPass], document: Mapping[str, Any
                                  f"({size} each), exceeding the consented ceiling of {ceiling['max_frames']}")
             raise ValueError(f"{declared.id}: planned {work['frames']} frames exceed the consented ceiling of {ceiling['max_frames']}")
         if work['model_calls'] > ceiling['max_model_calls']:
+            each = work['model_calls'] // (repeat.count if repeat is not None else 1)
+            parts = (f"{steps} sampler steps + {extra} provider evaluations + "
+                     f"{each - sampler['model_calls']} declared workload calls")
             if repeat is not None:
                 raise ValueError(f"{declared.id}: repeat of {repeat.count} windows plans {work['model_calls']} model "
-                                 f"calls ({work['model_calls'] // repeat.count} each), exceeding the consented ceiling "
+                                 f"calls ({each} each: {parts}), exceeding the consented ceiling "
                                  f"of {ceiling['max_model_calls']}")
             raise ValueError(f"{declared.id}: planned {work['model_calls']} model calls exceed the consented ceiling of "
-                             f"{ceiling['max_model_calls']}")
+                             f"{ceiling['max_model_calls']} ({parts})")
         row = {'pass': declared.id, 'declared': declared_ceiling, 'ceiling': ceiling, 'planned': work,
-               'actions': resolved, 'sources': sources,
+               'sampler': sampler, 'actions': resolved, 'sources': sources,
                'models': [models[key] for key in sorted(models)]}
         if repeat is not None:
             row['repeat'] = repeat.record()
@@ -201,6 +232,8 @@ def run_pass_actions(budget: Mapping[str, Any], declared: DeclaredPass, outputs:
         raise ValueError(f'{declared.id}: pass has no budget')
     loads = {row['id']: row for row in plan['actions']}
     sources = {row['for']: row['workload'] for row in plan['sources']}
+    # The pass's own evaluations, every window of it: sampler steps plus provider cost.
+    own = plan['sampler']['model_calls'] * (plan['repeat']['count'] if 'repeat' in plan else 1)
     results: dict[str, ActionResult] = {}
     calls = 0
     for action in declared.actions:
@@ -226,7 +259,7 @@ def run_pass_actions(budget: Mapping[str, Any], declared: DeclaredPass, outputs:
         if emitted.kind == 'hold_map':
             world = hold_map_frame_map(emitted.data, path=action.id)
             clock = SampledClock.padded(world, canvas_frames=world[-1] + 1, path=action.id, grid=grid)
-            guard_pass_start(budget, declared.id, frames=len(clock.reads), model_calls=1 + calls)
+            guard_pass_start(budget, declared.id, frames=len(clock.reads), model_calls=own + calls)
         results[action.id] = ActionResult(action.id, emitted.kind, emitted.data, clock)
-    guard_pass_start(budget, declared.id, model_calls=1 + calls)
+    guard_pass_start(budget, declared.id, model_calls=own + calls)
     return results

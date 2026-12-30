@@ -21,14 +21,16 @@ from tests.packs.h3_av.test_socket_assembly import _admit_fixture
 
 W = 124  # smallest_h3_run_at_least(124): an ordinary pass's sampled frames
 EMPTY = {'providers': [], 'selected': []}
-BUDGET = {'max_frames': 372, 'max_model_calls': 3}
+STEPS = 8  # sampler steps of every pass: one model call each
+BUDGET = {'max_frames': 372, 'max_model_calls': 3 * STEPS}  # three windows
 HOLD_MAP = {'id': 'jerk', 'action': 'fixture.jerk', 'after': 'pass-1', 'emits': 'hold_map'}
 WORKLOAD = {'windows': 2, 'model_calls': 1, 'pixels': 100, 'tiles': 4, 'scratch_bytes': 1000}
 
 
 def _repeat(count=3, carry=0, budget=BUDGET):
     return resolve_declared_passes(
-        [{'id': 'pass-1', 'budget': budget, 'repeat': {'count': count, 'carry': carry}}], {'seed': 11})
+        [{'id': 'pass-1', 'budget': budget, 'repeat': {'count': count, 'carry': carry}}],
+        {'seed': 11, 'steps': STEPS})
 
 
 def _clip_outputs(plan, clip):
@@ -215,17 +217,19 @@ def test_the_planner_reports_a_single_repeated_pass():
 def test_three_affordable_windows_above_the_consent_are_refused_together():
     with pytest.raises(ValueError, match='pass-1: repeat of 3 windows plans 372 frames \\(124 each\\), '
                                          'exceeding the consented ceiling of 300'):
-        plan_pass_budgets(_repeat(budget={'max_frames': 300, 'max_model_calls': 3}), EMPTY, frames=W)
-    with pytest.raises(ValueError, match='pass-1: repeat of 3 windows plans 3 model calls \\(1 each\\), '
-                                         'exceeding the consented ceiling of 2'):
-        plan_pass_budgets(_repeat(budget={'max_frames': 372, 'max_model_calls': 2}), EMPTY, frames=W)
+        plan_pass_budgets(_repeat(budget={'max_frames': 300, 'max_model_calls': 24}), EMPTY, frames=W)
+    with pytest.raises(ValueError, match='pass-1: repeat of 3 windows plans 24 model calls \\(8 each: '
+                                         '8 sampler steps \\+ 0 provider evaluations \\+ 0 declared workload calls\\), '
+                                         'exceeding the consented ceiling of 23'):
+        plan_pass_budgets(_repeat(budget={'max_frames': 372, 'max_model_calls': 23}), EMPTY, frames=W)
 
 
 def test_a_repeated_pass_plans_the_total_and_shows_its_windows():
     budget = plan_pass_budgets(_repeat(carry=17), EMPTY, frames=W)
     row, = budget['passes']
     assert row['planned']['frames'] == 3 * W == 372
-    assert row['planned']['model_calls'] == 3
+    assert row['planned']['model_calls'] == 3 * STEPS
+    assert row['sampler'] == {'steps': STEPS, 'extra_evaluations': 0, 'model_calls': STEPS}
     assert row['ceiling'] == BUDGET and row['declared'] is True
     assert row['repeat'] == plan_windows(3, 17, W, 11, path='pass-1.repeat').record()
     assert [window['index'] for window in row['repeat']['windows']] == [0, 1, 2]
@@ -237,10 +241,11 @@ def test_a_repeated_pass_plans_the_total_and_shows_its_windows():
 
 def test_consent_covers_the_window_count_and_is_unchanged_without_repeat():
     def digest(count):
-        declared = _repeat(count=count, budget={'max_frames': 800, 'max_model_calls': 5})
+        declared = _repeat(count=count, budget={'max_frames': 800, 'max_model_calls': 40})
         return plan_pass_budgets(declared, EMPTY, frames=W)['consent']['digest']
     assert digest(3) != digest(4)  # same ceilings, a different consented count
-    declared = resolve_declared_passes([{'id': 'pass-1'}, {'id': 'pass-2', 'budget': BUDGET}], {'seed': 11})
+    declared = resolve_declared_passes([{'id': 'pass-1'}, {'id': 'pass-2', 'budget': BUDGET}],
+                                       {'seed': 11, 'steps': STEPS})
     consent = plan_pass_budgets(declared, EMPTY, frames=W)['consent']
     assert 'repeats' not in consent
     # the pre-change formula: only the ceilings, exactly as before repeat existed
@@ -250,12 +255,13 @@ def test_consent_covers_the_window_count_and_is_unchanged_without_repeat():
 
 def test_each_window_repeats_the_work_the_pass_pulls_in():
     document = {'providers': [{'id': 'fixture.jerk', 'fields': {'workload': WORKLOAD, 'sockets': ()}}],
-                'selected': ['fixture.jerk']}
+                'selected': ['fixture.jerk'], 'footprints': {'fixture.jerk': {'cost': [1.0] * STEPS}}}
     declared = resolve_declared_passes(
-        [{'id': 'pass-1', 'budget': {'max_frames': 372, 'max_model_calls': 9}, 'providers': ['fixture.jerk'],
-          'repeat': {'count': 3, 'carry': 0}}], {'seed': 11})
+        [{'id': 'pass-1', 'budget': {'max_frames': 372, 'max_model_calls': 54}, 'providers': ['fixture.jerk'],
+          'repeat': {'count': 3, 'carry': 0}}], {'seed': 11, 'steps': STEPS})
     row, = plan_pass_budgets(declared, document, frames=W)['passes']
-    assert row['planned'] == {'frames': 372, 'windows': 6, 'model_calls': 9,
+    # per window: 8 sampler steps + 8 provider evaluations + 2 declared workload calls, three times
+    assert row['planned'] == {'frames': 372, 'windows': 6, 'model_calls': 3 * (STEPS + STEPS + 2),
                                'pixels': W * 100 * 2 * 3, 'tiles': W * 4 * 2 * 3,
                                'scratch_bytes': 1000}  # scratch is a peak, not a sum
     assert row['sources'][0]['workload'] == {'windows': 2, 'model_calls': 1, 'pixels': 100, 'tiles': 4,
@@ -265,7 +271,7 @@ def test_each_window_repeats_the_work_the_pass_pulls_in():
 def test_a_declared_repeat_pass_is_planned_by_a_full_compile(tmp_path):
     record = [{'id': 'pass-1'},
               {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'},
-               'budget': {'max_frames': 372, 'max_model_calls': 3}, 'repeat': {'count': 3, 'carry': 17}}]
+               'budget': {'max_frames': 372, 'max_model_calls': 24}, 'repeat': {'count': 3, 'carry': 17}}]
     result, _ = _compile(tmp_path, record)
     budget = result['capabilities']['budget']
     first, second = budget['passes']
@@ -278,7 +284,7 @@ def test_a_declared_repeat_pass_is_planned_by_a_full_compile(tmp_path):
 
 # --- part B: repeat windows compiled into the sampled graph ---
 
-RUN_BUDGET = {'max_frames': 117, 'max_model_calls': 3}  # three windows of the sampled run
+RUN_BUDGET = {'max_frames': 117, 'max_model_calls': 24}  # three windows of the sampled run
 WINDOW = 39  # smallest_h3_run_at_least(24): the sampled frames of one window
 
 
@@ -458,7 +464,7 @@ def test_repeat_refusals_name_the_pass_and_the_totals(tmp_path):
         _compile(tmp_path, [{'id': 'pass-1', 'repeat': {'count': 3, 'carry': 17}}])
     with pytest.raises(CompilationError, match='pass-1: repeat of 3 windows plans 117 frames '
                                              '\\(39 each\\), exceeding the consented ceiling of 78'):
-        _compile(tmp_path, [_repeat_pass(budget={'max_frames': 78, 'max_model_calls': 3})])
+        _compile(tmp_path, [_repeat_pass(budget={'max_frames': 78, 'max_model_calls': 24})])
     with pytest.raises(CompilationError, match='carry must be an integer from 0 to 38'):
         _compile(tmp_path, [_repeat_pass(carry=WINDOW)])
 

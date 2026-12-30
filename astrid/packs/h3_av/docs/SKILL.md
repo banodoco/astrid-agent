@@ -115,7 +115,11 @@ pass's output. A provider comes from an installed pack the host admits; using
 one edits nothing in H3. To edit placed footage then re-denoise it, declare
 `edit: carry` on the later pass: only the edit's own mask changes again. A masked edit
 without it, and a continuation, still take two jobs. In the dry run, `build_plan.resolved_job_view.budget` lists
-each pass's ceiling of frames and model calls against its planned work, and
+each pass's ceiling of frames and model calls against its planned work. A model
+call is one model evaluation, so a pass plans one call per sampler step, plus the
+extra evaluations each provider it names declares per step (`footprint.cost`) and
+its actions' declared calls: a 200-step pass plans far more than an 8-step one, and
+raising `steps` past the pass's `max_model_calls` refuses the job before claim.
 `build_plan.resolved_job_view.media_transforms` marks each transform exact or
 soft. A stretch can grow a pass far past the clip: set the ceiling you will pay
 for. Kept frames come from the source; recovered audio is soft, an approximation
