@@ -13,7 +13,7 @@ from astrid.core.element.catalog import _element_revision
 from astrid.core.element.registry import load_default_registry
 from astrid.core.rendering.verified_source import PreparedTimelineInputs, SOURCE_ENV
 from astrid.packs.rendering.actions.render.task_adapter import (
-    CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY, execute_clip_task,
+    CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY, CLIP_OUTPUTS, execute_clip_task,
 )
 from astrid.sdk.invocation import invoke_host_clip_render
 from runtime_protocol.errors import LeaseError
@@ -264,6 +264,37 @@ def test_preview_and_full_share_trimmed_frames_and_reuse_only_matching_quality(c
         assert frames[-1].getpixel((14, 20))[3] <= 2
 
 
+def test_unrelated_edit_keeps_the_checked_identity_and_reuses_the_settled_copy(clip_case):
+    case = clip_case
+    case.request("first")
+    identity, _ = case.run(CLIP_CHECK_CAPABILITY)
+    case.request("first")
+    case.run(CLIP_COPY_CAPABILITY)
+    # A different track and an unrelated clip change the saved revision and the
+    # whole snapshot, but nothing this clip draws against.
+    case.config["tracks"].append({"id": "other", "kind": "visual", "label": "Other"})
+    case.config["clips"].append(_clip("clip-2", 2, track="other"))
+    case.publish("revision-2")
+    assert case.request("second")["phase"] == "check"
+    again, _ = case.run(CLIP_CHECK_CAPABILITY)
+    assert again == identity
+    reused = case.request("second")
+    assert reused["revision_id"] == "revision-2"
+    assert reused["phase"] == "complete" and reused["copy"]["current"] is True
+    assert reused["copy"]["render_identity"] == identity
+
+
+def test_a_change_to_the_clip_itself_changes_its_checked_identity(clip_case):
+    case = clip_case
+    case.request("first")
+    identity, _ = case.run(CLIP_CHECK_CAPABILITY)
+    case.config["clips"][0]["params"]["color"] = [1, 2, 3, 255]
+    case.publish("revision-2")
+    case.request("second")
+    changed, _ = case.run(CLIP_CHECK_CAPABILITY)
+    assert changed != identity
+
+
 @pytest.mark.parametrize("quality", ["unknown", "", None, 1, True, []])
 def test_host_refuses_unknown_quality_before_admission(clip_case, quality):
     from astrid.sdk.exceptions import CapabilityValidationError
@@ -271,3 +302,15 @@ def test_host_refuses_unknown_quality_before_admission(clip_case, quality):
     with pytest.raises(CapabilityValidationError, match="quality"):
         clip_case.request(quality=quality)
     assert clip_case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+
+
+def test_managed_copy_is_declared_still_only_for_safari_with_no_mov_variant():
+    """Retain the limitation until a MOV variant is proved in a real WebKit Player."""
+    import yaml
+
+    manifest = yaml.safe_load((Path(__file__).parents[3] / "astrid/packs/rendering/pack.yaml").read_text())
+    outputs = manifest["actions"]["clip_copy"]["outputs"]
+    assert {o["name"]: o["path_template"] for o in outputs} == {
+        name: "{out}/" + filename for name, filename in CLIP_OUTPUTS.items()}
+    assert CLIP_OUTPUTS == {"clip_copy": "clip.webm", "contact_sheet": "contact-sheet.png"}
+    assert not any(o["path_template"].lower().endswith((".mov", ".mp4")) for o in outputs)

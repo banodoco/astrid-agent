@@ -4,6 +4,7 @@ Run against the Runtime CR-3d tip. The unchanged runtime.lock.json remains the
 orchestrator's integration pin, so the two-tip hosted run is a joined claim.
 """
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ import runtime_protocol
 
 from runtime_protocol.daemon import RuntimeDaemon
 from runtime_protocol.door import DoorConfig
+from runtime_protocol.errors import RuntimeErrorBase
+from runtime_protocol.service import RuntimeService
 from runtime_protocol.store import RealmStore
 from tests.packs.rendering.test_clip_render import _lease
 from tests.packs.rendering.test_clip_render_host import ClipCase
@@ -88,20 +91,27 @@ def test_http_clip_request_runs_shared_check_copy_and_returns_managed_objects(cl
 def test_http_missing_stale_revision_and_caller_authority_are_refused(clip_http):
     world, case = clip_http, clip_http.case
     selector = {"project": case.project, "revision": "revision-1", "clip": "clip-1"}
-    for body, status in (({"project": case.project, "clip": "clip-1"}, 422),
-                         ({**selector, "revision": "missing"}, 404)):
-        reply = world.request(body=body)
-        assert reply.status == status, reply.body
-    for field in ("timeline_snapshot", "timeline_snapshot_ref", "timeline_authority", "renderer_pack_digest",
-                  "expected_identity", "current", "inputs"):
-        reply = world.request(body={**selector, field: "forged"})
-        assert reply.status == 422, reply.body
+    # Both routes hand the parsed body to the freeze unchanged, so a missing
+    # selector field or a caller-supplied authority field is refused before
+    # anything indexes or projects it. The render route and the lookup route
+    # share one handler, so each refusal is checked on both.
+    for lookup in (False, True):
+        for missing in ("project", "revision", "clip"):
+            reply = world.request(body={k: v for k, v in selector.items() if k != missing}, lookup=lookup)
+            assert reply.status == 422, reply.body
+        unknown = world.request(body={**selector, "revision": "missing"}, lookup=lookup)
+        assert unknown.status == 404, unknown.body
+        for field in ("timeline_snapshot", "timeline_snapshot_ref", "timeline_authority", "renderer_pack_digest",
+                      "expected_identity", "current", "inputs"):
+            reply = world.request(body={**selector, field: "forged"}, lookup=lookup)
+            assert reply.status == 422, reply.body
     case.publish("revision-2")
-    stale = world.request(body=selector)
-    assert stale.status == 409, stale.body
     other = case.service.create_project({"slug": "other", "name": "Other"}, idempotency_key="other")
-    foreign = world.request(body={**selector, "project": other["id"], "revision": "revision-2"})
-    assert foreign.status == 404, foreign.body
+    for lookup in (False, True):
+        stale = world.request(body=selector, lookup=lookup)
+        assert stale.status == 409, stale.body
+        foreign = world.request(body={**selector, "project": other["id"], "revision": "revision-2"}, lookup=lookup)
+        assert foreign.status == 404, foreign.body
     assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
 
 
@@ -158,71 +168,121 @@ def test_http_preview_quality_round_trip_and_full_isolation(clip_http):
     assert world.ok("preview", body=body)["copy"] == preview["copy"]
 
 
-def _schedule_preview(case):
-    """Run Runtime's own scheduler for the saved revision, as an accepted commit does."""
-    service = case.service
-    from astrid.sdk.invocation import invoke_host_clip_preview, invoke_host_clip_render
-    service.register_clip_hosts(clip=invoke_host_clip_render, preview=invoke_host_clip_preview)
-    payload = json.loads(service.store.conn.execute(
-        "SELECT payload_json FROM parent_composition_revisions WHERE id=?", (case.revision,)).fetchone()[0])
-    [(clip, key)] = service._element_preview_targets(payload)
-    service._advance_element_preview(project_id=case.project, timeline_id="timeline-1",
-                                     revision_id=case.revision, clip=clip, admission_key=key)
-    return key
+def test_unadmitted_owner_refusal_is_a_capability_error_and_leaves_eligible_clip_admissible(pack, tmp_path, monkeypatch):
+    from astrid.sdk.exceptions import CapabilityValidationError
+    from astrid.sdk.invocation import invoke_host_clip_preview
+
+    root = tmp_path / "realm"
+    RealmStore.initialize(root).close()
+    service = RuntimeService(root)
+    try:
+        case = ClipCase(service, pack, tmp_path, monkeypatch)
+        refused = copy.deepcopy(case.config["clips"][0])
+        refused.update({"id": "clip-2", "at": 3})
+        refused["elementRef"] = {"packId": "py_fixture_unadmitted", "kind": "effect", "id": "py-square", "revision": "r"}
+        case.config["clips"].append(refused)
+        case.publish("revision-2")
+
+        def preview(clip):
+            return invoke_host_clip_preview(case.client, snapshot=case.snapshot, authority=case.authority,
+                clip=clip, quality="preview", admission_key=f"preview-{clip}", submit=case.submit)
+
+        with pytest.raises(CapabilityValidationError, match="not an admitted source pack") as caught:
+            preview("clip-2")
+        # Runtime's commit and settlement paths only isolate RuntimeErrorBase;
+        # they must also isolate this installed-SDK refusal, which is not one.
+        assert not isinstance(caught.value, RuntimeErrorBase)
+        assert service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+        eligible = preview("clip-1")
+        assert eligible["phase"] == "check" and eligible["task"]["state"] == "queued"
+        assert service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+    finally:
+        service.close()
 
 
-def _task_count(case):
-    return case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+def _tasks(service):
+    return service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
 
 
-def _preview_body(case):
-    return {"project": case.project, "revision": case.revision, "clip": "clip-1", "quality": "preview"}
+def _admit_preview(case, *, key="preview-clip-1"):
+    """Advance the automatic element preview one accepted commit schedules.
+
+    The pinned Runtime (989517bdc9) predates its per-commit preview scheduler, so
+    this calls the installed SDK entry such a commit uses, exactly as the accepted
+    R1.1 mitigation drives the real host instead of Runtime's unlanded internals.
+    """
+    from astrid.sdk.invocation import invoke_host_clip_preview
+    return invoke_host_clip_preview(case.client, snapshot=case.snapshot, authority=case.authority,
+        clip="clip-1", quality="preview", admission_key=key, submit=case.submit)
 
 
-def test_http_preview_request_follows_scheduled_check_and_copy_without_new_tasks(clip_http):
-    world, case = clip_http, clip_http.case
-    body = _preview_body(case)
-    _schedule_preview(case)
-    [scheduled] = case.service.store.conn.execute("SELECT id FROM tasks").fetchall()
-    for key, lookup in (("lookup", True), ("explicit", False)):
-        seen = world.ok(key, lookup=lookup, body=body)
-        assert seen["phase"] == "check" and seen["task"]["task_id"] == scheduled["id"]
+def _preview_lookup(case, *, key="preview-clip-1"):
+    """Read that scheduled attempt through the shared lookup path, admitting nothing new."""
+    from astrid.sdk.invocation import invoke_host_clip_render
+    return invoke_host_clip_render(case.client, snapshot=case.snapshot, authority=case.authority,
+        clip="clip-1", quality="preview", submit=case.submit, idempotency_key=key, lookup_only=True)
+
+
+@pytest.fixture
+def preview_case(pack, tmp_path, monkeypatch):
+    root = tmp_path / "realm"
+    RealmStore.initialize(root).close()
+    service = RuntimeService(root)
+    try:
+        yield ClipCase(service, pack, tmp_path, monkeypatch)
+    finally:
+        service.close()
+
+
+def test_host_preview_observes_scheduled_check_and_copy_without_new_tasks(preview_case):
+    case = preview_case
+    # The commit scheduled exactly one preview check. Every later request must
+    # observe that durable task rather than launching a separate check and stopping.
+    scheduled = _admit_preview(case)
+    assert scheduled["phase"] == "check" and scheduled["task"]["state"] == "queued"
+    [row] = case.service.store.conn.execute("SELECT id FROM tasks").fetchall()
+    for seen in (_admit_preview(case), _preview_lookup(case)):
+        assert seen["phase"] == "check" and seen["task"]["task_id"] == row["id"]
+    assert _tasks(case.service) == 1
     case.run(CLIP_CHECK_CAPABILITY)
     # A settled check completes a lookup even though no copy exists yet.
-    looked = world.ok("lookup", lookup=True, body=body)
+    looked = _preview_lookup(case)
     assert looked["phase"] == "complete" and looked["copy"] is None
     assert looked["task"]["capability_id"] == CLIP_CHECK_CAPABILITY
-    copying = world.ok("explicit", body=body)
+    # The explicit step follows the current automatic attempt into its copy...
+    copying = _admit_preview(case)
     assert copying["phase"] == "copy" and copying["copy"] is None
     assert copying["task"]["capability_id"] == CLIP_COPY_CAPABILITY
+    assert _admit_preview(case)["task"]["task_id"] == copying["task"]["task_id"]
+    assert _tasks(case.service) == 2
     case.run(CLIP_COPY_CAPABILITY)
-    for key, lookup in (("lookup", True), ("explicit", False)):
-        finished = world.ok(key, lookup=lookup, body=body)
-        assert finished["phase"] == "complete" and finished["copy"]["current"] is True
-    assert _task_count(case) == 2
+    # ...and both entries settle on the same current copy without a duplicate.
+    for seen in (_preview_lookup(case), _admit_preview(case)):
+        assert seen["phase"] == "complete" and seen["copy"]["current"] is True
+    assert _tasks(case.service) == 2
 
 
 @pytest.mark.parametrize("stage", ["check", "copy"])
 @pytest.mark.parametrize("ending", ["failed", "cancelled"])
-def test_http_preview_request_reports_scheduled_failure_or_cancellation_without_retry(clip_http, stage, ending):
-    world, case = clip_http, clip_http.case
-    body = _preview_body(case)
-    _schedule_preview(case)
+def test_host_preview_follows_scheduled_failure_or_cancellation_without_retry(preview_case, stage, ending):
+    case = preview_case
+    assert _admit_preview(case)["phase"] == "check"
     if stage == "copy":
         case.run(CLIP_CHECK_CAPABILITY)
+        assert _admit_preview(case)["phase"] == "copy"
     claim = case.claim(CLIP_CHECK_CAPABILITY if stage == "check" else CLIP_COPY_CAPABILITY)
     if ending == "failed":
         case.service.fail_attempt(claim["attempt_id"], {**_lease(claim),
             "error": {"code": "executor_failed", "message": "fixture failure"}}, idempotency_key="fail-scheduled")
     else:
         case.service.cancel_task_canonical(claim["task_id"], idempotency_key="cancel-scheduled")
-    tasks = _task_count(case)
-    for key, lookup in (("lookup", True), ("explicit", False), ("explicit", False)):
-        seen = world.ok(key, lookup=lookup, body=body)
-        if lookup and stage == "copy":
+    tasks = _tasks(case.service)
+    for lookup_only in (True, False, False):
+        seen = _preview_lookup(case) if lookup_only else _admit_preview(case)
+        if lookup_only and stage == "copy":
             # The lookup only reads its settled check; the copy's ending is the explicit step's to report.
             assert seen["phase"] == "complete" and seen["copy"] is None
         else:
             assert seen["task"]["task_id"] == claim["task_id"]
             assert seen["phase"] == stage and seen["task"]["state"] == ending
-        assert _task_count(case) == tasks
+        assert _tasks(case.service) == tasks
