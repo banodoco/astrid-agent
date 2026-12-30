@@ -1,0 +1,170 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Recorder take",
+  "description": "One take added to Astrid: the script it was read from, the exact words shown while it was recorded, the marks of its card visits in the take's own media, and what the browser reported about the sound. The pack checks what this schema cannot: that every mark names a prompt, that the marks are in order and inside the take's own length, that no two items share an id, and that every number is in range.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "subject", "script_version", "recorded_at", "capture", "completion", "media", "generation", "duration_seconds", "audio", "prompts", "marks", "archived_at"],
+  "properties": {
+    "schema": {
+      "description": "Content marker: <pack_id>.<format>/v<format_version>, exactly as pack.yaml declares it.",
+      "const": "recorder.take/v1"
+    },
+    "subject": {
+      "description": "The script this take was read from. A take belongs to one script record; it is never a copy of it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": { "const": "record" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "script_version": {
+      "description": "The version of that script when the words below were copied. Reading the take never re-reads the script; this is what the person saw.",
+      "type": "integer"
+    },
+    "recorded_at": {
+      "description": "When the capture finished, as an ISO 8601 time. Takes of one item are listed newest first by this.",
+      "type": "string",
+      "maxLength": 40
+    },
+    "capture": {
+      "description": "One main recording per take: camera video with sound, or a voice-only WAV.",
+      "enum": ["camera", "voice"]
+    },
+    "completion": {
+      "description": "`partial` when the capture stopped early and kept what had been written.",
+      "enum": ["complete", "partial"]
+    },
+    "media": {
+      "description": "The bytes the take was imported as: a typed reference, never a path and never a copy.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": { "const": "media" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "generation": {
+      "description": "The generation this take was made from, when the agent made it rather than the creator. `null` for a recording.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["kind", "id", "variant"],
+      "properties": {
+        "kind": { "const": "generation" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "variant": { "type": ["string", "null"], "maxLength": 200 }
+      }
+    },
+    "duration_seconds": {
+      "description": "How long the take's own media is. Every mark sits inside it, and this is the length the timeline places.",
+      "type": "number"
+    },
+    "audio": {
+      "description": "What the take asked of the microphone and what the browser reported it wrote. A value the browser never reported is the string \"unavailable\" — never the value that was asked for, which is why the pack refuses any other string. Uncompressed PCM reports its bit rate as unavailable, having no such setting.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requested_bits_per_second", "reported_bits_per_second", "sample_rate"],
+      "properties": {
+        "requested_bits_per_second": {
+          "description": "The audio bit rate the capture asked for, e.g. 256000, or \"unavailable\" when it asked for none.",
+          "type": ["integer", "string"]
+        },
+        "reported_bits_per_second": {
+          "description": "What the recorder reported it wrote, which the browser may set itself.",
+          "type": ["integer", "string"]
+        },
+        "sample_rate": {
+          "description": "The audio track's own rate in Hz.",
+          "type": ["integer", "string"]
+        }
+      }
+    },
+    "prompts": {
+      "description": "One entry per card visit, in the order they were shown, with at least one entry. `lines` and `points` are copies of what was on screen, so a later edit to the script, or a deleted card, cannot change what a take says was read.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "card_id", "pickup_id", "lines", "points"],
+        "properties": {
+          "id": {
+            "description": "The id of this visit, known before the first byte was written and shared with the visit's mark.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "card_id": {
+            "description": "The card this visit showed, as the script had it.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "pickup_id": {
+            "description": "The pickup this visit read, or `null` for the card as written.",
+            "type": ["string", "null"],
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "lines": {
+            "description": "The words read on this visit, copied, in the order they were shown: at least one.",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 200,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "label", "text"],
+              "properties": {
+                "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+                "label": { "type": "string", "maxLength": 32 },
+                "text": { "type": "string", "maxLength": 2000 }
+              }
+            }
+          },
+          "points": {
+            "description": "What to land on this visit, copied.",
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "text", "emphasis"],
+              "properties": {
+                "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+                "text": { "type": "string", "maxLength": 500 },
+                "emphasis": { "type": ["string", "null"], "maxLength": 200 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "marks": {
+      "description": "One entry per card visit that was captured: seconds in the take's own media, never seconds of the script. The recorder knows when a card was shown, not when a line was spoken.",
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "prompt_id", "start", "end"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+          "prompt_id": {
+            "description": "The visit this mark covers; the pack checks that the take has it.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "start": { "type": "number" },
+          "end": { "type": "number" }
+        }
+      }
+    },
+    "archived_at": {
+      "description": "Null while the take is in use; otherwise when it was archived. Archiving never removes the take or its media.",
+      "type": ["string", "null"],
+      "maxLength": 40
+    }
+  }
+}
