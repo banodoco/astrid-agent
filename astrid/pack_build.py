@@ -73,8 +73,11 @@ def build_pack_assets(request: BuildRequest) -> BuildResult:
             return {"version": 1, "ok": True, "pack_id": pack_id, "source_digest": request["source_digest"], "artifact_manifest": None}
         if not _relative(entry) or not entry.endswith(".tsx") or not isinstance(manifest, dict):
             return invalid()
-        if not {"id", "version", "label", "apiVersion", "contributions"}.issubset(manifest) or not all(isinstance(manifest[k], str) and manifest[k] for k in ("id", "version", "label")) or type(manifest["apiVersion"]) is not int or manifest["apiVersion"] < 1 or not isinstance(manifest["contributions"], list):
-            return invalid()
+        # The editor's own manifest rules, the ones `packs validate` and `packs add` already applied.
+        from astrid.core.pack.editor_manifest import manifest_problems
+        problems = manifest_problems(manifest)
+        if problems:
+            return _error(pack_id, "invalid_manifest", problems[0], "Fix the extension manifest and add the pack again.")
         source = root / entry
         if not source.is_file() or source.resolve() != source:
             return invalid()

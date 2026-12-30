@@ -45,7 +45,7 @@ class PackBuildTests(unittest.TestCase):
             dest = self.root / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(pack / name, dest)
-        self.manifest = {'id': 'example.effect', 'version': '1.0.0', 'label': 'Example', 'apiVersion': 1, 'contributions': []}
+        self.manifest = {'id': 'example.effect', 'version': '1.0.0', 'label': 'Example', 'apiVersion': 1, 'publisher': 'Example', 'license': 'MIT', 'contributions': []}
         (self.root / 'entry.tsx').write_text('''import {defineExtension} from '@astrid/editor-sdk';
 const manifest = %s;
 export default defineExtension({manifest, activate(ctx) {
@@ -127,6 +127,20 @@ export default defineExtension({manifest, activate(ctx) {
         self.request['entry'] = None
         self.request['extension_manifest'] = None
         self.assertIsNone(self.build()['artifact_manifest'])
+
+    def test_a_manifest_the_editor_would_refuse_is_refused_before_building(self):
+        for patch, reason in (
+            ({'apiVersion': 1.0}, 'apiVersion must be 1, written as an integer'),
+            ({'contributions': [{'id': 'example.view', 'kind': 'panel'}] * 2}, "twice for kind 'panel'"),
+            ({'contributions': [{'id': 'example.view', 'kind': 'panel', 'placement': 'sidebar'}]}, 'placement must be one of'),
+            ({'publisher': ''}, 'publisher is required'),
+        ):
+            with self.subTest(patch=patch):
+                self.request['extension_manifest'] = {**self.manifest, **patch}
+                result = self.build()
+                self.assertFalse(result['ok'], result)
+                self.assertEqual(result['code'], 'invalid_manifest', result)
+                self.assertIn(reason, result['reason'])
 
     def test_css_assets_are_enumerated_and_relative(self):
         (self.root / 'style.css').write_text(".icon { background: url(icon.png); }")

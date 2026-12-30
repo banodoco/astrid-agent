@@ -7,6 +7,7 @@ that cannot produce exactly one usable schema must not read as undeclared.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -298,3 +299,150 @@ def test_one_command_reads_each_manifest_once(pack_roots, monkeypatch):
         assert find_document_kind("notes.note") is not None
 
     assert read == [manifest]
+
+
+# ---------------------------------------------------------------------------
+# One broken pack refuses only the kinds it owns (RS1.11).
+# ---------------------------------------------------------------------------
+
+
+def _broken_manifest(pack_id: str) -> dict[str, Any]:
+    """A manifest that is quarantined while still naming *pack_id* and a note kind."""
+    return _manifest(pack_id, version=1, documents={"note": NOTE_DECLARATION})
+
+
+def test_a_broken_pack_in_another_folder_cannot_claim_a_good_packs_kind(pack_roots):
+    bundled, collection = pack_roots
+    _declaring_pack(bundled, "field_notes", "field_notes", NOTE_DECLARATION)
+    _write_pack(collection, "field_notes_copy", _broken_manifest("field_notes"), schema=NOTE_SCHEMA)
+
+    declaration = find_document_kind("field_notes.note")
+
+    assert declaration is not None and declaration.pack.root == (bundled / "field_notes").resolve()
+
+
+def test_a_valid_pack_in_another_folder_cannot_take_over_a_kind(pack_roots):
+    bundled, collection = pack_roots
+    _declaring_pack(bundled, "field_notes", "field_notes", NOTE_DECLARATION)
+    _declaring_pack(collection, "field_notes_copy", "field_notes", NOTE_DECLARATION)
+
+    declaration = find_document_kind("field_notes.note")
+
+    assert declaration is not None and declaration.pack.root == (bundled / "field_notes").resolve()
+
+
+def test_a_manifest_that_is_not_text_refuses_only_its_own_namespace(pack_roots):
+    bundled, collection = pack_roots
+    _declaring_pack(bundled, "field_notes", "field_notes", NOTE_DECLARATION)
+    (collection / "broken_utf8").mkdir()
+    (collection / "broken_utf8" / "pack.yaml").write_bytes(b"id: \xff\xfe\x00 not text\n")
+
+    assert find_document_kind("field_notes.note") is not None
+    with pytest.raises(DocumentKindError) as refused:
+        find_document_kind("broken_utf8.note")
+    assert "broken_utf8" in str(refused.value) and "quarantined" in str(refused.value)
+    assert find_document_kind("other.note") is None
+
+
+def test_a_quarantined_pack_with_unreadable_documents_refuses_its_namespace(pack_roots):
+    bundled, _ = pack_roots
+    _write_pack(
+        bundled,
+        "field_notes",
+        _manifest("field_notes", version=1, documents=["not", "a", "mapping"]),
+    )
+
+    with pytest.raises(DocumentKindError) as refused:
+        find_document_kind("field_notes.note")
+
+    assert "field_notes" in str(refused.value)
+
+
+class _ManagedCheckout:
+    """A managed pack kept the way ``source_setup`` keeps it: a clean Git checkout."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pack_id: str) -> None:
+        import subprocess
+
+        from astrid.core.pack import source_setup
+
+        self.pack_id = pack_id
+        data = tmp_path / "managed-data"
+        checkout = data / pack_id / ("0" * 40)
+        _declaring_pack(checkout.parent, checkout.name, pack_id, NOTE_DECLARATION)
+
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        git("init", "-q")
+        git("add", "-A")
+        git("commit", "-q", "-m", "pack")
+        revision = git("rev-parse", "HEAD")
+        final = data / pack_id / revision
+        checkout.rename(final)
+        self.checkout = final
+        record = source_setup.InstalledSource(
+            pack_id, final.resolve(), "https://example.invalid/repo.git", revision, ".",
+            hashlib.sha256((final / "pack.yaml").read_bytes()).hexdigest(), source_setup._tree_digest(final),
+        )
+        state = tmp_path / "pack-sources.json"
+        state.write_text(json.dumps({
+            "version": source_setup.SOURCE_STATE_VERSION,
+            "active": {pack_id: record.to_dict()}, "cached": {}, "disabled": [],
+        }), encoding="utf-8")
+        monkeypatch.setenv(source_setup.SOURCE_STATE_ENV, str(state))
+        self.state = state
+
+    def make_dirty(self) -> None:
+        (self.checkout / "stray.txt").write_text("edited here\n", encoding="utf-8")
+
+
+def test_a_dirty_managed_checkout_refuses_only_its_own_kinds(pack_roots, tmp_path, monkeypatch):
+    bundled, collection = pack_roots
+    _declaring_pack(bundled, "field_notes", "field_notes", NOTE_DECLARATION)
+    _declaring_pack(collection, "notes", "notes", NOTE_DECLARATION)
+    managed = _ManagedCheckout(tmp_path, monkeypatch, "managed_notes")
+    assert find_document_kind("managed_notes.note") is not None
+    managed.make_dirty()
+
+    with pytest.raises(DocumentKindError) as refused:
+        find_document_kind("managed_notes.note")
+
+    assert "managed_notes" in str(refused.value) and "dirty" in str(refused.value)
+    assert find_document_kind("field_notes.note") is not None
+    assert find_document_kind("notes.note") is not None
+    assert find_document_kind("nobody_owns.note") is None
+
+
+def test_an_unreadable_managed_inventory_never_lets_an_unowned_kind_through(
+    pack_roots, tmp_path, monkeypatch,
+):
+    bundled, _ = pack_roots
+    _declaring_pack(bundled, "field_notes", "field_notes", NOTE_DECLARATION)
+    managed = _ManagedCheckout(tmp_path, monkeypatch, "managed_notes")
+    managed.state.write_text("{not json", encoding="utf-8")
+
+    assert find_document_kind("field_notes.note") is not None
+    with pytest.raises(DocumentKindError) as refused:
+        find_document_kind("managed_notes.note")
+    assert "managed" in str(refused.value) and "cannot be read" in str(refused.value)
+
+
+def test_the_checked_write_route_refuses_an_unowned_kind_but_keeps_astrids_own(
+    pack_roots, tmp_path, monkeypatch,
+):
+    from astrid.sdk.documents import ASTRID_DOCUMENT_KINDS, _content_refusal
+
+    bundled, _ = pack_roots
+    _declaring_pack(bundled, "field_notes", "field_notes", NOTE_DECLARATION)
+    managed = _ManagedCheckout(tmp_path, monkeypatch, "managed_notes")
+    managed.state.write_text("{not json", encoding="utf-8")
+
+    assert _content_refusal("field_notes.note", {"title": "ok"}) is None
+    assert all(_content_refusal(kind, {}) is None for kind in ASTRID_DOCUMENT_KINDS)
+    refused = _content_refusal("managed_notes.note", {"title": "ok"})
+    assert refused is not None and not refused.ok
+    assert "cannot be checked" in refused.error.message

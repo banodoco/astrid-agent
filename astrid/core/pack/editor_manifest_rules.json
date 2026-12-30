@@ -1,0 +1,31 @@
+{
+  "schema": "astrid-editor-manifest-rules/v1",
+  "comment": "The constants of the App's installed-extension manifest check (src/sdk/manifest.ts, ids.ts and the contribution kind, slot, placement and data-kind lists). packs validate, packs add and the pinned builder read this one file; the App's checkout test compares each list below with its own and runs every case in tests/core/pack/editor_manifest_vectors.json through its checker.",
+  "api_version": 1,
+  "id_pattern": "^[A-Za-z][A-Za-z0-9_-]*(\\.[A-Za-z][A-Za-z0-9_-]*)*$",
+  "id_max_length": 128,
+  "version_pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+",
+  "max_contributions": 256,
+  "max_manifest_bytes": 262144,
+  "max_icon_bytes": 32768,
+  "contribution_kinds": [
+    "slot", "dialog", "panel", "inspectorSection", "timelineOverlay", "command", "keybinding",
+    "contextMenuItem", "parser", "outputFormat", "searchProvider", "metadataFacet",
+    "assetDetailSection", "process", "effect", "transition", "clipType", "shader", "automation",
+    "agentTool", "dataKind", "agent"
+  ],
+  "slot_names": [
+    "header", "toolbar", "leftPanel", "rightPanel", "codePanel", "writingPanel", "stagePanel",
+    "timelineFooter", "statusBar", "dialogs", "assetPanel", "inspectorPanel"
+  ],
+  "placements": {
+    "panel": ["asset-panel"],
+    "inspectorSection": ["before-default", "after-default"],
+    "assetDetailSection": ["before-default", "after-default"]
+  },
+  "data_shapes": ["point", "interval", "series"],
+  "data_domains": [
+    "timeline_seconds", "source_seconds", "frames", "samples", "ticks", "ordinal", "char_offset",
+    "token_offset"
+  ]
+}

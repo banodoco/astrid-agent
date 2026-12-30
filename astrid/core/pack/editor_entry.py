@@ -20,7 +20,11 @@ loaded module whose manifest differs from the admitted one is refused
 
 The manifest the entry exports is the manifest the editor admits, so the entry must
 read it from the sidecar file rather than repeat it: the pinned builder inlines a
-relative ``.json`` import, and the loader then compares the two.
+relative ``.json`` import, and the loader then compares the two. What the manifest may
+say is the App's own installed-extension check, applied from
+``astrid.core.pack.editor_manifest``; what counts as an import or a default export is
+read from the entry's tokens (``astrid.core.pack.js_imports``), so a quoted name in a
+comment is not one.
 """
 
 from __future__ import annotations
@@ -32,6 +36,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from astrid.core.pack.editor_manifest import EDITOR_API_VERSION, manifest_problems
+from astrid.core.pack.js_imports import ModuleImport, exports_default, module_imports
+
 __all__ = [
     "BUNDLED_PACKS_ROOT",
     "EDITOR_API_VERSION",
@@ -41,15 +48,8 @@ __all__ = [
     "uses_installed_rules",
 ]
 
-# The App's extension-id contract (``src/sdk/ids.ts``).
-_EXTENSION_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)*$", re.IGNORECASE)
-# ``isValidSemver`` in ``src/sdk/manifest.ts``.
-_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+")
-_DEFAULT_EXPORT_RE = re.compile(r"export\s+default\b|export\s*\{[^}]*\bas\s+default\b")
 _EDITOR_SDK = "@astrid/editor-sdk"
 
-# The one extension API version the current editor host speaks.
-EDITOR_API_VERSION = 1
 # The one host that mounts an installed editor extension, and the manifest
 # declaration that names its API version (see ``read_editor_entry``).
 _EDITOR_TARGET = "video-editor"
@@ -155,15 +155,16 @@ def read_editor_entry(
     if manifest is None:
         return None, problems
 
-    if not _imports(source, _EDITOR_SDK):
+    imports = [item for item in module_imports(source) if not item.type_only]
+    if not any(item.specifier == _EDITOR_SDK for item in imports):
         problems.append(
             f"{location}.entry must import the editor SDK ('{_EDITOR_SDK}') so it can define an extension."
         )
-    if not _DEFAULT_EXPORT_RE.search(source):
+    if not exports_default(source):
         problems.append(
             f"{location}.entry must default-export the extension; the host loads that one value."
         )
-    if manifest_path is not None and not _imports(source, manifest_path.name):
+    if manifest_path is not None and not _imports_manifest(imports, manifest_path.name):
         # The manifest is the admitted one; repeating it in the entry would let the
         # loaded manifest and the admitted one drift apart.
         problems.append(
@@ -211,44 +212,11 @@ def _sidecar_manifest(
             f"{location} extension manifest {manifest_path.name} must be a JSON object."
         ]
 
-    problems: list[str] = []
-    identifier = manifest.get("id")
-    if not isinstance(identifier, str) or not _EXTENSION_ID_RE.fullmatch(identifier):
-        problems.append(
-            f"{location} extension manifest id must be dot-separated identifier segments, "
-            f'starting with a letter (for example "<pack_id>.panel"), not {identifier!r}.'
-        )
-    version = manifest.get("version")
-    if not isinstance(version, str) or not _VERSION_RE.match(version):
-        problems.append(
-            f"{location} extension manifest version must be a semantic version such as "
-            f'"0.1.0", not {version!r}.'
-        )
-    label = manifest.get("label")
-    if not isinstance(label, str) or not label.strip():
-        problems.append(f"{location} extension manifest label must be non-blank text.")
-    api_version = manifest.get("apiVersion")
-    if api_version != EDITOR_API_VERSION or isinstance(api_version, bool):
-        problems.append(
-            f"{location} extension manifest apiVersion must be {EDITOR_API_VERSION} (the version the "
-            f"current editor host speaks), not {api_version!r}."
-        )
-    if not isinstance(manifest.get("contributions"), list):
-        problems.append(
-            f"{location} extension manifest contributions must be a list, empty when the panel declares none."
-        )
-
-    for field in ("publisher", "license"):
-        value = manifest.get(field)
-        if not isinstance(value, str) or not value.strip():
-            problems.append(
-                f"{location} extension manifest {field} is required for an installed extension"
-                + ("; use an SPDX identifier such as MIT." if field == "license" else
-                   "; name who publishes the pack.")
-            )
-    return manifest_path, manifest, problems
+    return manifest_path, manifest, manifest_problems(manifest, prefix=f"{location} extension manifest")
 
 
-def _imports(source: str, specifier: str) -> bool:
-    """Whether *source* names *specifier* as an imported module, from this folder or above it."""
-    return re.search(rf"""['"](?:\./|\.\./)*{re.escape(specifier)}['"]""", source) is not None
+def _imports_manifest(imports: list[ModuleImport], name: str) -> bool:
+    """Whether the entry imports the sidecar manifest itself, from its folder or above it."""
+    wanted = re.compile(rf"(?:\.{{1,2}}/)*{re.escape(name)}")
+    return any(item.binds and wanted.fullmatch(item.specifier) for item in imports)
+

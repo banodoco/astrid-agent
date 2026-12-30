@@ -186,7 +186,8 @@ def _stage_pack_toolchain(folder: Path, agent: Path, env: dict[str, str], manife
              "node_sha256": hashlib.sha256(node.read_bytes()).hexdigest(),
              "esbuild_path": str(esbuild), "esbuild_version": "0.27.7",
              "esbuild_sha256": hashlib.sha256(esbuild.read_bytes()).hexdigest(),
-             "shared_modules_lock": str(lock_path)}
+             "shared_modules_lock": str(lock_path),
+             "shared_modules_lock_sha256": hashlib.sha256(payload).hexdigest()}
     if set(value) != _TOOLCHAIN_FIELDS:
         raise ValueError("Pack-build descriptor contract changed.")
     for target, content in ((lock_path, payload), (descriptor, json.dumps(value, sort_keys=True).encode() + b"\n")):
