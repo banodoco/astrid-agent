@@ -186,9 +186,12 @@ function Header({
                 type="button"
                 aria-current={session.view === key ? 'true' : undefined}
                 onClick={() => session.showView(key)}
+                // The tab you are on is underlined, and the others fill on hover: a
+                // filled tab and a hovered tab are the same rectangle, so a pointer
+                // left resting on the next one reads as if it were the open view.
                 className={
                   session.view === key
-                    ? 'rounded-sm bg-accent px-1.5 py-0.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+                    ? 'rounded-sm px-1.5 py-0.5 text-xs font-medium text-foreground underline decoration-primary decoration-2 underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
                     : QUIET_BUTTON
                 }
               >
