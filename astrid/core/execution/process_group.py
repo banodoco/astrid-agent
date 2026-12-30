@@ -1474,10 +1474,12 @@ def _terminate_tree(process: subprocess.Popen, *, grace_seconds: float,
                            if isinstance(custody, ProcessCustody) and sys.platform == "darwin" else {})
     if isinstance(custody, ProcessCustody):
         custody.cancel_inventory_owner()
+    linux_cleanup = sys.platform.startswith("linux") and isinstance(custody, ProcessCustody)
+    # Taken before the first observation, so that observation follows the exit.
+    root_exited = linux_cleanup and _whole_process_exited(process)
     live = observe_tree(process, **observation_options)
     known = process._astrid_tree_members
     descendants = {pid: birth for pid, birth in live.items() if pid != process.pid}
-    linux_cleanup = sys.platform.startswith("linux") and isinstance(custody, ProcessCustody)
     # No descendant signal means no separate signal census or grace wait.
     # Keep the fresh pre-escalation observation and every actual signal check.
     if descendants or not linux_cleanup:
@@ -1491,8 +1493,12 @@ def _terminate_tree(process: subprocess.Popen, *, grace_seconds: float,
         time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
     # Keep the root alive through the descendant census and escalation. Late
     # same-group members remain covered by the caller's owned-group cleanup.
-    live = observe_tree(process, **observation_options)
-    descendants = {pid: birth for pid, birth in live.items() if pid != process.pid}
+    # An exited process cannot fork (a zombie leader row alone is not that
+    # proof; its threads may still run). With no live descendant observed after
+    # the exit, nothing can have joined the tree: that observation is fresh.
+    if descendants or not linux_cleanup or not root_exited:
+        live = observe_tree(process, **observation_options)
+        descendants = {pid: birth for pid, birth in live.items() if pid != process.pid}
     if descendants or not linux_cleanup:
         _signal_valid_tree_members(
             process, descendants, platform.KILL, strict=True,
@@ -1502,8 +1508,11 @@ def _terminate_tree(process: subprocess.Popen, *, grace_seconds: float,
     # signalling and reaping get the whole cleanup budget, because each signal waits for
     # the custody lock, which a census on a busy host can hold for over a second.
     kill_deadline = min(cleanup_deadline, time.monotonic() + max(1.0, grace_seconds))
-    _signal_valid_tree_members(process, {process.pid: known[process.pid]}, platform.TERM,
-                              strict=True, cleanup_deadline=cleanup_deadline)
+    # A reaped Linux root has no incarnation left to signal. Its signal census
+    # would only re-read rows that the absence observations below must settle.
+    if not (linux_cleanup and process.poll() is not None):
+        _signal_valid_tree_members(process, {process.pid: known[process.pid]}, platform.TERM,
+                                  strict=True, cleanup_deadline=cleanup_deadline)
     # Wait only on the original child, reserving half the root budget for KILL.
     root_grace = min(max(0.0, grace_seconds), max(0.0, kill_deadline - time.monotonic()) / 2)
     if process.poll() is None and root_grace > 0:
@@ -1511,7 +1520,10 @@ def _terminate_tree(process: subprocess.Popen, *, grace_seconds: float,
             process.wait(timeout=root_grace)
         except subprocess.TimeoutExpired:
             pass
-    while time.monotonic() < cleanup_deadline:
+    # Nothing is left to wait for or kill when no live member was observed and
+    # the root is reaped; the final verification takes the absence observation.
+    settled = linux_cleanup and not descendants and root_exited and process.poll() is not None
+    while not settled and time.monotonic() < cleanup_deadline:
         process.poll()  # reap our direct child before its absence check
         live = observe_tree(process, **observation_options)
         if not live and process.poll() is not None:
@@ -1527,10 +1539,26 @@ def _terminate_tree(process: subprocess.Popen, *, grace_seconds: float,
         process.wait(timeout=0)
     except subprocess.TimeoutExpired:
         raise CleanupUncertainError("owned leader survived bounded termination")
+    if linux_cleanup:
+        # Its first check is this same tree observation; do not take it twice.
+        verify_tree_absent(process, **observation_options)
+        return
     if observe_tree(process, **observation_options):
         raise CleanupUncertainError("owned descendants survived bounded termination")
     if isinstance(getattr(process, "_astrid_custody", None), ProcessCustody):
         verify_tree_absent(process, **observation_options)
+
+
+def _whole_process_exited(process: subprocess.Popen) -> bool:
+    """The retained child's whole-process exit, observed without reaping it."""
+    if getattr(process, "returncode", None) is not None:
+        return True
+    if not isinstance(process, subprocess.Popen):
+        return False
+    try:
+        return bool(platform.tree_exited(process))
+    except ChildProcessError:
+        return False
 
 
 def _signal_valid_tree_members(
