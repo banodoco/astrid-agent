@@ -59,7 +59,8 @@ def _prepare(raw: dict, tmp_path: Path, *, asset_overrides: dict[str, str] | Non
             subprocess.run(
                 ["ffmpeg", "-v", "error", "-y", *inputs,
                  "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-                 "-t", str(float(end)), *(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+                 "-t", str(float(end)), *(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                                           "-threads", "6"]
                                            if modality == "video" else []),
                  "-c:a", "pcm_s16le", "-fflags", "+bitexact", str(path)],
                 check=True, capture_output=True,
