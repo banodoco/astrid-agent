@@ -4,6 +4,7 @@ import {
   type ContributionId,
   type ExtensionContext,
   type ExtensionId,
+  type ExtensionPendingWorkService,
   type PanelRenderProps,
 } from '@astrid/editor-sdk';
 import { RecorderPanel } from './RecorderPanel';
@@ -39,13 +40,15 @@ export const recorderExtension = defineExtension({
     // guessing.
     const documents = (): ScriptDocuments | undefined => ctx.creative?.documents;
     const projectId = (): string | null => ctx.creative?.reader?.snapshot().projectId ?? null;
+    // What is unsaved or being written is reported here, so the editor guards leaving.
+    const pendingWork = (): ExtensionPendingWorkService | undefined => ctx.creative?.pendingWork;
 
     // Return a React element rather than invoking the component: hooks and
     // local drafts belong to the host-retained panel instance, not activation.
     // Registration disposal is host-owned and removes this renderer on unload.
     const panelRegistration = ctx.ui.registerRenderer<PanelRenderProps>(
       RECORDER_PANEL_RENDER_ID,
-      (props) => createElement(RecorderPanel, { ...props, documents, projectId }),
+      (props) => createElement(RecorderPanel, { ...props, documents, projectId, pendingWork }),
     );
     return {
       dispose() {

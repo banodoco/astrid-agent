@@ -11,8 +11,9 @@
  * nothing here offers or promises any.
  */
 import { useEffect, useRef, type ReactNode } from 'react';
-import type { PanelRenderProps } from '@astrid/editor-sdk';
+import type { ExtensionPendingWorkService, PanelRenderProps } from '@astrid/editor-sdk';
 import { ConflictBox } from './ConflictBox';
+import { TypedContext } from './TypedContext';
 import { useRecorderSession, type RecorderSession, type View } from './session';
 import type { ScriptDocuments } from './records';
 import { PickupsView } from './views/pickups/PickupsView';
@@ -41,10 +42,12 @@ const VIEWS: readonly { readonly key: View; readonly label: string }[] = [
 export interface RecorderPanelProps extends PanelRenderProps {
   readonly documents?: () => ScriptDocuments | undefined;
   readonly projectId?: () => string | null;
+  /** The editor's pending-work service, so unsaved and writing work guards leaving. */
+  readonly pendingWork?: () => ExtensionPendingWorkService | undefined;
 }
 
-export function RecorderPanel({ documents, projectId, fullscreen, visible }: RecorderPanelProps) {
-  const session = useRecorderSession({ documents, projectId, visible });
+export function RecorderPanel({ documents, projectId, pendingWork, fullscreen, visible }: RecorderPanelProps) {
+  const session = useRecorderSession({ documents, projectId, pendingWork, visible });
   const inFullscreen = fullscreen?.active === true;
   const panel = useRef<HTMLDivElement | null>(null);
   // Where the keyboard was before full screen. The host fills the page with this
@@ -111,7 +114,10 @@ export function RecorderPanel({ documents, projectId, fullscreen, visible }: Rec
                 onUseTheirs={() => void session.useTheirs()}
               />
             )}
-            <Content session={session} big={inFullscreen} />
+            <TypedContext.Provider value={{ typed: session.typed, documentId: session.openId }}>
+              <Orphans session={session} />
+              <Content session={session} big={inFullscreen} />
+            </TypedContext.Provider>
           </>
         )}
       </main>
@@ -137,7 +143,7 @@ function Header({
           <select
             aria-label="Script"
             className={`${FIELD} min-w-0 flex-1`}
-            value={session.script === null ? '' : choices.find((choice) => choice.title === session.openTitle)?.documentId ?? ''}
+            value={session.script === null ? '' : session.openId ?? ''}
             onChange={(event) => {
               const chosen = choices.find((summary) => summary.documentId === event.target.value);
               session.openScript(event.target.value, chosen?.title ?? '');
@@ -205,6 +211,44 @@ function Header({
         </div>
       )}
     </header>
+  );
+}
+
+/**
+ * Words typed for something that is no longer in the script — a line an agent
+ * took out while they were being typed. They are kept here, readable and
+ * selectable, until the person copies them or lets them go.
+ */
+function Orphans({ session }: { readonly session: RecorderSession }) {
+  if (session.orphans.length === 0) return null;
+  return (
+    <>
+      {session.orphans.map((draft) => (
+        <section
+          key={draft.key}
+          className="m-3 rounded-md border border-border bg-card p-2"
+          data-testid="astrid-recorder-orphan"
+        >
+          <p className="text-xs">
+            {draft.label} is no longer in the script. These are the words you were typing for it:
+          </p>
+          <textarea
+            readOnly
+            rows={3}
+            aria-label={`Words for ${draft.label}`}
+            value={draft.text}
+            className="mt-1 w-full rounded-sm border border-border bg-background p-1.5 text-xs leading-snug"
+          />
+          <button
+            type="button"
+            className="mt-1 rounded-sm border border-border px-1.5 py-0.5 text-xs text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => session.discardOrphan(draft)}
+          >
+            Let go of these words
+          </button>
+        </section>
+      ))}
+    </>
   );
 }
 
@@ -291,7 +335,7 @@ function Content({ session, big }: { readonly session: RecorderSession; readonly
  */
 function pickerChoices(session: RecorderSession) {
   const all = session.summaries ?? [];
-  const open = all.find((summary) => session.openTitle !== '' && summary.title === session.openTitle);
+  const open = all.find((summary) => summary.documentId === session.openId);
   const choices = all
     .filter((summary) => summary.archivedAt === null)
     .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));

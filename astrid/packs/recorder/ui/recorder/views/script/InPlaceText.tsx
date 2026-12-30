@@ -12,9 +12,18 @@
  * committing would quietly write over them, so the field asks first: the same
  * "Keep mine" / "Use theirs" choice the panel offers when a whole script has two
  * versions. While it is asking, the blur that follows puts nothing anywhere.
+ * The question is about the words that were shown: if they change again before
+ * the person answers, it is asked again rather than answered for them.
+ *
+ * Nothing here is remembered by the field itself. The typed words, the words
+ * they started from and the question live in the session (`typed.ts`), keyed by
+ * document and item, so the field can be drawn again — after a refresh, in
+ * another view, on another card — and finds its words where it left them.
  */
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useRef, type KeyboardEvent, type ReactNode } from 'react';
 import { KEEP_MINE_LABEL, USE_THEIRS_LABEL } from '../../ConflictBox';
+import { useTyped } from '../../TypedContext';
+import type { FieldItem } from '../../typed';
 
 export interface InPlaceTextProps {
   /** The stored words, or the draft the panel is showing. */
@@ -23,6 +32,8 @@ export interface InPlaceTextProps {
   readonly placeholder: string;
   /** What this field is called, e.g. `Line 4b`; the only name a reader hears. */
   readonly label: string;
+  /** Which field of which item this is: what its typed words are kept under. */
+  readonly item: FieldItem;
   /** Type scale and weight for the stored words; the panel keeps its own colours. */
   readonly className?: string;
   /** True for words that run to several lines, which commit on Cmd/Ctrl+Enter alone. */
@@ -37,24 +48,23 @@ export function InPlaceText({
   value,
   placeholder,
   label,
+  item,
   className = '',
   multiline = false,
   onCommit,
 }: InPlaceTextProps) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(value);
-  const [problems, setProblems] = useState<readonly string[]>([]);
-  /** The stored words as they were when this field opened, and what they are now. */
-  const started = useRef(value);
-  const [changed, setChanged] = useState<string | null>(null);
-  // The field outlives its own blur: Escape and a committed edit both close it,
-  // and the blur that follows must not store the words a second time.
-  const open = useRef(false);
+  const { typed, documentId } = useTyped();
+  const draft = documentId === null ? undefined : typed.field(documentId, item);
+  const editing = draft !== undefined;
+  // Only a field the person has just opened takes the keyboard: one that is drawn
+  // again where its line moved to does not take it from wherever they are typing.
+  const justOpened = useRef(false);
   const asInput = useRef<HTMLInputElement | null>(null);
   const asText = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    if (!editing) return;
+    if (!editing || !justOpened.current) return;
+    justOpened.current = false;
     const field = multiline ? asText.current : asInput.current;
     field?.focus();
     field?.select();
@@ -62,69 +72,77 @@ export function InPlaceText({
 
   // A line of script is not three rows of text: the field grows to the words in it,
   // so the end of a long line is not hidden below its own bottom edge.
+  const typedText = draft?.text;
   useEffect(() => {
     if (!editing || !multiline) return;
     const field = asText.current;
     if (field === null) return;
     field.style.height = 'auto';
     if (field.scrollHeight > 0) field.style.height = `${field.scrollHeight}px`;
-  }, [editing, multiline, draft]);
+  }, [editing, multiline, typedText]);
 
-  function start(): void {
-    started.current = value;
-    setDraft(value);
-    setProblems([]);
-    setChanged(null);
-    open.current = true;
-    setEditing(true);
+  /** The draft as it is now, not as it was when the handler was made. */
+  function current() {
+    return documentId === null ? undefined : typed.field(documentId, item);
   }
 
-  function close(): void {
-    open.current = false;
-    setProblems([]);
-    setChanged(null);
-    setEditing(false);
+  function start(): void {
+    if (documentId === null) return;
+    justOpened.current = true;
+    typed.open(documentId, item, label, value);
   }
 
   /** Store what is typed, and stay open with the reason if the pack refused it. */
   function writeDraft(): void {
-    const refused = onCommit(draft);
-    if (refused.length > 0) {
-      setProblems(refused);
-      return;
-    }
-    close();
+    const open = current();
+    if (open === undefined) return;
+    const refused = onCommit(open.text);
+    if (refused.length > 0) typed.say(open, refused);
+    else typed.close(open);
   }
 
   function commit(): void {
-    if (!open.current) return;
+    const open = current();
     // The person has been asked which words to keep: the buttons decide, not the blur.
-    if (changed !== null) return;
-    if (draft === value) {
-      close();
+    if (open === undefined || open.asking !== null) return;
+    if (open.text === value) {
+      typed.close(open);
       return;
     }
-    if (value !== started.current) {
-      setChanged(value);
+    if (value !== open.started) {
+      typed.ask(open, value);
       return;
     }
     writeDraft();
   }
 
   function keepMine(): void {
-    setChanged(null);
+    const open = current();
+    if (open === undefined) return;
+    // The choice was about the words shown; if they have changed again it is a new question.
+    if (open.asking !== value) {
+      typed.ask(open, value);
+      return;
+    }
+    typed.ask(open, null);
     writeDraft();
   }
 
   function useTheirs(): void {
-    setDraft(value);
-    close();
+    const open = current();
+    if (open === undefined) return;
+    if (open.asking !== value) {
+      typed.ask(open, value);
+      return;
+    }
+    typed.close(open);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>): void {
     if (event.key === 'Escape') {
       event.preventDefault();
-      close();
+      const open = current();
+      if (open !== undefined) typed.close(open);
       return;
     }
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey || !multiline)) {
@@ -133,27 +151,27 @@ export function InPlaceText({
     }
   }
 
-  if (editing) {
+  if (draft !== undefined) {
     const field = {
-      value: draft,
+      value: draft.text,
       'aria-label': label,
-      onChange: (event: { target: { value: string } }) => setDraft(event.target.value),
+      onChange: (event: { target: { value: string } }) => typed.type(draft, event.target.value),
       onKeyDown,
       onBlur: commit,
-      className: `${FIELD_CLASS} ${changed === null ? 'border-ring' : 'border-destructive'} ${className}`,
+      className: `${FIELD_CLASS} ${draft.asking === null ? 'border-ring' : 'border-destructive'} ${className}`,
     };
     return (
       <span className="block min-w-0 flex-1">
         {multiline ? <textarea ref={asText} rows={3} {...field} /> : <input ref={asInput} type="text" {...field} />}
-        {problems.length > 0 ? (
+        {draft.problems.length > 0 ? (
           <ul className="mt-1 list-disc pl-4 text-xs text-destructive">
-            {problems.map((problem) => (
+            {draft.problems.map((problem) => (
               <li key={problem}>{problem}</li>
             ))}
           </ul>
         ) : null}
-        {changed === null ? null : (
-          <Choice onKeepMine={keepMine} onUseTheirs={useTheirs} mine={draft} theirs={changed} />
+        {draft.asking === null ? null : (
+          <Choice onKeepMine={keepMine} onUseTheirs={useTheirs} mine={draft.text} theirs={draft.asking} />
         )}
       </span>
     );

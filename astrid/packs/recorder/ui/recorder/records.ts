@@ -6,18 +6,32 @@
  * here holds state between calls, so the panel and the agent edit the same
  * records in either order.
  *
- * Three things make a concurrent edit safe:
+ * The states, and the rules that follow from them. Everything a person does to
+ * a script is one of three things, each kept in exactly one place:
  *
- * - A save sends the version the caller read. A stale write is refused by the
- *   runtime, never merged blindly.
- * - After a refusal the script is read again, and the caller's own edits are
- *   replayed onto it **only** while every item they touch is still there, still
- *   unchanged and still in the same place. Two edits to different items both
- *   survive, whatever order they arrive in. A script-level edit (the title) is
- *   held to the same rule: it is replayed while the stored title is the one it
- *   was made on, and refused when another writer renamed the script.
- * - Otherwise nothing is written, and both versions come back — the caller's
- *   draft and the stored script, each with its version — so a person chooses.
+ * - STORED: the last version read or written (`base`). Only a confirmed write
+ *   or a read moves it.
+ * - SEEN: the stored script the person's unsaved edits were made against, with
+ *   their own earlier edits on it (`anchor`). It moves only when the edits
+ *   made on it have landed and the rest were checked against what landed.
+ * - TYPED: words that are not yet an edit. They live above the views, keyed by
+ *   document and item (`typed.ts`), and leave only when stored or discarded.
+ *
+ * The rules:
+ *
+ * 1. Every edit is checked against SEEN, item by item, before every write —
+ *    the first, every retry, and after every write for the edits typed since.
+ *    An item that differs from what the person saw (changed, moved, taken
+ *    out, or its id taken) is never written over: both versions come back.
+ * 2. A choice binds to the exact conflict shown: the stored version and the
+ *    last edit it holds. If either has moved, the conflict is judged again and
+ *    shown again. An overriding write is sent once, to that stored version.
+ * 3. Every payload passes the schema and the pack's own rules right before it
+ *    is sent, retries included; one that cannot be admitted is a conflict, and
+ *    nothing is written.
+ * 4. A save, "keep mine" and "use theirs" run one at a time, in that order.
+ * 5. Creating a script writes it once, complete, under one id that a retry
+ *    reuses; a reply that was lost is recognised by what is stored.
  *
  * The schema check is a parameter: the panel passes the host's compiled check
  * for `schemas/script.v1.json` (the App's `createDocumentSchemaChecker(...)`
@@ -98,6 +112,20 @@ export type ScriptSave =
     }
   | { readonly status: 'refused'; readonly problems: readonly string[] };
 
+/**
+ * A conflict the store reports: what a choice has to name to be about this one
+ * and no other — the stored version it shows, and the last local edit it holds.
+ */
+export type ScriptConflict = Extract<ScriptSave, { status: 'conflict' }> & {
+  readonly through: number;
+};
+
+/** What a save through the store can come back as. */
+export type StoreSave = Exclude<ScriptSave, { status: 'conflict' }> | ScriptConflict;
+
+/** What choosing "use theirs" can come back as. */
+export type StoreDecision = StoreSave | { readonly status: 'reloaded'; readonly record: ScriptRecord };
+
 export type ScriptRefresh =
   | { readonly status: 'unchanged'; readonly record: ScriptRecord }
   | { readonly status: 'reloaded'; readonly record: ScriptRecord }
@@ -155,17 +183,30 @@ export async function createScript(
   documents: ScriptDocuments,
   subject: ScriptRef,
   check: ScriptSchemaCheck,
-  options: { title?: string; documentId?: string } = {},
+  options: { title?: string; documentId?: string; content?: Script; earlier?: Script } = {},
 ): Promise<ScriptRead> {
-  const script = emptyScript(subject, { title: options.title });
+  const script = options.content ?? emptyScript(subject, { title: options.title });
   const problems = scriptDocumentProblems(script, check);
   if (problems.length > 0) return { status: 'refused', problems };
   try {
     return admit(await documents.create(SCRIPT_KIND, script, options.documentId), check);
   } catch (error) {
-    if (statusOf(error) !== 409) throw error;
-    return { status: 'refused', problems: ['a script with that id is already there; open it instead'] };
+    if (statusOf(error) !== 409 || options.documentId === undefined) throw error;
   }
+  // The id is taken. It is this very create when its answer was lost: the stored
+  // script is what was sent, or what an earlier try with this id sent, which a
+  // changed retry brings up to date. Anything else is somebody else's.
+  const there = await readDocument(documents, options.documentId);
+  if (there !== null && sameJson(there.content, script)) return admit(there, check);
+  if (there !== null && options.earlier !== undefined && sameJson(there.content, options.earlier)) {
+    return admit(await documents.update(options.documentId, script, there.version), check);
+  }
+  return { status: 'refused', problems: ['a script with that id is already there; open it instead'] };
+}
+
+/** The script with `edits` laid on it, in order. Throws {@link ScriptEditError} when one cannot be. */
+function lay(edits: readonly ScriptEdit[], script: Script): Script {
+  return edits.reduce<Script>((current, edit) => applyEdit(current, edit), script);
 }
 
 /**
@@ -187,25 +228,47 @@ export async function saveScript(
   edits: readonly ScriptEdit[],
   check: ScriptSchemaCheck,
 ): Promise<ScriptSave> {
-  if (edits.length === 0) return { status: 'saved', record };
+  return writeEdits(documents, record, record.script, edits, check);
+}
 
-  const mine: ScriptVersioned = {
-    version: record.version,
-    script: edits.reduce<Script>((script, edit) => applyEdit(script, edit), record.script),
-  };
+/**
+ * {@link saveScript} for edits made on `seen`, which may be older than `base`:
+ * what the person was looking at, as opposed to the newest stored script known.
+ * Each attempt checks the edits against `seen` and the newest stored script
+ * before it writes anything.
+ */
+async function writeEdits(
+  documents: ScriptDocuments,
+  base: ScriptRecord,
+  seen: Script,
+  edits: readonly ScriptEdit[],
+  check: ScriptSchemaCheck,
+): Promise<ScriptSave> {
+  if (edits.length === 0) return { status: 'saved', record: base };
+
+  const mine: ScriptVersioned = { version: base.version, script: lay(edits, seen) };
   const problems = scriptDocumentProblems(mine.script, check);
   if (problems.length > 0) return { status: 'refused', problems };
 
-  let base = mine;
+  let stored: ScriptVersioned = { version: base.version, script: base.script };
   for (let attempt = 1; attempt <= MAX_SAVE_ATTEMPTS; attempt += 1) {
+    let payload = mine.script;
+    if (stored.script !== seen) {
+      const blocked = reapplyProblems(seen, edits, stored.script);
+      if (blocked.length > 0) return { status: 'conflict', mine, theirs: stored, problems: blocked };
+      const laid = layOver(edits, stored, check);
+      if ('problems' in laid) return { status: 'conflict', mine, theirs: stored, problems: laid.problems };
+      payload = laid.script;
+    }
+
     try {
-      const written = await documents.update(record.documentId, base.script, base.version);
+      const written = await documents.update(base.documentId, payload, stored.version);
       return {
         status: 'saved',
         record: {
           documentId: written.document_id,
           version: written.version,
-          script: base.script,
+          script: payload,
           updatedAt: written.updated_at,
         },
       };
@@ -213,25 +276,12 @@ export async function saveScript(
       if (statusOf(error) !== 409) throw error;
     }
 
-    const read = await getScript(documents, record.documentId, check);
+    const read = await getScript(documents, base.documentId, check);
     if (read.status === 'refused') return read;
-    const theirs: ScriptVersioned = { version: read.record.version, script: read.record.script };
-
     // The stored script is the one being sent: this call's own write landed and
     // only its answer was lost, so there is nothing left to write.
-    if (sameJson(theirs.script, base.script)) return { status: 'saved', record: read.record };
-
-    const blocked = reapplyProblems(record.script, edits, theirs.script);
-    if (blocked.length > 0) return { status: 'conflict', mine, theirs, problems: blocked };
-
-    let rebuilt: Script;
-    try {
-      rebuilt = edits.reduce<Script>((script, edit) => applyEdit(script, edit), theirs.script);
-    } catch (error) {
-      if (!(error instanceof ScriptEditError)) throw error;
-      return { status: 'conflict', mine, theirs, problems: error.problems };
-    }
-    base = { version: theirs.version, script: rebuilt };
+    if (sameJson(read.record.script, payload)) return { status: 'saved', record: read.record };
+    stored = { version: read.record.version, script: read.record.script };
   }
 
   return {
@@ -241,10 +291,38 @@ export async function saveScript(
 }
 
 /**
- * Write the caller's own edits over what is stored now, whatever changed in
- * between: the person's words win. This is the one path that writes over another
- * writer's version of the same item, so it is deliberately narrow.
+ * The edits laid on the stored script, or the reasons they cannot be: an edit
+ * the pack will not make there, or a result the schema and the pack's own rules
+ * refuse. Two writers who each stayed within the limits can pass them together.
+ */
+function layOver(
+  edits: readonly ScriptEdit[],
+  stored: ScriptVersioned,
+  check: ScriptSchemaCheck,
+): { readonly script: Script } | { readonly problems: readonly string[] } {
+  let script: Script;
+  try {
+    script = lay(edits, stored.script);
+  } catch (error) {
+    if (!(error instanceof ScriptEditError)) throw error;
+    return { problems: error.problems };
+  }
+  const problems = scriptDocumentProblems(script, check);
+  if (problems.length === 0) return { script };
+  return {
+    problems: [`Your words and the stored script cannot be saved together: ${problems.join('; ')}`],
+  };
+}
+
+/**
+ * Write the caller's own edits over the stored script the person was shown,
+ * whatever it changed: the person's words win. This is the one path that writes
+ * over another writer's version of the same item, so it is deliberately narrow.
  *
+ * - It applies to the stored version `approved` and no other. If the stored
+ *   script has moved on, the edits are judged afresh by the ordinary rule — a
+ *   conflict comes back, to be shown again — and an overriding write that meets
+ *   a newer version is not repeated.
  * - Everything the caller never touched is kept exactly as it is stored, so
  *   unrelated changes by the other writer survive.
  * - Every item the caller touched must still be there. A deleted card, line or
@@ -257,58 +335,55 @@ export async function saveScript(
  */
 export async function keepMineScript(
   documents: ScriptDocuments,
-  record: ScriptRecord,
+  base: ScriptRecord,
+  seen: Script,
   edits: readonly ScriptEdit[],
+  approved: number,
   check: ScriptSchemaCheck,
 ): Promise<ScriptSave> {
-  if (edits.length === 0) return { status: 'saved', record };
+  if (edits.length === 0) return { status: 'saved', record: base };
 
-  const mine: ScriptVersioned = {
-    version: record.version,
-    script: edits.reduce<Script>((script, edit) => applyEdit(script, edit), record.script),
-  };
+  const mine: ScriptVersioned = { version: base.version, script: lay(edits, seen) };
   const problems = scriptDocumentProblems(mine.script, check);
   if (problems.length > 0) return { status: 'refused', problems };
 
-  for (let attempt = 1; attempt <= MAX_SAVE_ATTEMPTS; attempt += 1) {
-    const read = await getScript(documents, record.documentId, check);
-    if (read.status === 'refused') return read;
-    const theirs: ScriptVersioned = { version: read.record.version, script: read.record.script };
+  const afresh = async (record: ScriptRecord): Promise<ScriptSave> =>
     // The stored script is already this caller's version: the write landed and
     // only its answer was lost, so there is nothing left to write.
-    if (sameJson(theirs.script, mine.script)) return { status: 'saved', record: read.record };
+    sameJson(record.script, mine.script)
+      ? { status: 'saved', record }
+      : writeEdits(documents, record, seen, edits, check);
 
-    const gone = goneProblems(record.script, edits, theirs.script);
-    if (gone.length > 0) return { status: 'conflict', mine, theirs, problems: gone };
+  const read = await getScript(documents, base.documentId, check);
+  if (read.status === 'refused') return read;
+  if (read.record.version !== approved) return afresh(read.record);
 
-    let rebuilt: Script;
-    try {
-      rebuilt = edits.reduce<Script>((script, edit) => applyEdit(script, edit), theirs.script);
-    } catch (error) {
-      if (!(error instanceof ScriptEditError)) throw error;
-      return { status: 'conflict', mine, theirs, problems: error.problems };
-    }
+  const theirs: ScriptVersioned = { version: read.record.version, script: read.record.script };
+  if (sameJson(theirs.script, mine.script)) return { status: 'saved', record: read.record };
+  const gone = goneProblems(seen, edits, theirs.script);
+  if (gone.length > 0) return { status: 'conflict', mine, theirs, problems: gone };
+  const laid = layOver(edits, theirs, check);
+  if ('problems' in laid) return { status: 'conflict', mine, theirs, problems: laid.problems };
 
-    try {
-      const written = await documents.update(record.documentId, rebuilt, theirs.version);
-      return {
-        status: 'saved',
-        record: {
-          documentId: written.document_id,
-          version: written.version,
-          script: rebuilt,
-          updatedAt: written.updated_at,
-        },
-      };
-    } catch (error) {
-      if (statusOf(error) !== 409) throw error;
-    }
+  try {
+    const written = await documents.update(base.documentId, laid.script, approved);
+    return {
+      status: 'saved',
+      record: {
+        documentId: written.document_id,
+        version: written.version,
+        script: laid.script,
+        updatedAt: written.updated_at,
+      },
+    };
+  } catch (error) {
+    if (statusOf(error) !== 409) throw error;
   }
-
-  return {
-    status: 'refused',
-    problems: [`the stored script changed ${MAX_SAVE_ATTEMPTS} times while keeping your words; nothing was written`],
-  };
+  // The stored script moved while this was being sent. It is not the one the
+  // person approved overwriting, so it is read again and judged by the ordinary rule.
+  const moved = await getScript(documents, base.documentId, check);
+  if (moved.status === 'refused') return moved;
+  return afresh(moved.record);
 }
 
 /**
@@ -422,11 +497,6 @@ export interface ScriptStore {
   hasDraft(): boolean;
   /** Apply one pack edit to the draft. The draft is unchanged if the edit is refused. */
   apply(edit: ScriptEdit): Script;
-  /**
-   * Throw the draft away. `script()` then shows the script this store last read
-   * or wrote, which may already be behind: `refresh()` brings it up to date.
-   */
-  discard(): void;
   /** Re-read on open, on focus and before saving. Never replaces an unsaved draft. */
   refresh(): Promise<ScriptRefresh>;
   /**
@@ -435,16 +505,27 @@ export interface ScriptStore {
    * One write runs at a time: a save asked for while another is in flight joins
    * that one instead of sending the same draft twice. An edit made while the
    * write was in flight stays unsaved — `hasDraft()` is still true for it — and
-   * is rebased on what was written, so nothing typed is lost. A `discard()` in
-   * the meantime drops it, and the store then shows the saved script.
+   * was checked against what was written before it is kept, so a caller drains
+   * by saving again while `hasDraft()` and the result is `saved`.
    */
-  save(): Promise<ScriptSave>;
+  save(): Promise<StoreSave>;
   /**
-   * Keep the draft's words: write them over what is stored now, whatever the
-   * other writer changed. An item the stored script no longer has is refused
-   * (`keepMineScript`), and the draft keeps every word for copying.
+   * Write the draft over the stored script the person was shown in `shown`. It
+   * runs after any save in flight. If the draft or the stored script has moved
+   * on since `shown`, nothing is overwritten: the draft is judged afresh.
    */
-  keepMine(): Promise<ScriptSave>;
+  keepMine(shown: ScriptConflict): Promise<StoreSave>;
+  /**
+   * Take the stored script shown in `shown` and drop the draft that clashed with
+   * it. If the draft or the stored script has moved on since, nothing is dropped.
+   */
+  useTheirs(shown: ScriptConflict): Promise<StoreDecision>;
+}
+
+/** One local edit, stamped with the order it was made in. */
+interface PendingEdit {
+  readonly edit: ScriptEdit;
+  readonly seq: number;
 }
 
 /** Open a script that has already been read, keeping its draft apart from the stored document. */
@@ -454,12 +535,69 @@ export function openScriptStore(
   check: ScriptSchemaCheck,
 ): ScriptStore {
   let base = record;
+  // What the pending edits were made on: `base.script` until a conflict holds
+  // them back, then the script the person saw with their own landed edits on it.
+  let seen = record.script;
   let draft: Script | null = null;
-  // The edits the draft holds, each stamped with the order it was applied in, so
-  // a save that is in flight can tell the edits it sent from the ones made since.
-  let pending: { readonly edit: ScriptEdit; readonly seq: number }[] = [];
+  let pending: PendingEdit[] = [];
   let seq = 0;
-  let saving: Promise<ScriptSave> | null = null;
+  let saving: Promise<StoreSave> | null = null;
+  let tail: Promise<void> | null = null;
+
+  /** Run one thing at a time, in the order asked, starting at once when nothing is running. */
+  function exclusive<T>(run: () => Promise<T>): Promise<T> {
+    const result = tail === null ? run() : tail.then(run);
+    const mine = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    tail = mine;
+    void mine.then(() => {
+      if (tail === mine) tail = null;
+    });
+    return result;
+  }
+
+  /**
+   * `written` holds the edits up to `upTo`. Whatever was typed since is checked
+   * against it by the same rule as any write: rebuilt on what was written when
+   * nothing the person never saw is in the way, otherwise held on what they saw.
+   */
+  function landed(written: ScriptRecord, upTo: number): void {
+    const sent = pending.filter((entry) => entry.seq <= upTo).map((entry) => entry.edit);
+    const witnessed = lay(sent, seen);
+    base = written;
+    pending = pending.filter((entry) => entry.seq > upTo);
+    if (pending.length === 0) {
+      draft = null;
+      seen = written.script;
+      return;
+    }
+    const later = pending.map((entry) => entry.edit);
+    if (reapplyProblems(witnessed, later, written.script).length === 0) {
+      try {
+        draft = lay(later, written.script);
+        seen = written.script;
+        return;
+      } catch (error) {
+        if (!(error instanceof ScriptEditError)) throw error;
+      }
+    }
+    seen = witnessed;
+    draft = lay(later, witnessed);
+  }
+
+  function outcome(result: ScriptSave, upTo: number): StoreSave {
+    if (result.status === 'saved') landed(result.record, upTo);
+    return result.status === 'conflict' ? { ...result, through: upTo } : result;
+  }
+
+  async function saveBatch(): Promise<StoreSave> {
+    if (pending.length === 0) return { status: 'saved', record: base };
+    const upTo = seq;
+    const edits = pending.map((entry) => entry.edit);
+    return outcome(await writeEdits(documents, base, seen, edits, check), upTo);
+  }
 
   return {
     documentId: record.documentId,
@@ -480,16 +618,13 @@ export function openScriptStore(
       return next;
     },
 
-    discard(): void {
-      draft = null;
-      pending = [];
-    },
-
     async refresh(): Promise<ScriptRefresh> {
       const read = await getScript(documents, base.documentId, check);
       if (read.status === 'refused') return read;
       const fresh = read.record;
+      // A read that was in flight while a write landed is older than what is held.
       if (fresh.version === base.version) return { status: 'unchanged', record: fresh };
+      if (fresh.version < base.version) return { status: 'unchanged', record: base };
       if (draft !== null) {
         // The draft was built on the version we read, so the save that follows
         // decides by the conflict rule; it is never thrown away silently.
@@ -502,48 +637,43 @@ export function openScriptStore(
         };
       }
       base = fresh;
+      seen = fresh.script;
       return { status: 'reloaded', record: fresh };
     },
 
-    save(): Promise<ScriptSave> {
+    save(): Promise<StoreSave> {
       if (saving !== null) return saving;
-      if (draft === null) return Promise.resolve({ status: 'saved', record: base });
-      const sent = { base, edits: pending.map((entry) => entry.edit), upTo: seq };
-      saving = saveScript(documents, sent.base, sent.edits, check)
-        .then((result) => {
-          if (result.status !== 'saved') return result;
-          base = result.record;
-          // Whatever was applied while the write was in flight is not in the
-          // document yet: rebuild the draft on the saved script so it is kept.
-          const later = pending.filter((entry) => entry.seq > sent.upTo);
-          pending = later;
-          draft =
-            later.length === 0
-              ? null
-              : later.reduce<Script>((script, entry) => applyEdit(script, entry.edit), result.record.script);
-          return result;
-        })
-        .finally(() => {
-          saving = null;
-        });
+      saving = exclusive(saveBatch).finally(() => {
+        saving = null;
+      });
       return saving;
     },
 
-    async keepMine(): Promise<ScriptSave> {
-      const upTo = seq;
-      const edits = pending.map((entry) => entry.edit);
-      const result = await keepMineScript(documents, base, edits, check);
-      if (result.status !== 'saved') return result;
-      base = result.record;
-      // Whatever was applied while this write was in flight is not in the
-      // document yet: rebuild the draft on the kept script so it is not lost.
-      const later = pending.filter((entry) => entry.seq > upTo);
-      pending = later;
-      draft =
-        later.length === 0
-          ? null
-          : later.reduce<Script>((script, entry) => applyEdit(script, entry.edit), result.record.script);
-      return result;
+    keepMine(shown: ScriptConflict): Promise<StoreSave> {
+      return exclusive(async () => {
+        if (pending.length === 0) return { status: 'saved', record: base };
+        if (shown.through !== seq) return saveBatch();
+        const upTo = seq;
+        const edits = pending.map((entry) => entry.edit);
+        return outcome(await keepMineScript(documents, base, seen, edits, shown.theirs.version, check), upTo);
+      });
+    },
+
+    useTheirs(shown: ScriptConflict): Promise<StoreDecision> {
+      return exclusive(async () => {
+        if (pending.length > 0 && shown.through !== seq) return saveBatch();
+        const read = await getScript(documents, base.documentId, check);
+        if (read.status === 'refused') return read;
+        // Something was typed, or stored, while this was being read.
+        if (pending.length > 0 && (shown.through !== seq || read.record.version !== shown.theirs.version)) {
+          return saveBatch();
+        }
+        if (read.record.version >= base.version) base = read.record;
+        pending = [];
+        draft = null;
+        seen = base.script;
+        return { status: 'reloaded', record: base };
+      });
     },
   };
 }

@@ -14,6 +14,8 @@
 import { act, createElement, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { TypedContext } from '../../../astrid/packs/recorder/ui/recorder/TypedContext';
+import { createTyped } from '../../../astrid/packs/recorder/ui/recorder/typed';
 import { PickupsView } from '../../../astrid/packs/recorder/ui/recorder/views/pickups/PickupsView';
 import {
   PANEL,
@@ -171,7 +173,13 @@ describe('the pickups view', () => {
     document.body.append(container);
     const root = createRoot(container);
     act(() => {
-      root.render(createElement(PickupsView, { script: gone, big: false, onEdit: () => [] }) as ReactElement);
+      root.render(
+        createElement(
+          TypedContext.Provider,
+          { value: { typed: createTyped(), documentId: 'document:script-1' } },
+          createElement(PickupsView, { script: gone, big: false, onEdit: () => [] }),
+        ) as ReactElement,
+      );
     });
 
     const pickup = container.querySelector<HTMLElement>('[data-pickup="pu1"]')!;
