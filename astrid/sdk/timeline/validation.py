@@ -287,6 +287,52 @@ def _authenticated_initialization_fps_removals(
     return allowed
 
 
+def _authenticated_config_fps_removals(
+    candidate: Mapping[str, Any], baseline: Mapping[str, Any] | None,
+    restoration_records: Sequence[Mapping[str, Any]], inverse_records: Sequence[Mapping[str, Any]],
+) -> set[str]:
+    """Allow the parent FPS to disappear with the exact authenticated write it inverted.
+
+    An authenticated record may replace the whole parent config, introducing
+    ``output.fps`` with it (``timeline.duplicate`` copies the source config that
+    way). Its exact inverse restores the value that preceded that write, so the
+    declaration leaves by authenticated restoration rather than by a silent edit.
+    """
+    allowed: set[str] = set()
+    if baseline is None or not inverse_records or not restoration_records:
+        return allowed
+    parent = candidate.get("parent")
+    config = parent.get("config") if isinstance(parent, Mapping) else None
+    if not isinstance(config, Mapping) or "output" in config:
+        return allowed
+    if "parent.config.output.fps" not in _typed_fps_paths(baseline):
+        return allowed
+
+    def declares_fps(value: Any) -> bool:
+        output = value.get("output") if isinstance(value, Mapping) else None
+        return isinstance(output, Mapping) and "fps" in output
+
+    restorations = [write for record in restoration_records
+                    if record.get("command", {}).get("op") == "timeline.inverse"
+                    for write in record.get("writes", [])
+                    if write.get("ref") == "parent" and write.get("path") == ["config"]]
+    for record in inverse_records:
+        for write in record.get("writes", []):
+            before, after = write.get("before"), write.get("after")
+            if not (write.get("ref") == "parent" and write.get("path") == ["config"]
+                    and isinstance(before, Mapping) and before.get("state") == "present"
+                    and isinstance(after, Mapping) and after.get("state") == "present"
+                    and declares_fps(after.get("value"))
+                    and not declares_fps(before.get("value"))):
+                continue
+            if any(restored.get("before") == after and restored.get("after") == before
+                   and equal(restored.get("after", {}).get("value"), config)
+                   for restored in restorations):
+                allowed.add("parent.config.output.fps")
+                return allowed
+    return allowed
+
+
 def _authenticated_deleted_shot_fps_removals(
     candidate: Mapping[str, Any], baseline: Mapping[str, Any] | None,
     restoration_records: Sequence[Mapping[str, Any]], inverse_records: Sequence[Mapping[str, Any]],
@@ -340,6 +386,8 @@ def _validate_fps(
     # parity validation; every previously authored typed location must survive.
     removed = (_authenticated_initialization_fps_removals(
         candidate, baseline, restoration_records, inverse_records)
+        | _authenticated_config_fps_removals(
+            candidate, baseline, restoration_records, inverse_records)
         | _authenticated_deleted_shot_fps_removals(
             candidate, baseline, restoration_records, inverse_records))
     if baseline is not None:
