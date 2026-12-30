@@ -81,6 +81,7 @@ PROMPTS = {("image", "t2i"): {"prompt": "A red cube on a white tabletop."},
            ("audio", "tts"): {"text": "Hello from the pod."},
            ("audio", "music"): {"prompt": "A short upbeat chiptune."},
            ("audio", "sfx"): {"prompt": "Footsteps on gravel."},
+           ("audio", "transcribe"): {},
            ("video", "i2v"): {"prompt": "A boat drifting on a calm lake."}}
 # The i2v default has no facade slot mapping; its workflow is the entry the engine-selection test resolves.
 _CAPABILITY_ENTRIES = {("video", "i2v"): ("ltx-2.3",)}
@@ -532,6 +533,15 @@ def test_default_slot_through_the_runpod_machine(slot, tmp_path, monkeypatch, re
                             "color=c=blue:s=256x144:r=24:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video)],
                            check=True, timeout=60)
             inputs["video_ref"] = str(video)
+        if slot == ("audio", "transcribe"):
+            import wave
+            audio = tmp / "source.wav"
+            with wave.open(str(audio), "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(16000)
+                handle.writeframes(b"\0\0" * 16000)
+            inputs["audio_ref"] = str(audio)
         method = facade.image if modality == "image" else facade.audio
         return method(mode=mode, **controls, **inputs)
     with _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, call=call) as (client, project_id, provider, result):
@@ -562,6 +572,8 @@ def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, t
                     "-frames:v", "57", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
                     str(source)], check=True, timeout=120)
     request = json.loads(H3_REQUEST.read_text())
+    # The timeline prefix selects continuation; the legacy public switch is retired.
+    del request["continuation"]
     request["media"][0]["asset"]["id"] = "source"
     request["prompt"] += " reference https://example.com/a?q=1"
     # The CPU install retains every product source pin and a full H3 declared
@@ -831,13 +843,22 @@ def test_capability_reaches_generation_on_each_target(capability, target_kind, a
                         "-frames:v", "57", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
                         str(source)], check=True, timeout=120)
         request = json.loads(H3_REQUEST.read_text())
+        # The timeline prefix selects continuation; the legacy public switch is retired.
+        del request["continuation"]
+        # The facade resolves the request's media handles through the project, so the
+        # generated source is named in the asset map rather than the fixture's fixed digest.
+        request["media"][0]["asset"]["id"] = "source"
+        h3_request = tmp_path / "request.json"
+        h3_request.write_text(json.dumps(request))
         assets = tmp_path / "assets.json"
         assets.write_text(json.dumps({request["media"][0]["asset"]["id"]: str(source), "source": str(source)}))
         h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
                                      / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
-        h3_classes |= _h3_built_classes(H3_REQUEST, json.loads(assets.read_text()), tmp_path)
+        registry_cache = tmp_path / "vibecomfy-registry-cache"
+        monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
+        h3_classes |= _h3_built_classes(h3_request, json.loads(assets.read_text()), tmp_path, registry_cache)
         def call(facade, controls, tmp):
-            return facade.video(entry="h3", request=str(H3_REQUEST), asset_map=str(assets), **controls)
+            return facade.video(entry="h3", request=str(h3_request), asset_map=str(assets), **controls)
         drive = dict(extra_classes=h3_classes, call=call, machine_identity=True, h3_output=True)
     else:
         drive = dict(call=_capability_call(capability))
@@ -895,13 +916,22 @@ def test_h3_facade_passes_its_after_outputs_job_and_the_hook_composes_the_candid
     import hashlib
     import importlib
     request = json.loads(H3_REQUEST.read_text())
+    # The timeline prefix selects continuation; the legacy public switch is retired.
+    del request["continuation"]
+    # The facade resolves the request's media handles through the project, so the
+    # generated source is named in the asset map rather than the fixture's fixed digest.
+    request["media"][0]["asset"]["id"] = "source"
+    h3_request = tmp_path / "request.json"
+    h3_request.write_text(json.dumps(request))
     source = _video_source_av(tmp_path / "source.mp4")
     assets = {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}
     assets_path = tmp_path / "assets.json"
     assets_path.write_text(json.dumps(assets))
     h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
                                  / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
-    h3_classes |= _h3_built_classes(H3_REQUEST, assets, tmp_path)
+    registry_cache = tmp_path / "vibecomfy-registry-cache"
+    monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
+    h3_classes |= _h3_built_classes(h3_request, assets, tmp_path, registry_cache)
     captured = {}
 
     class Stop(Exception):
@@ -923,7 +953,7 @@ def test_h3_facade_passes_its_after_outputs_job_and_the_hook_composes_the_candid
 
     def call(facade, controls, tmp):
         try:
-            facade.video(entry="h3", request=str(H3_REQUEST), asset_map=str(assets_path), **controls)
+            facade.video(entry="h3", request=str(h3_request), asset_map=str(assets_path), **controls)
         except Stop:
             return None
     with _drive(("video", "h3"), tmp_path, monkeypatch, real_runtime, tuple_sources, extra_classes=h3_classes,

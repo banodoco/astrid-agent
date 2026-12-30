@@ -124,8 +124,10 @@ def resident_host(tmp_path, real_runtime, monkeypatch):
         task = service._task_resource(service.store.get_task(task_id))
         binding = deployment_binding_from_task(task)
         executable = Path(sys.executable).resolve()
+        from tests.helpers.runtime import runtime_checkout
         artifacts = tuple(sorted((ArtifactReference(name, path, host_bootstrap._host_artifact_digest(path))
-                          for name, path in (("python", executable), ("imports", imports), ("cpu-pack", pack))),
+                          for name, path in (("python", executable), ("runtime", runtime_checkout()),
+                                             ("imports", imports), ("cpu-pack", pack))),
                           key=lambda item: item.name))
         health_client = RuntimeProtocolClient(daemon.endpoint, daemon.token)
         health = health_client.health()
