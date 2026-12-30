@@ -44,6 +44,10 @@ ui:
       path: ui/recorder/script.ts
     - kind: support
       path: ui/recorder/records.ts
+    - kind: support
+      path: ui/recorder/paste.ts
+    - kind: support
+      path: ui/recorder/pickups.ts
 extensions:
   astrid:
     skills:
