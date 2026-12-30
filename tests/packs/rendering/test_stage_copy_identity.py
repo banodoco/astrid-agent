@@ -8,22 +8,25 @@ CR-3/3d/5, EA-2f/g/h) exist in their Agent modules and the fourth,
 ``freeze_clip_render_request``, is a Runtime ``RealmStore`` method;
 ``ProviderReceiptInterfacesLanded`` pins each to the module that owns it.
 
-Tested here: the FFmpeg element-window cache (``window_cache_key`` and the
+Tested here: the bounded Runtime-owned element-window cache (``_WindowCache``:
+one ``<key>/window.mov`` beside its own ``entry.json`` per published entry, and
+a private consumer copy per call, keyed by ``window_cache_key`` over the
 records/registry ``resolve_element_clips`` returns), the staged project-element
 render key (``project_elements.render_key``) and the source digests
 (``python_source_digest`` / ``element_source_digest``), driven end to end with
 the ``py_fixture`` adapter test fixture (a fixture pack written into a
 temporary directory, not an installed example).  A finished copy is current
-only for the exact identity it was rendered under: revision, parameters,
-inputs and profile.  Finishing revision A after B must leave B's bytes and
-file untouched, and a failed render keeps the last approved copy.
+only for the exact identity it was rendered under: the timeline, the clip and
+its declaration, the assets it draws against, the renderer and the checked
+sources.  Finishing revision A after B must leave B's published entry
+byte-identical, and a failed render keeps the last approved copy.
 
 No new cache, completion hook or scheduler is introduced or assumed.
 
 The settled provider receipt is then read back as one declared managed copy:
 a settled ``clip_copy`` receipt is declared (``declare_clip_copy``) in the
 archive registry shape, carrying the copy binding that names the saved
-revision, the clip, the verified bytes and the ``astrid.clip-copy.v1``
+revision, the clip, the verified bytes and the ``astrid.clip-copy.v2``
 identity it was approved under.  The status of that copy for a saved revision
 is computed from the binding alone (``clip_copy_status``): current, stale or
 reopened.
@@ -58,6 +61,7 @@ from astrid.packs.rendering.actions.render.task_adapter import (
     RenderExportRefused,
     _clip_identity,
     clip_copy_status,
+    clip_identity_context,
     copy_binding_problem,
     declare_clip_copy,
 )
@@ -326,10 +330,11 @@ def test_declared_copy_is_current_stale_or_reopened_by_the_derived_identity(clip
 @pytest.mark.parametrize("damage, message", [
     (lambda entry: entry.pop("copyBinding"), "without a declared copy binding"),
     (lambda entry: entry.update(copyBinding=None), "without a declared copy binding"),
-    # A binding that is not astrid.clip-copy.v1.
-    (lambda entry: entry["copyBinding"].update(contract="astrid.clip-copy.v2"), "not astrid.clip-copy.v1"),
-    (lambda entry: entry["copyBinding"].pop("contract"), "not astrid.clip-copy.v1"),
-    (lambda entry: entry["copyBinding"].update(contract=None), "not astrid.clip-copy.v1"),
+    # A binding that is not this engine's declared contract.
+    (lambda entry: entry["copyBinding"].update(contract="astrid.clip-copy.v1"),
+     f"not {CLIP_COPY_CONTRACT}"),
+    (lambda entry: entry["copyBinding"].pop("contract"), f"not {CLIP_COPY_CONTRACT}"),
+    (lambda entry: entry["copyBinding"].update(contract=None), f"not {CLIP_COPY_CONTRACT}"),
     # A missing, absent or malformed identity.
     (lambda entry: entry["copyBinding"].update(identity=None), "declares no clip render identity"),
     (lambda entry: entry["copyBinding"].pop("identity"), "declares no clip render identity"),
@@ -448,31 +453,53 @@ def test_settled_copy_naming_no_saved_revision_is_refused_never_declared(clip_ca
     assert _task_count(clip_case) == 2
 
 
-def test_clip_identity_hashes_the_contract_and_fields_the_binding_names():
-    binding = {"ref": {"digest": "sha256:" + "1" * 64, "timeline_id": "timeline-1",
-                       "revision_id": "revision-B"}}
+def test_clip_identity_hashes_the_contract_and_fields_the_binding_names(monkeypatch):
+    clip = {"id": "clip-1", "track": "titles", "clipType": "py-square",
+            "params": {"size": 20, "backdrop": "base"}}
+    config = {"tracks": [{"id": "titles", "kind": "visual", "label": "Titles"}], "clips": [clip]}
+    assets = {"assets": {"base": {"file": "base.mp4", "type": "video/mp4"}}}
     prepared = SimpleNamespace(identity=[("source-v1", "1")])
 
-    def identity(ref, clip_id, sources):
-        return _clip_identity({"ref": ref}, clip_id, SimpleNamespace(identity=sources))
+    def identity(*, timeline_id="timeline-1", revision_id="revision-B",
+                 digest="sha256:" + "1" * 64, clip_id="clip-1", declaration=None,
+                 context=None, registry=assets, sources=None):
+        return _clip_identity(
+            {"ref": {"digest": digest, "timeline_id": timeline_id, "revision_id": revision_id}},
+            clip_id,
+            SimpleNamespace(identity=prepared.identity if sources is None else sources),
+            clip=clip if declaration is None else declaration,
+            config=config if context is None else context,
+            registry=registry,
+        )
 
     def canonical(data):
         return hashlib.sha256(
             json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    expected = {"contract": CLIP_COPY_CONTRACT, "snapshot": binding["ref"]["digest"],
-                "timeline": "timeline-1", "revision": "revision-B", "clip": "clip-1",
-                "renderer": python_adapter.renderer_digest(), "checked_sources": prepared.identity}
-    current = identity(binding["ref"], "clip-1", prepared.identity)
-    assert current == canonical(expected)
+    current = identity()
+    assert current == canonical({
+        "contract": CLIP_COPY_CONTRACT, "timeline": "timeline-1", "clip": "clip-1",
+        "declaration": clip, "context": clip_identity_context(clip, config, assets),
+        "renderer": python_adapter.renderer_digest(), "checked_sources": prepared.identity})
     assert _declared(current)["copyBinding"]["identity"] == current
-    # Each field the binding names, the snapshot, the clip and the checked sources
-    # enter the identity: none can differ and still be the approved copy.
-    for field, value in (("revision_id", "revision-C"), ("timeline_id", "timeline-2"),
-                         ("digest", "sha256:" + "2" * 64)):
-        assert identity({**binding["ref"], field: value}, "clip-1", prepared.identity) != current
-    assert identity(binding["ref"], "clip-2", prepared.identity) != current
-    assert identity(binding["ref"], "clip-1", [("source-v2", "1")]) != current
+    # The timeline, the clip, its own declaration and the assets it draws against
+    # each enter the identity: none can differ and still be the approved copy.
+    assert identity(timeline_id="timeline-2") != current
+    assert identity(clip_id="clip-2") != current
+    assert identity(declaration={**clip, "params": {"size": 24, "backdrop": "base"}}) != current
+    assert identity(registry={"assets": {"base": {"file": "re-encoded.mp4"}}}) != current
+    # ... as do the renderer that drew it and the sources the copy was checked against.
+    with monkeypatch.context() as patched:
+        patched.setattr(python_adapter, "renderer_digest", lambda: "other-python-profile")
+        assert identity() != current
+    assert identity(sources=[("source-v2", "1")]) != current
+    # The enclosing saved revision, its snapshot digest and everything this clip
+    # does not draw against are not part of it: an unrelated edit leaves a
+    # settled check usable (``test_clip_render_host`` owns the settled-copy side).
+    assert identity(revision_id="revision-C", digest="sha256:" + "2" * 64) == current
+    assert identity(context={**config, "tracks": [*config["tracks"],
+                                                  {"id": "other", "kind": "visual"}]}) == current
+    assert identity(registry={"assets": {**assets["assets"], "extra": {"file": "extra.mp4"}}}) == current
 
 
 # The window-cache cancellation tests need a render of the same element that
@@ -562,7 +589,13 @@ def _window_file(resolved) -> Path:
 
 
 def _cached_mov(ws: Path, key: str) -> Path:
-    return ws.parent / "cache" / f"{key}.mov"
+    """The published entry's video: ``<key>/window.mov``, never a consumer's copy."""
+    return ws.parent / "cache" / key / "window.mov"
+
+
+def _entries(ws: Path) -> set[str]:
+    """The published entry keys: one ``<key>/entry.json`` beside each ``window.mov``."""
+    return {path.parent.name for path in (ws.parent / "cache").glob("*/entry.json")}
 
 
 def _sha(path: Path) -> str:
@@ -589,34 +622,38 @@ def test_python_source_digest_binds_entry_and_runtime(py_pack):
 
 @needs_ffmpeg
 def test_window_cache_revision_a_finishing_after_b_leaves_b_bytes_current(py_pack, workspace):
-    """B finishes first; A (other parameters) finishes late.  B's file is untouched."""
+    """B finishes first; A (other parameters) finishes late.  B's entry is untouched."""
     resolved_b, records_b = _resolve(workspace, _timeline(_clip("a", size=24)))
     b_file = _window_file(resolved_b)
-    assert b_file == _cached_mov(workspace, records_b[0]["cache_key"])
-    b_sha, b_size = _sha(b_file), b_file.stat().st_size
-    b_mtime = b_file.stat().st_mtime_ns
+    b_entry = _cached_mov(workspace, records_b[0]["cache_key"])
+    # The consumer composes its own private copy of the published entry.
+    assert b_entry.is_file() and b_file != b_entry and b_file.is_relative_to(workspace)
+    assert _sha(b_file) == _sha(b_entry)
+    b_sha, b_size = _sha(b_entry), b_entry.stat().st_size
+    b_mtime = b_entry.stat().st_mtime_ns
 
     # The late completion of revision A.
     resolved_a, records_a = _resolve(workspace, _timeline(_clip("a", size=20)))
     a_file = _window_file(resolved_a)
+    a_entry = _cached_mov(workspace, records_a[0]["cache_key"])
     assert records_a[0]["cache_hit"] is False
     assert records_a[0]["cache_key"] != records_b[0]["cache_key"]
     assert records_a[0]["clip_ids"] == records_b[0]["clip_ids"] == ["a"]
-    # A's output sits in its own file; B's file is byte-identical and unmodified.
-    assert a_file != b_file
-    assert a_file.is_file() and b_file.is_file()
-    assert _sha(a_file) != b_sha
-    assert _sha(b_file) == b_sha
-    assert b_file.stat().st_size == b_size and b_file.stat().st_mtime_ns == b_mtime
-    a_sha = _sha(a_file)
+    # A's output sits in its own entry; B's entry is byte-identical and unmodified.
+    assert a_entry != b_entry and a_file != b_file
+    assert a_file.is_file() and a_entry.is_file() and b_entry.is_file()
+    assert _sha(a_entry) != b_sha
+    assert _sha(b_entry) == b_sha
+    assert b_entry.stat().st_size == b_size and b_entry.stat().st_mtime_ns == b_mtime
+    a_sha = _sha(a_entry)
 
     # A lookup for B's identity still hits B's bytes; A's identity hits A's.
     again_b, hit_b = _resolve(workspace, _timeline(_clip("a", size=24)))
     assert hit_b[0]["cache_hit"] is True and hit_b[0]["cache_key"] == records_b[0]["cache_key"]
-    assert _window_file(again_b) == b_file and _sha(_window_file(again_b)) == b_sha
+    assert _window_file(again_b) != b_file and _sha(_window_file(again_b)) == b_sha
     again_a, hit_a = _resolve(workspace, _timeline(_clip("a", size=20)))
     assert hit_a[0]["cache_hit"] is True and hit_a[0]["cache_key"] == records_a[0]["cache_key"]
-    assert _window_file(again_a) == a_file and _sha(_window_file(again_a)) == a_sha
+    assert _window_file(again_a) != a_file and _sha(_window_file(again_a)) == a_sha
 
 
 @needs_ffmpeg
@@ -656,8 +693,9 @@ def test_window_cache_key_binds_the_referenced_asset_bytes_end_to_end(py_pack, w
     resolved, records = _resolve(workspace, timeline)
     assert records[0]["cache_hit"] is False
     first_file = _window_file(resolved)
-    assert first_file == _cached_mov(workspace, records[0]["cache_key"])
-    first_sha = _sha(first_file)
+    first_entry = _cached_mov(workspace, records[0]["cache_key"])
+    assert first_entry.is_file() and _sha(first_file) == _sha(first_entry)
+    first_sha = _sha(first_entry)
 
     # The same identity is current: the copy is reused, not re-rendered.
     _, again = _resolve(workspace, timeline)
@@ -674,10 +712,11 @@ def test_window_cache_key_binds_the_referenced_asset_bytes_end_to_end(py_pack, w
     rekeyed, changed = _resolve(workspace, timeline)
     assert changed[0]["cache_key"] != records[0]["cache_key"]
     assert changed[0]["cache_hit"] is False
-    new_file = _window_file(rekeyed)
-    assert new_file != first_file and new_file.is_file()
-    # The stale copy is left untouched beside the fresh one.
-    assert _sha(first_file) == first_sha
+    new_entry = _cached_mov(workspace, changed[0]["cache_key"])
+    assert new_entry != first_entry and new_entry.is_file()
+    assert _window_file(rekeyed).is_file() and _window_file(rekeyed) != first_file
+    # The stale entry is left untouched beside the fresh one.
+    assert _sha(first_entry) == first_sha
 
 
 @needs_ffmpeg
@@ -723,18 +762,17 @@ def test_window_cache_key_binds_only_the_referenced_asset_bytes_end_to_end(py_pa
 
 @needs_ffmpeg
 def test_crashing_render_of_another_element_keeps_the_first_approved_copy(py_pack, workspace):
-    """A crashing render of a different element (py-crash) caches nothing and leaves the copy."""
+    """A crashing render of a different element (py-crash) publishes nothing and leaves the entry."""
     _, approved = _resolve(workspace, _timeline(_clip("a", size=20)))
-    approved_file = _cached_mov(workspace, approved[0]["cache_key"])
-    assert approved_file.is_file()
-    approved_sha = _sha(approved_file)
+    approved_entry = _cached_mov(workspace, approved[0]["cache_key"])
+    assert approved_entry.is_file()
+    approved_sha = _sha(approved_entry)
 
     with pytest.raises(python_adapter.PythonAdapterError, match="boom"):
         _resolve(workspace, _timeline(_clip("a", "py-crash", size=99)))
 
-    cached = sorted((workspace.parent / "cache").glob("*.mov"))
-    assert cached == [approved_file]
-    assert _sha(approved_file) == approved_sha
+    assert _entries(workspace) == {approved[0]["cache_key"]}
+    assert _sha(approved_entry) == approved_sha
     _, again = _resolve(workspace, _timeline(_clip("a", size=20)))
     assert again[0]["cache_hit"] is True
     assert again[0]["cache_key"] == approved[0]["cache_key"]
@@ -742,31 +780,34 @@ def test_crashing_render_of_another_element_keeps_the_first_approved_copy(py_pac
 
 @needs_ffmpeg
 def test_failed_render_of_the_same_element_keeps_the_last_approved_copy(py_pack, workspace):
-    """py-square approved at size 20, then 24; a failed size-99 render of it keeps 24's copy."""
+    """py-square approved at size 20, then 24; a failed size-99 render of it keeps 24's entry."""
     _resolve(workspace, _timeline(_clip("a", size=20)))
     resolved, last = _resolve(workspace, _timeline(_clip("a", size=24)))
-    last_file = _window_file(resolved)
-    before = {path: _sha(path) for path in (workspace.parent / "cache").glob("*.mov")}
+    last_entry = _cached_mov(workspace, last[0]["cache_key"])
+    assert _sha(_window_file(resolved)) == _sha(last_entry)
+    before = {key: _sha(_cached_mov(workspace, key)) for key in _entries(workspace)}
     assert len(before) == 2
 
     with pytest.raises(python_adapter.PythonAdapterError, match="rejected size"):
         _resolve(workspace, _timeline(_clip("a", size=99)))
 
-    after = {path: _sha(path) for path in (workspace.parent / "cache").glob("*.mov")}
+    after = {key: _sha(_cached_mov(workspace, key)) for key in _entries(workspace)}
     assert after == before
     again, hit = _resolve(workspace, _timeline(_clip("a", size=24)))
     assert hit[0]["cache_hit"] is True and hit[0]["cache_key"] == last[0]["cache_key"]
-    assert _window_file(again) == last_file and _sha(last_file) == before[last_file]
+    assert _window_file(again) != last_entry
+    assert _sha(_window_file(again)) == before[last[0]["cache_key"]]
 
 
 @needs_ffmpeg
 def test_timed_out_render_after_a_frame_leaves_the_last_approved_copy(py_pack, workspace, monkeypatch):
     """py-square approved at size 20, then 24; a size-98 render that delivers one
-    frame and then hangs is cancelled at its limit and keeps 24's copy."""
+    frame and then hangs is cancelled at its limit and keeps 24's entry."""
     _resolve(workspace, _timeline(_clip("a", size=20)))
     resolved, last = _resolve(workspace, _timeline(_clip("a", size=24)))
-    last_file = _window_file(resolved)
-    before = {path: _sha(path) for path in (workspace.parent / "cache").glob("*.mov")}
+    last_entry = _cached_mov(workspace, last[0]["cache_key"])
+    assert _sha(_window_file(resolved)) == _sha(last_entry)
+    before = {key: _sha(_cached_mov(workspace, key)) for key in _entries(workspace)}
     assert len(before) == 2
 
     with monkeypatch.context() as patched:
@@ -774,12 +815,13 @@ def test_timed_out_render_after_a_frame_leaves_the_last_approved_copy(py_pack, w
         with pytest.raises(python_adapter.PythonAdapterError, match="timed out after 5s"):
             _resolve(workspace, _timeline(_clip("a", size=98)))
 
-    # The cancelled render publishes nothing: no partial copy, no staging file.
-    after = {path: _sha(path) for path in (workspace.parent / "cache").glob("*.mov")}
+    # The cancelled render publishes nothing: no partial entry, no staging file.
+    after = {key: _sha(_cached_mov(workspace, key)) for key in _entries(workspace)}
     assert after == before
     again, hit = _resolve(workspace, _timeline(_clip("a", size=24)))
     assert hit[0]["cache_hit"] is True and hit[0]["cache_key"] == last[0]["cache_key"]
-    assert _window_file(again) == last_file and _sha(last_file) == before[last_file]
+    assert _window_file(again) != last_entry
+    assert _sha(_window_file(again)) == before[last[0]["cache_key"]]
 
 
 # -- PG-1 provider-receipt interfaces: landed; pinned to their owning module ---
