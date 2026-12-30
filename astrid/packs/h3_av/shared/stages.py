@@ -314,10 +314,9 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
         view["stills"] = stills
     if isinstance(preparation.get("resource_estimate"), Mapping):
         view["resource_estimate"] = deepcopy(preparation["resource_estimate"])
-    # A declared pass list is reported from the compiler's receipt; one pass adds nothing.
+    # A declared pass list is reported from the compiler's receipt, which exists only when the job declares one.
     declared_passes = compilation.get("capabilities", {}).get("passes")
-    if isinstance(declared_passes, list) and (len(declared_passes) > 1 or any(
-            isinstance(row, Mapping) and row.get("repeat") for row in declared_passes)):
+    if isinstance(declared_passes, list) and declared_passes:
         view["passes"] = deepcopy(declared_passes)
         # The dry run shows each pass's ceiling and what the consent covers.
         if isinstance(compilation["capabilities"].get("budget"), Mapping):

@@ -198,9 +198,11 @@ def test_a_single_pass_with_repeat_is_validated_and_resolved():
     assert declared.budget == BUDGET
     assert declared.record()['repeat'] == {'count': 3, 'carry': 17}
     assert PassRepeat(**declared.record()['repeat']) == declared.repeat  # the record round-trips
-    # a single pass without repeat keeps today's unvalidated behaviour
-    plain, = resolve_declared_passes([{'id': 'pass-1', 'unsupported': 1}], {})
+    # a bare single pass is the default job; any other record is validated like a longer list
+    plain, = resolve_declared_passes([{'id': 'pass-1'}], {})
     assert plain.repeat is None and 'repeat' not in plain.record()
+    with pytest.raises(H3SpecError, match='unsupported fields'):
+        resolve_declared_passes([{'id': 'pass-1', 'unsupported': 1}], {})
 
 
 def test_the_planner_reports_a_single_repeated_pass():

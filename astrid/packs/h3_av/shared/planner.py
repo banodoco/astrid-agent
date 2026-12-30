@@ -89,23 +89,22 @@ def _runtime_bindings(compilation: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _declared_pass_view(preparation: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Inspection view of a job's declared pass list; empty for the single pass.
+    """Inspection view of a job's declared pass list; empty when the job samples once on its shared settings.
 
-    A single pass that declares ``repeat`` is a declared pass list too, so its
-    window plan is reported instead of hiding behind the default job.
+    A single pass that declares overrides, a budget, a denoise schedule, providers,
+    actions or ``repeat`` is a declared pass list too, so what it applies is
+    reported instead of hiding behind the default job.
     """
-    from .spec import H3SpecError, resolve_declared_passes
+    from .spec import H3SpecError, declares_pass_graph, resolve_declared_passes
 
     job = preparation.get("job")
     if not isinstance(job, Mapping):
         return []
-    rows = job.get("passes") or ()
-    if len(rows) < 2 and not (rows and isinstance(rows[0], Mapping) and "repeat" in rows[0]):
-        return []
     try:
-        return [item.record() for item in resolve_declared_passes(job["passes"], job["sampling"])]
+        resolved = resolve_declared_passes(job.get("passes"), job["sampling"])
     except H3SpecError:
         return []  # compilation reports the refusal; the plan keeps its derived view
+    return [item.record() for item in resolved] if declares_pass_graph(resolved) else []
 
 
 def plan_request(

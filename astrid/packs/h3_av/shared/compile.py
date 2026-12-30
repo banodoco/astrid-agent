@@ -1924,7 +1924,7 @@ def _lower_job_sample(state: dict[str, Any]) -> None:
     except ValueError as exc:
         raise CompilationError(str(exc)) from exc
     passes = state.get("passes", ())
-    if len(passes) > 1 or any(declared.repeat is not None for declared in passes):
+    if passes:  # compile_job sets state["passes"] only for a declared pass graph
         _chain_sampling_passes(graph, state)
     active, unresolved = resolve_referenced_assets(graph)
     if unresolved:
@@ -2279,7 +2279,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     except (ValueError, KeyError, TypeError) as exc:
         label = f"{video_owners[0]['id']}: " if continuation else ""
         raise CompilationError(label + str(exc)) from exc
-    from .spec import H3SpecError, resolve_declared_passes
+    from .spec import H3SpecError, declares_pass_graph, resolve_declared_passes
     try:
         passes = resolve_declared_passes(job.get('passes'), job['sampling'])
     except H3SpecError as exc:
@@ -2293,7 +2293,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
             f"{'continuation' if continuation else 'bridge'} jobs take one pass, not {len(passes)}: "
             "a later pass would re-denoise the protected context; sample one pass, then "
             "refine that result in a second job (two jobs)")
-    if len(passes) > 1 or any(declared.repeat is not None for declared in passes):
+    if declares_pass_graph(passes):
         _validate_declared_passes(passes, sockets)
         # Every pass is bounded from provider declarations before claim: an
         # over-budget stretch or an unbounded action refuses the job here.
@@ -2320,7 +2320,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
              "destination": destination, "source_latent": source_latent, 'socket_assembly': sockets,
              "prefix": continuation, "bridge": bridge,
              "still_canvas": still_canvas, "bindings": bindings}
-    if len(passes) > 1 or any(declared.repeat is not None for declared in passes):
+    if declares_pass_graph(passes):
         # The base graph keeps only the shared lowerings; each pass reapplies
         # its own sampler-phase fills on the finished chain.
         state['generation_sockets'] = _without_sampler_phase(sockets)

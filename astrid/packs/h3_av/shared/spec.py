@@ -162,23 +162,29 @@ class DeclaredPass:
         return row
 
 
+def declares_pass_graph(passes: tuple[DeclaredPass, ...]) -> bool:
+    """Whether resolved passes build a chained graph instead of the job's one shared sampler."""
+    return len(passes) > 1 or any(
+        declared.overrides or declared.providers or declared.budget is not None or declared.actions
+        or declared.repeat is not None or declared.denoise is not None or declared.edit is not None
+        for declared in passes)
+
+
 def resolve_declared_passes(records: Any, shared: Mapping[str, Any]) -> tuple[DeclaredPass, ...]:
     """Resolve a job's declared pass list once, before any graph exists.
 
-    One pass keeps the existing job unchanged: its record is never validated
-    further and never narrows the job's shared settings. A longer list runs in
-    the declared order. Each ``init`` names an earlier pass, so a forward,
-    self-referencing or cyclic reference is refused; settings and providers are
-    never inherited between passes, only from the job's shared defaults.
+    An absent or empty list is the job's one pass on its shared settings. Every
+    authored record is validated, a lone one included: its overrides, providers,
+    budget, denoise, actions and repeat apply to the pass or the list is refused,
+    and a record carrying only ``id`` resolves to the shared defaults. A longer
+    list runs in the declared order. Each ``init`` names an earlier pass, so a
+    forward, self-referencing or cyclic reference is refused; settings and
+    providers are never inherited between passes, only from the job's shared
+    defaults.
     """
     rows = list(records or ())
-    # One pass keeps today's behaviour, unless it declares repeat: a bounded
-    # window plan must be validated like any other declared pass.
-    repeats = len(rows) == 1 and isinstance(rows[0], Mapping) and "repeat" in rows[0]
-    if len(rows) <= 1 and not repeats:
-        row = rows[0] if rows and isinstance(rows[0], Mapping) else {}
-        return (DeclaredPass(str(row.get("id", "pass-1")), None,
-                             {key: shared[key] for key in PASS_SAMPLING_FIELDS if key in shared}, (), ()),)
+    if not rows:
+        return (DeclaredPass("pass-1", None, {key: shared[key] for key in PASS_SAMPLING_FIELDS if key in shared}, (), ()),)
     ids: list[str] = []
     for index, row in enumerate(rows):
         path = f"job.passes[{index}]"

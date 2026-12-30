@@ -10,7 +10,7 @@ from astrid.packs.h3_av.shared.compile import CompilationError, compile_job
 from astrid.packs.h3_av.shared.contributions import ProviderInputs
 from astrid.packs.h3_av.shared.prepare import prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
-from astrid.packs.h3_av.shared.spec import H3SpecError, resolve_declared_passes
+from astrid.packs.h3_av.shared.spec import H3SpecError, declares_pass_graph, resolve_declared_passes
 from tests.packs.h3_av.test_socket_assembly import (
     _admit_fixture, _api, _socket_provider,
 )
@@ -258,17 +258,62 @@ def test_loop_provider_is_refused_with_multiple_passes(tmp_path, monkeypatch):
     _refused(tmp_path, [{'id': 'pass-1'}, {'id': 'pass-2'}], 'loop', provider_inputs=inputs)
 
 
-def test_one_pass_record_never_narrows_shared_settings():
+def test_a_bare_one_pass_record_resolves_to_the_shared_defaults():
     shared = {'seed': 7, 'steps': 8, 'sampler': 'res_multistep', 'scheduler': 'simple'}
-    records = [{'id': 'pass-1', 'sampling': {'steps': 99}, 'providers': ['fixture.model']}]
-    passes = resolve_declared_passes(records, shared)
-    assert len(passes) == 1
-    assert passes[0].id == 'pass-1'
-    assert passes[0].init is None
-    assert passes[0].sampling == shared
-    assert passes[0].overrides == ()
-    assert passes[0].providers == ()
+    for records in ([{'id': 'pass-1'}], [{'id': 'only', 'sampling': {}}]):
+        passes = resolve_declared_passes(records, shared)
+        assert len(passes) == 1
+        assert passes[0].init is None
+        assert passes[0].sampling == shared
+        assert passes[0].overrides == ()
+        assert passes[0].providers == ()
+        assert not declares_pass_graph(passes)
     assert resolve_declared_passes([], shared)[0].id == 'pass-1'
+    assert resolve_declared_passes([{'id': 'only'}], shared)[0].id == 'only'
+
+
+def test_one_pass_record_applies_its_overrides_or_is_refused():
+    shared = {'seed': 7, 'steps': 8, 'sampler': 'res_multistep', 'scheduler': 'simple'}
+    budget = {'max_frames': 100, 'max_model_calls': 100}
+    only, = resolve_declared_passes([{'id': 'only', 'sampling': {'seed': 9}, 'denoise': {'start': 0.5},
+                                      'budget': budget, 'providers': ['fixture.model']}], shared)
+    assert only.sampling == {**shared, 'seed': 9}
+    assert only.overrides == ('seed',)
+    assert only.denoise == {'start': 0.5} and only.budget == budget and only.providers == ('fixture.model',)
+    assert declares_pass_graph((only,))
+    for record, code in (({'id': 'only', 'unsupported': 1}, 'pass_record'),
+                         ({'id': 'only', 'sampling': {'model': 'other'}}, 'pass_sampling'),
+                         ({'id': 'only', 'denoise': {'start': 7}}, 'pass_denoise'),
+                         ({'id': 'only', 'budget': {'max_frames': 1}}, 'pass_budget'),
+                         ({'id': ' '}, 'pass_id'), ({}, 'pass_id'),
+                         ({'id': 'only', 'init': {'pass': 'only', 'output': 'latent'}}, 'pass_init_order')):
+        with pytest.raises(H3SpecError) as caught:
+            resolve_declared_passes([record], shared)
+        assert caught.value.code == f'h3.spec.{code}'
+
+
+def test_one_pass_with_seed_denoise_and_budget_compiles_with_all_three_applied_and_shown(tmp_path):
+    budget = {'max_frames': 100, 'max_model_calls': 100}
+    result, graph = _compile(tmp_path, [{'id': 'only', 'sampling': {'seed': 7}, 'denoise': {'start': 0.5},
+                                         'budget': budget}])
+    sampler, = (row for row in graph.values() if row['class_type'] == 'SamplerCustomAdvanced')
+    assert graph[sampler['inputs']['noise'][0]]['inputs'] == {'noise_seed': 7}
+    assert graph[sampler['inputs']['sigmas'][0]]['inputs']['denoise'] == 0.5
+    assert graph['noise']['inputs'] == {'noise_seed': 123456789}  # the shared seed is not the one sampled
+    receipt, = result['capabilities']['passes']
+    assert result['capabilities']['pass_count'] == 1
+    assert receipt['id'] == 'only' and receipt['overrides'] == ['seed'] and receipt['sampling']['seed'] == 7
+    assert receipt['denoise'] == {'start': 0.5}
+    assert receipt['budget'] == budget
+    consent = result['capabilities']['budget']
+    assert consent['passes'][0]['ceiling'] == budget
+    assert consent['consent']['ceilings'] == {'only': budget}
+
+
+def test_one_pass_over_its_budget_or_with_an_unknown_field_is_refused_before_any_artifact(tmp_path):
+    _refused(tmp_path / 'ceiling', [{'id': 'only', 'budget': {'max_frames': 1, 'max_model_calls': 100}}],
+             'exceed the consented ceiling')
+    _refused(tmp_path / 'unknown', [{'id': 'only', 'unsupported': 1}], 'unsupported fields')
 
 
 def test_later_pass_overrides_shadow_shared_settings():
