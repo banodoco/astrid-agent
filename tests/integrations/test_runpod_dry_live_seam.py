@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import mimetypes
 import os
 import subprocess
+import tarfile
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -197,8 +199,10 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
         return {'id': job_id, 'dir': str(tmp_path / 'pod-agent' / job_id)}
     adapter = SimpleNamespace(placement=transport, lease_owner=owner)
     # cause 9e5a1963a; ruling: machines 11:35 Sat
-    lease = machine.MachineLease(SimpleNamespace(claim=owner.record), SimpleNamespace(ops=SimpleNamespace(job_start=job_start)),
-                                 SimpleNamespace(note=lambda *args, **kwargs: None), {}, False)
+    # The job's verified-input cache is scoped to its lease's operation (Plan 132 CT-10).
+    lease = machine.MachineLease(SimpleNamespace(claim=owner.record, operation_id='0' * 32),
+                                 SimpleNamespace(ops=SimpleNamespace(job_start=job_start)),
+                                 SimpleNamespace(note=lambda *args, **kwargs: None, steps=[]), {}, False)
     monkeypatch.setattr(machine, 'RUNS_ROOT', str(tmp_path / 'pod' / 'runs'))
     scratch = tmp_path / 'controller'
     scratch.mkdir()
@@ -207,8 +211,13 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
                      inputs=inputs, invocation_id='task:attempt', task_id='task', attempt_id='attempt',
                      scratch=scratch, progress_path=scratch / 'progress.json', align=align)
     remote = machine.RunPodMachine(adapter).start(lease, job)
+    # The job ships as one handoff archive; the detached start command extracts it on the pod
+    # (`tar -xf job-inputs.tar -C <run root>`), which this test's pod filesystem does the same way.
     job_path = Path(remote.remote_root) / 'job.json'
-    assert job_path.read_bytes() == transport.uploads[str(job_path)]
+    with tarfile.open(fileobj=io.BytesIO(transport.uploads[str(Path(remote.remote_root) / 'job-inputs.tar')])) as handoff_archive:
+        uploaded_job = handoff_archive.extractfile('job.json').read()
+        handoff_archive.extractall(remote.remote_root, filter='data')
+    assert job_path.read_bytes() == uploaded_job
     shipped = json.loads(job_path.read_bytes())
     dry_values = json.loads(dry_bindings)
     media_bindings = {}
