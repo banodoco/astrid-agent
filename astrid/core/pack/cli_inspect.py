@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from astrid.core.contracts.errors import AstridError
-from astrid.core.env_vars import ASTRID_PACKS_PATH
-from astrid.core.pack import PackDefinition, discover_packs, packs_root
+from astrid.core.pack import PackDefinition
 from astrid.core.pack._common import (
     _COMPONENT_MANIFEST_NAMES as _INSPECT_COMPONENT_MANIFEST_NAMES,
     find_component_manifest as _find_component_manifest,
@@ -53,21 +51,36 @@ def cmd_inspect(argv: list[str]) -> int:
     )
 
 
+def _discover_named_packs(pack_roots: tuple[str, ...] = ()) -> dict[str, PackDefinition]:
+    """Every pack ``packs list`` shows, by id, in the same layered order.
+
+    Inspection and listing read one set of roots — the source tree's packs, the
+    personal collection, managed sources, ``--pack-root`` and
+    ``ASTRID_PACKS_PATH`` — so a pack one command shows is never unknown to the
+    other. Where two roots hold one id, the higher layer wins, as in the list.
+    """
+    from astrid.core.pack.discovery import discover_pack_metadata
+    from astrid.core.pack.personal import resolve_personal_packs_root
+
+    personal_root = resolve_personal_packs_root()
+    extra_roots = list(pack_roots)
+    if personal_root is not None:
+        extra_roots.append(str(personal_root))
+    packs: dict[str, PackDefinition] = {}
+    for record in discover_pack_metadata(
+        extra_pack_roots=tuple(str(root) for root in extra_roots),
+        include_hidden=True,
+        personal_packs_root=personal_root,
+    ):
+        packs.setdefault(record.pack.id, record.pack)
+    return packs
+
+
 def _inspect_discovered_pack(
     *, pack_id: str, agent: bool, json_output: bool, pack_roots: tuple[str, ...] = (),
     point: str | None = None,
 ) -> int:
-    roots = [packs_root(), *[Path(item).expanduser() for item in pack_roots]]
-    roots.extend(
-        Path(item).expanduser()
-        for item in os.environ.get(ASTRID_PACKS_PATH, "").split(os.pathsep)
-        if item
-    )
-    packs: dict[str, PackDefinition] = {}
-    for root in roots:
-        for pack in discover_packs(root, include_hidden=True):
-            packs.setdefault(pack.id, pack)
-    pack = packs.get(pack_id)
+    pack = _discover_named_packs(pack_roots).get(pack_id)
     if pack is None:
         raise AstridError(
             f"packs inspect: unknown pack {pack_id!r}",
@@ -268,6 +281,7 @@ def _inspect_point(pack: PackDefinition, point_id: str, *, json_output: bool) ->
 
 __all__ = [
     "cmd_inspect",
+    "_discover_named_packs",
     "_handle_inspect",
     "_inspect_discovered_pack",
     "_inspect_point",

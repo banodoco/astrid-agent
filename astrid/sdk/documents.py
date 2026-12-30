@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -85,6 +86,28 @@ def _failure(code: str, message: str, **details: Any) -> DomainResult:
 _VERSION_CONFLICT_CODES = frozenset({"conflict", "version_conflict"})
 
 
+# A pack's own data carries its version in a content marker, ``<kind>/v<format_version>``.
+_VERSIONED_KIND = re.compile(r"(?P<kind>.+)/v(?P<version>\d+)")
+
+
+def _version_mismatch(kind: str, content: Any, declared: Any, path: str) -> str | None:
+    """The pack's version and the document's, when the marker names *kind* at another one.
+
+    ``documents.<format>.format_version`` in ``pack.yaml`` fixes the marker this kind
+    writes, so a document carrying ``<kind>/v2`` while the pack reads ``1`` is read as
+    the wrong constant. Name both versions instead: the author changed one of them.
+    """
+    marker = content.get(path) if isinstance(content, Mapping) and path and "." not in path else None
+    match = _VERSIONED_KIND.fullmatch(marker) if isinstance(marker, str) else None
+    if match is None or match["kind"] != kind or match["version"] == str(declared.format_version):
+        return None
+    return (
+        f"pack {declared.pack.id!r} reads version {declared.format_version} of kind {kind!r} and this "
+        f"document is version {match['version']} ({marker!r}); write the version the pack declares, "
+        f"or declare format_version: {match['version']} and reinstall the pack"
+    )
+
+
 def _content_refusal(kind: str, content: Any) -> DomainResult | None:
     """Refuse *content* unless the pack that declares *kind* accepts it.
 
@@ -117,6 +140,13 @@ def _content_refusal(kind: str, content: Any) -> DomainResult | None:
     problem = content_problem(declared.schema, content)
     if problem is None:
         return None
+    mismatch = _version_mismatch(kind, content, declared, problem.path)
+    if mismatch is not None:
+        # Keep the ordinary clause: the wrong constant is still the field the schema refused.
+        return _failure(
+            "validation_error", f"{mismatch}, at {problem.display_path}: {problem.expected}",
+            **details, path=problem.display_path,
+        )
     return _failure(
         "validation_error",
         f"content for kind {kind!r} does not match the schema pack {declared.pack.id!r} "
