@@ -1473,36 +1473,66 @@ def _sampler_phase_lowerings(assembly: Mapping[str, Any]) -> list[Mapping[str, A
             or row['socket'] in ('sampler_wrap', 'guider')]
 
 
-def _without_sampler_phase(assembly: Mapping[str, Any]) -> dict[str, Any]:
-    """Copy an assembly whose sampler-phase fills are applied per pass instead."""
-    sampler_phase = {id(row) for row in _sampler_phase_lowerings(assembly)}
+def _pass_selectable(row: Mapping[str, Any]) -> bool:
+    """Whether one pass can take this fill on its own chain.
+
+    A pass reaches its sampler chain, the finished job conditioning and the model
+    once the sigma shift is applied. Earlier model anchors and per-branch
+    conditioning are built once into the job's graph, before any pass exists.
+    """
+    return (row['socket'] in ('sampler_wrap', 'guider')
+            or (row['socket'] == 'model' and row.get('anchor') in ('before_sample', 'after_shift'))
+            or (row['socket'] == 'conditioning' and row.get('stage') == 'post_join'))
+
+
+def _named_providers(passes: Any) -> set[str]:
+    return {provider for declared in passes for provider in declared.providers}
+
+
+def _pass_lowerings(assembly: Mapping[str, Any], providers: Any) -> list[Mapping[str, Any]]:
+    """The fills a pass applies itself: the selectable fills of the providers it names."""
+    return [row for row in assembly.get('lowerings', ())
+            if row['provider'] in providers and _pass_selectable(row)]
+
+
+def _without_pass_scoped(assembly: Mapping[str, Any], passes: Any) -> dict[str, Any]:
+    """Copy an assembly without the fills a named provider applies per pass instead."""
+    scoped = {id(row) for row in _pass_lowerings(assembly, _named_providers(passes))}
     return {**assembly, 'lowerings': [row for row in assembly.get('lowerings', ())
-                                      if id(row) not in sampler_phase]}
+                                      if id(row) not in scoped]}
 
 
 def _validate_declared_passes(passes: Any, sockets: Mapping[str, Any]) -> None:
     """Refuse inconsistent provider selections before any output artifact exists."""
     if any(row['socket'] == 'loop' for row in sockets.get('lowerings', ())):
         raise CompilationError("declared passes cannot include a loop socket lowering: the loop replaces the sampler")
-    rows = _sampler_phase_lowerings(sockets)
     by_provider: dict[str, list[Mapping[str, Any]]] = {}
-    for row in rows:
+    for row in sockets.get('lowerings', ()):
         by_provider.setdefault(row['provider'], []).append(row)
-    named: dict[str, list[str]] = {}
+    media = {row['provider'] for row in sockets.get('media', ())}
+    named: set[str] = set()
     for declared in passes:
         guiders = 0
         for provider in declared.providers:
-            if provider not in by_provider:
+            rows = by_provider.get(provider, [])
+            if provider not in media and not any(_pass_selectable(row) for row in rows):
                 raise CompilationError(
-                    f"pass {declared.id!r} names provider {provider!r}, which declares no sampler-phase lowering")
-            named.setdefault(provider, []).append(declared.id)
-            guiders += sum(1 for row in by_provider[provider] if row['socket'] == 'guider')
+                    f"pass {declared.id!r} names provider {provider!r}, which declares no pass-scoped "
+                    "fill or media transform")
+            fixed = next((row for row in rows if not _pass_selectable(row)), None)
+            if fixed is not None:
+                where = fixed.get('anchor') or fixed.get('stage')
+                raise CompilationError(
+                    f"pass {declared.id!r} names provider {provider!r}, whose {fixed['socket']} lowering "
+                    f"{fixed['id']!r} at {where} is built once into the job's graph that every pass reuses; "
+                    "leave the provider out of the passes so the job reports it as shared")
+            named.add(provider)
+            guiders += sum(1 for row in rows if row['socket'] == 'guider')
         if guiders > 1:
             raise CompilationError(f"pass {declared.id!r} names more than one guider lowering")
-    for provider in sorted(by_provider):
-        if provider not in named:
-            raise CompilationError(
-                f"provider {provider!r} declares sampler-phase lowerings but no pass names it")
+    for provider in sorted({row['provider'] for row in _sampler_phase_lowerings(sockets)} - named):
+        raise CompilationError(
+            f"provider {provider!r} declares sampler-phase lowerings but no pass names it")
 
 
 def _retimed_passes(passes: Any) -> dict[str, str]:
@@ -1538,10 +1568,20 @@ def _job_clocked_inputs(snapshot: Any, rows: Any) -> list[tuple[str, str, str]]:
     return found
 
 
-def _shared_fills(sockets: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    """Provider fills applied once to the job-wide graph that every pass and window reuses."""
-    sampler_phase = {id(row) for row in _sampler_phase_lowerings(sockets)}
-    return [row for row in sockets.get('lowerings', ()) if id(row) not in sampler_phase]
+def _shared_fills(passes: Any, sockets: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Provider fills applied once to the job-wide graph that every pass and window reuses.
+
+    A provider no pass names keeps its conditioning and earlier model fills in
+    that graph; ``_shared_providers`` reports it.
+    """
+    scoped = {id(row) for row in _pass_lowerings(sockets, _named_providers(passes))}
+    return [row for row in sockets.get('lowerings', ()) if id(row) not in scoped]
+
+
+def _shared_providers(passes: Any, sockets: Mapping[str, Any]) -> list[str]:
+    """Providers that act on every pass because no pass names them."""
+    return sorted({row['provider'] for row in _shared_fills(passes, sockets)}
+                  | {row['provider'] for row in sockets.get('media', ()) if 'pass' not in row})
 
 
 def _refuse_retimed_literal_clocks(passes: Any, snapshot: Any, retimed: Mapping[str, str],
@@ -1555,12 +1595,11 @@ def _refuse_retimed_literal_clocks(passes: Any, snapshot: Any, retimed: Mapping[
     """
     if not retimed:
         return
-    shared = _job_clocked_inputs(snapshot, _shared_fills(sockets))
+    shared = _job_clocked_inputs(snapshot, _shared_fills(passes, sockets))
     for declared in passes:
         if declared.id not in retimed:
             continue
-        own = _job_clocked_inputs(snapshot, [row for row in _sampler_phase_lowerings(sockets)
-                                                      if row['provider'] in declared.providers])
+        own = _job_clocked_inputs(snapshot, _pass_lowerings(sockets, declared.providers))
         for provider, kind, why in own:
             if kind == 'curve':
                 continue  # the pass's own curve audio is its own run input
@@ -1585,7 +1624,7 @@ def _refuse_repeat_windows(passes: Any, snapshot: Any, *, continuation: bool,
             raise CompilationError(f"pass {declared.id!r} cannot repeat a continuation or bridge: "
                                    "repeat windows must sample one contiguous native clip")
     providers = {row['id']: row['fields'] for row in snapshot.as_dict()['providers']}
-    shared = _job_clocked_inputs(snapshot, _shared_fills(sockets))
+    shared = _job_clocked_inputs(snapshot, _shared_fills(passes, sockets))
     for declared in passes:
         if declared.repeat is None:
             continue
@@ -1595,8 +1634,7 @@ def _refuse_repeat_windows(passes: Any, snapshot: Any, *, continuation: bool,
                     f"pass {declared.id!r} cannot repeat: repeat windows evaluate clip-time through the "
                     f"window clock; provider {provider} declares clock-typed parameters whose lowering "
                     "is per job, not per window")
-        for provider, _kind, why in _job_clocked_inputs(snapshot, [
-                row for row in _sampler_phase_lowerings(sockets) if row['provider'] in declared.providers]):
+        for provider, _kind, why in _job_clocked_inputs(snapshot, _pass_lowerings(sockets, declared.providers)):
             raise CompilationError(
                 f"pass {declared.id!r} cannot repeat: repeat windows evaluate clip-time through the window "
                 f"clock; provider {provider} {why}, one job-length input that would restart in every window")
@@ -1641,6 +1679,12 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
     if state['settings'].get('adapter'):
         raise CompilationError("declared passes cannot compose with a Character Swap adapter")
     guides = state['inputs'].guides
+    if guides and any(row['socket'] == 'conditioning'
+                      for row in _pass_lowerings(state['socket_assembly'], _named_providers(state['passes']))):
+        raise CompilationError(
+            f"timed guide {guides[0]['id']!r} is chained into the job conditioning before any pass starts, "
+            "so a conditioning fill a pass names would run after the guide instead of before it; "
+            "remove the guide or leave the conditioning provider out of the passes")
     if guides:
         # Every pass and window reuses the one conditioning that already holds the
         # timed guides, so a guide at frame N would sit at job frame N in each
@@ -1772,10 +1816,15 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
             def sample_window(window_id: str, seed: int, latent: Any, model_source: Any, reuse: bool) -> Any:
                 pass_sockets = {**sockets, 'lowerings': [
                     {**row, 'node_id': f"{row['node_id']}::{window_id}"}
-                    for row in sockets.get('lowerings', ()) if row['provider'] in declared.providers]}
+                    for row in _pass_lowerings(sockets, declared.providers)]}
                 audio_pass = declared.id if declared.id in retimed else None
-                model = _apply_socket_lowerings(pass_sockets, 'model', {'model': model_source}, anchor='before_sample',
-                                                shared=binding_handles, pass_id=audio_pass)['model']
+                model = model_source
+                for anchor in ('after_shift', 'before_sample'):
+                    model = _apply_socket_lowerings(pass_sockets, 'model', {'model': model}, anchor=anchor,
+                                                    shared=binding_handles, pass_id=audio_pass)['model']
+                conditioning = _apply_socket_lowerings(
+                    pass_sockets, 'conditioning', {'conditioning': conditioning0}, stage='post_join',
+                    shared=binding_handles, pass_id=audio_pass)['conditioning']
                 if (declared.denoise is None and declared.sampling['steps'] == shared['steps']
                         and declared.sampling['scheduler'] == shared['scheduler'] and model == model0):
                     sigmas = Handle(schedule_id, 0, 'SIGMAS')
@@ -1796,12 +1845,13 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                     noise = Handle(noise_id, 0, 'NOISE')
                 else:
                     noise = RandomNoise(noise_seed=seed, _id=f'noise::{window_id}').out('NOISE')
-                if model == model0 and not any(row['socket'] == 'guider' for row in pass_sockets['lowerings']):
+                if (model == model0 and conditioning == conditioning0
+                        and not any(row['socket'] == 'guider' for row in pass_sockets['lowerings'])):
                     guider = Handle(guider_id, 0, 'GUIDER')
                 else:
-                    built = BasicGuider(model=model, conditioning=conditioning0, _id=f'guider::{window_id}')
+                    built = BasicGuider(model=model, conditioning=conditioning, _id=f'guider::{window_id}')
                     guider = _apply_socket_lowerings(pass_sockets, 'guider',
-                        {'model': model, 'conditioning': conditioning0, 'guider': built.out('GUIDER')},
+                        {'model': model, 'conditioning': conditioning, 'guider': built.out('GUIDER')},
                         shared=binding_handles, pass_id=audio_pass)['guider']
                 if reuse:
                     for name, handle in (('guider', guider), ('latent_image', latent), ('noise', noise),
@@ -2254,6 +2304,12 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     if job["placed"] and not video_owners:
         raise CompilationError("media timeline audio requires a paired video input; supply a video timeline or remove the audio placement.")
     from .generation import generation_timing, prepare_socket_assembly
+    from .spec import H3SpecError, declares_pass_graph, resolve_declared_passes
+    try:
+        passes = resolve_declared_passes(job.get('passes'), job['sampling'])
+    except H3SpecError as exc:
+        raise CompilationError(str(exc)) from exc
+    chained = declares_pass_graph(passes)
     try:
         if continuation:
             continuation_time = plan_continuation(source_end=Fraction(video_owners[0]['interval'][1], 24),
@@ -2275,15 +2331,11 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
             if any(ref['occurrence'] in replacement_occurrences for ref in grant['references']))
         sockets = prepare_socket_assembly(snapshot, job, frame_map=frame_map,
             arrangement='continuation' if continuation else 'bridge' if bridge is not None else 'native', kept_frames=kept_frames,
-            kept_audio_samples=kept_audio_samples)
+            kept_audio_samples=kept_audio_samples,
+            pass_providers={declared.id: declared.providers for declared in passes} if chained else None)
     except (ValueError, KeyError, TypeError) as exc:
         label = f"{video_owners[0]['id']}: " if continuation else ""
         raise CompilationError(label + str(exc)) from exc
-    from .spec import H3SpecError, declares_pass_graph, resolve_declared_passes
-    try:
-        passes = resolve_declared_passes(job.get('passes'), job['sampling'])
-    except H3SpecError as exc:
-        raise CompilationError(str(exc)) from exc
     pass_budget = None
     if len(passes) > 1 and (continuation or bridge is not None):
         # Only the first pass samples under the context mask; a later pass
@@ -2293,8 +2345,10 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
             f"{'continuation' if continuation else 'bridge'} jobs take one pass, not {len(passes)}: "
             "a later pass would re-denoise the protected context; sample one pass, then "
             "refine that result in a second job (two jobs)")
-    if declares_pass_graph(passes):
+    if chained:
         _validate_declared_passes(passes, sockets)
+        # Providers no pass names stay job-wide; say so instead of leaving it implicit.
+        sockets['shared_providers'] = _shared_providers(passes, sockets)
         # Every pass is bounded from provider declarations before claim: an
         # over-budget stretch or an unbounded action refuses the job here.
         from .budget import plan_pass_budgets
@@ -2320,10 +2374,10 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
              "destination": destination, "source_latent": source_latent, 'socket_assembly': sockets,
              "prefix": continuation, "bridge": bridge,
              "still_canvas": still_canvas, "bindings": bindings}
-    if declares_pass_graph(passes):
+    if chained:
         # The base graph keeps only the shared lowerings; each pass reapplies
-        # its own sampler-phase fills on the finished chain.
-        state['generation_sockets'] = _without_sampler_phase(sockets)
+        # its own named fills on the finished chain.
+        state['generation_sockets'] = _without_pass_scoped(sockets, passes)
         state['passes'] = passes
         state['pass_budget'] = pass_budget
     _lower_job_model(state)

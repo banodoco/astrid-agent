@@ -254,3 +254,61 @@ def test_admission_refuses_a_media_declaration_without_the_socket_or_a_bad_wire(
                                  {**good.fields, 'media': {**declaration('IMAGE', 'emits'), 'wire_type': 'MASK'}})
     with pytest.raises(ValueError, match='invalid H3 contribution'):
         snapshot(wrong)
+
+
+# --- a transform belongs to the pass that names it ----------------------------
+
+def test_assembly_names_the_pass_of_each_transform_and_leaves_unnamed_ones_shared():
+    snap = snapshot(provider('a.tint', 'IMAGE', 'preserves'), provider('b.tint', 'IMAGE', 'preserves'),
+                    provider('c.tint', 'IMAGE', 'preserves'))
+    rows = assemble(snap, pass_providers={'pass-1': ('a.tint', 'b.tint'), 'pass-2': ('b.tint',), 'pass-3': ()})['media']
+    assert [(row['provider'], row.get('pass')) for row in rows] == [
+        ('a.tint', 'pass-1'), ('b.tint', 'pass-1'), ('b.tint', 'pass-2'), ('c.tint', None)]
+    assert 'pass' not in rows[-1]
+    # a job that declares no passes keeps its rows unnamed
+    assert all('pass' not in row for row in assemble(snap)['media'])
+
+
+def test_a_transform_runs_only_at_the_pass_that_names_it():
+    seen = []
+
+    def tint(name):
+        def run(media, parameters):
+            seen.append(name)
+            return media
+        return run
+    transforms = {name: tint(name) for name in ('a.tint', 'b.tint', 'c.tint')}
+    snap = snapshot(provider('a.tint', 'IMAGE', 'preserves'), provider('b.tint', 'IMAGE', 'preserves'),
+                    provider('c.tint', 'IMAGE', 'preserves'))
+    assembly = assemble(snap, pass_providers={'pass-1': ('a.tint',), 'pass-2': ('b.tint',), 'pass-3': ()})
+    for ident, expected in (('pass-1', ['a.tint', 'c.tint']), ('pass-2', ['b.tint', 'c.tint']),
+                            ('pass-3', ['c.tint'])):
+        seen.clear()
+        run_media_socket(assembly, at='init', value=value('IMAGE'), transforms=transforms, pass_id=ident)
+        assert seen == expected, ident
+
+
+def test_a_pass_named_transform_refuses_to_run_without_saying_which_pass():
+    assembly = {'media': [{**entry('a.tint', 'IMAGE', 'preserves'), 'pass': 'pass-2'}], 'parameters': {}}
+    with pytest.raises(ValueError, match="a.tint: the media socket names pass 'pass-2'; say which pass runs it at init"):
+        run_media_socket(assembly, at='init', value=value('IMAGE'), transforms={'a.tint': lambda media, _: media})
+    # the same transform at another pass is skipped, even with no transform supplied for it
+    assert run_media_socket(assembly, at='init', value=value('IMAGE'), transforms={}, pass_id='pass-1').properties
+
+
+def test_a_compiled_job_reports_which_pass_each_transform_belongs_to(tmp_path):
+    from astrid.packs.h3_av.shared.contributions import ProviderInputs
+    from tests.packs.h3_av.test_hp_1 import _compile
+
+    tint = provider('fixture.tint', 'IMAGE', 'preserves')
+    shared = provider('fixture.shared', 'IMAGE', 'preserves', at='after_decode')
+    result, _ = _compile(tmp_path, [
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'}, 'providers': [tint.id]},
+    ], provider_inputs=ProviderInputs(contributions=(tint, shared), selected=(tint.id, shared.id),
+                                      parameters={tint.id: {}, shared.id: {}}))
+    assembly = result['socket_assembly']
+    assert [(row['provider'], row.get('pass')) for row in assembly['media']] == [
+        ('fixture.shared', None), ('fixture.tint', 'pass-2')]
+    assert assembly['shared_providers'] == ['fixture.shared']
+    assert [row['providers'] for row in result['capabilities']['passes']] == [[], ['fixture.tint']]

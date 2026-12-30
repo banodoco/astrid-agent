@@ -245,12 +245,83 @@ def test_sampler_phase_provider_named_by_no_pass_is_refused(tmp_path, monkeypatc
              provider_inputs=inputs)
 
 
-def test_pass_naming_provider_without_sampler_phase_fill_is_refused(tmp_path, monkeypatch):
+def test_pass_naming_provider_with_nothing_to_select_is_refused(tmp_path, monkeypatch):
     inputs = _providers(monkeypatch, _socket_provider('conditioning'))
     _refused(tmp_path, [
-        {'id': 'pass-1', 'providers': ['fixture.conditioning']},
+        {'id': 'pass-1', 'providers': ['fixture.absent']},
         {'id': 'pass-2'},
-    ], 'declares no sampler-phase lowering', provider_inputs=inputs)
+    ], 'declares no pass-scoped fill or media transform', provider_inputs=inputs)
+
+
+def test_pass_naming_a_fill_built_into_the_job_graph_is_refused(tmp_path, monkeypatch):
+    inputs = _providers(monkeypatch, _socket_provider('model', anchor='after_adapters'))
+    _refused(tmp_path, [
+        {'id': 'pass-1', 'providers': ['fixture.model']},
+        {'id': 'pass-2'},
+    ], "model lowering 'apply' at after_adapters is built once into the job's graph", provider_inputs=inputs)
+
+
+def test_conditioning_fill_named_by_one_pass_never_reaches_another(tmp_path, monkeypatch):
+    fill = _socket_provider('conditioning')
+    result, graph = _compile(tmp_path, [
+        {'id': 'pass-1', 'providers': [fill.id]},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}},
+    ], provider_inputs=_providers(monkeypatch, fill))
+    applied = 'socket_fixture_conditioning_apply::pass-1'
+    first, second = _sampler(graph, '8'), _sampler(graph, 'sample::pass-2')
+    assert graph['guider::pass-1']['inputs']['conditioning'] == [applied, 0]
+    assert first['inputs']['guider'] == ['guider::pass-1', 0]
+    # pass 2 keeps the job's own guider, whose conditioning is the unfilled job conditioning
+    assert second['inputs']['guider'] == ['7', 0]
+    assert graph['7']['inputs']['conditioning'] == graph[applied]['inputs']['conditioning_in']
+    assert [key for key in graph if key.startswith('socket_fixture_conditioning_apply')] == [applied]
+    assert {row['node_id'] for row in result['socket_assembly']['calls']} == {applied}
+    assert result['socket_assembly']['shared_providers'] == []
+
+
+def test_conditioning_fill_named_by_the_second_pass_leaves_the_first_alone(tmp_path, monkeypatch):
+    fill = _socket_provider('conditioning')
+    _, graph = _compile(tmp_path, [
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}, 'providers': [fill.id]},
+    ], provider_inputs=_providers(monkeypatch, fill))
+    assert _sampler(graph, '8')['inputs']['guider'] == ['7', 0]
+    assert graph['7']['inputs']['conditioning'] != ['socket_fixture_conditioning_apply::pass-2', 0]
+    assert _sampler(graph, 'sample::pass-2')['inputs']['guider'] == ['guider::pass-2', 0]
+    assert graph['guider::pass-2']['inputs']['conditioning'] == ['socket_fixture_conditioning_apply::pass-2', 0]
+
+
+def test_model_fill_after_the_shift_applies_only_in_its_named_pass(tmp_path, monkeypatch):
+    model = _socket_provider('model')  # anchored after the sigma shift
+    _, graph = _compile(tmp_path, [
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}, 'providers': [model.id]},
+    ], provider_inputs=_providers(monkeypatch, model))
+    assert graph['7']['inputs']['model'] == ['6', 0]
+    assert graph['guider::pass-2']['inputs']['model'] == ['socket_fixture_model_apply::pass-2', 0]
+    assert graph['socket_fixture_model_apply::pass-2']['inputs']['model_in'] == ['6', 0]
+
+
+def test_provider_no_pass_names_is_reported_shared_not_inherited_silently(tmp_path, monkeypatch):
+    fill = _socket_provider('conditioning')
+    result, graph = _compile(tmp_path, [
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}},
+    ], provider_inputs=_providers(monkeypatch, fill))
+    assert result['socket_assembly']['shared_providers'] == ['fixture.conditioning']
+    # the one job-wide guider both passes read carries the fill, and no pass applies it again
+    assert graph['7']['inputs']['conditioning'] == ['socket_fixture_conditioning_apply', 0]
+    assert _sampler(graph, 'sample::pass-2')['inputs']['guider'] == ['7', 0]
+    assert result['capabilities']['passes'][0]['providers'] == []
+
+
+def test_timed_guide_refuses_a_conditioning_fill_a_pass_names(tmp_path, monkeypatch):
+    from tests.packs.h3_av.test_hp_7 import _compile_guided
+
+    fill = _socket_provider('conditioning')
+    with pytest.raises(CompilationError, match="timed guide 'cue' is chained into the job conditioning"):
+        _compile_guided(tmp_path, [{'id': 'pass-1', 'providers': [fill.id]}, {'id': 'pass-2'}],
+                        _providers(monkeypatch, fill))
 
 
 def test_loop_provider_is_refused_with_multiple_passes(tmp_path, monkeypatch):
