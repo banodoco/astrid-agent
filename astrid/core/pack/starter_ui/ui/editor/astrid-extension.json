@@ -1,0 +1,17 @@
+{
+  "id": "__PACK_ID__.panel",
+  "version": "0.1.0",
+  "label": "__PACK_NAME__",
+  "description": "The __PACK_NAME__ panel: keep notes beside the project.",
+  "apiVersion": 1,
+  "publisher": "__PACK_ID__",
+  "license": "MIT",
+  "contributions": [
+    {
+      "id": "notes",
+      "kind": "panel",
+      "label": "Notes",
+      "render": "__PACK_ID__.panel.notes"
+    }
+  ]
+}

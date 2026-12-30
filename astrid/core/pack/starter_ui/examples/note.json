@@ -1,0 +1,11 @@
+{
+  "schema": "__PACK_ID__.note/v1",
+  "title": "First note",
+  "items": [
+    {
+      "id": "item-1",
+      "text": "Replace this line",
+      "done": false
+    }
+  ]
+}
