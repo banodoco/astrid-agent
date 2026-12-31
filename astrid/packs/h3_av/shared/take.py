@@ -75,6 +75,20 @@ def take_range(composition: Mapping[str, Any], *, lead_in: str, media_duration: 
     return [start, end]
 
 
+def selected_range(request_value: Mapping[str, Any], composition: Mapping[str, Any], *,
+                   media_duration: float | None) -> list[float]:
+    """``[start, end]`` seconds a verified take selects from its stored media.
+
+    A continuation selects what its lead-in names. Any other request selects
+    its one generated video span, or the whole stored media when it generated
+    none or several.
+    """
+    if is_continuation(request_value):
+        return take_range(composition, lead_in=lead_in_of(request_value), media_duration=media_duration)
+    spans = (composition.get("changed_permissions") or {}).get("video") or []
+    return take_range(composition, lead_in="drop" if len(spans) == 1 else "keep", media_duration=media_duration)
+
+
 def write_take_report(out_dir: Path, report: Mapping[str, Any]) -> Path:
     path = Path(out_dir) / "take.json"
     path.write_text(json.dumps(dict(report), indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -179,5 +193,5 @@ def read_receipt(source: Path | str | Mapping[str, Any], *, project: Any = None,
             "ownership": dict(value.get("ownership") or {})}
 
 
-__all__ = ["TakeError", "build_receipt", "is_continuation", "lead_in_of", "read_receipt", "take_range",
+__all__ = ["TakeError", "build_receipt", "is_continuation", "lead_in_of", "read_receipt", "selected_range", "take_range",
            "video_duration", "write_receipt", "write_take_report"]

@@ -2254,8 +2254,19 @@ def pass_receipt_rows(passes: Sequence[Mapping[str, Any]], *, source_sha256: str
             inputs = [{"role": "init", "owner": f"pass:{init['pass']}", "output": init.get("output")}]
         else:
             raise CompositionError(f"{ident}: init must name an earlier pass")
+        settings = {key: value for key, value in sampling.items() if key != "seed"}
+        for key in ("denoise", "edit"):
+            if record.get(key) is not None:
+                settings[key] = json.loads(json.dumps(record[key]))
+        repeat = record.get("repeat")
+        if isinstance(repeat, Mapping):
+            # Each window samples on its own seed; a reader without the graph needs them too.
+            settings["repeat"] = {
+                "count": repeat.get("count"), "carry": repeat.get("carry"),
+                "windows": [{"index": window.get("index"), "seed": window.get("seed")}
+                            for window in repeat.get("windows", ()) if isinstance(window, Mapping)]}
         rows.append({"id": ident, "seed": seed,
-                     "settings": {key: value for key, value in sampling.items() if key != "seed"},
+                     "settings": settings,
                      "inputs": inputs,
                      "transforms": [dict(item) for item in transforms.pop(ident, ())]})
         seen.add(ident)
@@ -2394,6 +2405,110 @@ def build_pass_receipt(rows: Sequence[Mapping[str, Any]], ownership: Mapping[str
             "ownership": json.loads(json.dumps(ownership))}
 
 
+def _subtract_spans(spans: Sequence[tuple[int, int]], cuts: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """``spans`` (disjoint, sorted) with every ``cuts`` interval removed."""
+    result: list[tuple[int, int]] = []
+    for start, end in spans:
+        for cut_start, cut_end in sorted(cuts):
+            if cut_end <= start or cut_start >= end:
+                continue
+            if cut_start > start:
+                result.append((start, cut_start))
+            start = max(start, cut_end)
+            if start >= end:
+                break
+        if start < end:
+            result.append((start, end))
+    return result
+
+
+def _whole_units(intervals: Sequence[Sequence[Any]], rate: int, *, inward: bool) -> list[tuple[int, int]]:
+    """Second intervals as integer unit spans: the whole units inside, or every unit touched."""
+    spans = []
+    for interval in intervals:
+        low, high = float(interval[0]) * rate, float(interval[1]) * rate
+        start, end = ((math.ceil(low - 1e-6), math.floor(high + 1e-6)) if inward
+                      else (math.floor(low + 1e-6), math.ceil(high - 1e-6)))
+        if start < end:
+            spans.append((start, end))
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(start, end) for start, end in merged]
+
+
+def _kept_ownership(preparation: Mapping[str, Any], schedule: Mapping[str, Any], *, source: Path,
+                    candidate: Path, frames: int) -> dict[str, Any]:
+    """The ownership record of a composed candidate, from the schedule and the media themselves.
+
+    Whatever the schedule protects outright is the source's: whole frames and
+    samples no generated interval touches. Their digests are computed from the
+    source's decoded bytes, so verification reproduces them without trusting
+    this record. A source trimmed by an offset cannot be compared position
+    for position, so it records no kept span rather than a wrong one.
+    """
+    from .verify import VerificationError, _decode_frames, _decode_samples
+
+    record: dict[str, Any] = {"first_frame": 0, "frames": frames, "video": [], "audio": []}
+    if _source_offset(preparation) != 0:
+        return record
+    try:
+        video = _subtract_spans(_whole_units(schedule["video"]["protected_intervals"], 24, inward=True),
+                                _whole_units(schedule["video"]["generated_intervals"], 24, inward=False))
+        if video:
+            source_frames = _decode_frames(source)
+            for start, end in video:
+                end = min(end, frames, len(source_frames))
+                if start < end:
+                    record["video"].append({"frames": [start, end], "owner": "source",
+                                            "sha256": _frames_digest(source_frames[start:end])})
+        audio = _subtract_spans(_whole_units(schedule["audio"]["protected_intervals"], 48000, inward=True),
+                                _whole_units(schedule["audio"]["generated_intervals"], 48000, inward=False))
+        streams = _streams(_probe(candidate), "audio")
+        channels = streams[0].get("channels") if streams else None
+        if audio and type(channels) is int and channels >= 1:
+            width = channels * 2
+            original, delivered = _decode_samples(source, channels), _decode_samples(candidate, channels)
+            total = min(len(original), len(delivered)) // width
+            for start, end in audio:
+                end = min(end, total)
+                if start < end:
+                    record["audio"].append({"samples": [start, end], "owner": "source", "channels": channels,
+                                            "sha256": hashlib.sha256(original[start * width:end * width]).hexdigest()})
+    except VerificationError as exc:
+        raise CompositionError(str(exc)) from exc
+    return record
+
+
+def _compiled_pass_receipt(compiled: Mapping[str, Any], preparation: Mapping[str, Any], schedule: Mapping[str, Any], *,
+                           source: Path | None, candidate: Path, frames: Any) -> dict[str, Any] | None:
+    """The pass receipt of a compiled declared-pass job, or ``None`` when the job has none to record.
+
+    Rows come from the compilation's pass records and its media-socket
+    declarations (each pinned to the digest of the provider contribution that
+    was admitted), never from a later read of the graph. A source-free job
+    has no source baseline to own anything, so it publishes no receipt.
+    """
+    records = (compiled.get("capabilities") or {}).get("passes")
+    if not records or source is None or type(frames) is not int:
+        return None
+    pins = {row.get("id"): (row.get("provenance") or {}).get("digest") for row in compiled.get("providers") or ()}
+    transforms: dict[str, list[dict[str, Any]]] = {}
+    for record in records:
+        ident = record["id"]
+        has_init = record.get("init") is not None
+        for row in (compiled.get("socket_assembly") or {}).get("media", ()):
+            if row.get("pass", ident) != ident or (row["at"] == "init" and not has_init):
+                continue
+            transforms.setdefault(ident, []).append(
+                {**{key: row[key] for key in _TRANSFORM_FIELDS if key != "pin"}, "pin": pins.get(row["provider"])})
+    rows = pass_receipt_rows(records, source_sha256=_sha256(source), transforms=transforms)
+    return build_pass_receipt(rows, _kept_ownership(preparation, schedule, source=source, candidate=candidate, frames=frames))
+
+
 def compose_candidate(
     *,
     preparation: Mapping[str, Any],
@@ -2403,11 +2518,15 @@ def compose_candidate(
     out_dir: str | Path,
     preservation_evidence: Mapping[str, Any] | None = None,
     pass_receipt: Mapping[str, Any] | None = None,
+    compiled: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compose one candidate and publish custody plus preservation evidence.
 
     ``pass_receipt`` (see ``build_pass_receipt``) is validated and recorded
     in the manifest so verification and later readers need no compiled graph.
+    A caller that holds the job's compilation passes it as ``compiled`` instead
+    and composition derives that receipt from the pass records and the
+    delivered media.
     """
 
     if preparation.get("status") == "orchestration_only":
@@ -2582,6 +2701,10 @@ def compose_candidate(
             if any(auto.values()):
                 evidence["protected_samples"] = auto
 
+        if pass_receipt is None and compiled is not None and candidate_coverage:
+            pass_receipt = _compiled_pass_receipt(
+                compiled, preparation, schedule, source=source_path, candidate=candidate,
+                frames=candidate_coverage["video"].get("frames"))
         provenance = preparation.get("provenance")
         generated_types = _stream_types(_probe(generated_video))
         output_roles = (
