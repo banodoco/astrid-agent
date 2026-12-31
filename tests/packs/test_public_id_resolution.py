@@ -25,8 +25,11 @@ PRESERVED_EXECUTOR_IDS = [
     "training.pool_build",
 ]
 
-# One canonical orchestrator per pack that ships orchestrators.
-PRESERVED_ORCHESTRATOR_IDS = [
+# h3_av.transform was the last built-in local orchestrator; h3 is the ``h3`` entry of
+# the one generate path (see tests/core/test_orchestrator_manifest_schema.py, which
+# asserts no built-in local orchestrator remains). No pack ships an orchestrator, so
+# the retired id must refuse rather than resolve.
+RETIRED_ORCHESTRATOR_IDS = [
     "h3_av.transform",
 ]
 
@@ -63,14 +66,11 @@ def test_preserved_executor_id_resolves(public_id, executor_registry):
     assert executor.metadata.get("source_pack") == public_id.split(".", 1)[0]
 
 
-@pytest.mark.parametrize("public_id", PRESERVED_ORCHESTRATOR_IDS)
-def test_preserved_orchestrator_id_resolves(public_id, orchestrator_registry):
-    orchestrator = orchestrator_registry.get(public_id)
-    assert orchestrator is not None, f"{public_id!r} did not resolve"
-    assert orchestrator.id == public_id
-    assert (
-        orchestrator.metadata.get("source_pack") == public_id.split(".", 1)[0]
-    )
+@pytest.mark.parametrize("public_id", RETIRED_ORCHESTRATOR_IDS)
+def test_retired_orchestrator_id_is_not_registered(public_id, orchestrator_registry):
+    assert orchestrator_registry.list() == ()
+    with pytest.raises(KeyError, match="unknown orchestrator id"):
+        orchestrator_registry.get(public_id)
 
 
 def test_retired_iteration_prepare_is_not_registered(executor_registry):
