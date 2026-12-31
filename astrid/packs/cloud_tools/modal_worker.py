@@ -502,12 +502,22 @@ def worker_image(recipe: Mapping[str, Any] | None = None,
     """
     from importlib.metadata import requires
 
+    from packaging.requirements import Requirement
+
     from astrid.core.foundation.paths import REPO_ROOT
 
     recipe = image_recipe() if recipe is None else recipe
     torch = recipe["torch"]
     checkout = Path(REPO_ROOT)
-    dependencies = [requirement for requirement in requires("astrid") or [] if "extra ==" not in requirement]
+    # ``fastapi[all]`` and ``runpod`` are the host's own dependencies: the container reaches the
+    # engine's HTTP surface from outside and never runs the host, so installing them here would only
+    # re-resolve the engine's own pins. Every other runtime requirement of the project's metadata is
+    # installed, ``extra ==`` markers excluded because an extra is not part of a runtime image.
+    dependencies = [
+        requirement for requirement in requires("astrid") or []
+        if "extra ==" not in requirement
+        and Requirement(requirement).name.lower() not in {"fastapi", "runpod"}
+    ]
     image = (
         modal.Image.debian_slim(python_version=recipe["base_python"])
         .env({"VIBECOMFY_HEADLESS": "1", "PYTHONPATH": f"{AGENT_MOUNT}:{VIBECOMFY_ROOT}",
@@ -518,14 +528,22 @@ def worker_image(recipe: Mapping[str, Any] | None = None,
         # The recipe's own lock is written as constraints before the first install, so nothing the
         # engine, its nodes or the Agent installs can move a package the recipe pins.
         .run_commands(constraints_command(recipe), *engine_commands(recipe), *astrid_commands())
-        .pip_install(*dependencies)
+        # ``-c`` is the recipe's lock: the Agent's own requirements resolve against the versions
+        # the engine is pinned to, so an install here can never move a package the recipe pins.
+        .pip_install(*dependencies, extra_options=f"-c {CONSTRAINTS_PATH}")
     )
     if overlay is not None:
         from astrid.packs.cloud_tools.overlay import overlay_commands
 
         image = image.run_commands(*overlay_commands(overlay))
     image = (
-        image.add_local_python_source("astrid", ignore=[], copy=True)
+        # Ignoring bytecode and caches keeps the mount to the package's own files: the default
+        # matcher would drop every non-``.py`` resource the pack reads at run time.
+        image.add_local_python_source(
+            "astrid",
+            ignore=["**/__pycache__/**", "**/*.pyc", "**/*.pyo", "**/.pytest_cache/**"],
+            copy=True,
+        )
         .add_local_file(str(checkout / "pyproject.toml"), f"{AGENT_MOUNT}/pyproject.toml", copy=True)
         .add_local_file(str(checkout / "runtime.lock.json"), f"{AGENT_MOUNT}/runtime.lock.json", copy=True)
         # The recipe's patches are applied, and the lock's versions verified, once every install

@@ -18,7 +18,9 @@ from types import SimpleNamespace
 import modal
 import modal.client
 import pytest
+from modal.file_pattern_matcher import NON_PYTHON_FILES, FilePatternMatcher
 from modal_proto import api_pb2 as pb
+from packaging.requirements import Requirement
 
 from astrid.core._shared.result_manifest import build_manifest, write_manifest
 from astrid.core.execution.machine_attempts import _verified_files
@@ -674,6 +676,18 @@ def test_the_build_seals_the_baked_engine_the_run_reads_back():
     assert modal_worker.CHECK_DEADLINE_SECONDS == 420 > modal_worker.CHECK_BOUND_SECONDS
 
 
+def record_pip_installs(monkeypatch) -> list[tuple[tuple[str, ...], dict[str, str]]]:
+    """Record every ``pip_install`` the image renders, host-side, without building anything."""
+    installs: list[tuple[tuple[str, ...], dict[str, str]]] = []
+
+    def pip_install(self, *requirements, **kwargs):
+        installs.append((requirements, kwargs))
+        return self
+
+    monkeypatch.setattr(modal.Image, "pip_install", pip_install)
+    return installs
+
+
 def _rendered_run_commands() -> list[list[str]]:
     """The ``RUN`` batches ``worker_image`` renders, host-side, without building anything."""
     recorded: list[list[str]] = []
@@ -718,6 +732,46 @@ def test_the_worker_image_installs_patches_verifies_then_seals_and_bakes():
         [modal_worker.baked_manifest_command(recipe), modal_worker.bake_command()],
         [modal_worker.deployment_manifest_command(recipe, None)]]
     assert all("\n" not in command for batch in recorded for command in batch)
+
+
+def test_the_agent_install_keeps_the_recipes_lock_and_drops_the_hosts_own_dependencies(monkeypatch):
+    """The Agent layer installs the project's runtime requirements under the recipe's own lock.
+
+    ``fastapi[all]`` and both ``runpod`` markers belong to the host: the container reaches the
+    engine over HTTP from outside and never runs the host, so installing them only re-resolved pins
+    the engine already owns. Every other requirement travels with its markers and extras intact, and
+    the install is constrained by the recipe's lock, so nothing it pulls can move a pinned package.
+    """
+    import importlib.metadata
+
+    metadata = [
+        "fastapi[all]>=0.141.1",
+        'runpod>=1.10.1,<1.11; sys_platform == "darwin" and platform_machine == "x86_64"',
+        'runpod>=1.12,<2; sys_platform != "darwin" or platform_machine != "x86_64"',
+        "runpod-lifecycle @ git+https://github.com/banodoco/runpod-lifecycle.git@f96b87bf",
+        "pillow>=10.4",
+        'numpy>=2; python_version >= "3.12"',
+        'fonttools[woff]>=4.0; extra == "dev"',
+    ]
+    listed = importlib.metadata.requires
+    monkeypatch.setattr(importlib.metadata, "requires",
+                        lambda name: metadata if name == "astrid" else listed(name))
+    installs = record_pip_installs(monkeypatch)
+
+    modal_worker.worker_image()
+
+    requirements, options = installs[-1]
+    assert [Requirement(requirement).name for requirement in requirements] == [
+        "runpod-lifecycle", "pillow", "numpy"]
+    assert options == {"extra_options": f"-c {pinning.CONSTRAINTS_PATH}"}
+    # The recipe's own layers are untouched: torch keeps the index the recipe pins, the engine's
+    # packages are installed as the recipe declares them, and the Agent's install comes last.
+    recipe = modal_worker.image_recipe()
+    assert [requirements for requirements, _ in installs[:2]] == [
+        (f"torch=={recipe['torch']['version']}", *recipe["torch"]["packages"]),
+        tuple(recipe["comfy_packages"])]
+    assert installs[0][1]["index_url"] == recipe["torch"]["index_url"]
+    assert installs[1][1] == {}
 
 
 def test_the_image_applies_the_recipes_patches_by_digest_in_the_recipes_order(tmp_path):
@@ -1024,22 +1078,30 @@ def record_image_mounts(monkeypatch):
     return mounts
 
 
-def staged_container_root(tmp_path, mounts):
-    """Materialise exactly the files the mounts put in the container, outside any checkout.
+PACKAGE_IGNORE = ["**/__pycache__/**", "**/*.pyc", "**/*.pyo", "**/.pytest_cache/**"]
 
-    An empty ``ignore`` keeps every file of the package; modal's default matcher keeps only ``.py``.
+
+def mounted_paths(base, ignore):
+    """The package-relative paths modal's own matcher keeps, the way its ``_MountDir`` walks them.
+
+    ``add_local_python_source`` hands a list ``ignore`` to ``FilePatternMatcher`` and asks it about
+    paths relative to the mounted package, so a file is in the container exactly when that matcher
+    says no to its relative path.
     """
+    matcher = NON_PYTHON_FILES if ignore is None else FilePatternMatcher(*ignore)
+    return sorted(path.relative_to(base).as_posix() for path in Path(base).rglob("*")
+                  if path.is_file() and not matcher(path.relative_to(base)))
+
+
+def staged_container_root(tmp_path, mounts):
+    """Materialise exactly the files the mounts put in the container, outside any checkout."""
     root = tmp_path / "container-root"
     for modules, ignore in mounts["sources"]:
-        keeps_everything = isinstance(ignore, (list, tuple)) and not ignore
         for module in modules:
-            for path in (REPO_ROOT / module).rglob("*"):
-                relative = path.relative_to(REPO_ROOT / module)
-                if not path.is_file() or (not keeps_everything and relative.suffix != ".py"):
-                    continue
+            for relative in mounted_paths(REPO_ROOT / module, ignore):
                 target = root / module / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, target)
+                shutil.copyfile(REPO_ROOT / module / relative, target)
     for local, remote in mounts["files"]:
         target = root / PurePosixPath(remote).relative_to("/root")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1053,13 +1115,44 @@ def test_the_worker_image_ships_the_project_metadata_and_every_pack_resource(mon
     assert mounts["files"] == [(REPO_ROOT / name, f"/root/{name}") for name in modal_worker.REPO_INPUTS]
     assert len(mounts["sources"]) == 1
     modules, ignore = mounts["sources"][0]
-    assert modules == ("astrid",) and list(ignore) == []
+    assert modules == ("astrid",) and list(ignore) == PACKAGE_IGNORE
     root = staged_container_root(tmp_path, mounts)
     for name in modal_worker.REPO_INPUTS:
         assert (root / name).read_bytes() == (REPO_ROOT / name).read_bytes()
     pack = root / "astrid" / "packs" / "cloud_tools"
     assert sorted(path.name for path in pack.iterdir() if path.suffix != ".py") == [
         "docs", "extensions", "pack.yaml", "profiles", "worker-manifest.json"]
+    assert not [path for path in root.rglob("*")
+                if path.name in {"__pycache__", ".pytest_cache"} or path.suffix in {".pyc", ".pyo"}]
+
+
+def test_the_mounted_package_keeps_its_resources_and_drops_every_cache_artifact(tmp_path):
+    """The mount's ignore list: a staged ``.pyc`` shadows the source it was built from.
+
+    A bytecode or cache file copied into the image is a copy of an older revision that Python still
+    imports ahead of the file next to it, so the worker ran code nobody built; every other file the
+    package holds, including the extensionless and non-``.py`` resources it reads at run time, stays.
+    """
+    package = tmp_path / "astrid"
+    for relative in ["__init__.py", "__pycache__/__init__.cpython-312.pyc",
+                     "packs/sample/__pycache__/pack.cpython-312.pyc", "packs/sample/worker.pyo",
+                     "packs/sample/pack.yaml", "packs/sample/worker-manifest.json",
+                     "packs/sample/docs/readme.md", "packs/sample/profiles/local.json",
+                     ".pytest_cache/v/cache/nodeids", "runtime.lock.json", "packs/sample/nodes/asset"]:
+        path = package / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"{relative}\n".encode("utf-8"))
+
+    kept = mounted_paths(package, PACKAGE_IGNORE)
+
+    assert kept == ["__init__.py", "packs/sample/docs/readme.md", "packs/sample/nodes/asset",
+                    "packs/sample/pack.yaml", "packs/sample/profiles/local.json",
+                    "packs/sample/worker-manifest.json", "runtime.lock.json"]
+    matcher = FilePatternMatcher(*PACKAGE_IGNORE)
+    assert [relative for relative in kept if matcher(Path(relative))] == []
+    # The contrast is modal's default: it keeps only ``.py``, which is why the pack names its own
+    # list instead of taking the default — the run time reads ``pack.yaml`` and the manifest.
+    assert mounted_paths(package, None) == ["__init__.py"]
 
 
 # The container has no installed ``astrid`` distribution: only the mounted sources. ``version.py``
