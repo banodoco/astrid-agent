@@ -385,7 +385,7 @@ function hygieneRecord({plan = {warmup: 1, repetitions: 3}, theFix = true} = {})
     const last = own[own.length - 1].sequence;
     return {lifecycle: benchmark.lifecycleFor(mode),
       last_cleanup_sequence: theFix ? last : 0,
-      readiness: {sequence: cleanup.length * 2 + 1, ok: true}};
+      readiness: plan.readiness === false ? null : {sequence: cleanup.length * 2 + 1, ok: true}};
   };
   return {plan: {modes: ['cold-both', 'warm-both'], readiness: true, ...plan}, events, cleanup,
     modes: {'cold-both': modeRecord('cold-both'), 'warm-both': modeRecord('warm-both')}};
@@ -411,6 +411,23 @@ test('a clean record shows one worker at a time, closed once, by its own mode', 
   const missing = hygieneRecord();
   missing.cleanup = missing.cleanup.filter(entry => entry.label !== 'warm-both-0-1-2-3');
   assert.ok(sessionHygiene(missing).some(reason => /the session warm-both-0-1-2-3 has no cleanup entry/.test(reason)));
+  // --no-readiness opens no readiness session, so none is expected — and a
+  // readiness session recorded against a plan that asked for none is unplanned.
+  const noReadiness = hygieneRecord({plan: {warmup: 1, repetitions: 1, readiness: false}});
+  assert.ok(!noReadiness.cleanup.some(entry => entry.label.endsWith('-readiness')));
+  assert.equal(noReadiness.modes['warm-both'].readiness, null);
+  assert.deepEqual(sessionHygiene(noReadiness), []);
+  const strayReadiness = hygieneRecord({plan: {warmup: 1, repetitions: 1, readiness: false}});
+  strayReadiness.cleanup.push({label: 'warm-both-readiness', mode: 'warm-both', sequence: 99,
+    exited: null, sequences_closed: true});
+  assert.ok(sessionHygiene(strayReadiness)
+    .some(reason => /a session this plan never opened/.test(reason)), 'a readiness session the plan refused');
+  // A session whose spawn failed still closes, and its events carry no pid.
+  const failedSpawn = hygieneRecord();
+  failedSpawn.cleanup = failedSpawn.cleanup.map(({label, mode, sequence, sequences_closed}) =>
+    ({label, mode, sequence, sequences_closed, exited: null}));
+  failedSpawn.events = failedSpawn.events.map(({sequence, event, label}) => ({sequence, event, label}));
+  assert.deepEqual(sessionHygiene(failedSpawn), [], 'the checker never requires a pid it cannot have');
   // Two sessions open at once is the shape the report failed on.
   const overlap = hygieneRecord();
   overlap.events = [{sequence: 1, event: 'session-start', label: 'cold-both-0'},
