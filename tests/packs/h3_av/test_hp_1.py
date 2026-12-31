@@ -57,6 +57,34 @@ def _sampler(graph, ident):
     return row
 
 
+def _graph_sources(row):
+    """Node ids a row reads directly, ignoring literal inputs."""
+    return [value[0] for value in row['inputs'].values()
+            if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)]
+
+
+def _output_ancestors(graph):
+    """Every node reachable by walking inputs back from a node nothing else consumes."""
+    consumed = {source for row in graph.values() for source in _graph_sources(row)}
+    seen, stack = set(), [ident for ident in graph if ident not in consumed]
+    while stack:
+        ident = stack.pop()
+        if ident in seen or ident not in graph:
+            continue
+        seen.add(ident)
+        stack.extend(_graph_sources(graph[ident]))
+    return seen
+
+
+def _assert_every_receipted_sampler_reaches_an_output(graph, result):
+    """R1.16: a receipt's sampler_node must be an ancestor of an output node, or the graph never runs it."""
+    ancestors = _output_ancestors(graph)
+    for row in result['capabilities']['passes']:
+        assert row['sampler_node'] in ancestors, row['id']
+        for window in row.get('repeat', {}).get('windows', ()):
+            assert window['sampler_node'] in ancestors, row['id']
+
+
 def test_one_declared_pass_matches_the_default_job(tmp_path):
     default, default_graph = _compile(tmp_path / 'default', None, name='compiled')
     explicit, explicit_graph = _compile(tmp_path / 'explicit', [{'id': 'pass-1'}], name='compiled')
@@ -164,27 +192,48 @@ def test_two_passes_sample_in_declared_order(tmp_path):
     assert 'init_encoding' not in receipts[1]
 
 
-def test_third_pass_reads_the_named_pass_not_the_previous_one(tmp_path):
-    result, graph = _compile(tmp_path, [
+def test_a_pass_no_later_pass_reads_is_refused_by_id(tmp_path):
+    # R1.16: only the final pass is decoded, so pass-2 here is disconnected from the
+    # graph's outputs and ComfyUI would never run it, yet it carried a sampler_node receipt.
+    _refused(tmp_path, [
         {'id': 'pass-1'},
         {'id': 'pass-2', 'sampling': {'steps': 12}},
         {'id': 'pass-3', 'init': {'pass': 'pass-1', 'output': 'latent'}},
+    ], "pass 'pass-2' is not read by any later pass")
+
+
+def test_a_pass_read_only_by_an_action_is_refused_by_id(tmp_path):
+    # An action reads a pass at run time but adds no graph edge, so pass-1 is still unread.
+    _refused(tmp_path, [
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'actions': [{'id': 'jerk', 'action': 'fixture.jerk',
+                                      'after': 'pass-1', 'emits': 'data'}]},
+    ], "pass 'pass-1' is not read by any later pass")
+
+
+def test_a_three_pass_chain_samples_in_order_and_every_sampler_reaches_an_output(tmp_path):
+    result, graph = _compile(tmp_path, [
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}, 'sampling': {'steps': 12}},
+        {'id': 'pass-3', 'init': {'pass': 'pass-2', 'output': 'latent'}},
     ])
     second, third = (_sampler(graph, key) for key in ('sample::pass-2', 'sample::pass-3'))
+    assert second['inputs']['latent_image'] == ['8', 0]
     assert second['inputs']['sigmas'] == ['schedule::pass-2', 0]
     assert graph['schedule::pass-2']['class_type'] == 'BasicScheduler'
     assert graph['schedule::pass-2']['inputs']['steps'] == 12
-    assert third['inputs']['latent_image'] == ['8', 0]
+    assert third['inputs']['latent_image'] == ['sample::pass-2', 0]
     assert third['inputs']['sigmas'] == ['schedule', 0]
     assert [row['sampler_node'] for row in result['capabilities']['passes']] == [
         '8', 'sample::pass-2', 'sample::pass-3']
+    _assert_every_receipted_sampler_reaches_an_output(graph, result)
 
 
 def test_explicit_pass_settings_override_and_shared_defaults_apply(tmp_path):
     result, graph = _compile(tmp_path, [
         {'id': 'pass-1'},
-        {'id': 'pass-2', 'sampling': {'seed': 42, 'steps': 3, 'sampler': 'euler',
-                                     'scheduler': 'karras'}},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'},
+         'sampling': {'seed': 42, 'steps': 3, 'sampler': 'euler', 'scheduler': 'karras'}},
     ])
     assert graph['noise']['inputs'] == {'noise_seed': 123456789}
     assert graph['schedule']['inputs']['steps'] == 8
@@ -313,15 +362,16 @@ def test_invalid_init_output_is_refused(tmp_path):
 
 def test_sampler_phase_provider_named_by_no_pass_is_refused(tmp_path, monkeypatch):
     inputs = _providers(monkeypatch, _socket_provider('model', anchor='before_sample'))
-    _refused(tmp_path, [{'id': 'pass-1'}, {'id': 'pass-2'}], 'no pass names it',
-             provider_inputs=inputs)
+    _refused(tmp_path, [{'id': 'pass-1'},
+                        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}}],
+             'no pass names it', provider_inputs=inputs)
 
 
 def test_pass_naming_provider_with_nothing_to_select_is_refused(tmp_path, monkeypatch):
     inputs = _providers(monkeypatch, _socket_provider('conditioning'))
     _refused(tmp_path, [
         {'id': 'pass-1', 'providers': ['fixture.absent']},
-        {'id': 'pass-2'},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}},
     ], 'declares no pass-scoped fill or media transform', provider_inputs=inputs)
 
 
@@ -329,7 +379,7 @@ def test_pass_naming_a_fill_built_into_the_job_graph_is_refused(tmp_path, monkey
     inputs = _providers(monkeypatch, _socket_provider('model', anchor='after_adapters'))
     _refused(tmp_path, [
         {'id': 'pass-1', 'providers': ['fixture.model']},
-        {'id': 'pass-2'},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}},
     ], "model lowering 'apply' at after_adapters is built once into the job's graph", provider_inputs=inputs)
 
 
@@ -392,13 +442,16 @@ def test_timed_guide_refuses_a_conditioning_fill_a_pass_names(tmp_path, monkeypa
 
     fill = _socket_provider('conditioning')
     with pytest.raises(CompilationError, match="timed guide 'cue' is chained into the job conditioning"):
-        _compile_guided(tmp_path, [{'id': 'pass-1', 'providers': [fill.id]}, {'id': 'pass-2'}],
+        _compile_guided(tmp_path, [{'id': 'pass-1', 'providers': [fill.id]},
+                                   {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}}],
                         _providers(monkeypatch, fill))
 
 
 def test_loop_provider_is_refused_with_multiple_passes(tmp_path, monkeypatch):
     inputs = _providers(monkeypatch, _socket_provider('loop'))
-    _refused(tmp_path, [{'id': 'pass-1'}, {'id': 'pass-2'}], 'loop', provider_inputs=inputs)
+    _refused(tmp_path, [{'id': 'pass-1'},
+                        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}}],
+             'loop', provider_inputs=inputs)
 
 
 def test_a_bare_one_pass_record_resolves_to_the_shared_defaults():

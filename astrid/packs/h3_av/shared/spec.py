@@ -170,6 +170,17 @@ def declares_pass_graph(passes: tuple[DeclaredPass, ...]) -> bool:
         for declared in passes)
 
 
+def unread_passes(passes: tuple[DeclaredPass, ...]) -> tuple[str, ...]:
+    """Ids of non-final passes no later pass reads, so one submitted graph never runs them.
+
+    Only the final pass feeds the job's decode. A pass is executed in a submitted
+    graph only when a later pass names it as its ``init``; an action reads a pass
+    at run time but adds no graph edge, so it is not a reader.
+    """
+    read = {declared.init.pass_id for declared in passes if declared.init is not None}
+    return tuple(declared.id for declared in passes[:-1] if declared.id not in read)
+
+
 def resolve_declared_passes(records: Any, shared: Mapping[str, Any]) -> tuple[DeclaredPass, ...]:
     """Resolve a job's declared pass list once, before any graph exists.
 

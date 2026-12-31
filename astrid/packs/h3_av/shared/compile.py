@@ -2338,12 +2338,19 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     if job["placed"] and not video_owners:
         raise CompilationError("media timeline audio requires a paired video input; supply a video timeline or remove the audio placement.")
     from .generation import generation_timing, prepare_socket_assembly
-    from .spec import H3SpecError, declares_pass_graph, resolve_declared_passes
+    from .spec import H3SpecError, declares_pass_graph, resolve_declared_passes, unread_passes
     try:
         passes = resolve_declared_passes(job.get('passes'), job['sampling'])
     except H3SpecError as exc:
         raise CompilationError(str(exc)) from exc
     chained = declares_pass_graph(passes)
+
+    unread = unread_passes(passes)
+    if unread:
+        raise CompilationError(
+            f"pass {unread[0]!r} is not read by any later pass, so the graph would never run it; "
+            "make every pass but the last the init of a later pass, or drop it")
+
     try:
         if continuation:
             continuation_time = plan_continuation(source_end=Fraction(video_owners[0]['interval'][1], 24),
