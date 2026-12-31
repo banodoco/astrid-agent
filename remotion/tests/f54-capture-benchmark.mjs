@@ -357,7 +357,9 @@ const PROBE_SOURCE = `import type {ReactElement} from 'react';
 import {useCurrentFrame} from 'remotion';
 
 // The worker's opt-in per-request diagnostics collect ASTRID_FRAME_DIAG browser
-// log lines; this is the browser's own statement of what it painted.
+// log lines; this is the browser's own statement of what it painted. Remotion
+// also echoes every in-page log to the worker's stdout, tagged "[Tab 0, src/...]",
+// so the host reads its replies out of a stream that carries prose too.
 export const FrameProbe = (): ReactElement | null => {
   const frame = useCurrentFrame();
   console.log('ASTRID_FRAME_DIAG ' + JSON.stringify({frame, ua: navigator.userAgent,
@@ -421,6 +423,69 @@ export function generateProject(root, {nodeModules = PROJECT_MODULES, workerSour
 // The worker session: ndjson over stdio, in its own process group.
 // --------------------------------------------------------------------------
 
+// The worker writes its replies as ndjson, but not only replies: Remotion echoes
+// every in-page console log to the same stdout, so a render's stream carries
+// prose such as `[Tab 0, src/FrameProbe.tsx:7] ASTRID_FRAME_DIAG {...}` between
+// the frames. Bounded, so a chatty render cannot grow the record without limit.
+const WORKER_OUTPUT_LINES = 20;
+const WORKER_OUTPUT_LINE_CHARS = 1024;
+const WORKER_OUTPUT_BYTES = 4096;
+
+/** A reply is a JSON object with a boolean `ok`; prose is never a reply. */
+export function isProtocolFrame(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && typeof value.ok === 'boolean';
+}
+
+/**
+ * Remotion's own echo of an in-page console log: it prints
+ * `[Tab 0, src/FrameProbe.tsx:7] <text>`, or `[Tab 0] <text>` when the page
+ * has no source-mapped tag, to the worker's stdout regardless of log level.
+ */
+export function isRendererEcho(line) {
+  return /^\[Tab \d+[,\]]/.test(line);
+}
+
+/**
+ * The worker's own words for a refused request, never empty. The worker reports
+ * `error` (the message), `error_details`, its cleanup failure and its findings;
+ * a reader of the report must see the cause, not `()`.
+ */
+export function replyFailureText(reply) {
+  if (typeof reply === 'string' && reply) return reply.slice(0, 2048);
+  if (reply === null || typeof reply !== 'object') return `the worker did not answer (${String(reply)})`;
+  const parts = [];
+  if (typeof reply.error === 'string' && reply.error) parts.push(reply.error);
+  const details = reply.error_details;
+  if (details !== null && typeof details === 'object') {
+    const name = typeof details.name === 'string' && details.name ? details.name : 'Error';
+    const message = typeof details.message === 'string' ? details.message : '';
+    if (message && !parts.some(part => part.includes(message))) parts.push(`${name}: ${message}`);
+    if (typeof details.stack === 'string' && details.stack && !parts.some(part => part.includes(details.stack))) {
+      parts.push(details.stack);
+    }
+  }
+  if (typeof reply.cleanup_error === 'string' && reply.cleanup_error) {
+    parts.push(`cleanup failed: ${reply.cleanup_error}`);
+  }
+  if (reply.cleanup_uncertain === true) parts.push('the worker could not confirm its own cleanup');
+  if (typeof reply.parse_error === 'string' && reply.parse_error) {
+    parts.push(`the worker wrote a line that is not JSON: ${reply.parse_error}`);
+  }
+  if (typeof reply.unparsable === 'string' && reply.unparsable) {
+    parts.push(`the line was: ${reply.unparsable}`);
+  }
+  const findings = Array.isArray(reply.findings) ? reply.findings : [];
+  if (findings.length) {
+    const text = findings.map(finding => typeof finding === 'string' ? finding : JSON.stringify(finding)).join('; ');
+    parts.push(`findings: ${text}`);
+  }
+  if (!parts.length) {
+    parts.push(`the worker refused the request without a message (${JSON.stringify(reply).slice(0, 512)})`);
+  }
+  return parts.join(' — ').slice(0, 2048);
+}
+
 async function freePort() {
   return await new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -440,6 +505,10 @@ export class WorkerSession {
     this.buffer = '';
     this.stderr = '';
     this.unsolicited = [];
+    // The worker's own prose, and the count of reply frames nobody asked for.
+    this.output = [];
+    this.output_total = 0;
+    this.stray_frames = 0;
     this.exited = null;
     this.process = spawn(nodePath, [path.join(project, 'src', 'astrid-frame-worker.mjs')],
       {cwd: project, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true});
@@ -466,24 +535,60 @@ export class WorkerSession {
     while (newline >= 0) {
       const line = this.buffer.slice(0, newline);
       this.buffer = this.buffer.slice(newline + 1);
-      if (line.trim()) {
-        let parsed;
-        try {
-          parsed = JSON.parse(line);
-        } catch (error) {
-          parsed = {ok: false, unparsable: line.slice(0, 512), parse_error: String(error.message)};
-        }
-        const waiter = this.pending.shift();
-        if (waiter) waiter.resolve(parsed);
-        else this.unsolicited.push(parsed);
-      }
+      if (line.trim()) this.frame(line);
       newline = this.buffer.indexOf('\n');
     }
+  }
+
+  /**
+   * One stdout line. A line that is not a protocol reply is the worker's own
+   * output: it is kept as diagnostics and answers nothing. Consuming prose as a
+   * reply is what desynchronised the hosted run — every request then read the
+   * line before its own, so a render that succeeded was recorded as a
+   * WorkerError with no message and no frames.
+   */
+  frame(line) {
+    this.output_total += 1;
+    this.output.push({n: this.output_total, text: line.slice(0, WORKER_OUTPUT_LINE_CHARS)});
+    if (this.output.length > WORKER_OUTPUT_LINES) this.output.shift();
+    if (isRendererEcho(line)) return;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(line);
+    } catch { parsed = null; }
+    if (!isProtocolFrame(parsed)) return;
+    const waiter = this.pending.shift();
+    if (waiter) waiter.resolve(parsed);
+    else {
+      this.stray_frames += 1;
+      this.unsolicited.push(parsed);
+    }
+  }
+
+  /** A cursor into the worker's stdout, so one request can quote its own lines. */
+  outputCursor() {
+    return this.output_total;
+  }
+
+  /** What the worker wrote between `cursor` and now, bounded and never empty. */
+  outputSince(cursor) {
+    const at = Number.isInteger(cursor) ? cursor : 0;
+    const lines = this.output.filter(entry => entry.n > at).map(entry => entry.text);
+    let text = '';
+    for (const line of lines) {
+      if (text.length >= WORKER_OUTPUT_BYTES) break;
+      text += `${text ? '\n' : ''}${line.slice(0, WORKER_OUTPUT_BYTES - text.length - 1)}`;
+    }
+    return {stdout_lines: this.output_total - at, stdout_text: text};
   }
 
   /** Send one request, sampling the process table while it is in flight. */
   async send(request, {timeoutMs, sampleMs, onSample} = {}) {
     let timer = null;
+    // The boundary of this request's stdout, so a failure can quote what the
+    // worker wrote while it was in flight rather than only the last line.
+    const cursor = this.outputCursor();
+    const strayBefore = this.stray_frames;
     const reply = new Promise((resolve, reject) => {
       const entry = {resolve: null, reject};
       entry.resolve = value => {
@@ -498,6 +603,7 @@ export class WorkerSession {
         const error = new Error(`worker ${this.label} request timed out after ${timeoutMs} ms`);
         error.code = 'request_timeout';
         error.stderr = this.stderr.slice(-2048);
+        error.worker_output = {...this.outputSince(cursor), stray_frames: this.stray_frames - strayBefore};
         reject(error);
       }, timeoutMs);
     });
@@ -610,7 +716,7 @@ export function renderRequest({project, remotionCli, nodePath, propsPath, output
     ...(chromeMode ? {chromeMode} : {})};
 }
 
-async function measureRequest({session, plan, mode, attemptRoot, nodePath, propsPath, remotionCli,
+export async function measureRequest({session, plan, mode, attemptRoot, nodePath, propsPath, remotionCli,
   browserExecutable, sampleMs, timeoutMs, observedPids, chromeMode = null,
   chromeDiagnostics = false}) {
   const requestId = `${mode}-r${plan.index}`;
@@ -635,6 +741,10 @@ async function measureRequest({session, plan, mode, attemptRoot, nodePath, props
   const request = renderRequest({project: session.project, remotionCli, nodePath, propsPath,
     outputDir, frame: plan.frame, port, browserExecutable, chromeMode, chromeDiagnostics});
   const started = process.hrtime.bigint();
+  // The stdout boundary of this request, so its record can quote the worker's
+  // own lines instead of leaving a refusal unexplained.
+  const stdoutCursor = session.outputCursor();
+  const strayBefore = session.stray_frames;
   const samples = [];
   let peak = 0;
   let reply = null;
@@ -657,6 +767,8 @@ async function measureRequest({session, plan, mode, attemptRoot, nodePath, props
     failure = error;
   }
   const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
+  const workerOutput = failure?.worker_output ?? {...session.outputSince(stdoutCursor),
+    stray_frames: session.stray_frames - strayBefore, stderr_tail: session.stderr.slice(-1024)};
   const rows = readProcessTable();
   const after = boundary('after-response', rows, session.pid, [...observedPids]);
   for (const row of [findByPid(rows, session.pid), ...subtree(rows, session.pid)]) {
@@ -691,12 +803,14 @@ async function measureRequest({session, plan, mode, attemptRoot, nodePath, props
     samples, inputs: {composition_id: COMPOSITION_ID, frames: [plan.frame], resolution: RESOLUTION,
       project_digest: null, props_sha256: null, node_sha256: null, cli_sha256: null,
       worker_sha256: null, browser_sha256: null, digest: null},
-    frames: [], response: reply, error: failure === null ? null : {name: failure.name,
+    frames: [], response: reply, worker_output: workerOutput, error: failure === null ? null : {name: failure.name,
       code: failure.code ?? null, message: String(failure.message).slice(0, 2048), stderr: failure.stderr ?? null},
   };
   if (reply !== null && reply.ok !== true) {
-    record.error = {name: 'WorkerError', code: null, message: String(reply.error ?? '').slice(0, 2048),
-      stderr: session.stderr.slice(-2048)};
+    // The worker's own account of the refusal, so the reason in the report is
+    // the cause rather than `()`.
+    record.error = {name: 'WorkerError', code: reply.cleanup_uncertain === true ? 'cleanup_uncertain' : null,
+      message: replyFailureText(reply), stderr: session.stderr.slice(-2048)};
   }
   if (record.ok) {
     try {
@@ -734,6 +848,17 @@ export function plannedRequests({modes = MODES, repetitions = 2, warmup = 1} = {
   return modes.flatMap(mode => perMode.map(entry => ({mode, ...entry, request_id: `${mode}-r${entry.index}`})));
 }
 
+/**
+ * Why a request failed: the message the run recorded where it has one, and
+ * otherwise the reply it kept beside it, read by the same rule the wire uses. A
+ * bare "()" hides the one thing worth knowing — that the reply was not a reply.
+ */
+function failedReason(error, reply) {
+  const message = typeof error?.message === 'string' ? error.message.trim() : '';
+  if (message) return message;
+  return reply === null || reply === undefined ? 'no reply' : replyFailureText(reply);
+}
+
 /** Fail-closed: what the run must show before its numbers mean anything. */
 export function validateRun(record) {
   const reasons = [];
@@ -759,7 +884,7 @@ export function validateRun(record) {
       }
       if (request.ok !== true) {
         reasons.push(`${entry.request_id}: ${entry.warmup ? 'the warm-up' : 'the request'} did not succeed `
-          + `(${request.error?.message ?? 'no reply'})`);
+          + `(${failedReason(request.error, request.response)})`);
       }
       if (!request.frames?.length) reasons.push(`${entry.request_id}: no frame output`);
       if (request.browser?.observed !== true || request.browser?.identity === null) {
@@ -831,7 +956,7 @@ export function validateRun(record) {
         reasons.push(`${mode}: the next-job check after cleanup was not recorded`);
       } else if (modeRecord.readiness.ok !== true) {
         reasons.push(`${mode}: the next job after cleanup failed `
-          + `(${modeRecord.readiness.error?.message ?? 'no reply'})`);
+          + `(${failedReason(modeRecord.readiness.error, modeRecord.readiness.response)})`);
       } else if (modeRecord.readiness.sequence <= modeRecord.last_cleanup_sequence) {
         reasons.push(`${mode}: the next-job check ran before this mode's workers were cleaned up, so the `
           + `mode's processes were still present`);
@@ -864,7 +989,9 @@ export function validateRun(record) {
   for (const entry of cleanup) {
     if (entry.exited?.code !== 0 || entry.exited?.signal !== null) {
       reasons.push(`cleanup ${entry.label}: the worker did not exit cleanly `
-        + `(code ${entry.exited?.code}, signal ${entry.exited?.signal})`);
+        + (entry.exited === null || entry.exited === undefined
+          ? '(no exit was observed)'
+          : `(code ${entry.exited.code}, signal ${entry.exited.signal})`));
     }
     if ((entry.remaining_pids ?? []).length) {
       reasons.push(`cleanup ${entry.label}: ${entry.remaining_pids.length} process(es) survived cleanup`);
@@ -872,22 +999,31 @@ export function validateRun(record) {
     if (entry.sequences_closed !== true) {
       reasons.push(`cleanup ${entry.label}: the session was still open when cleanup was recorded`);
     }
+    if ((entry.stray_frames ?? 0) > 0) {
+      reasons.push(`cleanup ${entry.label}: ${entry.stray_frames} worker reply frame(s) arrived that no `
+        + `request was waiting for, so a reply may have been read against the wrong request`);
+    }
   }
+  // One worker at a time, in one pass: whatever is still open when a session
+  // starts is a mode running beside another, and whatever is open at the end
+  // never proved its own exit.
   const open = [];
+  const overlaps = [];
   for (const event of record.events ?? []) {
-    if (event.event === 'session-start') open.push(event.label);
-    if (event.event === 'session-end') {
+    if (event.event === 'session-start') {
+      if (open.length) overlaps.push(`${event.label} started while ${open.join(', ')} was still open`);
+      open.push(event.label);
+    } else if (event.event === 'session-end') {
       const index = open.indexOf(event.label);
       if (index < 0) reasons.push(`events ${event.label}: a session ended that never started`);
       else open.splice(index, 1);
     }
   }
   if (open.length) reasons.push(`events: ${open.length} session(s) were still open at the end of the run`);
-  const overlaps = (record.events ?? []).length
-    && (record.events ?? []).some((event, index, all) => event.event === 'session-start'
-      && all.slice(0, index).filter(prior => prior.event === 'session-start').length
-        !== all.slice(0, index).filter(prior => prior.event === 'session-end').length);
-  if (overlaps) reasons.push('events: two sessions overlapped, so one mode ran while another held a browser');
+  if (overlaps.length) {
+    reasons.push(`events: two sessions overlapped, so one mode ran while another held a browser `
+      + `(${overlaps.join('; ')})`);
+  }
   for (const frame of frames) {
     for (const name of [`node_startup_frame_${frame}`, `chromium_start_frame_${frame}`]) {
       const delta = (record.deltas ?? {})[name];
@@ -988,35 +1124,52 @@ export async function runBenchmark({
   };
   const openSession = (mode, label) => {
     const session = new WorkerSession({label, mode, nodePath, project: project.project, env});
+    // The session's mode is the run's own bookkeeping: the wire never carries it
+    // back, and a session without it makes the per-mode close below match
+    // nothing, so a retained worker outlives its own next-job check.
+    session.mode = mode;
     session.observed = new Set([session.pid]);
+    session.recorded_exit = null;
     live.push(session);
     recordEvent('session-start', {label, mode, pid: session.pid});
     return session;
   };
-  // A worker is closed where it was opened: nothing of one mode may still be
-  // running when the next-job check runs, or while the next mode starts.
+  // A worker is closed where it was opened, and closed once: nothing of one
+  // mode may still be running when its next-job check runs or while the next
+  // mode starts, and closing twice must not invent a second exit. Whether the
+  // session was still open is read before the close, never after it.
   const closeSession = async session => {
-    const exited = await session.close();
-    const gone = await absent([...session.observed]);
+    if (session.recorded_exit !== null) return session.recorded_exit;
     const wasOpen = live.indexOf(session) >= 0;
     if (wasOpen) live.splice(live.indexOf(session), 1);
+    let exited = null;
+    // A close that fails is evidence to record, not an exception to lose the
+    // rest of the run to: unobserved pids stay in the record and fail it.
+    let gone = {remaining: [...session.observed], waited_ms: 0};
+    let failure = null;
+    try {
+      exited = await session.close();
+      gone = await absent([...session.observed]);
+    } catch (error) {
+      failure = error;
+    }
     const sequence = recordEvent('session-end', {label: session.label, mode: session.mode, pid: session.pid});
-    record.cleanup.push({label: session.label, mode: session.mode, pid: session.pid, exited,
+    const entry = {label: session.label, mode: session.mode, pid: session.pid, exited,
       remaining_pids: gone.remaining, absence_waited_ms: gone.waited_ms, sequence,
-      sequences_closed: wasOpen, stderr_tail: session.stderr.slice(-1024)});
-    return record.cleanup[record.cleanup.length - 1];
+      sequences_closed: wasOpen, stderr_tail: session.stderr.slice(-1024),
+      // A reply frame the worker wrote with no request waiting for it means the
+      // ndjson wire skipped ahead, so a reply may have been read against the
+      // wrong request — the one failure that looks like success in the record.
+      stray_frames: session.stray_frames};
+    if (failure !== null) entry.close_error = String(failure.message).slice(0, 512);
+    session.recorded_exit = entry;
+    record.cleanup.push(entry);
+    return entry;
   };
   const teardown = async () => {
-    for (const session of live.splice(0)) {
-      try {
-        await closeSession(session);
-      } catch (error) {
-        record.cleanup.push({label: session.label, mode: session.mode, pid: session.pid,
-          exited: null, remaining_pids: [...session.observed], sequences_closed: false,
-          sequence: recordEvent('session-end', {label: session.label, mode: session.mode, pid: session.pid}),
-          stderr_tail: String(error.message).slice(-1024)});
-      }
-    }
+    // The snapshot, not the live list: closeSession decides for itself which
+    // sessions were still open, and emptying the list first would erase that.
+    for (const session of [...live]) await closeSession(session);
   };
   let thrown = null;
   try {
@@ -1091,7 +1244,7 @@ export async function runBenchmark({
             chromeDiagnostics});
           modeRecord.readiness = {ok: measured.ok === true, elapsed_ms: measured.elapsed_ms, frame,
             request_id: measured.request_id, frames: measured.frames, error: measured.error,
-            node: measured.node, browser: measured.browser,
+            response: measured.response, node: measured.node, browser: measured.browser,
             sequence: recordEvent('readiness', {label: session.label, mode, ok: measured.ok === true})};
         } finally {
           await closeSession(session);

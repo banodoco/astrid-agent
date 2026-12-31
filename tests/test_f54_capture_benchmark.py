@@ -5,7 +5,9 @@ hosted: it renders with real Chromium on a Linux CPU machine or hosted macOS, an
 its own docstring carries the exact command. What runs here needs no browser and
 no render — the real frame worker loaded and exercised over its stdio protocol
 through the harness's driver, the generated project's shape, and the record rules
-that make a comparison between lifecycle modes valid or fail the run.
+that make a comparison between lifecycle modes valid or fail the run. The
+protocol checks cover the worker's stdout wire: its reply frames and Remotion's
+echo of every in-page console log share one stream.
 """
 
 from __future__ import annotations
@@ -18,7 +20,10 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 HARNESS = "remotion/tests/f54-capture-benchmark.mjs"
-CHECKS = "remotion/tests/f54-capture-benchmark.test.mjs"
+# One node process per file, in this order: `node --test` runs the files it is
+# given concurrently, and these drive real worker processes over real stdio.
+CHECKS = ("remotion/tests/f54-capture-benchmark.test.mjs",
+          "remotion/tests/f54-capture-benchmark-protocol.test.mjs")
 
 
 def run_node(*arguments: str, timeout: int = 100) -> subprocess.CompletedProcess[str]:
@@ -28,8 +33,9 @@ def run_node(*arguments: str, timeout: int = 100) -> subprocess.CompletedProcess
 
 @pytest.mark.node
 def test_the_frame_worker_protocol_and_the_record_rules_hold_without_chromium() -> None:
-    result = run_node("--test", CHECKS)
-    assert result.returncode == 0, result.stdout + result.stderr
+    for checks in CHECKS:
+        result = run_node("--test", checks)
+        assert result.returncode == 0, f"{checks}\n{result.stdout}{result.stderr}"
 
 
 @pytest.mark.node
