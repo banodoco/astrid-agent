@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shlex
 
 import pytest
 from PIL import Image
@@ -80,14 +81,30 @@ def add_world(session, identity="world"):
                                idempotency_key="world-add-" + identity)
 
 
-def media_add(world, capsys, image, *, track, key):
+def current_base(world):
+    """The head a fresh session must start from."""
+    head = world.history()["head"]
+    return {"base_revision_id": head["revision_id"], "base_publication_id": head["publication_id"]}
+
+
+def media_add(world, capsys, image, *, track, key, dry_run=False):
     """Run the native media add as the operator would, returning code and stdout."""
     capsys.readouterr()
     parsed = build_parser(world.client(real_http=True)).parse_args([
         "edit", "film", "--add-layer", "media", "--layer-asset", str(image),
         "--on", "0", "--for", "2", "--track", track, "--idempotency-key", key,
-        "--project", world.project, "--json",
+        "--project", world.project, "--json", *(["--dry-run"] if dry_run else []),
     ])
+    code = parsed.handler(parsed)
+    return code, capsys.readouterr().out
+
+
+def run_advertised(world, capsys, command_line):
+    """Run one command line exactly as the CLI advertised it."""
+    argv = shlex.split(command_line)
+    assert argv[:2] == ["astrid", "timelines"], command_line
+    capsys.readouterr()
+    parsed = build_parser(world.client(real_http=True)).parse_args(argv[2:])
     code = parsed.handler(parsed)
     return code, capsys.readouterr().out
 
@@ -138,6 +155,14 @@ def test_oversized_accepted_commit_prints_one_bounded_publication(world, capsys,
     assert envelope["receipt"]["result"] == data
     assert history_count(world) == before + 1
 
+    # The advertised command really retrieves the revision and publication it names.
+    history_code, history_text = run_advertised(world, capsys, data["history_command"])
+    assert history_code == 0, history_text
+    history = json.loads(history_text)
+    assert history["ok"] is True
+    listed = {(row["id"], row["publication_id"]) for row in history["data"]["revisions"]}
+    assert (data["revision"], data["publication"]) in listed
+
     # The same key after a restart replays the accepted publication, once.
     world.restart()
     replayed_code, replayed_text = media_add(world, capsys, plate, track=track, key="oversized-media")
@@ -151,6 +176,32 @@ def test_oversized_accepted_commit_prints_one_bounded_publication(world, capsys,
     assert replayed["data"]["idempotency_key"] == "oversized-media"
     assert replayed["receipt"]["result"] == replayed["data"]
     assert history_count(world) == before + 1
+
+
+def test_oversized_dry_run_preview_never_claims_a_publication(world, capsys, plate):
+    """A preview above the cap stays a preview: exit 0, no publication, nothing durable.
+
+    Two inline worlds put the previewed document well over the canonical output
+    cap while every request stays under the transport's own request limit.
+    """
+    add_world(world.session(base=world.base), identity="world-1")
+    add_world(world.session(name="second-world", base=current_base(world)), identity="world-2")
+    before = history_count(world)
+
+    code, text = media_add(world, capsys, plate, track="V2", key="preview-media", dry_run=True)
+
+    assert code == 0, text
+    assert len(text.encode("utf-8")) < MAX_CANONICAL_OUTPUT_BYTES
+    envelope = json.loads(text)
+    assert envelope["ok"] is True and envelope["error"] is None
+    assert envelope["receipt"] is None
+    data = envelope["data"]
+    assert data["status"] == "preview"
+    assert data.get("preview_truncated") is True and data.get("dry_run") is True
+    assert not {"publication", "accepted_publication_id", "accepted_revision_id"} & set(data)
+    assert "nothing was committed" in data["notice"].lower()
+    assert "durable" not in json.dumps(data)
+    assert history_count(world) == before
 
 
 def test_media_batch_row_carries_no_private_capture_and_still_undoes(world, capsys, plate):

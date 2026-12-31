@@ -1,4 +1,4 @@
-"""One accepted commit, one envelope: the canonical output cap never fails a commit."""
+"""One commit result, one envelope: the canonical output cap never invents or loses an outcome."""
 from __future__ import annotations
 
 import json
@@ -9,12 +9,13 @@ import pytest
 from astrid.core.cli.domain_output import render_envelope_json
 from astrid.core.receipts.canonical import MAX_CANONICAL_OUTPUT_BYTES, CanonicalizationError
 from astrid.packs.timeline.cli_native import _commit_envelope, _print_commit_result
+from astrid.sdk.contracts import DomainResult, ErrorObject
 
-PARSED = SimpleNamespace(json=True, ref="film", project="project-1")
+PARSED = SimpleNamespace(json=True, ref="film", project="project-1", dry_run=False)
 
 
 def _raw(data, *, key="key-1"):
-    """One authenticated Runtime v2 result whose receipt seals the same data."""
+    """One Runtime v2 result whose receipt seals the same data."""
     return {"data": data, "receipt": {
         "receipt_id": "txn-1", "command_kind": "timeline.commit", "idempotency_key": key,
         "request_hash": "a" * 64, "project_id": "project-1", "project_seq": [1, 1],
@@ -30,12 +31,13 @@ def _small_data():
             "show_command": "astrid timelines show film --project project-1 --published"}
 
 
-def _oversized_data():
+def _oversized_data(**overrides):
     data = _small_data()
     data["commands"] = [{"op": "clip.add", "created": [{"ref": "parent/clip:world"}]},
                         {"op": "track.create", "created": [{"ref": "parent/track:V2"}]}]
     data["undo"] = {"publications": ["txn-1"]}
     data["canonical_document"] = {"blob": "y" * (MAX_CANONICAL_OUTPUT_BYTES + 1)}
+    data.update(overrides)
     return data
 
 
@@ -52,7 +54,7 @@ def test_small_commit_prints_exactly_the_unchanged_canonical_envelope(capsys):
     assert "summary_truncated" not in envelope["data"]
 
 
-def test_oversized_commit_is_summarized_instead_of_failing(capsys):
+def test_oversized_accepted_commit_is_summarized_with_its_whole_identity(capsys):
     """An accepted result above the cap is identified, never reported as a failure."""
     shown = _commit_envelope(_raw(_oversized_data()), "key-1")
     with pytest.raises(CanonicalizationError):
@@ -77,20 +79,78 @@ def test_oversized_commit_is_summarized_instead_of_failing(capsys):
     assert data["undo"] == {"publications": ["txn-1"]}
     assert data["show_command"].startswith("astrid timelines show")
     assert data["history_command"].endswith("--json") and "history" in data["history_command"]
-    assert "blob" not in json.dumps(data)
+    assert "durable" in data["notice"] and "blob" not in json.dumps(data)
     assert envelope["receipt"]["receipt_id"] == "txn-1"
     assert envelope["receipt"]["result"] == data
 
 
-def test_bounded_summary_bounds_a_very_large_identity_list(capsys):
-    """Affected identities are listed up to a fixed bound and the rest are counted."""
-    data = _oversized_data()
-    data["commands"] = [{"op": "clip.add", "created": [{"ref": f"parent/clip:c{index}"}
-                                                       for index in range(200)]}]
+def test_oversized_preview_is_summarized_as_a_preview(capsys):
+    """A preview above the cap stays a preview: nothing is claimed to be published."""
+    preview = {"status": "preview", "label": "Add media", "summary": "would add 1 media clip",
+               "commands": [{"op": "track.create"}, {"op": "clip.add-media"}], "steps": [{"id": "one"}],
+               "show_command": "astrid timelines show film --project project-1",
+               "canonical_document": {"blob": "y" * (MAX_CANONICAL_OUTPUT_BYTES + 1)}}
+    shown = _commit_envelope({"data": preview, "receipt": None}, "key-1")
+    parsed = SimpleNamespace(json=True, ref="film", project="project-1", dry_run=True)
+    with pytest.raises(CanonicalizationError):
+        render_envelope_json(shown)
 
-    assert _print_commit_result(_commit_envelope(_raw(data), "key-1"), PARSED) == 0
+    assert _print_commit_result(shown, parsed) == 0
 
-    summary = json.loads(capsys.readouterr().out)["data"]
-    assert len(summary["affected_ids"]) == 64
-    assert summary["affected_ids_truncated"] is True
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["ok"] is True and envelope["error"] is None
+    assert envelope["receipt"] is None
+    data = envelope["data"]
+    assert data["status"] == "preview" and data["dry_run"] is True
+    assert data["preview_truncated"] is True and data["command_count"] == 2
+    assert "nothing was committed" in data["notice"].lower()
+    assert not {"accepted_publication_id", "publication", "accepted_revision_id", "undo"} & set(data)
+    assert "durable" not in json.dumps(data)
+
+
+def test_oversized_refusal_keeps_its_own_outcome(capsys):
+    """A refusal above the cap keeps ``ok: false``, its code and its exit status."""
+    details = {"status": "conflict", "current": {"revision_id": "rev-9"},
+               "diff": "d" * (MAX_CANONICAL_OUTPUT_BYTES // 2)}
+    error = ErrorObject("conflict", "The timeline changed since this list was made.\n" + "detail " * 800_000,
+                        details)
+    shown = DomainResult.failure(error, idempotency_key="key-1")
+    with pytest.raises(CanonicalizationError):
+        render_envelope_json(shown)
+
+    assert _print_commit_result(shown, PARSED) == 1
+
+    text = capsys.readouterr().out
+    assert len(text.encode("utf-8")) < MAX_CANONICAL_OUTPUT_BYTES
+    envelope = json.loads(text)
+    assert envelope["ok"] is False and envelope["data"] is None
+    assert envelope["error"]["code"] == "conflict"
+    assert "The timeline changed since this list was made." in envelope["error"]["message"]
+    assert len(envelope["error"]["message"]) <= 4096
+    assert envelope["error"]["details"]["status"] == "conflict"
+    assert envelope["error"]["details"]["current"] == {"revision_id": "rev-9"}
+    assert "refusal" in envelope["error"]["details"]["notice"].lower()
+    assert "durable" not in json.dumps(envelope)
+
+
+def test_bounded_summary_stays_below_the_cap_for_any_pathological_result(capsys):
+    """Every text, list and mapping a summary keeps is bounded, whatever the result holds."""
+    data = _oversized_data(label="L" * 6_000_000, summary="S" * 6_000_000,
+                           show_command="C" * 6_000_000,
+                           undo={"publications": [f"txn-{index}" for index in range(20_000)]},
+                           commands=[{"op": "clip.add",
+                                      "created": [{"ref": f"parent/clip:c{index}"} for index in range(20_000)]}])
+    shown = _commit_envelope(_raw(data), "key-1")
+
+    assert _print_commit_result(shown, PARSED) == 0
+
+    text = capsys.readouterr().out
+    assert 0 < len(text.encode("utf-8")) < MAX_CANONICAL_OUTPUT_BYTES
+    summary = json.loads(text)["data"]
+    assert len(summary["affected_ids"]) == 64 and summary["affected_ids_truncated"] is True
     assert summary["affected_ids"][0] == "parent/clip:c0"
+    assert len(summary["label"]) <= 4096 and len(summary["summary"]) <= 4096
+    assert len(summary["show_command"]) <= 4096
+    # A bounded list keeps its first items and counts the rest in place.
+    assert summary["undo"]["publications"][:64] == [f"txn-{index}" for index in range(64)]
+    assert summary["undo"]["publications"][-1] == "(+19936 more)"

@@ -109,12 +109,114 @@ def _commit_envelope(raw: Mapping[str, object], key: str) -> DomainResult:
 _BOUNDED_SUMMARY_ID_LIMIT = 64
 """Affected identities a bounded commit summary lists before it counts the rest."""
 
-_BOUNDED_SUMMARY_NOTE = (
-    "Runtime accepted this commit, but its full authenticated result exceeds the 4 MiB "
-    "canonical JSON output cap, so this bounded summary is printed instead. The publication "
-    "is durable: read the complete receipt and records with the history command below."
+_BOUNDED_TEXT_LIMIT = 4096
+"""Characters one bounded text keeps before it is clipped and counted."""
+
+_BOUNDED_MAP_LIMIT = 64
+"""Members one bounded mapping keeps before the rest are counted."""
+
+_BOUNDED_LIST_LIMIT = 64
+"""Items one bounded list keeps before the rest are counted."""
+
+_BOUNDED_TOTAL_CHARS = 131_072
+"""Characters one bounded rendering keeps in total: a thirty-second of the output cap."""
+
+_BOUNDED_ACCEPTED_NOTE = (
+    "Runtime accepted this commit, but its full authenticated result is larger than the 4 MiB "
+    "canonical JSON output cap, so this bounded summary is printed instead of it. The publication "
+    "is durable; the history command below lists this accepted revision and its publication."
 )
-"""Stated in every bounded summary so a caller never mistakes the shape for a failure."""
+"""Stated by a bounded summary of an accepted commit, so its durability is not mistaken."""
+
+_BOUNDED_PREVIEW_NOTE = (
+    "This preview is larger than the 4 MiB canonical JSON output cap, so this bounded summary is "
+    "printed instead of it. Nothing was committed and no publication was accepted; re-run without "
+    "--dry-run to commit the reviewed commands."
+)
+"""Stated by a bounded summary of a preview, which never claims a publication."""
+
+_BOUNDED_REFUSAL_NOTE = (
+    "This refusal is larger than the 4 MiB canonical JSON output cap, so only its code, the start "
+    "of its message and the start of its details are printed instead of the whole refusal."
+)
+"""Stated by a bounded summary of a refusal, which keeps the refusal's own outcome."""
+
+
+class _BoundedJson:
+    """Clip one Runtime value into a fixed character budget, marking every cut.
+
+    A bounded rendering has to be smaller than the canonical output cap by
+    construction, whatever the result holds: a long label, a long summary, an
+    identity list, or nested refusal details.
+    """
+
+    def __init__(self, characters: int = _BOUNDED_TOTAL_CHARS):
+        self.remaining = characters
+
+    def value(self, value):
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, Mapping):
+            return self.mapping(value)
+        if isinstance(value, (list, tuple)):
+            return self.sequence(value)
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        return self.text(str(value))
+
+    def text(self, value: str) -> str:
+        keep = max(min(self.remaining, _BOUNDED_TEXT_LIMIT), 0)
+        self.remaining -= min(len(value), keep)
+        if len(value) <= keep:
+            return value
+        marker = f"...(+{len(value) - keep} chars)"
+        if keep <= len(marker):
+            return marker
+        return value[:keep - len(marker)] + marker
+
+    def mapping(self, value: Mapping) -> dict:
+        items = list(value.items())
+        bounded: dict = {}
+        for key, item in items[:_BOUNDED_MAP_LIMIT]:
+            if self.remaining <= 0:
+                break
+            bounded[str(key)] = self.value(item)
+        if len(bounded) < len(items):
+            bounded["..."] = f"(+{len(items) - len(bounded)} members)"
+        return bounded
+
+    def sequence(self, value) -> list:
+        items = list(value)
+        bounded: list = []
+        for item in items[:_BOUNDED_LIST_LIMIT]:
+            if self.remaining <= 0:
+                break
+            bounded.append(self.value(item))
+        if len(bounded) < len(items):
+            bounded.append(f"(+{len(items) - len(bounded)} more)")
+        return bounded
+
+
+def _accepted_identity(shown, parsed):
+    """The accepted revision and publication, when this result is a durable acceptance.
+
+    A preview has no receipt, and Runtime rejects a provider that claims one, so
+    an authenticated receipt naming the result's own publication is the whole
+    evidence a bounded summary may restate.
+    """
+    from astrid.core.receipts.contract import CommandReceipt
+
+    if parsed.dry_run or not isinstance(shown.receipt, CommandReceipt):
+        return None
+    data = shown.data if isinstance(shown.data, Mapping) else {}
+    if data.get("dry_run") is True or data.get("status") == "preview":
+        return None
+    revision, publication = data.get("accepted_revision_id"), data.get("accepted_publication_id")
+    if not (isinstance(revision, str) and revision and isinstance(publication, str) and publication):
+        return None
+    if shown.receipt.receipt_id != publication:
+        return None
+    return revision, publication
 
 
 def _bounded_commit_summary(shown, parsed):
@@ -123,7 +225,7 @@ def _bounded_commit_summary(shown, parsed):
     The envelope keys stay exactly the frozen five and ``ok`` stays true; only
     the unbounded payload (canonical document, command records and their copy
     inside ``receipt.result``) is replaced by identities, counts, undo and the
-    commands that read the full authenticated receipt back.
+    commands that read the accepted revision back.
     """
     import shlex
     from dataclasses import replace
@@ -141,11 +243,11 @@ def _bounded_commit_summary(shown, parsed):
             ref = item if isinstance(item, str) else (item.get("ref") if isinstance(item, Mapping) else None)
             if isinstance(ref, str) and ref and ref not in affected:
                 affected.append(ref)
-    summary = {
+    summary = _BoundedJson().value({
         "status": data.get("status"),
         "summary_truncated": True,
         "truncation_reason": "canonical_json_output_limit",
-        "notice": _BOUNDED_SUMMARY_NOTE,
+        "notice": _BOUNDED_ACCEPTED_NOTE,
         "accepted_revision_id": data.get("accepted_revision_id"),
         "accepted_publication_id": data.get("accepted_publication_id"),
         "previous_revision_id": data.get("previous_revision_id"),
@@ -160,7 +262,7 @@ def _bounded_commit_summary(shown, parsed):
         "step_count": len(data.get("steps") or []),
         "affected_ids": affected[:_BOUNDED_SUMMARY_ID_LIMIT],
         "affected_ids_truncated": len(affected) > _BOUNDED_SUMMARY_ID_LIMIT,
-        "undo": copy.deepcopy(data.get("undo")),
+        "undo": data.get("undo"),
         "summary": data.get("summary"),
         "replayed": data.get("replayed"),
         "confirmed": data.get("confirmed"),
@@ -168,7 +270,7 @@ def _bounded_commit_summary(shown, parsed):
         "history_command": shlex.join([
             "astrid", "timelines", "history", parsed.ref, "--project", parsed.project, "--json",
         ]),
-    }
+    })
     receipt = shown.receipt
     if isinstance(receipt, CommandReceipt):
         # The receipt keeps its authenticated identity and loses only the copy
@@ -177,12 +279,64 @@ def _bounded_commit_summary(shown, parsed):
     return DomainResult.success(summary, receipt=receipt, idempotency_key=shown.idempotency_key)
 
 
+def _bounded_preview(shown, parsed):
+    """State a preview too large to render, with no publication and no receipt."""
+    import shlex
+
+    from astrid.sdk.contracts import DomainResult
+
+    data = shown.data if isinstance(shown.data, Mapping) else {}
+    commands = [record for record in (data.get("commands") or []) if isinstance(record, Mapping)]
+    preview = _BoundedJson().value({
+        "status": "preview",
+        "dry_run": True,
+        "preview_truncated": True,
+        "truncation_reason": "canonical_json_output_limit",
+        "notice": _BOUNDED_PREVIEW_NOTE,
+        "label": data.get("label"),
+        "summary": data.get("summary"),
+        "command_count": len(commands),
+        "step_count": len(data.get("steps") or []),
+        "show_command": data.get("show_command"),
+        "history_command": shlex.join([
+            "astrid", "timelines", "history", parsed.ref, "--project", parsed.project, "--json",
+        ]),
+    })
+    return DomainResult.success(preview, idempotency_key=shown.idempotency_key)
+
+
+def _bounded_refusal(shown):
+    """State a refusal too large to render, keeping its own code and outcome."""
+    from astrid.sdk.contracts import DomainResult, ErrorObject
+
+    clip = _BoundedJson()
+    error = shown.error
+    details = getattr(error, "details", None)
+    details = dict(details) if isinstance(details, Mapping) else {}
+    details["notice"] = _BOUNDED_REFUSAL_NOTE
+    return DomainResult.failure(
+        ErrorObject(getattr(error, "code", None) or "timeline_commit_error",
+                    clip.text(str(getattr(error, "message", "") or "")), clip.value(details)),
+        idempotency_key=shown.idempotency_key or "",
+    )
+
+
+def _bounded_result(shown, parsed):
+    """The bounded stand-in for one result, faithful to what actually happened."""
+    if shown.ok is not True:
+        return _bounded_refusal(shown)
+    if _accepted_identity(shown, parsed) is None:
+        return _bounded_preview(shown, parsed)
+    return _bounded_commit_summary(shown, parsed)
+
+
 def _print_commit_result(shown, parsed) -> int:
     """Print one commit result, never reporting failure after Runtime acceptance.
 
-    ``print_result`` remains the only envelope emitter. An accepted result that
-    cannot pass the canonical JSON output cap is re-rendered as an explicitly
-    identified bounded summary instead of raising out of the command.
+    ``print_result`` remains the only envelope emitter. A result too large for
+    the canonical JSON output cap is re-rendered as a bounded summary of the
+    same outcome: an accepted commit keeps ``ok`` and its whole identity, a
+    preview stays a preview, and a refusal keeps ``ok: false`` and its code.
     """
     from astrid.core.cli.domain_output import print_result
     from astrid.core.receipts.contract import CanonicalizationError
@@ -193,7 +347,7 @@ def _print_commit_result(shown, parsed) -> int:
     except CanonicalizationError as exc:
         if not str(exc).startswith("canonical JSON exceeds"):
             raise
-    return print_result(_bounded_commit_summary(shown, parsed), as_json=parsed.json,
+    return print_result(_bounded_result(shown, parsed), as_json=parsed.json,
                         human_renderer=renderer)
 
 

@@ -22,22 +22,38 @@ def prepared_records(plan, *, undo_of, restored_from):
     return records
 
 
-def _binding_phase(binding):
-    boundary = binding.get('boundary')
-    return boundary.get('phase') if isinstance(boundary, dict) else None
+_PARENT_SCOPE = 'parent'
+"""The one image and address space a batch that needs no proof may touch."""
+
+
+def _parent_scoped(value):
+    """Whether one reference names the parent timeline or something inside it."""
+    return value == _PARENT_SCOPE or (isinstance(value, str) and value.startswith(_PARENT_SCOPE + '/'))
+
+
+def _binds_only_the_parent(binding):
+    """Whether one recorded binding proves the batch touched nothing but the parent.
+
+    Any other image or address — ``shot-revision:``, ``internal-revision:``,
+    ``occurrence:``, ``timeline`` — is a shot or internal-timeline dependency
+    whose proof Runtime may require, in any command and in either phase.
+    """
+    if binding.get('key') == 'commit.materialization':
+        return False
+    return _parent_scoped(binding.get('physical_ref')) and _parent_scoped(binding.get('ref'))
 
 
 def private_capture_is_unnecessary(prepared, base, replay_bindings):
     """Whether Runtime's no-capture validation must accept this exact batch.
 
     Runtime keeps a sequential proof mandatory only for the moved-head
-    staged-alias case (``sequential_proof_required``): an input-phase binding on
-    the first command that names a physical shot or internal revision outside
-    the evaluated head's images. A batch that stays on the evaluated head, with
-    no staged dependency, replay binding, inverse or restore, and whose first
-    command binds no such revision, can never reach that case; carrying the
-    original/landing execution would only repeat the whole closure into the
-    retained history row.
+    staged-alias case (``sequential_proof_required``): a binding that names a
+    physical shot or internal revision outside the evaluated head's images. Only
+    a batch that stays on the evaluated head and touches nothing but the parent
+    — no staged dependency, replay binding, inverse or restore, and no shot,
+    occurrence or internal-timeline binding in any command or phase — can never
+    reach that case; carrying the original/landing execution would only repeat
+    the whole closure into the retained history row.
     """
     if replay_bindings:
         return False
@@ -47,16 +63,9 @@ def private_capture_is_unnecessary(prepared, base, replay_bindings):
     if (records.get('undo_of') or records.get('undo_steps')
             or records.get('restored_from') is not None):
         return False
-    for record in records.get('commands') or ():
-        for binding in record.get('bindings') or ():
-            if binding.get('key') == 'commit.materialization':
-                return False
-            if record.get('ordinal') != 0 or _binding_phase(binding) != 'input':
-                continue
-            physical = binding.get('physical_ref')
-            if isinstance(physical, str) and physical.startswith(('shot-revision:', 'internal-revision:')):
-                return False
-    return True
+    return all(_binds_only_the_parent(binding)
+               for record in records.get('commands') or ()
+               for binding in record.get('bindings') or ())
 
 
 def capture_sequential_execution(port, context, original, plan, replay_bindings, prepared):
