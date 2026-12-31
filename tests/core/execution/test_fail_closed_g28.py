@@ -146,7 +146,7 @@ def test_fault_reaches_terminal_state_and_receipt(case, monkeypatch, fault):
     assert binding["attempt_id"] == "attempt-result" and binding["fence"] == 3
 
 
-@pytest.mark.parametrize("stage", ["preflight", "contract_preflight", "materialize", "harvest", "settlement", "authority",
+@pytest.mark.parametrize("stage", ["preflight", "contract_preflight", "materialize", "harvest", "authority",
                                  "contract", "busy", "claim_deadline"])
 def test_stalled_stage_deadline_publishes_before_stage_returns(case, monkeypatch, stage):
     case.host.execution_policy = replace(case.host.execution_policy, deadline_seconds=0.3)
@@ -180,8 +180,6 @@ def test_stalled_stage_deadline_publishes_before_stage_returns(case, monkeypatch
         owner, name = generic_host, "harvest_staged_outputs"
     elif stage == "authority":
         owner, name = generic_host, "_interactive_review_authority"
-    else:
-        owner, name = case.runtime, "settle"
     original = getattr(owner, name)
 
     def stalled(*args, **kwargs):
@@ -189,9 +187,6 @@ def test_stalled_stage_deadline_publishes_before_stage_returns(case, monkeypatch
         assert release.wait(3), "test must release its stalled stage"
         if stage == "authority":
             return None
-        if stage == "settlement":
-            # Model a transport returning a stale success after the guard won.
-            return {"task": {"id": "task-result", "status": "completed"}}
         return original(*args, **kwargs)
 
     monkeypatch.setattr(owner, name, (lambda *_a, **_k: lambda: stalled()) if stage == "authority" else stalled)

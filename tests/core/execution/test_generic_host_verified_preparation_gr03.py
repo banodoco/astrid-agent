@@ -122,8 +122,7 @@ def retained_producer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                "channel_id": "channel", "owner_epoch": "epoch", "request_id": "request-1",
                "inputs": [{"name": "prompt", "object_id": _digest(prompt_bytes), "digest": _digest(prompt_bytes),
                            "filename": "prompt.txt", "bytes_base64": base64.b64encode(prompt_bytes).decode("ascii")}],
-               "controls": {"seed": 42, "size": "512x384", "steps": 2, "guidance_scale": 1.0,
-                            "negative_prompt": "blur"}}
+               "controls": {"seed": 42, "size": "512x384", "negative_prompt": "blur"}}
     recipe = {"version": "astrid.local-image-recipe/v1", "fixture": "complete helper result"}
     recipe_bytes = _canonical(recipe)
     calls = []
