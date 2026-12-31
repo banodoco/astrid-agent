@@ -151,7 +151,7 @@ export function LensWords({ card, children }: { readonly card: LensCard; readonl
           <li key={`${line.label}-${line.text}`}>{line.text}</li>
         ))}
       </ul>
-      <div className="flex flex-col gap-1 text-sm text-muted-foreground">
+      <div className="flex flex-col gap-1 text-sm text-foreground">
         <p className="uppercase tracking-wide">
           {card.label}
           {card.title === '' ? '' : ` · ${card.title}`}
