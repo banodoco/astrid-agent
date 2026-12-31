@@ -4,12 +4,16 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import yaml
 
 from astrid.core.pack import (
     PackValidationError,
+    discover_packs,
     load_pack_manifest,
     pack_editor_entry_paths,
 )
+from scripts import artifact_manifest
+from scripts import gen_editor_extension_catalog as generator
 from scripts.gen_editor_extension_catalog import DEFAULT_OUTPUT, _editor_entries, generate
 
 PACK_ROOT = Path(__file__).resolve().parents[1] / "astrid" / "packs" / "rendering"
@@ -70,3 +74,58 @@ def test_editor_entry_discovery_rejects_paths_outside_pack() -> None:
 
     with pytest.raises(PackValidationError, match="must stay within the pack root"):
         pack_editor_entry_paths(escaped)
+
+
+def _editor_pack(root: Path, pack_id: str, key: str, entry: str) -> None:
+    pack_root = root / "astrid" / "packs" / pack_id
+    (pack_root / entry).parent.mkdir(parents=True, exist_ok=True)
+    (pack_root / entry).write_text("export default { activate() {} };\n", encoding="utf-8")
+    (pack_root / "pack.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 3,
+                "pack_api": "2.3",
+                "id": pack_id,
+                "name": pack_id,
+                "version": "1.0.0",
+                "ui": {key: {"type": "editor", "entry": entry}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("worlds_present", [False, True])
+def test_catalog_and_artifact_manifest_regenerate_with_worlds_omitted_or_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worlds_present: bool
+) -> None:
+    # Generated from sources alone: removing the pack directory is the only
+    # difference, and neither generator needs a hand edit to cope with it.
+    _editor_pack(tmp_path, "rendering", "transcript", "ui/transcript/extension.tsx")
+    if worlds_present:
+        _editor_pack(
+            tmp_path,
+            "threejs_worlds",
+            "threejs-live-editor",
+            "ui/threejs-live-editor/extension.tsx",
+        )
+    monkeypatch.setattr(
+        generator, "discover_packs", lambda: discover_packs(tmp_path / "astrid/packs")
+    )
+
+    catalog = generator.generate(tmp_path / "astrid/packs/rendering/editor/catalog.ts")
+    manifest = artifact_manifest.build(
+        tmp_path, ["astrid/packs/threejs_worlds/ui/**/*.tsx", "astrid/packs/threejs_worlds/pack.yaml"]
+    )["artifacts"]
+
+    assert "../ui/transcript/extension" in catalog
+    assert ("threejs_worlds" in catalog) is worlds_present
+    assert catalog.count("import editorExtension") == (2 if worlds_present else 1)
+    assert (
+        "astrid/packs/threejs_worlds/ui/threejs-live-editor/extension.tsx" in manifest
+    ) is worlds_present
+    assert ("astrid/packs/threejs_worlds/pack.yaml" in manifest) is worlds_present
+
+
+def test_committed_artifact_manifest_is_current() -> None:
+    assert artifact_manifest.check() == []
