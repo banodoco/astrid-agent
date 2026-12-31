@@ -312,8 +312,8 @@ def test_dead_reaped_leader_group_is_refused_rather_than_signalled_on_row_eviden
 
     The surviving member shows the journalled session, group, user and a start
     after the leader, exactly as a session that took the pid over would. With
-    no unreaped leader and no launcher-held pin nothing proves the group id was
-    never reusable, so recovery refuses and keeps the registration.
+    no unreaped leader nothing proves the group id was never reusable, so
+    recovery refuses and keeps the registration.
     """
     proc, member = harness.host(child="child")
     harness.kill_leader(proc)

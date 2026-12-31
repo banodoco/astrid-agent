@@ -10,7 +10,6 @@ import os
 import stat
 import sys
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 from runtime_protocol import platform, process_binding
@@ -120,7 +119,7 @@ def _configure_from_environment() -> None:
             pass
 
 
-def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None, anchor=None) -> None:
+def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None) -> None:
     """Recover a journalled group without granting signal authority to a PGID.
 
     Each member is revalidated by Runtime while binding its kernel signal
@@ -133,7 +132,7 @@ def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None, a
     if pgid <= 1 or pgid == platform.process_group(os.getpid()) or not leader_birth:
         raise ValueError("process group lacks a safe birth anchor")
     if sys.platform.startswith("linux"):
-        _signal_linux_observed_group(pgid, signum, leader_birth, anchor=anchor)
+        _signal_linux_observed_group(pgid, signum, leader_birth)
         return
     census = _process_snapshot()
     if not census:
@@ -499,70 +498,21 @@ def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), 
             raise CleanupUncertainError("unverified zombie child or private group member")
 
 
-def pin_process_pid(pid: int) -> tuple[int, str] | None:
-    """Pin ``pid``'s kernel record for as long as the caller holds the returned anchor.
-
-    An open pidfd keeps the pid record referenced, so the kernel cannot hand
-    the number to another process, even after this incarnation is reaped.
-    The anchor is ``(descriptor, inode)`` of that pidfd, or None when pidfds
-    are unavailable or the descriptor does not name ``pid``.
-    """
-    if not sys.platform.startswith("linux"):
-        return None
-    try:
-        descriptor = platform.pidfd_open(pid)
-    except (OSError, NotImplementedError):
-        return None
-    try:
-        info = Path(f"/proc/self/fdinfo/{descriptor}").read_text(encoding="ascii")
-    except (OSError, ValueError):
-        os.close(descriptor)
-        return None
-    fields = dict(line.split(":", 1) for line in info.splitlines() if ":" in line)
-    anchor = (descriptor, fields.get("ino", "").strip()) if fields.get("Pid", "").strip() == str(pid) else None
-    if anchor is None or not anchor[1]:
-        os.close(descriptor)
-        return None
-    return anchor
-
-
-def release_process_pid(anchor) -> None:
-    """Release an anchor from ``pin_process_pid``; releasing it frees the number."""
-    try:
-        os.close(anchor[0])
-    except OSError:
-        pass
-
-
-def _pinned_pid(anchor, pid: int) -> bool:
-    """Whether ``anchor`` is still this process's open pidfd for ``pid``.
-
-    A closed descriptor's number can be reused by another file; the inode
-    recorded at pin time tells the original pidfd from a replacement.
-    """
-    if anchor is None:
-        return False
-    try:
-        info = Path(f"/proc/self/fdinfo/{int(anchor[0])}").read_text(encoding="ascii")
-    except (OSError, ValueError):
-        return False
-    fields = dict(line.split(":", 1) for line in info.splitlines() if ":" in line)
-    return bool(anchor[1]) and fields.get("ino", "").strip() == anchor[1]
-
-
-def _linux_leaderless_members_proven(snapshot, pgid: int, leader_birth: str, members, *,
-                                     anchor=None) -> bool:
-    """Whether the journalled group's members may be walked without a live leader.
+def _linux_leaderless_walk_refusal(snapshot, pgid: int, leader_birth: str, members) -> str:
+    """Why the journalled group's ``members`` may not be walked without a live
+    leader; ``""`` when they may.
 
     Row evidence alone never admits: session == group == the journalled pid,
     started no earlier than the leader, is equally true of a session that took
     the pid over after the leader was reaped and the pid counter wrapped
     without a live witness. The walk needs the group's id positively tied to
-    the journalled leader, which only the leader's own incarnation gives:
-    an unreaped zombie of the exact journalled birth, or a pidfd anchor the
-    launcher opened on that leader (``anchor``), which keeps the kernel from
-    handing the pid to another process. A fully reaped leader without such a
-    pin leaves the pid reusable, so the walk refuses.
+    the journalled leader, and only the leader's own unreaped zombie of the
+    exact journalled birth gives that: the kernel keeps a pid number allocated
+    until every task of its group and session is gone, so while that zombie
+    holds it the id cannot name another session. A launcher's pidfd does not
+    hold the number (it keeps the kernel's pid record, which the kernel
+    detaches from the number as soon as its last task is gone), so a reaped
+    leader refuses the walk and nothing is signalled.
 
     Given that anchor, each member must still show from its own row that it
     belongs to the leader's session and group: no row of any kind holds the
@@ -575,34 +525,38 @@ def _linux_leaderless_members_proven(snapshot, pgid: int, leader_birth: str, mem
     from .process_group import linux_birth_scope
 
     scope, observed = linux_birth_scope(leader_birth), getattr(snapshot, "topology_scope", None)
+    if (scope is None or not isinstance(observed, Mapping)
+            or (observed.get("boot_id"), str(observed.get("pidns_inode"))) != scope[1:]):
+        return "the census is not in the journal's boot and PID namespace"
+    if pgid in snapshot:
+        return "the census held a live row at the group's pid that is no longer observable"
+    if any(pgid in getattr(snapshot, name, {}) for name in ("unknown", "outside_scope", "identity_unavailable")):
+        return "an unresolved row holds the group's pid"
     witness = getattr(snapshot, "exited", {}).get(pgid)
-    if (scope is None or pgid in snapshot or witness not in (None, leader_birth)
-            or not isinstance(observed, Mapping)
-            or (observed.get("boot_id"), str(observed.get("pidns_inode"))) != scope[1:]
-            or any(pgid in getattr(snapshot, name, {}) for name in ("unknown", "outside_scope",
-                                                                    "identity_unavailable"))):
-        return False
-    if witness is None and not _pinned_pid(anchor, pgid):
-        return False  # The leader is reaped and nothing holds its pid: the group id may be another's.
+    if witness is None:
+        return ("the journalled leader is reaped: no unreaped incarnation holds the group's pid, "
+                "which may name another session")
+    if witness != leader_birth:
+        return "another incarnation's zombie holds the group's pid"
     leader_ticks = int(scope[0])
     started = {pid: linux_birth_scope(info.birth) for pid, info in snapshot.items()}
     if any(type(pid) is not int or pid < pgid and (birth is None or int(birth[0]) > leader_ticks)
            for pid, birth in started.items()):
-        return False  # pid counter wrapped since the leader (or an unreadable start below it)
+        return "the pid counter wrapped since the leader (or a lower pid has an unreadable start)"
     for pid, row in getattr(snapshot, "topology", {}).items():
         ticks = row.get("start_ticks") if isinstance(row, Mapping) else None
         if (type(pid) is not int or pid < pgid
                 and (not isinstance(ticks, str) or not ticks.isdigit() or int(ticks) > leader_ticks)):
-            return False
+            return "the pid counter wrapped since the leader"
     for row in members.values():
         member = linux_birth_scope(row.birth)
-        if (member is None or member[1:] != scope[1:] or int(member[0]) < int(scope[0])
+        if (member is None or member[1:] != scope[1:] or int(member[0]) < leader_ticks
                 or row.pgid != pgid or row.session != pgid or row.uid != os.geteuid()):
-            return False
-    return True
+            return "a member is not proved to be the journalled leader's"
+    return ""
 
 
-def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, anchor=None) -> None:
+def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> None:
     from .process_group import (
         _census_complete_for,
         _process_snapshot,
@@ -629,19 +583,19 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, a
     members = {pid: row for pid, row in snapshot.items() if row.pgid == pgid}
     if not members:
         return
-    leaderless = _linux_leaderless_members_proven(snapshot, pgid, leader_birth, members, anchor=anchor)
+    refusal = _linux_leaderless_walk_refusal(snapshot, pgid, leader_birth, members)
 
     def verify_leader():
         leader = scoped_linux_identity(pgid)
-        if leader is None and leaderless:
-            return None  # Still no incarnation at the group's pid: nothing was reused.
-        if leader is None and not leaderless:
-            raise OSError("process group leader is reaped and unpinned: the group cannot be proved "
-                          "the journal's, so nothing was signalled")
+        if leader is None and not refusal:
+            return None  # The leader's unreaped zombie holds the group's pid: nothing was reused.
         if leader is None or leader["birth_id"] != leader_birth or leader["process_group"] != pgid:
             raise OSError("process group leader is absent or changed")
         return leader
 
+    if scoped_linux_identity(pgid) is None and refusal:
+        # Refused before anything is signalled.
+        raise OSError(f"process group leader is absent or changed: {refusal}; nothing was signalled")
     verify_leader()
     # A journal is not a retained handle. Never widen a historical group
     # observation to a new leader; recheck its full birth around each member.
@@ -649,7 +603,7 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, a
         verify_leader()
         identity = scoped_linux_identity(pid)
         if (identity is None or identity["birth_id"] != row.birth or identity["process_group"] != pgid
-                or identity["uid"] != row.uid or (leaderless and identity.get("session_id") != pgid)):
+                or identity["uid"] != row.uid or (not refusal and identity.get("session_id") != pgid)):
             raise OSError("process group member changed")
         verify_leader()
         platform.signal_process(identity, signum)

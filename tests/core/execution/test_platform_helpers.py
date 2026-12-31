@@ -459,9 +459,9 @@ def test_linux_orphan_journal_from_release17_is_adopted_or_dropped(linux_walk, m
 
 
 @pytest.mark.linux_native
-@pytest.mark.parametrize("continuity", ["reaped-unpinned", "unreaped-zombie", "pinned"])
-def test_linux_recovery_of_a_real_group_without_a_live_leader_needs_positive_continuity(continuity):
-    """A journalled leader's group is walked only while its own incarnation holds the pid."""
+@pytest.mark.parametrize("continuity", ["reaped", "unreaped-zombie"])
+def test_linux_recovery_of_a_real_group_without_a_live_leader_needs_its_unreaped_leader(continuity):
+    """A journalled leader's group is walked only while its own unreaped zombie holds the pid."""
     import signal
     import time
 
@@ -471,8 +471,6 @@ def test_linux_recovery_of_a_real_group_without_a_live_leader_needs_positive_con
     leader = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
     pgid = leader.pid
     birth = process_group.process_birth_identity(pgid)
-    anchor = platform_helpers.pin_process_pid(pgid) if continuity == "pinned" else None
-    assert (anchor is not None) is (continuity == "pinned")
 
     def members():
         return [p for p, info in process_group._process_snapshot().items()
@@ -482,16 +480,16 @@ def test_linux_recovery_of_a_real_group_without_a_live_leader_needs_positive_con
     while len(members()) < 3 and time.monotonic() < deadline:
         time.sleep(0.02)
     leader.kill()
-    if continuity != "unreaped-zombie":
-        leader.wait(timeout=5)  # reaped: the pgid no longer names a live leader
+    if continuity == "reaped":
+        leader.wait(timeout=5)  # reaped: no incarnation holds the pgid, which may name another session
     assert members()
     try:
-        if continuity == "reaped-unpinned":
-            with pytest.raises(OSError, match="reaped and unpinned"):
+        if continuity == "reaped":
+            with pytest.raises(OSError, match="leader is reaped"):
                 platform_helpers.signal_observed_group(pgid, platform.KILL, leader_birth=birth)
             assert members()  # an unverified group is reported, never signalled
         else:
-            platform_helpers.signal_observed_group(pgid, platform.KILL, leader_birth=birth, anchor=anchor)
+            platform_helpers.signal_observed_group(pgid, platform.KILL, leader_birth=birth)
             deadline = time.monotonic() + 10
             while members() and time.monotonic() < deadline:
                 time.sleep(0.05)
@@ -502,8 +500,6 @@ def test_linux_recovery_of_a_real_group_without_a_live_leader_needs_positive_con
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
-        if anchor is not None:
-            platform_helpers.release_process_pid(anchor)
         if leader.poll() is None:
             leader.kill()
         leader.wait(timeout=5)

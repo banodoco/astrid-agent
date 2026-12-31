@@ -9,6 +9,7 @@ import select
 import subprocess
 import sys
 import time
+import uuid as uuid  # read as pg.uuid by census_scope
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -34,14 +35,21 @@ from astrid.core.execution.census_scope import _capture_linux_birth as _capture_
 from astrid.core.execution.census_scope import (
     _census_complete_for as _census_complete_for,
 )
+from astrid.core.execution.census_scope import (
+    _census_complete_for_dated_target as _census_complete_for_dated_target,
+)
+from astrid.core.execution.census_scope import _CensusEvidence as _CensusEvidence
 from astrid.core.execution.census_scope import _classified_row as _classified_row
 from astrid.core.execution.census_scope import (
     _classify_linux_census_scope as _classify_linux_census_scope,
 )
 from astrid.core.execution.census_scope import _clock_for_birth as _clock_for_birth
+from astrid.core.execution.census_scope import _linux_coverage_births as _linux_coverage_births
+from astrid.core.execution.census_scope import _proven_non_descendant as _proven_non_descendant
 from astrid.core.execution.census_scope import (
     adopt_release17_linux_birth as adopt_release17_linux_birth,
 )
+from astrid.core.execution.census_scope import release17_linux_birth as release17_linux_birth
 from astrid.core.execution.census_scope import (
     release17_refusal_hint as release17_refusal_hint,
 )
@@ -58,10 +66,22 @@ from astrid.core.execution.custody_broker import (
     _ps_lstart_birth,
 )
 from astrid.core.execution.platform_helpers import (
+    _eligible_linux_clock as _eligible_linux_clock,
+)
+from astrid.core.execution.platform_helpers import (
+    _linux_private_selectors as _linux_private_selectors,
+)
+from astrid.core.execution.platform_helpers import (
     _linux_record_launch_ancestors,
 )
 from astrid.core.execution.platform_helpers import (
+    _read_linux_clock as _read_linux_clock,
+)
+from astrid.core.execution.platform_helpers import (
     _scoped_linux_census_complete as _scoped_linux_census_complete,
+)
+from astrid.core.execution.platform_helpers import (
+    _scoped_linux_rows_excludable as _scoped_linux_rows_excludable,
 )
 
 
