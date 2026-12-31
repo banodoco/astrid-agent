@@ -79,6 +79,11 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check --upgrade pip
           python -m pip install --disable-pip-version-check -e '.[dev]'
+      # tests/conftest.py imports astrid.core.pack.source_setup, which reaches runtime_protocol through atomic_io.
+      # The pinned Runtime and its Python client come from runtime.lock.json the way the installer takes them, so the
+      # lane runs against the release pin and not against whatever a runner happens to carry.
+      - name: Install the pinned Runtime and client
+        run: python scripts/ci_install_runtime.py
       - name: The lock the lane must match
         run: |
           python - <<'PY' | tee "$RUNNER_TEMP/singletons.txt"
