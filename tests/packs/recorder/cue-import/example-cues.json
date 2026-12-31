@@ -1,0 +1,129 @@
+{
+  "project": "Window-box workshop",
+  "revision": "draft-2",
+  "order": ["opening", "bench"],
+  "cuts": [
+    {
+      "id": "brief",
+      "name": "Brief",
+      "audience": "Newsletter",
+      "master": "R12",
+      "sections": ["opening"],
+      "picture": "Voice only, over the drawings that already exist.",
+      "camera": false,
+      "edit": "edit-brief",
+      "review": "review-brief"
+    },
+    {
+      "id": "full",
+      "name": "Full",
+      "audience": "Channel",
+      "master": "R13",
+      "sections": ["opening", "bench"],
+      "picture": "Alternate the drawings and the speaker.",
+      "camera": true,
+      "edit": "edit-full",
+      "review": "review-full"
+    }
+  ],
+  "sections": [
+    {
+      "id": "opening",
+      "name": "Opening the box",
+      "project": "Window-box workshop",
+      "audience": "Newsletter",
+      "length": "About 40 seconds",
+      "role": "Voice",
+      "purpose": "Explain what arrived and what was in it.",
+      "order": "Start with the box itself, then the first fold.",
+      "after": "Pause, then fold.",
+      "scriptLabel": "first pass",
+      "source": "workshop notes",
+      "stages": [
+        {
+          "cues": "B1–B3",
+          "title": "The empty box",
+          "heading": "What arrived in the post",
+          "leadIn": "Say hello to the box before you open it.",
+          "points": [
+            "It arrived folded flat.",
+            "Nothing was missing.",
+            "The tape was the only waste."
+          ],
+          "focus": ["folded flat", "Nothing was missing", "only waste"],
+          "direction": "Look at the box, not the camera.",
+          "screen": "Wide shot of the box on the bench",
+          "seconds": 9.25,
+          "part": "Opening",
+          "script": {
+            "B1": "The box arrived folded flat, in one piece of card.",
+            "B2": "Nothing was missing.",
+            "B3": "The tape was the only waste."
+          }
+        },
+        {
+          "cues": "B4",
+          "title": "One fold",
+          "heading": "The first fold",
+          "leadIn": "",
+          "points": ["Fold once, along the printed line."],
+          "focus": ["printed line"],
+          "direction": "Let the fold land before you speak.",
+          "screen": "Close view of the printed line",
+          "seconds": 6,
+          "part": "Opening",
+          "detail": "keep both hands in frame",
+          "script": {
+            "B4": "Fold once, along the printed line, and press it down."
+          }
+        }
+      ]
+    },
+    {
+      "id": "bench",
+      "name": "At the bench",
+      "project": "Window-box workshop",
+      "audience": "Channel",
+      "length": "About 30 seconds",
+      "role": "Voice",
+      "purpose": "Show how the box is filled and where it goes.",
+      "order": "Soil, then the plants, then the window.",
+      "after": "Pause, then say the last line.",
+      "scriptLabel": "second pass",
+      "source": "workshop notes",
+      "stages": [
+        {
+          "cues": "B5–B6",
+          "title": "Filling the box",
+          "heading": "Soil, then the plants",
+          "leadIn": "",
+          "points": ["Soil first, then the plants."],
+          "focus": null,
+          "direction": "Keep the pace even.",
+          "screen": "Overhead shot of the bench",
+          "seconds": 12.5,
+          "part": "Bench",
+          "script": {
+            "B5": "Fill it two thirds with soil.",
+            "B6": "Then set the plants in one at a time."
+          }
+        },
+        {
+          "cues": "B7",
+          "title": "Where it goes",
+          "heading": "The last line",
+          "leadIn": "",
+          "points": ["Point at the window."],
+          "focus": ["window"],
+          "direction": "Turn to the window as you say it.",
+          "screen": "The window, from the bench",
+          "seconds": 4,
+          "part": "Bench",
+          "script": {
+            "B7": "And then it goes on the sill, facing the light."
+          }
+        }
+      ]
+    }
+  ]
+}

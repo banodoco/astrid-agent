@@ -1,0 +1,162 @@
+schema_version: 3
+id: recorder
+name: Astrid Recorder
+version: 1.0.0
+status: active
+domain: media
+stability: experimental
+support: core
+description: Write a script card by card in the editor, rehearse it aloud, record it
+  on camera or voice only, and keep pickups — the lines read differently — beside it.
+  Takes stay on this device until you add them to Astrid, and from there they go on
+  the timeline.
+keywords:
+- recorder
+- script
+- rehearsal
+- recording
+- take
+- pickup
+- editor
+documentation:
+  kind: skill
+  path: docs/SKILL.md
+documents:
+  # The format key is `script`, so the kind is `recorder.script` and the content
+  # marker is `recorder.script/v1`, exactly as the schema's `schema` constant says.
+  script:
+    format_version: 1
+    schema: schemas/script.v1.json
+    resources:
+    # Sample scripts travel with the format they show; the pack's own tests
+    # check every one of them against the declared schema.
+    - kind: example
+      path: samples/script-empty.json
+    - kind: example
+      path: samples/script-studio-tour.json
+  # A take is a format of its own, so saving one can never clash with an edit to
+  # the script it was read from: the kind is `recorder.take` and the content
+  # marker is `recorder.take/v1`, exactly as the schema's `schema` constant says.
+  take:
+    format_version: 1
+    schema: schemas/take.v1.json
+    resources:
+    # One take, checked against the declared schema by the pack's own tests.
+    - kind: example
+      path: examples/take-studio-tour.json
+# The reference a timeline clip keeps back to the take it was cut from. It is
+# not a document of this pack, so it is declared here rather than under
+# `documents`; one example, read by the pack's own test and the agent's.
+resources:
+- kind: example
+  path: examples/clip-app-recorder.json
+ui:
+  recorder:
+    type: editor
+    entry: ui/recorder/extension.tsx
+    target: video-editor
+    compatibility:
+      sdk: '1'
+    resources:
+    - kind: support
+      path: ui/recorder/RecorderPanel.tsx
+    - kind: support
+      path: ui/recorder/script.ts
+    - kind: support
+      path: ui/recorder/records.ts
+    - kind: support
+      path: ui/recorder/paste.ts
+    - kind: support
+      path: ui/recorder/pickups.ts
+    - kind: support
+      path: ui/recorder/takes.ts
+    - kind: support
+      path: ui/recorder/cueImport.ts
+    # What a take asks the camera and microphone for, and what the browser
+    # reports it actually used.
+    - kind: support
+      path: ui/recorder/audioSettings.ts
+    - kind: support
+      path: ui/recorder/clock.ts
+    - kind: support
+      path: ui/recorder/localTakes.ts
+    # Writes a recording's length into a WebM file (and reads an MP4's), a slice at a time.
+    - kind: support
+      path: ui/recorder/ebml.ts
+    - kind: support
+      path: ui/recorder/webmLength.ts
+    # The recording engine: one for the editor session, outside the panel's view, and
+    # what it is made of — tab locks, the voice-only WAV writer, and every browser
+    # object it uses with its real default.
+    - kind: support
+      path: ui/recorder/engine.ts
+    - kind: support
+      path: ui/recorder/engineDeps.ts
+    - kind: support
+      path: ui/recorder/captureLocks.ts
+    # The one file a take is played, downloaded and added as.
+    - kind: support
+      path: ui/recorder/playable.ts
+    # Adding a take to Astrid — import, take document, read-back, then clearing the copy on
+    # the device — and putting a take that is in Astrid on the timeline.
+    - kind: support
+      path: ui/recorder/addToAstrid.ts
+    - kind: support
+      path: ui/recorder/voiceCapture.ts
+    # What the panel takes from the editor session and the browser, and the keys
+    # that read a script, shared by Rehearse and Record.
+    - kind: support
+      path: ui/recorder/services.ts
+    - kind: support
+      path: ui/recorder/readingKeys.ts
+    # The three views of one script, and the pieces they are built from.
+    - kind: support
+      path: ui/recorder/views/start/StartView.tsx
+    - kind: support
+      path: ui/recorder/views/script/ScriptView.tsx
+    - kind: support
+      path: ui/recorder/views/script/InPlaceText.tsx
+    - kind: support
+      path: ui/recorder/views/rehearse/RehearseView.tsx
+    - kind: support
+      path: ui/recorder/views/pickups/PickupsView.tsx
+    # The Record view: its screens, the flow that keeps the frozen words, and the
+    # takes list.
+    - kind: support
+      path: ui/recorder/views/record/RecordView.tsx
+    - kind: support
+      path: ui/recorder/views/record/SetupStage.tsx
+    - kind: support
+      path: ui/recorder/views/record/LiveStage.tsx
+    - kind: support
+      path: ui/recorder/views/record/AfterStage.tsx
+    - kind: support
+      path: ui/recorder/views/record/TakesList.tsx
+    - kind: support
+      path: ui/recorder/views/record/TakePlayer.tsx
+    - kind: support
+      path: ui/recorder/views/record/RecoveryNotice.tsx
+    - kind: support
+      path: ui/recorder/views/record/Widgets.tsx
+    - kind: support
+      path: ui/recorder/views/record/flow.ts
+    - kind: support
+      path: ui/recorder/views/record/run.ts
+    - kind: support
+      path: ui/recorder/views/record/useRecorder.ts
+    # Add to Astrid: the button, and the takes the project already holds.
+    - kind: support
+      path: ui/recorder/views/add/AddToAstrid.tsx
+    - kind: support
+      path: ui/recorder/views/add/useAdder.ts
+    - kind: support
+      path: ui/recorder/views/add/useAstridTakes.ts
+    # Add to timeline: a take that is in Astrid, and the button that places it.
+    - kind: support
+      path: ui/recorder/views/timeline/AstridTakeRow.tsx
+    - kind: support
+      path: ui/recorder/views/timeline/AddToTimeline.tsx
+extensions:
+  astrid:
+    skills:
+      default: true

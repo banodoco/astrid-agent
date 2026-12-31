@@ -1,0 +1,45 @@
+[
+  {
+    "id": "Q001",
+    "cue": "B2",
+    "cuts": ["brief", "full"],
+    "status": "open",
+    "title": "Softer read",
+    "seconds": 5,
+    "points": ["Nothing was missing."],
+    "focus": ["Nothing"],
+    "direction": "Half the volume, same pace.",
+    "script": {
+      "B2": "Nothing at all was missing."
+    }
+  },
+  {
+    "id": "Q002",
+    "cue": "B5",
+    "cuts": ["full"],
+    "status": "recorded",
+    "title": "Faster fill",
+    "seconds": 4.5,
+    "points": ["Soil first, plants second."],
+    "focus": ["Soil first"],
+    "direction": "Straight through, no pause.",
+    "script": {
+      "B5": "Fill it halfway with soil, then set the plants."
+    }
+  },
+  {
+    "id": "Q003",
+    "cue": "B7",
+    "cuts": ["full"],
+    "status": "open",
+    "title": "Same words, slower",
+    "seconds": 6,
+    "points": ["Point at the window."],
+    "focus": ["window"],
+    "direction": "Turn to the window as you say it.",
+    "phrase": "And then it goes on the sill.",
+    "script": {
+      "B7": "And then it goes on the sill, facing the light."
+    }
+  }
+]

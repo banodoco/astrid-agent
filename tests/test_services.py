@@ -30,7 +30,11 @@ def test_declaration_matches_runtime_contract_with_space_containing_paths(tmp_pa
     assert host["argv"][host["argv"].index("--support-root") + 1] == str(root / "runtime")
     assert chat["argv"] == [bun, str(Path(__file__).parents[1] / "astrid/chat/service.mjs")]
     assert chat["env"]["ASTRID_WORKSPACE_DISCOVERY"] == str(root / "runtime/discovery.json")
-    assert host["argv"][1:4] == ["-X", "utf8", "-m"]
+    # This interpreter cannot import the product on its own, so the declaration carries
+    # the checkout roots the Runtime would otherwise strip (see the pack-host test).
+    assert host["argv"][1:3] == ["-X", "utf8"] and host["argv"][3] == "-c"
+    assert "astrid.core.execution.generic_host" in host["argv"][4]
+    assert str(Path(__file__).parents[1]) in json.loads(host["argv"][5])
     assert chat["env"]["ASTRID_SUPPORT_ROOT"] == str(root)
     assert chat["env"]["ASTRID_ACP_CWD"] == str(root / "chat")
     assert chat["env"]["ASTRID_ACP_LOCAL_MEDIA_ONLY"] == "1"

@@ -126,6 +126,39 @@ and external-service needs in the pack `permissions`; declare the specific
 secret environment variables in the pack-level `secrets` list in `pack.yaml`.
 Permission metadata is disclosure-only in the current contract.
 
+### Build and install a UI panel
+
+A `--role ui` pack is browser code, so it is compiled before it is installed and
+the App then reads the built manifest:
+
+```bash
+python3 -m astrid.core.pack.cli new my_notes --role ui --destination ~/my_notes
+# Edit ui/editor/NotesPanel.tsx and ui/editor/astrid-extension.json. Keep the
+# entry importing that manifest: it is the one the installer admits.
+python3 -m astrid.core.pack.cli validate ~/my_notes
+# `npm run dev:local` runs the server: start it in a separate terminal, from the
+# App checkout, and leave it running. It prints the pinned toolchain lock path.
+python3 -m astrid.core.pack.cli add ~/my_notes --pack-id my_notes \
+  --packs-root ~/Astrid/packs --toolchain <the printed path>
+# edit, then run the same add again: it rebuilds and reinstalls, and the new build
+# is the one the collection holds
+```
+
+`add` prints the source, the permission declarations and every default companion
+it would install, then waits for the person's `y`. Show them that review and wait
+for their answer. Pass `--yes` only in automation the owner has already approved
+for exactly that pack and group, never to get past the review.
+
+`validate` and `add` read one rule set (`astrid/core/pack/editor_entry.py`): one
+`.tsx` entry, exactly one extension manifest beside it, an entry that imports the
+editor SDK and that manifest, and a manifest with `apiVersion: 1`, a `publisher`
+and an SPDX `license`. Passing them is not a promise the pack installs: the
+build still compiles the entry, and the install step shows what it will accept.
+`new --role ui` writes all of it plus a working notes panel over a
+`documents.note` format, whose schema the panel and `astrid documents create`
+both check. The panel keeps a person's unsaved text when the store refuses a
+write and offers them both "Keep mine" and "Use the stored note".
+
 ## Implementation invariants
 
 - Discover capabilities through the SDK and manifests. Do not guess ids from

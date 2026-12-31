@@ -1,0 +1,30 @@
+{
+  "dialect": "http://json-schema.org/draft-07/schema#",
+  "keywords": [
+    "$schema",
+    "title",
+    "description",
+    "type",
+    "enum",
+    "const",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "minItems",
+    "maxItems",
+    "minLength",
+    "maxLength",
+    "pattern"
+  ],
+  "type_names": ["array", "boolean", "integer", "null", "number", "object", "string"],
+  "notes": [
+    "A pack schema is a JSON object whose $schema, when written, is the dialect above.",
+    "Any keyword outside keywords is refused, never skipped, so an author is never silently unchecked: $ref, $defs, format, uniqueItems, patternProperties, dependencies and the composition and conditional keywords all fall outside this list.",
+    "$ref is refused, so no pack schema can reach outside its own pack.",
+    "type is one name from type_names, or a non-empty list of them.",
+    "In schemas and documents, integers must be between -9007199254740991 and 9007199254740991. Patterns use ASCII letters, digits, space, _:/-, positive classes like [0-9] or [.], optional ?, *, + or {n,m} repeats (up to four digits per bound), and optional ^ and $ for the exact start and end.",
+    "items is one schema, not a list of schemas; additionalProperties is true or false; properties is an object of schemas; required is a list of property names.",
+    "Every item in a list needs a fixed id of its own, but holding ids unique inside a list is the pack's job, not JSON Schema's: this subset has no keyword for it, and the pack checks it when it writes."
+  ]
+}

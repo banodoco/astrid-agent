@@ -1,0 +1,17 @@
+schema_version: 3
+id: field_notes
+name: Field Notes
+version: 0.1.0
+description: The one worked example of a pack that owns project data, with shared good and bad examples of both the data and its schema.
+domain: general
+stability: experimental
+support: project
+# External v3 packs declare the pack API they target; without it discovery
+# quarantines the pack.
+pack_api: "2.3"
+documents:
+  # The format key is `note`, so the kind is `field_notes.note` and the
+  # content marker is `field_notes.note/v1`.
+  note:
+    format_version: 1
+    schema: schemas/note.schema.json

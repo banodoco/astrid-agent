@@ -10,9 +10,16 @@ from astrid.core.pack import (
     load_pack_manifest,
     pack_editor_entry_paths,
 )
-from scripts.gen_editor_extension_catalog import DEFAULT_OUTPUT, _editor_entries, generate
+from scripts.gen_editor_extension_catalog import (
+    BUNDLED_PACKS_ROOT,
+    DEFAULT_OUTPUT,
+    _editor_entries,
+    bundled_packs,
+    generate,
+)
 
 PACK_ROOT = Path(__file__).resolve().parents[1] / "astrid" / "packs" / "rendering"
+RECORDER_ROOT = PACK_ROOT.parent / "recorder"
 
 
 def test_rendering_pack_declares_both_resolvable_v3_editor_entries() -> None:
@@ -39,8 +46,30 @@ def test_generated_catalog_is_current_and_pack_derived() -> None:
     assert actual == generated
     assert "../ui/threejs-live-editor/extension" in actual
     assert "../ui/transcript/extension" in actual
+    assert "../ui/recorder/extension" not in actual, "sibling packs are imported by alias, not relative path"
     assert "packId: 'rendering', entryPath: 'ui/transcript/extension.tsx'" in actual
-    assert actual.count("import editorExtension") == 2
+    assert "'@astrid/packs/recorder/ui/recorder/extension'" in actual
+    assert "packId: 'recorder', entryPath: 'ui/recorder/extension.tsx'" in actual
+    assert actual.count("import editorExtension") == 3
+
+
+def test_recorder_pack_declares_one_resolvable_v3_editor_entry() -> None:
+    pack = load_pack_manifest(RECORDER_ROOT / "pack.yaml")
+
+    assert pack.schema_version == "3"
+    assert set(pack.ui) == {"recorder"}
+    assert _editor_entries(pack) == (RECORDER_ROOT / "ui/recorder/extension.tsx",)
+    assert pack.ui["recorder"]["target"] == "video-editor"
+    assert pack.ui["recorder"]["compatibility"] == {"sdk": "1"}
+
+
+def test_projection_reads_only_the_bundled_source_tree() -> None:
+    """The catalog ships with the source, so every row must come from astrid/packs."""
+    root = BUNDLED_PACKS_ROOT.resolve()
+    packs = bundled_packs()
+
+    assert all(pack.root.resolve().is_relative_to(root) for pack in packs)
+    assert {"recorder", "rendering"} <= {pack.id for pack in packs}
 
 
 def test_editor_entry_discovery_rejects_paths_outside_pack() -> None:

@@ -1,0 +1,1711 @@
+{
+ "schema": "astrid-editor-manifest-vectors/v1",
+ "comment": "Each case sets the fields of `patch` over `base` and says whether the App's installed-mode check (validateManifest) accepts the result. The App's manifest.checkout.test.ts and tests/core/pack/test_editor_manifest.py run every case; `say` is the words packs validate uses and `code` the App's diagnostic.",
+ "base": {
+  "id": "demo.panel",
+  "version": "0.1.0",
+  "label": "Demo",
+  "apiVersion": 1,
+  "publisher": "Someone",
+  "license": "MIT",
+  "contributions": [
+   {
+    "id": "demo.panel.view",
+    "kind": "panel"
+   }
+  ]
+ },
+ "cases": [
+  {
+   "name": "the base manifest",
+   "ok": true
+  },
+  {
+   "name": "a prerelease version",
+   "ok": true,
+   "patch": {
+    "version": "1.0.0-beta.1"
+   }
+  },
+  {
+   "name": "apiVersion zero",
+   "ok": false,
+   "patch": {
+    "apiVersion": 0
+   },
+   "say": "apiVersion must be 1",
+   "code": "manifest/invalid-api-version"
+  },
+  {
+   "name": "apiVersion fractional",
+   "ok": false,
+   "patch": {
+    "apiVersion": 1.5
+   },
+   "say": "apiVersion must be 1",
+   "code": "manifest/invalid-api-version"
+  },
+  {
+   "name": "apiVersion text",
+   "ok": false,
+   "patch": {
+    "apiVersion": "1"
+   },
+   "say": "apiVersion must be 1",
+   "code": "manifest/invalid-api-version"
+  },
+  {
+   "name": "apiVersion boolean",
+   "ok": false,
+   "patch": {
+    "apiVersion": true
+   },
+   "say": "apiVersion must be 1",
+   "code": "manifest/invalid-api-version"
+  },
+  {
+   "name": "apiVersion null",
+   "ok": false,
+   "patch": {
+    "apiVersion": null
+   },
+   "say": "apiVersion must be 1",
+   "code": "manifest/invalid-api-version"
+  },
+  {
+   "name": "version without a patch number",
+   "ok": false,
+   "patch": {
+    "version": "1.0"
+   },
+   "say": "version must be a semantic version",
+   "code": "manifest/invalid-version"
+  },
+  {
+   "name": "version in Arabic-Indic digits",
+   "ok": false,
+   "patch": {
+    "version": "١.٠.٠"
+   },
+   "say": "version must be a semantic version",
+   "code": "manifest/invalid-version"
+  },
+  {
+   "name": "label of only a byte-order mark and space",
+   "ok": false,
+   "patch": {
+    "label": "﻿ "
+   },
+   "say": "label must be non-blank",
+   "code": "manifest/missing-label"
+  },
+  {
+   "name": "id with a space",
+   "ok": false,
+   "patch": {
+    "id": "demo panel"
+   },
+   "say": "id must be dot-separated",
+   "code": "manifest/invalid-id"
+  },
+  {
+   "name": "id of 129 characters",
+   "ok": false,
+   "patch": {
+    "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "say": "id must be dot-separated",
+   "code": "manifest/invalid-id"
+  },
+  {
+   "name": "no publisher",
+   "ok": false,
+   "patch": {
+    "publisher": ""
+   },
+   "say": "publisher is required",
+   "code": "manifest/installed-missing-publisher"
+  },
+  {
+   "name": "no license",
+   "ok": false,
+   "patch": {
+    "license": "   "
+   },
+   "say": "license is required",
+   "code": "manifest/installed-missing-license"
+  },
+  {
+   "name": "contributions not a list",
+   "ok": false,
+   "patch": {
+    "contributions": "panel"
+   },
+   "say": "contributions must be a list",
+   "code": "manifest/invalid-contributions"
+  },
+  {
+   "name": "a contribution that is not an object",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     "panel"
+    ]
+   },
+   "say": "contributions must each be an object",
+   "code": "manifest/invalid-contribution"
+  },
+  {
+   "name": "contribution id with a space",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "two words",
+      "kind": "panel"
+     }
+    ]
+   },
+   "say": "contribution 'two words'",
+   "code": "manifest/invalid-contribution-id"
+  },
+  {
+   "name": "contribution id starting with a digit",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "1st",
+      "kind": "panel"
+     }
+    ]
+   },
+   "say": "contribution '1st'",
+   "code": "manifest/invalid-contribution-id"
+  },
+  {
+   "name": "contribution id with a Kelvin sign",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.Key",
+      "kind": "panel"
+     }
+    ]
+   },
+   "say": "contribution",
+   "code": "manifest/invalid-contribution-id"
+  },
+  {
+   "name": "contribution id of 129 characters",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "kind": "panel"
+     }
+    ]
+   },
+   "say": "characters or fewer",
+   "code": "manifest/invalid-contribution-id"
+  },
+  {
+   "name": "contribution without a kind",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view"
+     }
+    ]
+   },
+   "say": "is missing a kind",
+   "code": "manifest/missing-contribution-kind"
+  },
+  {
+   "name": "contribution of an unknown kind",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view",
+      "kind": "sidebar"
+     }
+    ]
+   },
+   "say": "unknown kind 'sidebar'",
+   "code": "manifest/unknown-contribution-kind"
+  },
+  {
+   "name": "the same id twice for one kind",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.view",
+      "kind": "panel"
+     }
+    ]
+   },
+   "say": "twice for kind 'panel'",
+   "code": "manifest/duplicate-contribution-id"
+  },
+  {
+   "name": "the same id under two kinds",
+   "ok": true,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.view",
+      "kind": "inspectorSection"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a panel placed in the asset panel",
+   "ok": true,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view",
+      "kind": "panel",
+      "placement": "asset-panel"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a panel placed in the sidebar",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view",
+      "kind": "panel",
+      "placement": "sidebar"
+     }
+    ]
+   },
+   "say": "placement must be one of: asset-panel",
+   "code": "manifest/invalid-panel-placement"
+  },
+  {
+   "name": "an inspector section placed in the middle",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view",
+      "kind": "inspectorSection",
+      "placement": "middle"
+     }
+    ]
+   },
+   "say": "placement must be one of: before-default, after-default",
+   "code": "manifest/invalid-inspector-placement"
+  },
+  {
+   "name": "an inspector section placed before the default",
+   "ok": true,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view",
+      "kind": "inspectorSection",
+      "placement": "before-default"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a slot with a placement",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view",
+      "kind": "slot",
+      "slot": "header",
+      "placement": "before-default"
+     }
+    ]
+   },
+   "say": "must not specify placement",
+   "code": "manifest/slot-no-placement"
+  },
+  {
+   "name": "a slot with an unknown name",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view",
+      "kind": "slot",
+      "slot": "basement"
+     }
+    ]
+   },
+   "say": "unknown slot name 'basement'",
+   "code": "manifest/unknown-slot-name"
+  },
+  {
+   "name": "an asset detail section without a title",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view",
+      "kind": "assetDetailSection",
+      "placement": "after-default"
+     }
+    ]
+   },
+   "say": "must include a non-empty title",
+   "code": "manifest/missing-asset-detail-title"
+  },
+  {
+   "name": "an asset detail section without a placement",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view",
+      "kind": "assetDetailSection",
+      "title": "Notes"
+     }
+    ]
+   },
+   "say": "must specify placement",
+   "code": "manifest/invalid-asset-detail-placement"
+  },
+  {
+   "name": "a complete asset detail section",
+   "ok": true,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.view",
+      "kind": "assetDetailSection",
+      "title": "Notes",
+      "placement": "after-default"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a command outside the extension's namespace",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.run",
+      "kind": "command",
+      "command": "other.run"
+     }
+    ]
+   },
+   "say": "must be namespaced under 'demo.panel.'",
+   "code": "manifest/command-namespace-violation"
+  },
+  {
+   "name": "a command in the extension's namespace",
+   "ok": true,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.run",
+      "kind": "command",
+      "command": "demo.panel.run"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a command without a command id",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.run",
+      "kind": "command"
+     }
+    ]
+   },
+   "say": "must reference a valid command ID",
+   "code": "manifest/invalid-command-id"
+  },
+  {
+   "name": "a keybinding for a command nobody declares",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.key",
+      "kind": "keybinding",
+      "command": "demo.panel.run"
+     }
+    ]
+   },
+   "say": "does not declare",
+   "code": "manifest/undeclared-command-target"
+  },
+  {
+   "name": "a keybinding for a declared command",
+   "ok": true,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.run",
+      "kind": "command",
+      "command": "demo.panel.run"
+     },
+     {
+      "id": "demo.key",
+      "kind": "keybinding",
+      "command": "demo.panel.run"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a timeline overlay without a render id",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.over",
+      "kind": "timelineOverlay"
+     }
+    ]
+   },
+   "say": "render id",
+   "code": "manifest/missing-overlay-render"
+  },
+  {
+   "name": "a timeline overlay with a when clause",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.over",
+      "kind": "timelineOverlay",
+      "render": "demo.render",
+      "when": "true"
+     }
+    ]
+   },
+   "say": "\"when\" clause",
+   "code": "manifest/overlay-no-when"
+  },
+  {
+   "name": "a data kind with an unknown shape",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.data",
+      "kind": "dataKind",
+      "kindId": "demo.k",
+      "schemaRef": "demo.s",
+      "shape": "blob"
+     }
+    ]
+   },
+   "say": "unknown shape 'blob'",
+   "code": "manifest/invalid-data-shape"
+  },
+  {
+   "name": "a data kind without a schema reference",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.data",
+      "kind": "dataKind",
+      "kindId": "demo.k"
+     }
+    ]
+   },
+   "say": "schemaRef",
+   "code": "manifest/missing-data-schema-ref"
+  },
+  {
+   "name": "a complete data kind",
+   "ok": true,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.data",
+      "kind": "dataKind",
+      "kindId": "demo.k",
+      "schemaRef": "demo.s",
+      "shape": "series",
+      "domain": "frames"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a dependency on itself",
+   "ok": false,
+   "patch": {
+    "dependsOn": [
+     {
+      "extensionId": "demo.panel"
+     }
+    ]
+   },
+   "say": "dependency on itself",
+   "code": "manifest/self-dependency"
+  },
+  {
+   "name": "a dependency with an unknown posture",
+   "ok": false,
+   "patch": {
+    "dependsOn": [
+     {
+      "extensionId": "demo.other",
+      "posture": "maybe"
+     }
+    ]
+   },
+   "say": "invalid posture 'maybe'",
+   "code": "manifest/invalid-dependency-posture"
+  },
+  {
+   "name": "a dependency on another extension",
+   "ok": true,
+   "patch": {
+    "dependsOn": [
+     {
+      "extensionId": "demo.other",
+      "posture": "optional"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a negative settings schema version",
+   "ok": false,
+   "patch": {
+    "settingsSchema": {
+     "version": -1
+    }
+   },
+   "say": "settingsSchema.version",
+   "code": "manifest/invalid-settings-schema-version"
+  },
+  {
+   "name": "a migration without a kind",
+   "ok": false,
+   "patch": {
+    "migrations": [
+     {
+      "fromVersion": "0.1.0",
+      "toVersion": "0.2.0"
+     }
+    ]
+   },
+   "say": "typed migrations",
+   "code": "manifest/legacy-migration-shape"
+  },
+  {
+   "name": "a migration to a version that is not one",
+   "ok": false,
+   "patch": {
+    "migrations": [
+     {
+      "kind": "settings",
+      "fromVersion": "0.1.0",
+      "toVersion": "next"
+     }
+    ]
+   },
+   "say": "migration toVersion",
+   "code": "manifest/invalid-migration-to-version"
+  },
+  {
+   "name": "an icon that runs script",
+   "ok": false,
+   "patch": {
+    "icon": "javascript:alert(1)"
+   },
+   "say": "icon must be",
+   "code": "manifest/unsafe-icon-url"
+  },
+  {
+   "name": "an icon with credentials in its address",
+   "ok": false,
+   "patch": {
+    "icon": "https://user:secret@example.com/icon.png"
+   },
+   "say": "icon must be",
+   "code": "manifest/unsafe-icon-url"
+  },
+  {
+   "name": "an icon that climbs out of the folder",
+   "ok": false,
+   "patch": {
+    "icon": "../icon.png"
+   },
+   "say": "icon must be",
+   "code": "manifest/unsafe-icon-url"
+  },
+  {
+   "name": "an icon beside the entry",
+   "ok": true,
+   "patch": {
+    "icon": "icon.png"
+   }
+  },
+  {
+   "name": "a contribution list over the limit",
+   "ok": false,
+   "patch": {
+    "contributions": [
+     {
+      "id": "demo.c0",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c1",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c2",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c3",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c4",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c5",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c6",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c7",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c8",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c9",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c10",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c11",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c12",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c13",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c14",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c15",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c16",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c17",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c18",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c19",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c20",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c21",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c22",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c23",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c24",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c25",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c26",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c27",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c28",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c29",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c30",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c31",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c32",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c33",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c34",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c35",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c36",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c37",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c38",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c39",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c40",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c41",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c42",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c43",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c44",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c45",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c46",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c47",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c48",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c49",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c50",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c51",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c52",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c53",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c54",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c55",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c56",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c57",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c58",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c59",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c60",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c61",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c62",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c63",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c64",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c65",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c66",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c67",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c68",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c69",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c70",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c71",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c72",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c73",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c74",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c75",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c76",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c77",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c78",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c79",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c80",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c81",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c82",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c83",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c84",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c85",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c86",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c87",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c88",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c89",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c90",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c91",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c92",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c93",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c94",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c95",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c96",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c97",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c98",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c99",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c100",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c101",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c102",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c103",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c104",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c105",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c106",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c107",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c108",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c109",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c110",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c111",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c112",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c113",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c114",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c115",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c116",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c117",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c118",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c119",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c120",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c121",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c122",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c123",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c124",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c125",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c126",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c127",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c128",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c129",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c130",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c131",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c132",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c133",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c134",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c135",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c136",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c137",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c138",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c139",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c140",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c141",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c142",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c143",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c144",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c145",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c146",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c147",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c148",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c149",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c150",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c151",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c152",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c153",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c154",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c155",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c156",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c157",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c158",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c159",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c160",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c161",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c162",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c163",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c164",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c165",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c166",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c167",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c168",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c169",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c170",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c171",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c172",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c173",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c174",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c175",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c176",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c177",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c178",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c179",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c180",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c181",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c182",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c183",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c184",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c185",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c186",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c187",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c188",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c189",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c190",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c191",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c192",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c193",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c194",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c195",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c196",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c197",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c198",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c199",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c200",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c201",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c202",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c203",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c204",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c205",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c206",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c207",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c208",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c209",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c210",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c211",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c212",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c213",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c214",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c215",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c216",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c217",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c218",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c219",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c220",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c221",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c222",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c223",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c224",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c225",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c226",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c227",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c228",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c229",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c230",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c231",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c232",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c233",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c234",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c235",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c236",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c237",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c238",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c239",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c240",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c241",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c242",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c243",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c244",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c245",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c246",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c247",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c248",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c249",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c250",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c251",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c252",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c253",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c254",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c255",
+      "kind": "panel"
+     },
+     {
+      "id": "demo.c256",
+      "kind": "panel"
+     }
+    ]
+   },
+   "say": "at most 256",
+   "code": "manifest/contribution-count-exceeded"
+  }
+ ]
+}
