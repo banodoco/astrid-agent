@@ -77,14 +77,37 @@ def plan_pass_budgets(passes: Sequence[DeclaredPass], document: Mapping[str, Any
     for identifier in sorted(selected):
         for action in providers.get(identifier, {}).get('actions', ()):
             owners.setdefault(action, identifier)
+    media = {identifier: fields['media'] for identifier in sorted(selected)
+             if 'media' in (fields := providers.get(identifier, {})).get('sockets', ()) and fields.get('media') is not None}
+    named = {owner for declared in passes for owner in declared.providers}
     planned_frames: dict[str, int] = {}
+    stretched: set[str] = set()
     rows = []
-    for declared in passes:
+    for index, declared in enumerate(passes):
+        # A transform no pass names is shared: it runs at the init of every pass that starts from decoded
+        # media, and once after the final decode. A named one runs only in the pass that names it.
+        shared = [owner for owner, declaration in media.items() if owner not in named and (
+            (declaration['at'] == 'init' and declared.init is not None and declared.init.output == 'decoded')
+            or (declaration['at'] == 'after_decode' and index == len(passes) - 1))]
+        retiming = [owner for owner in (*declared.providers, *shared)
+                    if media.get(owner, {}).get('at') == 'init' and media[owner]['time_map'] == 'emits']
         stretching = [action for action in declared.actions if action.emits == 'hold_map']
+        inherited = declared.init is not None and declared.init.pass_id in stretched
         if stretching and declared.budget is None:
             raise ValueError(f"{declared.id}: action {stretching[0].id} emits a hold map, so the pass length is unbounded; "
                              'declare budget.max_frames and budget.max_model_calls')
-        size = declared.budget['max_frames'] if stretching else frames
+        if retiming and declared.budget is None:
+            raise ValueError(f"{declared.id}: media transform {retiming[0]} emits a time map, so the pass length is "
+                             'unbounded; declare budget.max_frames and budget.max_model_calls')
+        if inherited and declared.budget is None:
+            raise ValueError(f"{declared.id}: pass reads {declared.init.pass_id}, whose length is stretched, so the pass "
+                             'length is unbounded; declare budget.max_frames and budget.max_model_calls')
+        if stretching or retiming:
+            size = declared.budget['max_frames']
+        else:
+            size = planned_frames[declared.init.pass_id] if inherited else frames
+        if stretching or retiming or inherited:
+            stretched.add(declared.id)
         planned_frames[declared.id] = size
         repeat = None
         if declared.repeat is not None:
@@ -118,7 +141,7 @@ def plan_pass_budgets(passes: Sequence[DeclaredPass], document: Mapping[str, Any
                 models[model['id']] = model
             sources.append({'provider': owner, 'for': what, 'workload': {key: load[key] for key in WORK_LOAD_KEYS}})
 
-        for owner in declared.providers:
+        for owner in (*declared.providers, *shared):
             add(owner, size, f'pass {declared.id}', bounded=True)
         resolved = []
         for action in declared.actions:
