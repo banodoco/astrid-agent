@@ -449,7 +449,8 @@ describe('a recording that was cut off mid-write', () => {
     // The file can state its length now, and it is the end of its last whole frame.
     const { result, out: fixed } = await repaired(out);
     expectSameMediaAndRightLength(out, fixed, result.seconds);
-    expect(result.seconds).toBeCloseTo(1.08, 5);
+    // The last whole picture starts at 1.00 and lasts 0.04; the sound block at 1.02 states no length.
+    expect(result.seconds).toBeCloseTo(1.04, 5);
   });
 
   it('drops a half-written block header, and a half-written cluster header with it', async () => {
