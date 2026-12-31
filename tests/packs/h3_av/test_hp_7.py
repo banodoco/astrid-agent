@@ -471,6 +471,28 @@ def test_repeat_refusals_name_the_pass_and_the_totals(tmp_path):
         _compile(tmp_path, [_repeat_pass(carry=WINDOW)])
 
 
+# --- R1.17: a truncated schedule needs content to start from ------------------
+
+KNOTS_BELOW_FULL = [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2]  # one per step, starting below 1.0
+
+
+def test_a_carry_zero_repeat_may_not_start_below_full(tmp_path):
+    # carry 0 leaves every window after the first starting from the empty target latent
+    with pytest.raises(CompilationError, match="pass 'pass-1' repeats with carry 0"):
+        _compile(tmp_path, [_repeat_pass(carry=0, denoise={'start': 0.55})])
+    assert not (tmp_path / 'compiled').exists()
+
+
+def test_a_carry_zero_repeat_may_not_start_from_a_knot_below_full(tmp_path):
+    with pytest.raises(CompilationError, match="pass 'pass-1' repeats with carry 0"):
+        _compile(tmp_path, [_repeat_pass(carry=0, denoise={'knots': KNOTS_BELOW_FULL})])
+
+
+def test_a_carry_zero_repeat_starting_at_full_is_allowed(tmp_path):
+    result, _ = _compile(tmp_path, [_repeat_pass(carry=0, denoise={'start': 1.0})])
+    assert _windows(result)['carry'] == 0
+
+
 def test_repeat_refuses_a_provider_that_declares_clocks(tmp_path, monkeypatch):
     from tests.packs.h3_av.test_hp_1 import _providers
     from tests.packs.h3_av.test_socket_assembly import _socket_provider

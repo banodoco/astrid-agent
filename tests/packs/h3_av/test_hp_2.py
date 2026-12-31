@@ -7,9 +7,14 @@ import re
 
 import pytest
 
+from astrid.packs.h3_av.shared.compile import CompilationError, compile_job
 from astrid.packs.h3_av.shared.generation import (
     build_generation_workflow, generation_inputs_from_bindings, resolve_denoise,
 )
+from astrid.packs.h3_av.shared.prepare import prepare_request
+from astrid.packs.h3_av.shared.request import normalize_request
+from tests.packs.h3_av.test_hp_1 import _prepared_job
+from tests.packs.h3_av.test_socket_assembly import _admit_fixture
 
 MODEL = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
 
@@ -119,3 +124,91 @@ def test_knot_shift_is_the_video_shift_not_identity():
     text = {shift: _one(api, "ManualSigmas")["inputs"]["sigmas"] for shift, api in sigmas.items()}
     assert text[12.0] != text[3.0]
     assert _flow_sigma(12.0, 0.9) > 0.9  # shift raises every interior sigma
+
+
+
+# --- R1.17: a truncated schedule needs content to start from ------------------
+
+def _declared(tmp_path, passes):
+    """A source-free job's declared passes, admitted for compilation."""
+    return _prepared_job(tmp_path, passes=passes)
+
+
+def test_a_source_free_first_pass_may_not_start_below_full(tmp_path):
+    job, bindings = _declared(tmp_path, [
+        {"id": "pass-1", "denoise": {"start": 0.55}},
+        {"id": "pass-2", "init": {"pass": "pass-1", "output": "latent"}},
+    ])
+    with pytest.raises(CompilationError, match="pass 'pass-1' has no init"):
+        compile_job(job, bindings, tmp_path / "compiled")
+    assert not (tmp_path / "compiled").exists()
+
+
+def test_a_source_free_first_pass_may_not_start_from_a_knot_below_full(tmp_path):
+    job, bindings = _declared(tmp_path, [
+        {"id": "pass-1", "denoise": {"knots": KNOTS}},
+        {"id": "pass-2", "init": {"pass": "pass-1", "output": "latent"}},
+    ])
+    with pytest.raises(CompilationError, match="pass 'pass-1' has no init"):
+        compile_job(job, bindings, tmp_path / "compiled")
+
+
+def test_a_later_pass_with_no_init_may_not_start_below_full(tmp_path):
+    job, bindings = _declared(tmp_path, [
+        {"id": "pass-1"},
+        {"id": "pass-2", "denoise": {"start": 0.55}},
+    ])
+    with pytest.raises(CompilationError, match="pass 'pass-2' has no init"):
+        compile_job(job, bindings, tmp_path / "compiled")
+
+
+def test_a_source_free_first_pass_starting_at_full_is_allowed(tmp_path):
+    job, bindings = _declared(tmp_path, [
+        {"id": "pass-1", "denoise": {"start": 1.0}},
+        {"id": "pass-2", "init": {"pass": "pass-1", "output": "latent"}},
+    ])
+    result = compile_job(job, bindings, tmp_path / "compiled")
+    assert result["capabilities"]["pass_count"] == 2
+
+
+def test_a_pass_that_reads_an_earlier_pass_may_start_below_full(tmp_path):
+    job, bindings = _declared(tmp_path, [
+        {"id": "pass-1"},
+        {"id": "pass-2", "init": {"pass": "pass-1", "output": "latent"}, "denoise": {"start": 0.55}},
+    ])
+    result = compile_job(job, bindings, tmp_path / "compiled")
+    assert result["capabilities"]["passes"][1]["denoise"] == {"start": 0.55}
+
+
+def _masked_edit_job(tmp_path, passes):
+    """A job whose target latent already holds the source, so no pass starts empty."""
+    import subprocess
+
+    from PIL import Image
+
+    source = tmp_path / "source.mp4"
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "color=c=blue:s=1024x576:r=24", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+         "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source)],
+        check=True)
+    mask = tmp_path / "mask.png"
+    Image.new("L", (1024, 576), 255).save(mask)
+    prepared = prepare_request(normalize_request({
+        "version": 2, "duration": 1, "prompt": "Edit the source.",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1],
+                   "edit": [{"stream": "video", "during": [0, 1], "mask": {"asset": "mask"}}]}]}),
+        asset_map={"source": str(source), "mask": str(mask)})
+    prepared["job"]["passes"] = passes
+    return _admit_fixture(prepared, None)
+
+
+@pytest.mark.ffmpeg
+def test_a_masked_edits_first_pass_may_start_below_full(tmp_path):
+    job, bindings = _masked_edit_job(tmp_path, [
+        {"id": "pass-1", "denoise": {"start": 0.55}},
+        {"id": "pass-2", "init": {"pass": "pass-1", "output": "decoded"}, "edit": "carry"},
+    ])
+    result = compile_job(job, bindings, tmp_path / "compiled")
+    assert result["capabilities"]["pass_count"] == 2

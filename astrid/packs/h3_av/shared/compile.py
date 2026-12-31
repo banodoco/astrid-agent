@@ -1644,6 +1644,52 @@ def _refuse_repeat_windows(passes: Any, snapshot: Any, *, continuation: bool,
                 "reuses, so it follows the job clock, not each window's clock")
 
 
+def _denoise_starts_below_full(denoise: Mapping[str, Any] | None) -> bool:
+    """Whether this pass's schedule begins below the model's full noise level."""
+    if not denoise:
+        return False
+    knots = denoise.get("knots")
+    if knots is not None:
+        return float(knots[0]) < 1.0
+    start = denoise.get("start")
+    return start is not None and float(start) < 1.0
+
+
+def _refuse_denoise_without_content(passes: Any, *, source_latent: bool) -> None:
+    """A schedule that starts below full needs content to noise.
+
+    ``denoise.start`` below 1.0 (or manual knots starting below 1.0) begins
+    sampling from a partly noised latent. A pass that starts from the job's
+    empty target latent — a pass without ``init`` in a source-free job, and the
+    windows after the first of a ``carry: 0`` repeat — has nothing to noise, so
+    it would sample a half-noised blank instead. A job's sole pass without a
+    repeat is the exception: its ``denoise`` is the job's own start, not a pass
+    that meant to read content.
+    """
+    if source_latent:
+        # A masked edit or v2v job writes the source into the target latent, so
+        # every pass starts from content even without its own ``init``.
+        return
+    sole_pass = len(passes) == 1 and passes[0].repeat is None
+    for declared in passes:
+        if not _denoise_starts_below_full(declared.denoise):
+            continue
+        if declared.init is not None and (declared.repeat is None or declared.repeat.carry > 0):
+            continue  # starts from an earlier pass's output or carried window context
+        if sole_pass:
+            continue  # the job's one shared sampler: its denoise is the job's own start
+        if declared.repeat is None:
+            where = f"pass {declared.id!r} has no init, so it starts from the job's empty target latent"
+        elif declared.init is None:
+            where = f"pass {declared.id!r} repeats with carry 0, so every window starts from the job's empty target latent"
+        else:
+            where = (f"pass {declared.id!r} repeats with carry 0, so its windows after the first start "
+                     "from the job's empty target latent")
+        raise CompilationError(
+            f"{where}; a denoise start below 1.0 has no content to sample from. "
+            "Give the pass an init, carry window context, or start at 1.0")
+
+
 def _graph_source(graph: Any, to_node: str, to_input: str) -> tuple[str, str]:
     for edge in graph.edges:
         if edge.to_node == to_node and edge.to_input == to_input:
@@ -2358,6 +2404,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
             raise CompilationError(str(exc)) from exc
         _refuse_repeat_windows(passes, snapshot, continuation=continuation, bridge=bridge,
                                sockets=sockets)
+        _refuse_denoise_without_content(passes, source_latent=source_latent)
         _refuse_retimed_literal_clocks(passes, snapshot, _retimed_passes(passes), sockets)
     destination.mkdir(parents=True, exist_ok=True)
     if adapters:
