@@ -89,6 +89,9 @@ points, not snippets to copy into the skill:
 - [dial-across-passes](recipes/dial-across-passes.json): a Dial Rack curve carried through a de-rope;
   needs the dials and de-rope packs.
 
+- These packs are not published: the de-rope pack and the Dial Rack declaration ship as CPU proof fixtures at
+  `tests/fixtures/h3_mainodes_derope/mainodes_derope` and `tests/fixtures/h3_mainodes_derope/dials_rack_mainodes.yaml`.
+
 Recipes are JSON files with a `template` and a v2 `request`; each hole marker
 is a whole value, `{"$hole": "name"}`. Fill `--set NAME=JSON` with JSON values,
 including quoted strings. There are no implicit defaults or string interpolation.

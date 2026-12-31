@@ -2,7 +2,7 @@
   "template": {
     "namespace": "h3",
     "name": "dial-across-passes",
-    "purpose": "Steer a clip with a Dial Rack time curve through a de-rope: generate a clip, then re-denoise a time-stretched copy of its fast motion with the same dial. The curve is the supplied audio; each pass reads it on its own clock, so a point keyed at delivered frame N is heard at the same real time in both passes. Needs the dials and mainodes_derope provider packs installed and admitted by the host, with the dial chosen in the host's provider selection.",
+    "purpose": "Steer a clip with a Dial Rack time curve through a de-rope: generate a clip, then re-denoise a time-stretched copy of its fast motion with the same dial. The curve is the supplied audio; each pass reads it on its own clock, so a point keyed at delivered frame N is heard at the same real time in both passes. Needs the dials and mainodes_derope provider packs installed and admitted by the host, with the dial chosen in the host's provider selection. The dials and mainodes_derope packs are not published: the Dial Rack declaration and the de-rope pack ship in this repository as CPU proof fixtures at tests/fixtures/h3_mainodes_derope/dials_rack_mainodes.yaml and tests/fixtures/h3_mainodes_derope/mainodes_derope.",
     "holes": [
       {
         "name": "duration",

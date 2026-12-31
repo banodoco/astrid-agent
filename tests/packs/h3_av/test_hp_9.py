@@ -166,6 +166,31 @@ def test_the_derope_recipe_is_refused_before_claim_when_the_host_has_no_provider
         _dry_run(tmp_path, monkeypatch, _filled('de-rope'), unused_asset)
 
 
+# --- where the packs these recipes need come from -------------------------------------------------------------
+
+FIXTURE = ROOT / 'tests/fixtures/h3_mainodes_derope'
+DEROPE_PACK = FIXTURE / 'mainodes_derope'
+RACK = FIXTURE / 'dials_rack_mainodes.yaml'
+
+
+def test_the_recipes_and_the_skill_say_where_the_packs_they_need_are():
+    """A reader told to install the packs can find them: the recipes and the skill name the fixture location."""
+    skill = ' '.join(SKILL.read_text(encoding='utf-8').split())
+    for name in ('de-rope', 'dial-across-passes'):
+        purpose = json.loads((H3 / f'docs/recipes/{name}.json').read_text(encoding='utf-8'))['template']['purpose']
+        purpose = ' '.join(purpose.split())
+        assert 'not published' in purpose, name
+        assert 'tests/fixtures/h3_mainodes_derope/mainodes_derope' in purpose, name
+    assert 'not published' in skill
+    assert 'tests/fixtures/h3_mainodes_derope/mainodes_derope' in skill
+    assert 'tests/fixtures/h3_mainodes_derope/dials_rack_mainodes.yaml' in skill
+    # the locations the docs name are the ones this proof drives: the pack manifest and the Dial Rack declaration
+    assert support.PACK == DEROPE_PACK
+    assert json.loads((DEROPE_PACK / 'pack.yaml').read_text(encoding='utf-8'))['id'] == 'mainodes_derope'
+    assert sorted(path.stem for path in (DEROPE_PACK / 'extensions/h3_av.provider').glob('*.yaml')) == sorted(STEPS)
+    assert json.loads(RACK.read_text(encoding='utf-8'))['capabilities']['dials.rack']['status'] == 'unavailable'
+
+
 # --- the skill alone reaches a de-rope dry run and a report -----------------------------------------------------
 
 def test_a_cold_reader_follows_the_skill_to_a_derope_dry_run_and_reports_cost_and_soft(
