@@ -98,6 +98,42 @@ function harness(options: { room?: { quota: number; usage: number } | null; gran
   };
 }
 
+/** How one transaction was opened, as the store asked the database for it. */
+interface Asked {
+  readonly stores: readonly string[];
+  readonly mode: string;
+  readonly options: IDBTransactionOptions | undefined;
+}
+
+/**
+ * The same stand-in, with every transaction it is asked for written down. The
+ * third argument is the one a browser only honours from a real `IDBDatabase`, so
+ * the stand-in is watched rather than trusted to check it.
+ */
+function watchedFactory(): { readonly factory: IDBFactory; readonly asked: Asked[] } {
+  const inner = createFakeIndexedDB();
+  const asked: Asked[] = [];
+  const factory = {
+    open: (name: string, version?: number) => {
+      const request = inner.open(name, version);
+      request.addEventListener('success', () => {
+        const database = request.result;
+        const transaction = database.transaction.bind(database);
+        database.transaction = ((stores: string | string[], mode?: IDBTransactionMode, options?: IDBTransactionOptions) => {
+          asked.push({
+            stores: [...(Array.isArray(stores) ? stores : [stores])],
+            mode: mode ?? 'readonly',
+            options,
+          });
+          return transaction(stores as string[], mode, options);
+        }) as IDBDatabase['transaction'];
+      });
+      return request;
+    },
+  } as unknown as IDBFactory;
+  return { factory, asked };
+}
+
 function beginRequest(id: string, scope: TakeScope = SCOPE): BeginTake {
   return {
     id,
@@ -126,6 +162,39 @@ async function refusal(run: () => Promise<unknown>): Promise<TakesWriteError | n
 }
 
 describe('local takes', () => {
+  it('opens every write strictly, so a take it says is saved is on the disk', async () => {
+    const { factory, asked } = watchedFactory();
+    let ticks = 0;
+    const store = openLocalTakes({
+      indexedDB: factory,
+      storage: storageStub(ROOMY),
+      now: () => new Date(Date.UTC(2026, 11, 30, 12, 0, ticks++)).toISOString(),
+    });
+
+    await store.begin(beginRequest('take-strict'));
+    await store.append('take-strict', 0, piece('one'));
+    await store.finish('take-strict', { duration_seconds: 1, marks: [], audio: null });
+    await store.read('take-strict');
+
+    const writes = asked.filter((one) => one.mode === 'readwrite');
+    const reads = asked.filter((one) => one.mode !== 'readwrite');
+    // The starting write, the piece with its checkpoint, and the facts: one write each.
+    expect(writes).toHaveLength(3);
+    expect(writes.every((one) => one.options?.durability === 'strict')).toBe(true);
+    // Nothing about a read is a promise about the disk, so reads are left alone.
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.every((one) => one.options === undefined)).toBe(true);
+
+    // The piece and the checkpoint that counts it are one write, opened strictly.
+    expect(asked.filter((one) => one.stores.includes('pieces'))).toHaveLength(2);
+
+    // The stand-in takes the third argument without complaint, and the take is there.
+    const take = await store.get('take-strict');
+    expect(take?.state).toBe('complete');
+    expect(take?.pieces).toEqual({ count: 1, bytes: 3 });
+    expect((await store.read('take-strict')).size).toBe(3);
+  });
+
   it('keeps a take, its pieces and its checkpoint, and joins them on read', async () => {
     const { store } = harness();
     const begun = await store.begin(beginRequest('take-1'));
