@@ -141,9 +141,10 @@ def test_external_app_runs_from_outside_repo() -> None:
         result: dict[str, Any] = json.loads(completed.stdout)
 
         assert result["executor_count"] > 0
-        # The shipped packs declare no orchestrators: that surface moved to the
-        # poms_packs distribution, and config/astrid-beta-capabilities.json
-        # lists only executor and element capabilities for the in-repo packs.
+        # The in-repo packs declare no orchestrators since the editorial pack's
+        # orchestrators were retired (5d841e305 "Converge pack API 2.3 and retire
+        # verified migrated copies"; AG-P2b c2b34b682 retired the editorial.arrange
+        # tests under D10). `training.pool_merge` is a shipped executor.
         assert result["orchestrator_count"] == 0
         assert result["element_count"] > 0
         assert result["has_pool_merge"] is True
