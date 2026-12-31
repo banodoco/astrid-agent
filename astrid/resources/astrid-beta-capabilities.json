@@ -451,6 +451,18 @@
    "required_packages": []
   },
   {
+   "id": "generation.generate_script",
+   "disposition": "optional",
+   "evidence_reason": "Isolated OS-confined ad-hoc generation script through host-owned Vertex broker and PaidCallApproval.",
+   "adapter_family": "provider",
+   "resource_keys": [
+    "provider"
+   ],
+   "required_env": [],
+   "required_binaries": [],
+   "required_packages": []
+  },
+  {
    "id": "generation.generate_speech",
    "disposition": "optional",
    "evidence_reason": "Draft speech synthesis via declared Edge TTS egress (api.msedgeservices.com:443, legacy fallback speech.platform.bing.com:443) and ffmpeg.",

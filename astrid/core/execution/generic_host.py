@@ -71,7 +71,7 @@ from astrid.core.execution.generation_session import (
     _ManagedGenerationChildAdapter,
     _generation_job_frame as _generation_job_frame,
 )
-from astrid.core.execution.host_errors import HostError
+from astrid.core.execution.host_errors import HostCancelled, HostError
 from astrid.core.execution.host_matrix import load_matrix as _load_host_matrix
 from astrid.core.execution.host_pack_admission import (
     capture_render_packs as _capture_render_packs,
@@ -102,7 +102,7 @@ from astrid.core.execution import (
     managed_step_support,
     measured_hivemind_custody,
     rented_render,
-    retained_scratch,
+    retained_scratch, script_host,
     terminal_publication as _terminal_publication,
 )
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
@@ -614,10 +614,6 @@ _DEFAULT_EXECUTION_POLICY = ExecutionGuardPolicy()
 _LEASE_POLL_SECONDS = _DEFAULT_EXECUTION_POLICY.authority_window_seconds / 60
 _TERMINAL_RECONCILE_POLL_SECONDS = 0.25
 _TERMINAL_RECOVERY_MAX_ATTEMPTS = 5
-
-
-class HostCancelled(HostError):
-    """The runtime cancelled the attempt while the subprocess was running."""
 
 
 
@@ -2298,7 +2294,7 @@ def _network_policy(record: "CapabilityRecord", inputs: Mapping[str, Any] | None
         return None
     if not isinstance(raw, Mapping):
         raise HostError(f"network_policy for {record.id!r} must be an object")
-    policy = {str(key): value for key, value in raw.items()}
+    policy = script_host.bind_script_destination(record, {str(key): value for key, value in raw.items()}, inputs)
     execution = _selected_managed_backend(inputs)
     if execution is not None and (policy.get("allowed_destinations") is not None
                                   or policy.get("allowed_routes") is not None):
@@ -6419,7 +6415,7 @@ def _align_admission(task: Mapping[str, Any]) -> dict[str, str]:
     return admitted
 
 
-class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSupport, MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
+class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSupport, MachineReapMixin, attempt_reclaim.AttemptReclaimMixin, script_host.ScriptJobMixin):
     """Discover, register, preflight, and execute pack capabilities."""
 
     def __init__(
@@ -9153,7 +9149,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             allowed_routes=[str(route) for route in (routes or ())],
             evidence_path=evidence_path,
             evidence_key=evidence_key,
-            auth_token=auth_token,
+            auth_token=auth_token, require_route_auth=record.id == "generation.generate_script",
         ).start()
         effective = dict(policy)
         # The loopback endpoint is the only network destination the child
@@ -12538,7 +12534,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 _terminal["force_abort"]("lease_lost")
                 return True
             state = observed["status"]
-            if machine_policy is not None:
+            if machine_policy is not None or capability_id == "generation.generate_script":
                 _machine_host_custody.refuse_changed_owner(observed, _terminal, HostLeaseLost)
             # A request contains this owned invocation; it is not a Runtime
             # terminal acknowledgement or proof of provider/session cleanup.
@@ -13214,7 +13210,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                         output_root=output_root, cancelled=cancelled, cancel_signal=cancel_signal,
                         task_id=task_id, attempt_id=attempt_id, fence=fence, terminal=_terminal)
                 elif record.definition.command is not None:
-                    result = self._run_command_definition(
+                    result = (self._run_script_job if capability_id == "generation.generate_script" else self._run_command_definition)(
                         record,
                         inputs,
                         output_root,
@@ -13237,7 +13233,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                         storage_estimate=storage_estimate,
                         child_bridge=child_bridge,
                         allow_runtime_connection=not private_runtime_context,
-                        managed_identity={"project_id": task_data.get("project_id"), "task_id": task_id, "attempt_id": attempt_id, "fence": fence},
+                        managed_identity={"project_id": task_data.get("project_id"), "task_id": task_id, "attempt_id": attempt_id, "fence": fence, **({"generation_intent": task_data.get("generation_intent"), "expected_effect": task_data.get("expected_effect")} if capability_id == "generation.generate_script" else {})},
                         import_binding={"task_id": task_id, "run_id": task_data.get("run_id"),
                             "attempt_id": attempt_id, "fence": fence, "runtime_epoch": claim_epoch,
                             **{key: task_data.get(key) or (

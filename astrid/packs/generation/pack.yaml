@@ -36,6 +36,7 @@ capabilities:
 - generate_video
 - generate_audio
 - generate_speech
+- generate_script
 agent:
   purpose: Use to synthesize images, video, music, or spoken text from prompts (optionally
     with reference images), choosing a model and a local or cloud execution backend.
@@ -49,6 +50,7 @@ agent:
   - generation.generate_image_openai
   - generation.generate_audio
   - generation.generate_speech
+  - generation.generate_script
 documentation:
   kind: skill
   path: docs/SKILL.md
@@ -2027,6 +2029,188 @@ actions:
       path: actions/generate_speech/STAGE.md
     - kind: implementation
       path: actions/generate_speech/__init__.py
+  generate_script:
+    name: Generate Script
+    short_description: Run an isolated ad-hoc generation script through a brokered provider.
+    description: Execute a SHA-256 pinned Python generate(job, post, out) script inside
+      an OS-confined child with host-owned credentials, brokered provider transport,
+      and validated image output.
+    version: '1.0'
+    cache:
+      mode: none
+    conditions:
+    - input: script_source
+      kind: requires_input
+    - input: script_sha256
+      kind: requires_input
+    - input: provider
+      kind: requires_input
+    - input: model
+      kind: requires_input
+    - input: vertex_project
+      kind: requires_input
+    - input: approval_ref
+      kind: requires_input
+    - input: consent
+      kind: requires_input
+    graph:
+      consumes:
+      - prompt
+      provides:
+      - generated_images
+      - image_manifest
+    inputs:
+    - name: script_source
+      type: string
+      required: true
+      description: Immutable UTF-8 source of the Python script defining generate(job, post, out).
+    - name: script_sha256
+      type: string
+      required: true
+      description: SHA-256 of the exact script bytes the run is pinned to.
+    - name: provider
+      type: string
+      required: true
+      description: Brokered provider the script may post to. Currently vertex.
+    - name: model
+      type: string
+      required: true
+      description: Provider model id the script is approved to call.
+    - name: prompt
+      type: string
+      required: false
+      default: ''
+      description: Prompt handed to the script inside the frozen job.
+    - name: params_json
+      type: string
+      required: false
+      default: '{}'
+      description: JSON object of parameters handed to the script inside the frozen job.
+    - name: max_calls
+      type: integer
+      required: false
+      default: 1
+      description: Maximum provider calls the script may make.
+    - name: placement
+      type: string
+      required: false
+      default: machine
+      description: Placement bound into the approved request.
+    - name: location
+      type: string
+      required: false
+      default: global
+      description: Vertex location; selects the one admitted provider destination.
+    - name: vertex_project
+      type: string
+      required: true
+      description: Vertex project id the one admitted request is billed to.
+    - name: project
+      type: string
+      required: false
+      description: Astrid project id the paid approval is bound to.
+    - name: approval_ref
+      type: string
+      required: true
+      description: Host-held paid-call approval reference funding exactly this request.
+    - name: consent
+      type: string
+      required: true
+      description: Explicit code consent token (code=<12-hex>) naming the script bytes; repeatable.
+    - name: out
+      type: string
+      required: false
+      description: Output directory.
+    isolation:
+      mode: subprocess
+      network: true
+    keywords:
+    - image
+    - script
+    - vertex
+    - sandbox
+    metadata:
+      generation_publication:
+        version: 1
+        modality: image
+        output_port: generated_images
+        primary:
+          type: string
+          enum:
+          - preserve
+          - promote
+          default: preserve
+      output_result_manifest: true
+      requires_timeline: false
+      api_provider: vertex
+      runtime_entrypoint: run_sdk
+      runtime_entrypoint_note: run_sdk is the in-process entrypoint returning a JSON-safe
+        payload dict; subprocess / CLI compatibility remains via main() and the __main__
+        guard at the bottom of run.py.
+      runtime_file: actions/generate_script/run.py
+      runtime_module: astrid.packs.generation.actions.generate_script.run
+      network_policy:
+        allowed_protocols:
+        - dns
+        - tcp
+        allowed_destinations:
+        - aiplatform.googleapis.com:443
+        allow_redirects: false
+        broker:
+          host_managed: true
+          kind: broker
+          enforced: true
+          observable: true
+          route: declared-http-routes
+          wrapper: astrid-generic-host
+        descendant_enforcement:
+          kind: broker
+          validated: true
+          observable: true
+          route: declared-http-routes
+          wrapper: astrid-generic-host
+    outputs:
+    - name: generated_images
+      type: file
+      mode: create_or_replace
+      artifact_type: image
+      description: Validated image written by the isolated script.
+    - name: image_manifest
+      type: file
+      mode: create_or_replace
+      path_template: '{out}/manifest.json'
+      description: JSON manifest of the script generation run.
+    scoped_configs:
+    - credentials.vertex
+    invocation:
+      kind: command
+      command:
+        argv:
+        - '{python_exec}'
+        - -m
+        - astrid.packs.generation.actions.generate_script.run
+        - --script-source
+        - '{script_source}'
+        - --script-sha256
+        - '{script_sha256}'
+        - --provider
+        - '{provider}'
+        - --model
+        - '{model}'
+        - --vertex-project
+        - '{vertex_project}'
+        - --approval-ref
+        - '{approval_ref}'
+        - --project
+        - '{project}'
+        - --out
+        - '{out}'
+        input_args: []
+    resources:
+    - kind: implementation
+      path: actions/generate_script/run.py
+    - kind: implementation
+      path: actions/generate_script/__init__.py
 resources:
 - kind: implementation
   path: shared/_common.py

@@ -5,14 +5,19 @@ A retained machine can leave one deferred finalizer for the host to run after pu
 """
 from __future__ import annotations
 
+import inspect
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from runtime_protocol.dirfd import filesystem
 
-from .host_errors import HostError
-from .machine_attempts import SQLiteMachineAttemptJournal
+from .host_errors import HostCancelled, HostError
+from .machine_attempts import SQLiteMachineAttemptJournal, SubmissionUncertain
+from .machine_run import MachineAttempt
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -147,17 +152,7 @@ class _PaidCallJournal(SQLiteMachineAttemptJournal):
         # Commit the grant before the ordinary submit intent. A crash between
         # them leaves only this same attempt eligible for the insert race.
         with self._transaction(attempt) as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS paid_calls (
-                reference TEXT PRIMARY KEY, identity TEXT UNIQUE NOT NULL,
-                approval TEXT NOT NULL, fence INTEGER NOT NULL
-            )""")
-            binding = (attempt.idempotency_key, attempt.approval_sha256, attempt.fence)
-            db.execute("INSERT INTO paid_calls VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
-                       (self._approval_ref, *binding))
-            row = db.execute("SELECT identity,approval,fence FROM paid_calls WHERE reference=?",
-                             (self._approval_ref,)).fetchone()
-            if row is None or tuple(row) != binding:
-                raise HostError("paid approval is already bound to another attempt, request or fence")
+            self._bind_paid_call(db, attempt, self._approval_ref)
             current_approval()
         winner = super().reserve_submit(attempt)
         if winner:
@@ -165,6 +160,172 @@ class _PaidCallJournal(SQLiteMachineAttemptJournal):
             # or an account replacement. Never check the earlier object.
             current_approval()
         return winner
+
+
+@dataclass(frozen=True)
+class AdmittedScriptCall:
+    """The exact paid script request one approval binds: bytes, provider, model, destination, bound."""
+
+    approval_ref: str
+    project_id: str
+    provider_binding: str
+    script_sha256: str
+    provider: str
+    model: str
+    destination: str
+    vertex_project: str
+    location: str
+    operation: str
+    estimated_cost_usd_micros: int
+    max_calls: int
+    prompt: str = ""
+    params: Mapping[str, Any] = field(default_factory=dict)
+    placement: str = "machine"
+    modality: str = "image"
+
+    def request_sha256(self) -> str:
+        from astrid.core.generation.placement import script_request_sha256
+
+        try:
+            return script_request_sha256(
+                script_sha256=self.script_sha256, provider=self.provider, model=self.model,
+                destination=self.destination, vertex_project=self.vertex_project, location=self.location,
+                operation=self.operation, estimated_cost_usd_micros=self.estimated_cost_usd_micros,
+                max_calls=self.max_calls, prompt=self.prompt, params=self.params,
+                placement=self.placement, modality=self.modality)
+        except (TypeError, ValueError) as exc:
+            raise HostError(str(exc)) from exc
+
+    def read_approval(self, *, excluded_roots: Sequence[Path] = ()) -> PaidCallApproval:
+        """Read the host-held approval afresh and prove it funds exactly this request."""
+        from astrid.core.generation.placement import PaidCallApproval
+
+        if type(self.max_calls) is not int or self.max_calls != 1:
+            raise HostError("paid script execution funds exactly one call")
+        if type(self.estimated_cost_usd_micros) is not int or self.estimated_cost_usd_micros <= 0:
+            raise HostError("paid script execution requires a positive estimated cost")
+        try:
+            approval = PaidCallApproval.read(self.approval_ref, excluded_roots=tuple(excluded_roots))
+        except (TypeError, ValueError) as exc:
+            raise HostError(str(exc)) from exc
+        if (approval.project_id, approval.provider_binding) != (self.project_id, self.provider_binding):
+            raise HostError("paid script execution differs from the approved project or provider binding")
+        if approval.request_sha256 != self.request_sha256():
+            raise HostError("paid script execution differs from the approved script, provider, model, "
+                            "destination or request")
+        if self.estimated_cost_usd_micros > approval.max_usd_micros:
+            raise HostError("paid script execution exceeds the approved cost ceiling")
+        return approval
+
+
+def admit_paid_script_call(*, approval_ref: str, project_id: str, provider_binding: str, script_sha256: str,
+                           provider: str, model: str, destination: str, vertex_project: str, location: str,
+                           operation: str, estimated_cost_usd_micros: int, max_calls: int, prompt: str = "",
+                           params: Mapping[str, Any] | None = None, placement: str = "machine",
+                           modality: str = "image", consent: Iterable[str] = (),
+                           excluded_roots: Sequence[Path] = ()) -> PaidCallApproval:
+    """Admit a paid script run only with both the person's code consent and a matching approval.
+
+    Code consent names the script's bytes; the approval funds one exact request.
+    Neither implies the other.
+    """
+    from astrid.core.generation.placement import require_script_code_consent
+
+    try:
+        require_script_code_consent(consent, script_sha256)
+    except (TypeError, ValueError) as exc:
+        raise HostError(str(exc)) from exc
+    return AdmittedScriptCall(
+        approval_ref=approval_ref, project_id=project_id, provider_binding=provider_binding,
+        script_sha256=script_sha256, provider=provider, model=model, destination=destination,
+        vertex_project=vertex_project, location=location, operation=operation,
+        estimated_cost_usd_micros=estimated_cost_usd_micros, max_calls=max_calls, prompt=prompt,
+        params=dict(params or {}), placement=placement, modality=modality,
+    ).read_approval(excluded_roots=excluded_roots)
+
+
+class PaidScriptCallGuard:
+    """Let a paid script post exactly once per approval, then never again.
+
+    ``call`` rereads the approval, takes the durable submit slot and runs the
+    handler. The handler's ``before_post`` hook fires after its own handshake and
+    token acquisition, immediately before the request leaves the host: it rechecks
+    cancellation and the approval, then marks the transport boundary. A failure
+    after that point is uncertain, never retried; a replay never spends twice.
+    """
+
+    def __init__(self, post_handler: Callable[..., Mapping[str, Any]], *,
+                 journal: SQLiteMachineAttemptJournal, attempt: MachineAttempt, call: AdmittedScriptCall,
+                 excluded_roots: Sequence[Path] = (), cancelled: Callable[[], bool] | None = None) -> None:
+        self._post = post_handler
+        self._cancelled = cancelled
+        self._journal = journal
+        self._attempt = attempt
+        self._call = call
+        self._excluded_roots = tuple(excluded_roots)
+
+    def __call__(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self.call(payload)
+
+    def _read_bound_approval(self) -> None:
+        """Reread the approval and require it to belong to this attempt's account and project."""
+        approval = self._call.read_approval(excluded_roots=self._excluded_roots)
+        for name, dimension in _APPROVAL_IDENTITY:
+            if getattr(approval, name) != getattr(self._attempt, name):
+                raise _paid_mismatch(dimension)
+
+    def call(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        from astrid.core.foundation.hash import canonical_json_digest
+        from astrid.core.generation.backends.vertex import (
+            VertexTransportError,
+            validate_vertex_generate_content_payload,
+        )
+
+        # A malformed or cost-multiplying payload is refused before it can burn the approval.
+        try:
+            validated = validate_vertex_generate_content_payload(payload)
+        except VertexTransportError as exc:
+            raise HostError(str(exc)) from exc
+        attempt, journal = self._attempt, self._journal
+        if self._cancelled and self._cancelled():
+            raise HostCancelled("script execution cancelled before paid submission")
+        self._read_bound_approval()
+        if not journal.reserve_paid_script_call(attempt, approval_ref=self._call.approval_ref):
+            if journal.call_id(attempt) is None:
+                raise SubmissionUncertain("previous paid script submission has no durable completion")
+            raise HostError("paid script call already submitted for this approval; refusing duplicate spend")
+        # The approval is read again after the slot is won: a competing writer
+        # can delay the reservation past expiry or an account replacement.
+        self._read_bound_approval()
+        entered = False
+
+        def before_post() -> None:
+            nonlocal entered
+            if self._cancelled and self._cancelled():
+                raise HostCancelled("script execution cancelled immediately before paid POST")
+            # Handshake, token acquisition and client setup take time: recheck owner, expiry and cancellation.
+            self._read_bound_approval()
+            journal.mark_paid_script_transport(attempt)
+            if self._cancelled and self._cancelled():
+                raise HostCancelled("script execution cancelled immediately before paid POST")
+            entered = True
+
+        try:
+            if "before_post" in inspect.signature(self._post).parameters:
+                response = self._post(validated, before_post=before_post)
+            else:
+                before_post()
+                response = self._post(validated)
+        except Exception as exc:
+            if not entered:
+                raise
+            # Only the type is carried: the provider may have accepted the call.
+            raise SubmissionUncertain(f"the paid script request ended with {type(exc).__name__}") from None
+        call_id = response.get("responseId") if isinstance(response, Mapping) else None
+        if not isinstance(call_id, str) or not call_id.strip():
+            call_id = canonical_json_digest(response)
+        journal.commit_paid_script_call(attempt, call_id)
+        return response
 
 
 def admitted_generation_session(task_data):

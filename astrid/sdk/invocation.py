@@ -2648,6 +2648,30 @@ def _project_scope(capability: Any) -> str:
     return str(scope)
 
 
+def _validate_generate_script_provenance(
+    request_inputs: Mapping[str, Any],
+    generation_intent: Mapping[str, Any] | None,
+) -> None:
+    """A script run publishes only under the provenance of the exact script it was admitted with."""
+    if not isinstance(generation_intent, Mapping):
+        raise CapabilityValidationError(
+            "generation.generate_script requires generation_intent with script provenance")
+    expected_sha = request_inputs.get("script_sha256")
+    script_source = request_inputs.get("script_source")
+    if (
+        not isinstance(expected_sha, str) or not expected_sha
+        or not isinstance(script_source, str)
+        or hashlib.sha256(script_source.encode("utf-8")).hexdigest() != expected_sha
+    ):
+        raise CapabilityValidationError(
+            "generation.generate_script script_source must hash to script_sha256")
+    metadata = generation_intent.get("metadata")
+    provenance = metadata.get("provenance") if isinstance(metadata, Mapping) else None
+    if provenance != {"source": "ad_hoc_script", "script_sha256": expected_sha}:
+        raise CapabilityValidationError(
+            "generation.generate_script provenance must match admitted script_sha256")
+
+
 def _validate_generation_intent(
     value: Any,
     *,
@@ -3845,6 +3869,8 @@ def _kernel_invoke(
     }
     if idempotency_key is not None:
         admission["idempotency_key"] = idempotency_key
+    if str(capability.id) == "generation.generate_script":
+        _validate_generate_script_provenance(request_inputs, generation_intent)
     if generation_intent is not None:
         admission["generation_intent"] = generation_intent
         admission["settlement_effect"] = _generation_publish_effect(

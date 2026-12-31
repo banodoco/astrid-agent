@@ -523,6 +523,32 @@ Use the populated subsections for the behavior they describe. An empty subsectio
 does not introduce a command, install path or permission. Keep the user's requested
 placement and the reported next step together throughout setup.
 
+## Run an isolated generation script
+
+A script file runs one `generate(job, post, out)` through a brokered provider,
+with no pack, entry or target:
+
+```sh
+"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate script FILE \
+    --project PROJECT --placement machine --provider vertex --model MODEL \
+    --prompt "A greenhouse floating above Lisbon" --dry-run --json
+```
+
+The dry run executes nothing: it prints the script's SHA-256, its `code=<12-hex>`
+consent token and the request digest that an approval binds. Read the file, then
+re-run with `--consent code=TOKEN`; that consent names exactly those bytes and is
+separate from the paid approval the run also needs, passed as
+`--approval-ref DIGEST` from the operator who approved it. `--params` takes a
+JSON object, `--max-calls` bounds the provider calls, and `--location` selects
+the one Vertex destination.
+
+The script never receives a credential: its child is confined by the OS, its
+reads, writes and network are limited to the run, and the host posts every
+provider request. Vertex tokens come from the environment or Astrid's shared
+credential store, never from the script or an input. The worked example is
+[`examples/generate_script/gemini_nano_banana_3.py`](../../../../examples/generate_script/gemini_nano_banana_3.py),
+with its [guide](../../../../examples/generate_script/README.md).
+
 ## Defaults
 
 Each `(kind, mode)` slot has one entry. Packs offer defaults as data

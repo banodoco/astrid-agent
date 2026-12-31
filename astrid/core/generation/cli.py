@@ -432,6 +432,30 @@ def _parser(
     command.add_argument("--json", action="store_true")
     command.add_argument("--timings", action=_TimingAction, help="Print command stage timings.")
     _common_options(command)
+    command = sub.add_parser(
+        "script",
+        help="Run an isolated ad-hoc generation script through a brokered provider.",
+    )
+    command.add_argument(
+        "script",
+        help="Path to a Python script defining generate(job, post, out), or '-' to read from stdin.",
+    )
+    command.add_argument("--project", action=_Once, help="Target Astrid project slug or ID.")
+    command.add_argument("--provider", action=_Once, default="vertex", help="Approved provider backend (default: vertex).")
+    command.add_argument("--model", action=_Once, required=True, help="Provider model identifier.")
+    command.add_argument("--prompt", action=_Once, default="", help="Prompt text exposed in job['prompt'].")
+    command.add_argument("--params", action=_Once, help="JSON object string or @file path exposed in job['params'].")
+    command.add_argument("--max-calls", action=_Once, type=int, default=1, help="Maximum approved post() calls (default: 1).")
+    command.add_argument("--placement", action=_Once, default="machine", help="Execution placement (default: machine).")
+    command.add_argument("--approval-ref", action=_Once, metavar="DIGEST", help="Host-issued PaidCallApproval SHA-256 digest.")
+    command.add_argument("--location", action=_Once, help="Provider region/location (default: global for vertex).")
+    command.add_argument("--vertex-project", action=_Once, help="Google Cloud project ID override for Vertex.")
+    command.add_argument("--out", action=_Once, help="Optional output directory.")
+    command.add_argument("--dry-run", action="store_true", help="Preview script digest, consent token, and settlement effect without executing.")
+    _destination_options(command)
+    command.add_argument("--json", action="store_true", help="Print JSON output.")
+    command.add_argument("--timings", action=_TimingAction, default=None, help=argparse.SUPPRESS)
+    _common_options(command)
     command = sub.add_parser('land', help='Place a settled generation on a timeline; retry only the timeline step.',
                              description='Run only the timeline step of a settled `generate` call whose '
                                          'destination could not place the result, once. Running it again '
@@ -1003,6 +1027,131 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None, parser=None, d
     return _destination_exit_code(payload)
 
 
+def _script_params(value: str | None, parser) -> dict[str, Any]:
+    """The ``--params`` object: inline JSON, or ``@FILE`` read as UTF-8."""
+    if value is None:
+        return {}
+    try:
+        raw = Path(value[1:]).expanduser().read_text(encoding='utf-8-sig') if value.startswith('@') else value
+        params = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        parser.error(f'--params: {exc}')
+        raise  # unreachable: ``parser.error`` always exits, and this keeps ``params`` bound.
+    if not isinstance(params, dict):
+        parser.error('--params must be a JSON object')
+    return params
+
+
+def _script_field(payload: Any, *names: str, default: Any = None) -> Any:
+    """The first present field of an SDK result payload, from a mapping or an object."""
+    for name in names:
+        value = payload.get(name) if isinstance(payload, Mapping) else getattr(payload, name, None)
+        if value not in (None, [], {}):
+            return value
+    return default
+
+
+def _script_summary(payload: Any) -> str:
+    """A concise human summary: the script's own digest, its binding and its outputs.
+
+    A dry run reports the digest and the code consent token directly; a settled
+    run reports them the way every generation result does — through the
+    manifest's ``provenance`` record of the bytes that actually ran.
+    """
+    manifest = _script_field(payload, 'manifest', default={})
+    manifest = manifest if isinstance(manifest, Mapping) else {}
+    provenance = manifest.get('provenance')
+    provenance = provenance if isinstance(provenance, Mapping) else {}
+    digest = _script_field(payload, 'script_sha256', 'script_digest') or provenance.get('script_sha256')
+    provider = _script_field(payload, 'provider') or manifest.get('provider')
+    model = _script_field(payload, 'model', 'model_actual') or manifest.get('model')
+    task_id = _script_field(payload, 'task_id', 'kernel_task_id')
+    run_dir = _script_field(payload, 'run_dir')
+    preview = bool(_script_field(payload, 'dry_run', default=False))
+    reported = _script_field(payload, 'image_paths', 'outputs', 'output_path', 'out', 'files', default=())
+    outputs = [reported] if isinstance(reported, (str, Path)) else list(reported) if isinstance(reported, (list, tuple, set)) else []
+    if not any((digest, provider, model, task_id, run_dir, outputs, preview)):
+        # Never flatten a result this summary does not recognise.
+        return json.dumps(payload, indent=2, sort_keys=True, default=str)
+    lines = []
+    if digest:
+        lines.append(f"script sha256: {digest}")
+    if provider or model:
+        lines.append(f"provider: {provider or '(default)'} model: {model or '(default)'}")
+    lines.extend(f"output: {path}" for path in outputs)
+    if run_dir:
+        lines.append(f"run: {run_dir}")
+    if task_id:
+        lines.append(f"task: {task_id}")
+    if preview:
+        # The preview is the whole point of ``--dry-run``: show the digest, the
+        # code consent token and the settlement effect exactly as they would be sent.
+        token = _script_field(payload, 'code_consent_token')
+        lines.append('dry run: nothing was executed and no provider was called')
+        if token:
+            lines.append(f"re-run with: --consent {token}")
+        lines.append(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    return "\n".join(lines)
+
+
+def _script_command(parsed: argparse.Namespace, *, output=None, parser=None, destination=None) -> int:
+    """``generate script``: run one ad-hoc script under host admission and code consent.
+
+    The CLI stays thin: it settles the ``--params`` object and the call bound,
+    then hands the script path to the facade, which snapshots the bytes, requires
+    the person's code consent and admits every ``post()`` call.
+    """
+    output = sys.stdout if output is None else output
+    if parser is None:
+        parser = _GenerationParser(prog='astrid generate script')
+    params = _script_params(parsed.params, parser)
+    if parsed.max_calls is None or parsed.max_calls < 1:
+        parser.error('--max-calls must be >= 1')
+    facade = _generate_facade()
+
+    def run(client=None):
+        return facade.script(
+            parsed.script,
+            project=parsed.project,
+            provider=parsed.provider,
+            model=parsed.model,
+            prompt=parsed.prompt or "",
+            params=params,
+            max_calls=parsed.max_calls,
+            placement=parsed.placement,
+            approval_ref=parsed.approval_ref,
+            consent=tuple(getattr(parsed, "consent", ()) or ()),
+            location=parsed.location,
+            vertex_project=parsed.vertex_project,
+            out=parsed.out,
+            destination=destination,
+            dry_run=bool(parsed.dry_run),
+            wait=not getattr(parsed, "no_wait", False),
+            client=client,
+            recovery_path=getattr(parsed, "recovery_path", None),
+        )
+
+    if parsed.dry_run:
+        result = run()
+    else:
+        with _open_client() as client:
+            result = run(client)
+            if not getattr(parsed, "no_wait", False):
+                from .delivery import deliver_generation
+                result = deliver_generation(result, client=client, out=parsed.out, project=parsed.project)
+    if getattr(result, "ok", True) is False:
+        from astrid.core.generation.preflight import generation_error
+        raise generation_error(getattr(result, 'error', None) or ValueError('Script generation failed.'),
+                               task_id=getattr(result, 'kernel_task_id', None))
+    payload = result.to_dict() if hasattr(result, "to_dict") else result
+    if getattr(parsed, 'json', False):
+        print(json.dumps(payload, indent=2, sort_keys=True, default=str), file=output)
+    else:
+        print(_script_summary(payload), file=output)
+    # A failed timeline placement keeps the generation; exit 4 says "saved, not placed".
+    return _destination_exit_code(payload)
+
+
 def _land_command(parsed, *, output=None, parser=None) -> int:
     """``generate land TASK_ID --timeline … --track … --at …``: retry only the timeline step.
 
@@ -1230,6 +1379,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     destination = _destination_value(parsed, parser)
     if parsed.modality == "workflow":
         return _workflow_command(parsed, output=output, parser=parser, destination=destination)
+    if parsed.modality == "script":
+        return _script_command(parsed, output=output, parser=parser, destination=destination)
     if parsed.model and parsed.entry and parsed.model != parsed.entry:
         parser.error("--model and --entry select different generation entries")
     if parsed.modality == 'audio' and parsed.mode == 'workflow' and not parsed.entry:
@@ -1637,7 +1788,7 @@ def main(argv: list[str] | None = None, *, dispatch_marks: tuple[float, float] |
         lease = _dispatch_marks.get()
         dispatch_marks = lease[0] if lease is not None else None
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] not in {"image", "video", "audio", "workflow"} or any(arg in {"-h", "--help"} for arg in argv):
+    if not argv or argv[0] not in {"image", "video", "audio", "workflow", "script"} or any(arg in {"-h", "--help"} for arg in argv):
         token = _generation_output.set(stdout)
         try:
             return _main_with_errors(argv)

@@ -103,7 +103,7 @@ def _dispatch_generate(args: list[str]) -> int:
     else:
         from astrid.core.generation.listing import main
 
-    if main is cli_main and dispatch_marks is not None and args and args[0] in {"image", "workflow"}:
+    if main is cli_main and dispatch_marks is not None and args and args[0] in {"image", "workflow", "script"}:
         from astrid.core.generation.cli import dispatch_timing
 
         with dispatch_timing(dispatch_marks):
