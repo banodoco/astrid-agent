@@ -78,15 +78,68 @@ def test_cancel_midrun_leaves_nothing():
     assert not alive(child) and not alive(process.pid)
 
 
-def test_leader_exits_before_helper():
-    code = ("import subprocess,sys;"
-            "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
-            "print(c.pid,flush=True)")
-    process, helper = launch(code)
-    process.wait()
-    assert alive(helper)
-    assert task_scope.stop(process, 0.5).status == "settled"
-    assert not alive(helper)
+LEADER_EXITS_BEFORE_HELPER = (
+    "import subprocess,sys;"
+    "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+    "print(c.pid,flush=True)"
+)
+
+
+def _record_scope_signals(monkeypatch):
+    """Record every ``killpg`` the scope path asks the kernel for, unchanged."""
+    sent = []
+    killpg = os.killpg
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: sent.append((pgid, sig)) or killpg(pgid, sig))
+    return sent
+
+
+def test_leader_exits_before_helper(monkeypatch):
+    """A reaped leader no longer pins its PGID, so the scope refuses to signal by number.
+
+    Once the caller has reaped the leader, nothing proves the numeric group still
+    names this scope's session (the pid may name another one). The surviving
+    helper is reported unresolved and nothing is signalled.
+    """
+    process, helper = launch(LEADER_EXITS_BEFORE_HELPER)
+    sent = _record_scope_signals(monkeypatch)
+    try:
+        process.wait()
+        assert alive(helper)
+        report = task_scope.stop(process, 0.5)
+        assert report.status == "unresolved"
+        assert [s.pid for s in report.survivors] == [helper]
+        assert "nothing was signalled" in report.detail
+        assert sent == []  # no PGID signal after the caller's reap
+    finally:
+        if alive(helper):
+            os.kill(helper, 9)
+
+
+def test_unreaped_leader_keeps_its_group_pinned_and_stop_settles_the_helper(monkeypatch):
+    """While the leader's unreaped zombie holds the pid, the PGID cannot name another session.
+
+    The kernel keeps a pid allocated until every task of its group and session
+    is gone, so the scope still signals its group and settles the helper, then
+    reaps the leader.
+    """
+    from runtime_protocol import platform
+
+    process, helper = launch(LEADER_EXITS_BEFORE_HELPER)
+    sent = _record_scope_signals(monkeypatch)
+    try:
+        deadline = time.monotonic() + 5
+        while not platform.tree_exited(process) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert platform.tree_exited(process) and process.returncode is None
+        assert alive(helper) and os.getpgid(helper) == process.pid
+        report = task_scope.stop(process, 0.5)
+        assert report.status == "settled" and report.survivors == ()
+        assert (process.pid, signal.SIGTERM) in sent
+        assert not alive(helper)
+        assert process.returncode == 0  # reaped by the stop, after the helper settled
+    finally:
+        if alive(helper):
+            os.kill(helper, 9)
 
 
 def test_setsid_escapee_is_reported_unresolved_and_not_signalled():

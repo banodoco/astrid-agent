@@ -22,15 +22,16 @@ from astrid.core.execution.census_scope import (
     _can_refresh_reaped_root,
     _census_complete,
     _census_evidence,
+    _linux_census_child,
     _linux_later_birth,
     _linux_parent_edge,
     _linux_process_snapshot,
     _observation_exit_proven,
-    _remember_linux_birth,
     _tree_census_complete,
     _validate_linux_final_snapshot,
     _validate_linux_private_live,
 )
+from astrid.core.execution.census_scope import _remember_linux_birth as _remember_linux_birth
 from astrid.core.execution.census_scope import _capture_linux_birth as _capture_linux_birth
 from astrid.core.execution.census_scope import (
     _census_complete_for as _census_complete_for,
@@ -121,6 +122,9 @@ class _Census(dict):
     """
 
     failure: str | None = None
+    # The Linux adapter leaves raced rows to the first caller that needs completeness.
+    settled: bool = True
+    observer: tuple[int, str, dict[str, Any] | None] | None = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -619,25 +623,8 @@ def _tree_members(
             prior = known.get(info.pid)
             if prior is not None and prior != info.birth:
                 continue
-            if prior is None:
-                custody = getattr(process, "_astrid_custody", None)
-                entry = getattr(custody, "_handles", {}).get(info.pid)
-                edge_live = True
-                if sys.platform.startswith("linux") and isinstance(snapshot, _Census):
-                    if info.pid in snapshot.unverified_parents:
-                        raise CleanupUncertainError("unverified child edge of owned parent")
-                    edge_live = _linux_parent_edge(
-                        parent, expected_birth, info.pid, info.birth, parent_uid=current.uid,
-                        child_uid=info.uid, allow_decline=(isinstance(custody, ProcessCustody)
-                            and (entry is None or entry[0] != info.birth)),
-                    )
-                known[info.pid] = info.birth
-                # Rediscovery of a previously registered birth cannot stamp it.
-                clock = None if entry is not None and entry[0] == info.birth else getattr(snapshot, "topology_clock", None)
-                _remember_linux_birth(custody, info.pid, info.birth, clock)
-                if not edge_live and isinstance(snapshot, _Census):
-                    snapshot.declined_edges.add(info.pid)
-                    continue  # Keep the first row for broker reconciliation; do not traverse it.
+            if prior is None and not _linux_census_child(process, known, snapshot, parent, expected_birth, current, info):
+                continue  # Not walked: it left no trace, or its first row awaits the broker's reconciliation.
             pending.append(info.pid)
     live = {
         pid: birth

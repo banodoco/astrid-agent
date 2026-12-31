@@ -769,6 +769,9 @@ def test_foreground_registration_is_unlocked_before_runtime_bind(tmp_path, monke
     monkeypatch.setenv("ASTRID_RUNTIME_SERVICE_NAME", "pack-host")
     monkeypatch.setenv("ASTRID_RUNTIME_SERVICE_LAUNCH_ID", ATTEMPT)
     monkeypatch.setattr(host_bootstrap, "_darwin_pack_host_service", lambda: True)
+    # This is the Darwin foreground contract simulated on a Linux runner; the
+    # Linux service-launch receipt has its own consumer tests and is not offered here.
+    monkeypatch.setattr(host_bootstrap, "_linux_pack_host_service", lambda: False)
     bound = []
 
     def runtime_bind(*, state_path, attempt, published_digest=None):

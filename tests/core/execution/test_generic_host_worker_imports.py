@@ -32,7 +32,7 @@ def test_importing_worker_does_not_import_generic_host():
 
 @pytest.mark.parametrize("case, refusal", [
     ("captured", None),
-    ("unverified", "pack id 'granted'"),
+    ("unverified", "external command differs from Runtime selection"),
     ("changed", "admitted capability source digest changed"),
     ("duplicate", "pack id 'rendering'"),
     ("wrong_area", "private host custody in the capture area"),
@@ -76,11 +76,15 @@ def test_captured_command_keeps_installed_pack_identity(tmp_path, case, refusal)
     # Discovery retains the installed owner, but executable imports must use
     # the captured bytes even if the original changes after the handoff.
     (original / "helper.py").write_text("ANSWER = 'changed installed source'\n")
+    descriptor = selected
     if case == "unverified":
         stripped = json.loads(control)
         stripped.pop("map", None)
         stripped.pop("verified_relocations", None)
         control = json.dumps(stripped)
+        # Neither the control nor the inherited descriptor names the snapshot as a
+        # relocation of the installed pack, so it is a second collection owning the id.
+        descriptor = {key: value for key, value in selected.items() if key != "snapshot_root"}
     if case == "duplicate":
         (original.parent / "rendering").mkdir()
     env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),
@@ -101,7 +105,7 @@ if sys.argv[3] == 'changed':
 raise SystemExit(worker._run_pack_command(sys.argv[2], selected=selected))
 """
     result = subprocess.run(
-        [sys.executable, "-c", script, canonical(selected).decode(), control, case],
+        [sys.executable, "-c", script, canonical(descriptor).decode(), control, case],
         env=env, capture_output=True, text=True, timeout=30, check=False,
     )
     if refusal is not None:

@@ -17,7 +17,7 @@ addition, kept apart from the moved definitions.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from .process_group import _Census, _ProcessInfo
@@ -107,11 +107,7 @@ def _linux_process_snapshot() -> _Census:
         entries.unknown = dict(observed.unknown)
         entries.unverified_parents = frozenset(observed.unverified_parents)
         for pid, row in observed.live.items():
-            if row.get("pid") != pid or pg.linux_birth_scope(row.get("birth_id")) is None:
-                raise OSError("Linux census row lacks complete birth scope")
-            entries[pid] = pg._ProcessInfo(
-                pid, row["parent_pid"], row["process_group"], row["birth_id"],
-                uid=row["uid"], session=row["session_id"])
+            entries[pid] = _linux_live_row(pid, row)
         for pid, birth in observed.exited.items():
             if pg.linux_birth_scope(birth) is None:
                 raise OSError("Linux zombie witness lacks complete birth scope")
@@ -122,12 +118,88 @@ def _linux_process_snapshot() -> _Census:
             raise OSError("Linux census status contradicts its observations")
         if observer is not None:
             pg._classify_linux_census_scope(entries, observer["pid"], observer["birth_id"], observer_clock)
+        # Rows left unresolved are answered lazily, by the first caller that
+        # needs a complete census; a caller that only reads rows never pays.
+        entries.settled = not (entries.unknown or entries.unverified_parents) or entries.topology_clock is None
+        entries.observer = None if observer is None else (observer["pid"], observer["birth_id"], observer_clock)
         return entries
     except (OSError, ValueError, UnicodeError, KeyError, AttributeError, TypeError) as exc:
         return pg._failed_census(f"Linux census unavailable: {exc}")
 
 
+def _linux_live_row(pid, row) -> "_ProcessInfo":
+    from . import process_group as pg
+
+    if row.get("pid") != pid or pg.linux_birth_scope(row.get("birth_id")) is None:
+        raise OSError("Linux census row lacks complete birth scope")
+    return pg._ProcessInfo(pid, row["parent_pid"], row["process_group"], row["birth_id"],
+                           uid=row["uid"], session=row["session_id"])
+
+
+def _settle_raced_rows(entries: _Census) -> None:
+    """Answer the rows the producer left unresolved from one fresh census, in place.
+
+    A row that appeared, vanished or changed between the producer's two reads
+    carries no topology, a row whose identity detail was unreadable at that
+    instant keeps no classified topology, and an edge whose parent was not a
+    live identity in the same sample stays unverified. On a shared host every
+    sample has new ones, so a caller that re-reads the whole census may never
+    settle. Each unresolved row is answered by its own row in one more producer
+    census: a stable live row or an unreaped zombie enters this census with its
+    topology, a vanished pid leaves the unknown set, and a row the fresh census
+    still cannot read keeps that fresher evidence for the caller's bounded
+    re-sample. Nothing here reads a pid the first census resolved, and a fresh
+    census in other coordinates settles nothing.
+    """
+    from . import process_group as pg
+
+    edges = set(entries.unverified_parents)
+    unresolved = set(entries.unknown) | edges
+    if not unresolved:
+        return
+    fresh = pg.process_binding.census(include_topology=True)
+    if (fresh.topology_scope != entries.topology_scope
+            or pg._eligible_linux_clock(fresh.topology_clock) != entries.topology_clock):
+        return
+    for pid in sorted(unresolved):
+        entries.topology.pop(pid, None)
+        if pid in fresh.live:
+            entries[pid] = _linux_live_row(pid, fresh.live[pid])
+            entries.exited.pop(pid, None)
+        elif pid in fresh.exited and pid in fresh.topology and pg.linux_birth_scope(fresh.exited[pid]):
+            entries.pop(pid, None)
+            entries.exited[pid] = fresh.exited[pid]
+        elif pid in fresh.unknown:
+            # Still unreadable: keep only the fresh census's own evidence.
+            entries.pop(pid, None)
+            entries.exited.pop(pid, None)
+            entries.unknown[pid] = fresh.unknown[pid]
+        else:
+            entries.pop(pid, None)  # Vanished: no live row and no witness.
+            entries.exited.pop(pid, None)
+            entries.unknown.pop(pid, None)
+            continue
+        if pid in fresh.topology:
+            entries.topology[pid] = dict(fresh.topology[pid])
+        entries.unknown.pop(pid, None)
+    entries.unverified_parents = frozenset(
+        pid for pid in edges if pid in entries and pid in fresh.unverified_parents)
+    if entries.observer is not None:
+        # Rows that gained a readable topology are classified like any other.
+        pg._classify_linux_census_scope(entries, *entries.observer)
+    if not entries.unknown and not entries.unverified_parents:
+        entries.status, entries.failure = "complete", None
+    else:
+        entries.status = "partial"
+        entries.failure = (f"Linux proc census partial: {len(entries.unknown)} unknown rows, "
+                           f"{len(entries.unverified_parents)} unverified parent edges")
+
+
 def _census_complete(snapshot: Mapping[int, _ProcessInfo]) -> bool:
+    """Whether the census resolved every row; an adapter's raced rows are answered first."""
+    if getattr(snapshot, "settled", True) is False:
+        setattr(snapshot, "settled", True)  # Once per census, whether or not the fresh read settles it.
+        _settle_raced_rows(cast("_Census", snapshot))
     return (bool(snapshot) and getattr(snapshot, "status", "complete") == "complete"
             and not getattr(snapshot, "failure", None) and not getattr(snapshot, "outside_scope", {})
             and not getattr(snapshot, "identity_unavailable", {}))
@@ -486,6 +558,56 @@ def _linux_parent_edge(parent: int, parent_birth: str, child: int, child_birth: 
             or current["birth_id"] != child_birth or current["parent_pid"] != parent):
         raise pg.CleanupUncertainError("owned parent or child identity changed after census")
     return True
+
+
+def _linux_census_child(process, known, snapshot, parent, parent_birth, parent_row, info) -> bool:
+    """Record a child the census first showed under ``parent``; whether the walk follows it.
+
+    The edge is bracketed again before the child is trusted. When that bracket
+    declined, the first row is kept for the broker's reconciliation only when
+    the child left a witness: an unreaped zombie, or a later birth now holding
+    the pid. A child whose owner already reaped it left no trace: it is not a
+    member, and the broker refuses one presented without a witness.
+    """
+    from . import process_group as pg
+
+    custody = getattr(process, "_astrid_custody", None)
+    entry = getattr(custody, "_handles", {}).get(info.pid)
+    edge_live = True
+    if pg.sys.platform.startswith("linux") and isinstance(snapshot, pg._Census):
+        if info.pid in snapshot.unverified_parents:
+            raise pg.CleanupUncertainError("unverified child edge of owned parent")
+        edge_live = _linux_parent_edge(
+            parent, parent_birth, info.pid, info.birth, parent_uid=parent_row.uid,
+            child_uid=info.uid, allow_decline=(isinstance(custody, pg.ProcessCustody)
+                and (entry is None or entry[0] != info.birth)),
+        )
+    if not edge_live and _linux_left_no_trace(info.pid):
+        return False
+    known[info.pid] = info.birth
+    # Rediscovery of a previously registered birth cannot stamp it.
+    clock = None if entry is not None and entry[0] == info.birth else getattr(snapshot, "topology_clock", None)
+    pg._remember_linux_birth(custody, info.pid, info.birth, clock)
+    if not edge_live:
+        snapshot.declined_edges.add(info.pid)
+        return False  # Keep the first row for broker reconciliation; do not traverse it.
+    return True
+
+
+def _linux_left_no_trace(pid: int) -> bool:
+    """Whether nothing live or unreaped holds ``pid``.
+
+    Runtime answers ``None`` only for a pid no task holds or one already
+    exiting, and the zombie reader answers ``None`` only for a read that found
+    no unreaped exit; a failed read is not a witness either way, so the child
+    then keeps its row for the broker.
+    """
+    from . import process_group as pg
+
+    try:
+        return pg.scoped_linux_identity(pid) is None and pg.process_binding.zombie_birth(pid) is None
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def _observation_exit_proven(process, pid, birth):

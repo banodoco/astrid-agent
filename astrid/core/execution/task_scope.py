@@ -97,10 +97,17 @@ def _journal_edit(path: Path, edit) -> None:
 
 
 def _birth(pid: int) -> str | None:
+    """The scoped birth of the scope's own child, which the launcher holds unreaped.
+
+    An unreaped child's pid cannot be reused, so its live or zombie identity is
+    definite without a census: a command that already exited keeps its scope
+    anchor instead of losing it to a raced whole-host sample.
+    """
     from astrid.core.execution import process_group as pg
+
     try:
-        if sys.platform == "win32":
-            return pg.process_birth_identity(pid) or None
+        if sys.platform.startswith("linux") or sys.platform == "win32":
+            return pg.held_child_birth_identity(pid) or None
         info = pg._process_snapshot().get(pid)
     except Exception:
         return None

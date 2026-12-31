@@ -494,8 +494,19 @@ def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), 
             if pid not in handles:
                 raise CleanupUncertainError("unadmitted observed zombie ancestry unresolved")
             continue  # Final verification independently proves retained exit.
-        if row is None or not coordinates_match or relevant or pid in owned:
+        # A child of a live owned incarnation that exited before any census saw it
+        # live is an exited descendant awaiting that owner's reap; its exit is
+        # positively witnessed, and nothing of it remains to admit or signal.
+        awaiting = (row is not None and row["parent_pid"] in known
+                    and _linux_live_birth(snapshot, known[row["parent_pid"]], row["parent_pid"]))
+        if row is None or not coordinates_match or pid in owned or (relevant and not awaiting):
             raise CleanupUncertainError("unverified zombie child or private group member")
+
+
+def _linux_live_birth(snapshot, birth: str | None, pid: int) -> bool:
+    """Whether this census reads ``pid`` live as exactly ``birth``."""
+    row = snapshot.get(pid) if birth is not None else None
+    return row is not None and row.birth == birth
 
 
 def _linux_leaderless_walk_refusal(snapshot, pgid: int, leader_birth: str, members) -> str:
