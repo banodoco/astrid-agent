@@ -106,6 +106,97 @@ def _commit_envelope(raw: Mapping[str, object], key: str) -> DomainResult:
     return DomainResult.success(data, receipt=committed, idempotency_key=key)
 
 
+_BOUNDED_SUMMARY_ID_LIMIT = 64
+"""Affected identities a bounded commit summary lists before it counts the rest."""
+
+_BOUNDED_SUMMARY_NOTE = (
+    "Runtime accepted this commit, but its full authenticated result exceeds the 4 MiB "
+    "canonical JSON output cap, so this bounded summary is printed instead. The publication "
+    "is durable: read the complete receipt and records with the history command below."
+)
+"""Stated in every bounded summary so a caller never mistakes the shape for a failure."""
+
+
+def _bounded_commit_summary(shown, parsed):
+    """Identify one accepted commit whose complete result cannot be rendered.
+
+    The envelope keys stay exactly the frozen five and ``ok`` stays true; only
+    the unbounded payload (canonical document, command records and their copy
+    inside ``receipt.result``) is replaced by identities, counts, undo and the
+    commands that read the full authenticated receipt back.
+    """
+    import shlex
+    from dataclasses import replace
+
+    from astrid.core.receipts.contract import CommandReceipt
+    from astrid.sdk.contracts import DomainResult
+
+    data = shown.data if isinstance(shown.data, Mapping) else {}
+    commands = [record for record in (data.get("commands") or []) if isinstance(record, Mapping)]
+    affected: list[str] = []
+    for record in commands:
+        # The authored record carries ``{"ref": ...}`` maps; Runtime's canonical
+        # result reduces the same allocations to bare ref strings.
+        for item in record.get("created") or ():
+            ref = item if isinstance(item, str) else (item.get("ref") if isinstance(item, Mapping) else None)
+            if isinstance(ref, str) and ref and ref not in affected:
+                affected.append(ref)
+    summary = {
+        "status": data.get("status"),
+        "summary_truncated": True,
+        "truncation_reason": "canonical_json_output_limit",
+        "notice": _BOUNDED_SUMMARY_NOTE,
+        "accepted_revision_id": data.get("accepted_revision_id"),
+        "accepted_publication_id": data.get("accepted_publication_id"),
+        "previous_revision_id": data.get("previous_revision_id"),
+        "previous_publication_id": data.get("previous_publication_id"),
+        "revision": data.get("accepted_revision_id"),
+        "publication": data.get("accepted_publication_id"),
+        "digest": data.get("document_digest"),
+        "idempotency_key": shown.idempotency_key,
+        "label": data.get("label"),
+        "merge_mode": data.get("merge_mode"),
+        "command_count": len(commands),
+        "step_count": len(data.get("steps") or []),
+        "affected_ids": affected[:_BOUNDED_SUMMARY_ID_LIMIT],
+        "affected_ids_truncated": len(affected) > _BOUNDED_SUMMARY_ID_LIMIT,
+        "undo": copy.deepcopy(data.get("undo")),
+        "summary": data.get("summary"),
+        "replayed": data.get("replayed"),
+        "confirmed": data.get("confirmed"),
+        "show_command": data.get("show_command"),
+        "history_command": shlex.join([
+            "astrid", "timelines", "history", parsed.ref, "--project", parsed.project, "--json",
+        ]),
+    }
+    receipt = shown.receipt
+    if isinstance(receipt, CommandReceipt):
+        # The receipt keeps its authenticated identity and loses only the copy
+        # of the oversized result, so ``receipt.result == data`` still holds.
+        receipt = replace(receipt, result=summary)
+    return DomainResult.success(summary, receipt=receipt, idempotency_key=shown.idempotency_key)
+
+
+def _print_commit_result(shown, parsed) -> int:
+    """Print one commit result, never reporting failure after Runtime acceptance.
+
+    ``print_result`` remains the only envelope emitter. An accepted result that
+    cannot pass the canonical JSON output cap is re-rendered as an explicitly
+    identified bounded summary instead of raising out of the command.
+    """
+    from astrid.core.cli.domain_output import print_result
+    from astrid.core.receipts.contract import CanonicalizationError
+
+    renderer = lambda value: _render_commit_result(value, dry_run=parsed.dry_run)  # noqa: E731
+    try:
+        return print_result(shown, as_json=parsed.json, human_renderer=renderer)
+    except CanonicalizationError as exc:
+        if not str(exc).startswith("canonical JSON exceeds"):
+            raise
+    return print_result(_bounded_commit_summary(shown, parsed), as_json=parsed.json,
+                        human_renderer=renderer)
+
+
 def _detached_document(parsed):
     """Load the existing editable bundle format and verify its exact public scope."""
     from astrid.sdk.timeline._common import TimelineEditError
@@ -648,8 +739,7 @@ def commit_edit(parsed, *, sheet=False, edit=None, inverse=False):
             details["imports"] = imports
             error = ErrorObject(error.code, error.message + "; media imported before this result remains in the catalog", details)
         shown = DomainResult.failure(error, idempotency_key=parsed.idempotency_key or "")
-    return print_result(shown, as_json=parsed.json,
-                        human_renderer=lambda value: _render_commit_result(value, dry_run=parsed.dry_run))
+    return _print_commit_result(shown, parsed)
 def configure_edit_options(subparser):
     from astrid.core.cli.domain_timelines import _add_idempotency_key, _add_json_flag
 

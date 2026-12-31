@@ -22,6 +22,43 @@ def prepared_records(plan, *, undo_of, restored_from):
     return records
 
 
+def _binding_phase(binding):
+    boundary = binding.get('boundary')
+    return boundary.get('phase') if isinstance(boundary, dict) else None
+
+
+def private_capture_is_unnecessary(prepared, base, replay_bindings):
+    """Whether Runtime's no-capture validation must accept this exact batch.
+
+    Runtime keeps a sequential proof mandatory only for the moved-head
+    staged-alias case (``sequential_proof_required``): an input-phase binding on
+    the first command that names a physical shot or internal revision outside
+    the evaluated head's images. A batch that stays on the evaluated head, with
+    no staged dependency, replay binding, inverse or restore, and whose first
+    command binds no such revision, can never reach that case; carrying the
+    original/landing execution would only repeat the whole closure into the
+    retained history row.
+    """
+    if replay_bindings:
+        return False
+    if prepared['expected_head'] != base:
+        return False
+    records = prepared['records']
+    if (records.get('undo_of') or records.get('undo_steps')
+            or records.get('restored_from') is not None):
+        return False
+    for record in records.get('commands') or ():
+        for binding in record.get('bindings') or ():
+            if binding.get('key') == 'commit.materialization':
+                return False
+            if record.get('ordinal') != 0 or _binding_phase(binding) != 'input':
+                continue
+            physical = binding.get('physical_ref')
+            if isinstance(physical, str) and physical.startswith(('shot-revision:', 'internal-revision:')):
+                return False
+    return True
+
+
 def capture_sequential_execution(port, context, original, plan, replay_bindings, prepared):
     """Carry generated original/landing execution to the request-scoped port."""
     from ._command_state import CommandError
@@ -45,6 +82,8 @@ def capture_sequential_execution(port, context, original, plan, replay_bindings,
         if required:
             raise CommandError('Runtime port cannot authenticate original sequential execution',
                                kind='sequential_proof_unavailable')
+        return
+    if not required and private_capture_is_unnecessary(prepared, base, replay_bindings):
         return
 
     def source(value):
