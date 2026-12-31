@@ -433,11 +433,17 @@ def _render_registry_cache_inputs(config: Mapping[str, Any] | None) -> tuple[lis
         for name in ("shared", "ui/threejs-live-editor")
     ]
     # The Three.js Live Editor is owned by the threejs_worlds pack rather than
-    # the rendering pack, so bind that relocated source to the frame cache too.
-    sources.append((
-        "threejs-worlds/ui/threejs-live-editor",
-        _checkout_root() / "astrid/packs/threejs_worlds/ui/threejs-live-editor",
-    ))
+    # the rendering pack. The bundle imports it beside the selected Remotion
+    # project, so bind that source (not the executing checkout's) and the
+    # admitted producer's own surface to the frame cache too.
+    from astrid.core.rendering.worlds import BUNDLE_SURFACE_SOURCE, worlds_owner
+
+    sources.append(("threejs-worlds/ui/threejs-live-editor",
+                    project.resolve().parent / BUNDLE_SURFACE_SOURCE))
+    owner = worlds_owner()
+    digest.update(f"worlds-owner:{owner.pack_id if owner else 'none'}\0".encode())
+    if owner is not None:
+        sources.append((f"worlds-owner/{owner.runner}", owner.root / Path(owner.surface).parent))
     for label, source in sources:
         digest.update(f"{label}\0".encode())
         if not source.is_dir():

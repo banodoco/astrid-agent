@@ -22,6 +22,10 @@ from astrid.core.pack.source_setup import load_source_state
 
 LIVE_SCENE_CLIP_TYPE = "haus.astrid.liveScene"
 _DECLARATION = "live_scene_capture"
+# Where the Remotion bundle imports the world surface from: remotion/src/selected-world-surface.tsx
+# names it relative to the Remotion project's parent, so the bytes a delivery
+# frame draws live here, not necessarily in the executing checkout or the owner.
+BUNDLE_SURFACE_SOURCE = "astrid/packs/threejs_worlds/ui/threejs-live-editor"
 
 
 class WorldsUnavailable(ValueError):
@@ -35,6 +39,7 @@ class WorldsOwner:
     pack_id: str
     root: Path
     runner: str
+    surface: str
 
 
 def _declaration(pack: Any) -> Mapping[str, Any] | None:
@@ -63,7 +68,7 @@ def worlds_owner() -> WorldsOwner | None:
         runner = declaration.get("runner")
         if not isinstance(runner, str) or not runner:
             continue
-        return WorldsOwner(discovered.id, root, runner)
+        return WorldsOwner(discovered.id, root, runner, surface)
     return None
 
 
