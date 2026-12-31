@@ -699,6 +699,165 @@ export async function writeWebmLength(blob: Blob, measuredSeconds?: number): Pro
   }
 }
 
+// ------------------------------------------------- cutting off an unfinished file
+
+/** A size field that has to say what is left of the file once it is cut short. */
+interface SizeField {
+  readonly start: number;
+  readonly width: number;
+  readonly dataStart: number;
+}
+
+/** Where an unfinished recording ends cleanly, and the two sizes that have to agree with it. */
+interface TrimPoint {
+  /** The end of the last whole block: one byte past it is the new end of the file. */
+  readonly end: number;
+  readonly segment: SizeField | null;
+  readonly cluster: SizeField | null;
+  /** Where the Segment's data starts: positions in a SeekHead are counted from here. */
+  readonly segmentDataStart: number;
+  /** The SeekHead, whose entries can name elements the trim drops. */
+  readonly seekHead: Span | null;
+}
+
+/** The header at `offset`, or `null` when the file ends inside it rather than throwing. */
+async function headerOrNull(reader: Reader, offset: number): Promise<Header | null> {
+  const bytes = await reader.read(offset, 12);
+  const header = parseHeader(bytes, 0);
+  return header === null ? null : { ...header, start: offset, dataStart: offset + header.dataStart, end: header.end === null ? null : offset + header.end };
+}
+
+const sizeFieldOf = (id: number, header: Header): SizeField => ({
+  start: header.start + idBytes(id).length,
+  width: header.dataStart - header.start - idBytes(id).length,
+  dataStart: header.dataStart,
+});
+
+/**
+ * The end of the last whole block in a recording that was cut off mid-write, with
+ * the Segment size and the size of the cluster that block sits in. A recorder
+ * hands its file over in pieces, and a piece boundary is not an element boundary:
+ * an interrupted recording usually ends inside a block, which is why its length
+ * cannot be read at all. Everything from the first half-written element on is
+ * what the trim drops; the blocks before it are untouched.
+ *
+ * `null` when nothing whole is left to keep.
+ */
+async function lastWholeBlock(reader: Reader): Promise<TrimPoint | null> {
+  const lead = await headerOrNull(reader, 0);
+  if (!lead || lead.id !== ID.ebml) throw new Refusal('not-webm', 'The file does not start like a WebM recording.');
+  if (lead.end === null || lead.end > reader.size) throw new Refusal('cut-off', 'The recording stops inside its own header.');
+  const top = await headerOrNull(reader, lead.end);
+  if (!top) throw new Refusal('cut-off', 'The recording stops after its header.');
+  if (top.id !== ID.segment) throw new Refusal('not-webm', 'The WebM file has no segment.');
+  const segment = top.end === null ? null : sizeFieldOf(ID.segment, top);
+
+  let seekHead: Span | null = null;
+  let found: TrimPoint | null = null;
+  for (let at = top.dataStart; at < reader.size; ) {
+    const header = await headerOrNull(reader, at);
+    if (!header) break;
+    if (header.id !== ID.cluster) {
+      // Nothing in the recording is worth keeping past a header element that does
+      // not fit: what follows it would be read at the wrong offsets.
+      if (header.end === null || header.end > reader.size) break;
+      if (header.id === ID.seekHead) seekHead = { id: header.id, start: header.start, dataStart: header.dataStart, end: header.end };
+      at = header.end;
+      continue;
+    }
+    // Inside a cluster: its own children, until the next element that belongs to
+    // the Segment (which is where a cluster with no stated size ends), the end of
+    // the file, or the first element the file cannot hold whole.
+    const cluster = header.end === null ? null : sizeFieldOf(ID.cluster, header);
+    let whole: number | null = null;
+    let next: number | null = null;
+    for (let inner = header.dataStart; inner < reader.size; ) {
+      const part = await headerOrNull(reader, inner);
+      if (!part) break;
+      if (SEGMENT_CHILDREN.has(part.id)) {
+        next = part.start;
+        break;
+      }
+      if (part.end === null || part.end > reader.size) break;
+      if (part.id === ID.simpleBlock || part.id === ID.blockGroup) whole = part.end;
+      inner = part.end;
+    }
+    // A cluster with no whole block in it is dropped with the rest: the run of
+    // blocks the file keeps has to end at a block.
+    if (whole !== null) found = { end: whole, segment, cluster, segmentDataStart: top.dataStart, seekHead };
+    if (next === null) break;
+    at = next;
+  }
+  return found;
+}
+
+export type LengthTrim =
+  | { readonly ok: true; readonly status: 'whole' }
+  | { readonly ok: true; readonly status: 'trimmed'; readonly blob: Blob; readonly droppedBytes: number };
+
+/**
+ * The recording without its unfinished tail, for a take that was interrupted:
+ * everything from the last whole block on is dropped, and the Segment size and
+ * the size of the cluster that block sits in are written to match. An
+ * unknown-size cluster states nothing, so nothing is written for it.
+ *
+ * `whole` when the file already ends on a block boundary — a recording stopped by
+ * the person ends on one, so nothing is dropped. A file with no whole block to
+ * keep is refused with the reason its length cannot be read either; the caller
+ * keeps the pieces as they are.
+ */
+export async function trimUnfinishedWebm(blob: Blob): Promise<LengthTrim | LengthRefusal> {
+  try {
+    const reader = blobReader(blob);
+    const point = await lastWholeBlock(reader);
+    if (point === null) throw new Refusal('cut-off', 'The recording has no whole frame in it.');
+    if (point.end >= blob.size) return { ok: true, status: 'whole' };
+    const edits: Edit[] = [];
+    for (const field of [point.segment, point.cluster]) {
+      // Only ever shorter: a size that shrank never needs a wider field.
+      if (field) edits.push({ start: field.start, end: field.start + field.width, bytes: sizeBytes(point.end - field.dataStart, field.width) });
+    }
+    if (point.seekHead) {
+      const seekBytes = await seekHeadWithoutTheDroppedTail(reader, point);
+      if (seekBytes) edits.push({ start: point.seekHead.dataStart, end: point.seekHead.end, bytes: seekBytes });
+    }
+    edits.sort((a, b) => a.start - b.start);
+    const parts: BlobPart[] = [];
+    let at = 0;
+    for (const edit of edits) {
+      parts.push(blob.slice(at, edit.start), edit.bytes);
+      at = edit.end;
+    }
+    parts.push(blob.slice(at, point.end));
+    return { ok: true, status: 'trimmed', blob: new Blob(parts, { type: blob.type }), droppedBytes: blob.size - point.end };
+  } catch (error) {
+    return refuse(error);
+  }
+}
+
+/**
+ * The SeekHead's own bytes with every entry that names something the trim dropped
+ * replaced by a Void of the same length, so nothing is left pointing past the end
+ * of the file and nothing after it moves. `null` when every entry still resolves.
+ */
+async function seekHeadWithoutTheDroppedTail(reader: Reader, point: TrimPoint): Promise<Uint8Array | null> {
+  const span = point.seekHead!;
+  const loaded = await load(reader, span);
+  let changed = false;
+  const parts: Uint8Array[] = [];
+  for (const entry of children(loaded.bytes, loaded.header)) {
+    const position = child(loaded.bytes, entry, ID.seekPosition);
+    // Positions in a SeekHead are counted from the start of the Segment's data.
+    if (position !== null && point.segmentDataStart + readUint(position) >= point.end) {
+      parts.push(voidBytes(entry.end! - entry.start));
+      changed = true;
+    } else {
+      parts.push(loaded.bytes.subarray(entry.start, entry.end!));
+    }
+  }
+  return changed ? concat(parts) : null;
+}
+
 /**
  * Reads the repaired file back where the plan put things: Info with the length,
  * and a cluster at the new place of the first and of the last one.

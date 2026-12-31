@@ -114,7 +114,7 @@ import {
   type PcmPieces,
   type WorkletMessage,
 } from './voiceCapture';
-import { writeWebmLength } from './webmLength';
+import { trimUnfinishedWebm, writeWebmLength } from './webmLength';
 
 // ------------------------------------------------------------------ tuning
 
@@ -1282,8 +1282,15 @@ class Engine implements RecorderEngine {
    * The saved pieces' length, measured; and the repaired copy, saved beside
    * them. A WebM gets its length written in; a WAV gets its header. An MP4 or a
    * WebM that already states its length is its own repaired copy.
+   *
+   * `unfinished` is for a take that was interrupted: its last piece can stop in
+   * the middle of an element, which leaves a file nothing can read a length out
+   * of. The half-written tail is dropped — in the repaired copy only, never in
+   * the pieces — and the length is read from the last whole frame. A take the
+   * person stopped keeps the strict refusal: a cut-off file there is a fault,
+   * not something to trim quietly.
    */
-  private async repairSaved(take: LocalTake): Promise<{ seconds: number | null; note: string | null }> {
+  private async repairSaved(take: LocalTake, options: { unfinished?: boolean } = {}): Promise<{ seconds: number | null; note: string | null }> {
     const { takes } = this.d;
     const raw = await takes.read(take.id);
     const pcm = parsePcmMime(take.mime);
@@ -1296,7 +1303,10 @@ class Engine implements RecorderEngine {
       }
       return { seconds, note: null };
     }
-    const fixed = await writeWebmLength(raw);
+    // A trim that cannot make a readable file changes nothing: the file's own
+    // refusal below is the one the person is told about.
+    const trimmed = options.unfinished ? await trimUnfinishedWebm(raw) : null;
+    const fixed = await writeWebmLength(trimmed?.ok === true && trimmed.status === 'trimmed' ? trimmed.blob : raw);
     if (!fixed.ok) return { seconds: null, note: fixed.message };
     if (fixed.status === 'repaired') await takes.saveRepaired(take.id, fixed.blob);
     return { seconds: fixed.seconds, note: null };
@@ -1434,7 +1444,7 @@ class Engine implements RecorderEngine {
       await takes.remove(take.id);
       return { id: take.id, take: null, note: 'It had recorded nothing, so it was removed.' };
     }
-    const length = await this.repairSaved(take);
+    const length = await this.repairSaved(take, { unfinished: true });
     if (length.seconds !== null) {
       take = await takes.finish(take.id, {
         duration_seconds: length.seconds,

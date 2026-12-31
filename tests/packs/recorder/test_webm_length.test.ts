@@ -7,7 +7,10 @@
  * stored positions in SeekHead and Cues still point at the elements they name
  * after anything moved; a file it cannot make right (cut off, encrypted, not
  * WebM, no frames) is refused with a reason and the original is never changed;
- * and a recording is read a slice at a time, never whole.
+ * a take that was interrupted has its half-written tail dropped so a length can
+ * be read from its last whole block, and only then — a take the person stopped
+ * keeps the refusal; the pieces are never changed to do it; and a recording is
+ * read a slice at a time, never whole.
  *
  * The recordings in `webmFixtures.ts` are real ffmpeg output (see
  * `webm-length/make_fixtures.py`); the odd layouts (no Void, positions that grow a
@@ -19,6 +22,7 @@ import {
   MAX_FINAL_FRAME_SECONDS,
   measureWebmLength,
   mp4Length,
+  trimUnfinishedWebm,
   writeWebmLength,
   type LengthRepair,
   type LengthRefusal,
@@ -393,6 +397,118 @@ describe('an ffmpeg file with Cues and no Void to use', () => {
     expectSameMediaAndRightLength(file, out, result.seconds);
     // Every byte after the header is the original's.
     expect(out.subarray(read(out).firstCluster + 0x30, out.length - 400)).toEqual(file.subarray(before.firstCluster + 0x30, file.length - 400));
+  });
+});
+
+// ------------------------------------------------------- a take that was interrupted
+
+describe('a recording that was cut off mid-write', () => {
+  /** The Segment and its clusters, as an independent reader sees them. */
+  function structure(b: Bytes) {
+    const seg = nodes(b, 0, b.length).find((n) => n.id === ID.segment)!;
+    const kids = nodes(b, seg.dataStart, seg.end);
+    const clusters = kids.filter((k) => k.id === ID.cluster);
+    const blocksOf = (cluster: Node) => nodes(b, cluster.dataStart, cluster.end).filter((k) => k.id === 0xa3 || k.id === 0xa0);
+    return { seg, clusters, blocksOf };
+  }
+
+  const trimOf = async (bytes: Bytes) => {
+    const before = bytes.slice();
+    const result = await trimUnfinishedWebm(toBlob(bytes));
+    expect(bytes).toEqual(before); // the pieces are never changed
+    return result;
+  };
+
+  it('drops a half-written block and takes the length from the last whole one', async () => {
+    const whole = makeWebm({ seekHead: true, cues: true, knownSegment: true, frameNs: 40_000_000, unknownClusters: true });
+    const { clusters, blocksOf } = structure(whole);
+    const blocks = blocksOf(clusters[1]);
+    const cut = whole.subarray(0, blocks[2].dataStart + 4); // inside a block's own bytes
+
+    const trimmed = await trimOf(cut);
+    expect(trimmed).toMatchObject({ ok: true, status: 'trimmed' });
+    if (!trimmed.ok || trimmed.status !== 'trimmed') return;
+    const out = await bytesOf(trimmed.blob);
+    expect(out.length).toBe(blocks[1].end);
+    expect(trimmed.droppedBytes).toBe(cut.length - blocks[1].end);
+    // Nothing that was kept moved: the trimmed file is the pieces' own bytes, with
+    // only the Segment size and the SeekHead entries the drop made wrong rewritten.
+    const rewritten = (b: Bytes) => {
+      const copy = b.slice();
+      const seg = nodes(copy, 0, copy.length).find((n) => n.id === ID.segment)!;
+      copy.fill(0, seg.start + 4, seg.dataStart);
+      for (const sh of nodes(copy, seg.dataStart, seg.end).filter((n) => n.id === ID.seekHead)) copy.fill(0, sh.start, sh.end);
+      return [...copy];
+    };
+    expect(rewritten(out)).toEqual(rewritten(cut.subarray(0, blocks[1].end)));
+
+    // The file can state its length now, and it is the end of its last whole frame.
+    const { result, out: fixed } = await repaired(out);
+    expectSameMediaAndRightLength(out, fixed, result.seconds);
+    expect(result.seconds).toBeCloseTo(1.08, 5);
+  });
+
+  it('drops a half-written block header, and a half-written cluster header with it', async () => {
+    const whole = makeWebm({ unknownClusters: true });
+    const { clusters, blocksOf } = structure(whole);
+
+    // A block whose own header is half-written is dropped; the block before it stays.
+    const inBlockHeader = await trimOf(whole.subarray(0, blocksOf(clusters[1])[3].start + 1));
+    if (!inBlockHeader.ok || inBlockHeader.status !== 'trimmed') throw new Error(`not trimmed: ${JSON.stringify(inBlockHeader)}`);
+    expect((await bytesOf(inBlockHeader.blob)).length).toBe(blocksOf(clusters[1])[2].end);
+
+    // A cluster whose own header is half-written is dropped whole, with the
+    // blocks it holds: the file still has to end at a block.
+    const inClusterHeader = await trimOf(whole.subarray(0, clusters[1].start + 2));
+    if (!inClusterHeader.ok || inClusterHeader.status !== 'trimmed') throw new Error(`not trimmed: ${JSON.stringify(inClusterHeader)}`);
+    expect((await bytesOf(inClusterHeader.blob)).length).toBe(blocksOf(clusters[0]).at(-1)!.end);
+  });
+
+  it('drops nothing when the pieces already end on a block boundary', async () => {
+    const whole = makeWebm({ knownSegment: true });
+    const { clusters, blocksOf } = structure(whole);
+    const trimmed = await trimOf(whole.subarray(0, blocksOf(clusters[0]).at(-1)!.end));
+    expect(trimmed).toEqual({ ok: true, status: 'whole' });
+  });
+
+  it('corrects the sizes it states, and states none for an unknown-size cluster', async () => {
+    for (const unknownClusters of [false, true]) {
+      const whole = makeWebm({ knownSegment: true, unknownClusters });
+      const { clusters, blocksOf } = structure(whole);
+      const trimmed = await trimOf(whole.subarray(0, blocksOf(clusters[1])[2].dataStart + 4));
+      expect(trimmed).toMatchObject({ ok: true, status: 'trimmed' });
+      if (!trimmed.ok || trimmed.status !== 'trimmed') continue;
+      const out = await bytesOf(trimmed.blob);
+      const { seg, clusters: kept } = structure(out);
+      // The Segment size says what is left of the file, and so does the last
+      // cluster's own size where it states one.
+      expect(seg.unknownSize).toBe(false);
+      expect(seg.end).toBe(out.length);
+      const last = kept[kept.length - 1];
+      expect(last.end).toBe(out.length);
+      expect(last.unknownSize).toBe(unknownClusters);
+      const { result } = await repaired(out);
+      expect(result.seconds).toBeGreaterThan(0);
+    }
+  });
+
+  it('refuses when there is no whole block left to keep', async () => {
+    const one = makeWebm({ clusters: [{ time: 0, blocks: [{ track: 1, at: 0 }, { track: 1, at: 40 }] }] });
+    const { clusters, blocksOf } = structure(one);
+    // The first block of the only cluster is half-written, so nothing is whole.
+    expect(await trimOf(one.subarray(0, blocksOf(clusters[0])[0].dataStart + 2))).toMatchObject({ ok: false, reason: 'cut-off' });
+    // And a file cut inside its own header has nothing either.
+    expect(await trimOf(one.subarray(0, 20))).toMatchObject({ ok: false, reason: 'cut-off' });
+  });
+
+  it('keeps the strict refusal for a take the person stopped', async () => {
+    const whole = makeWebm({ knownSegment: true });
+    const { clusters, blocksOf } = structure(whole);
+    const cut = whole.subarray(0, blocksOf(clusters[1])[1].dataStart + 3);
+    // Writing the length still refuses a file that stops mid-element: only
+    // recovery trims, and only for a take that was interrupted.
+    expect(await refusal(cut)).toMatchObject({ ok: false, reason: 'cut-off' });
+    expect(await trimOf(cut)).toMatchObject({ ok: true, status: 'trimmed' });
   });
 });
 

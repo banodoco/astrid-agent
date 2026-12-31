@@ -1083,6 +1083,45 @@ describe('the Record view', () => {
       await again.tab.engine.dispose();
     });
 
+    it('gives a take whose last piece stopped mid-element a length, from its last whole frame', async () => {
+      const world = new World();
+      const closed = await openTab(world, { tab: 'A' });
+      await closed.engine.start({
+        capture: 'camera',
+        script: { id: SCRIPT_ID, version: 1 },
+        prompts: [{ id: 'prompt-1', card_id: 'c1', pickup_id: null, lines: [{ id: 'l1', label: '1a', text: 'Words.' }], points: [] }],
+        promptId: 'prompt-1',
+      });
+      // The recorder hands its file over in pieces, and its last piece stops
+      // wherever the tab did: here, a few bytes into the third one, which is in
+      // the middle of a block rather than on its edge.
+      const parts = pieces();
+      closed.recorder.emit(parts[0]!);
+      closed.recorder.emit(parts[1]!);
+      closed.recorder.emit(parts[2]!.slice(0, 16));
+      await waitFor(() => (closed.engine.getSnapshot().take?.piecesSaved ?? 0) >= 3);
+      const cut = new Uint8Array(
+        await new Blob([parts[0]!, parts[1]!, parts[2]!.slice(0, 16)]).arrayBuffer(),
+      );
+      expect(await measureWebmLength(new Blob([cut]))).toMatchObject({ ok: false, reason: 'cut-off' });
+      world.locks.closeTab('A');
+
+      const tab = await openTab(world, { tab: 'B', scope: false });
+      const s = await openScene({ world, tab });
+      await waitFor(() => document.querySelector(RECOVERED) !== null, 'the notice');
+      const [take] = await storedTakes(s);
+      expect(take).toMatchObject({ state: 'partial', partial_reason: INTERRUPTED_REASON });
+      // The length is read from the last whole frame, so the take has one, and
+      // the repaired copy beside it can be played.
+      expect(take!.duration_seconds).toBeGreaterThan(0);
+      const repaired = await s.tab.takes.readRepaired(take!.id);
+      expect(repaired).not.toBeNull();
+      expect((await measureWebmLength(repaired!)).ok).toBe(true);
+      s.mounted.unmount();
+      scene = null;
+      await tab.engine.dispose();
+    });
+
     it('says so, in any view, and leads to the takes', async () => {
       const world = new World();
       const closed = await openTab(world, { tab: 'A' });
