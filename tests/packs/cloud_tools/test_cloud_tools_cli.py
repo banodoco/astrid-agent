@@ -827,10 +827,76 @@ def test_a_lone_half_of_the_pair_is_refused_rather_than_completed_from_another_s
     assert half in str(caught.value) and other in str(caught.value)
     assert "a-lone-half" not in str(caught.value)
 
-    # The other half really is nowhere: supplying it completes the pair, from either source.
+    # Naming the other half in the environment does not complete it: that is a mixture of two
+    # sources, and half a pair from here and half from there names an account neither source has.
     monkeypatch.setenv(other, "the-other-half")
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli._credentials()
+    assert caught.value.code == "credentials_partial"
+    assert "different sources" in str(caught.value)
+    assert "the-other-half" not in str(caught.value)
+
+    # One source holding both halves is the only thing that resolves, in either order.
+    env_file.write_text(f"{half}=a-lone-half\n{other}=the-other-half\n", encoding="utf-8")
+    monkeypatch.delenv(other, raising=False)
     assert cli._credentials() == (("a-lone-half", "the-other-half") if half == "MODAL_TOKEN_ID"
                                   else ("the-other-half", "a-lone-half"))
+
+
+@pytest.mark.parametrize("first,second", [("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"),
+                                          ("MODAL_TOKEN_SECRET", "MODAL_TOKEN_ID")])
+def test_the_two_halves_of_the_pair_are_never_taken_from_different_sources(monkeypatch, tmp_path,
+                                                                          first, second):
+    """M5: one half in the shared file and the other in the environment is refused, not completed."""
+    env_file = tmp_path / "astrid.env"
+    env_file.write_text(f"{first}=from-the-shared-file\n", encoding="utf-8")
+    config = tmp_path / "modal.toml"
+    config.write_text('[peteromallet]\ntoken_id = "profile-id"\ntoken_secret = "profile-secret"\n'
+                      'active = true\n', encoding="utf-8")
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(env_file))
+    monkeypatch.setenv(transport.MODAL_CONFIG_ENV, str(config))
+    monkeypatch.setenv(transport.MODAL_PROFILE_ENV, "peteromallet")
+    monkeypatch.setenv(second, "from-the-environment")
+
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli._credentials()
+
+    assert caught.value.code == "credentials_partial"
+    assert "different sources" in str(caught.value)
+    assert first in str(caught.value) and second in str(caught.value)
+    assert "shared astrid.env" in str(caught.value) and "environment" in str(caught.value)
+    for value in ("from-the-shared-file", "from-the-environment", "profile-secret"):
+        assert value not in str(caught.value)
+    # Neither a profile nor any other source completes the pair: only one source holding both does.
+    assert cli._provider_binding() == {"token_id": "missing", "token_secret": "missing",
+                                       "provider_account_ref": None}
+
+
+@pytest.mark.parametrize("half", ["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"])
+def test_a_half_in_the_environment_is_never_completed_from_a_modal_profile(monkeypatch, tmp_path,
+                                                                          half):
+    """M5: a complete profile never fills in half a pair that a higher-precedence source started."""
+    config = tmp_path / "modal.toml"
+    config.write_text('[peteromallet]\ntoken_id = "profile-id"\ntoken_secret = "profile-secret"\n'
+                      'active = true\n', encoding="utf-8")
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(tmp_path / "absent.env"))
+    monkeypatch.setenv(transport.MODAL_CONFIG_ENV, str(config))
+    monkeypatch.setenv(transport.MODAL_PROFILE_ENV, "peteromallet")
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+    monkeypatch.setenv(half, "from-the-environment")
+
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli._credentials()
+
+    other = "MODAL_TOKEN_SECRET" if half == "MODAL_TOKEN_ID" else "MODAL_TOKEN_ID"
+    assert caught.value.code == "credentials_partial"
+    assert f"only {half} in the environment is set" in str(caught.value)
+    assert f"{other} is set nowhere" in str(caught.value)
+    assert "from-the-environment" not in str(caught.value)
+    # The profile is still the machine's own when no shared source names any half of the pair.
+    monkeypatch.delenv(half, raising=False)
+    assert cli._credentials() == ("profile-id", "profile-secret")
 
 
 def test_a_complete_modal_profile_supplies_the_pair_when_no_shared_source_does(monkeypatch, tmp_path):

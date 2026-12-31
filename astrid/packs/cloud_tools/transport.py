@@ -51,7 +51,7 @@ import tomllib
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Mapping, Protocol, runtime_checkable
+from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 from astrid.core.contracts.errors import AstridError
 from astrid.core.util.secrets import load_local_api_key_with_source
@@ -260,26 +260,46 @@ def resolve_credentials(environ: Mapping[str, str] | None = None) -> tuple[str, 
     """The one Modal token pair this pack uses: ``astrid.env``, the environment, then a profile.
 
     Precedence is the shared file first, then the process environment, exactly as every other
-    Astrid credential resolves (``secrets.load_local_api_key_with_source``); a machine with only a
-    Modal configuration file is served by its own explicitly selected profile.
+    Astrid credential resolves (``secrets.load_local_api_key_with_source``); a machine that holds
+    its tokens only in a Modal configuration file is served by its own explicitly selected profile.
 
-    A token is one pair and the two halves are never mixed: a source that names only one half is
-    refused rather than completed from another, because half a pair from here and half from there
-    silently targets an account neither source names. Nothing here logs, echoes or returns a value
-    to any caller but the SDK client.
+    A token is one pair, and the pair is read from *one* source: the two halves are never mixed
+    across sources, because half a pair from here and half from there silently targets an account
+    neither source names. A source that holds one half and not the other is refused rather than
+    completed from another source — including from a ``.modal.toml`` profile — and the refusal
+    names the half that is missing. Nothing here logs, echoes or returns a value to any caller but
+    the SDK client.
     """
     env = os.environ if environ is None else environ
-    values = {name: _shared_value(name, env) for name in (TOKEN_ID_ENV, TOKEN_SECRET_ENV)}
-    names = [name for name in (TOKEN_ID_ENV, TOKEN_SECRET_ENV) if values[name]]
-    if len(names) == 2:
-        return values[TOKEN_ID_ENV], values[TOKEN_SECRET_ENV]
-    if names:
-        missing = TOKEN_SECRET_ENV if names[0] == TOKEN_ID_ENV else TOKEN_ID_ENV
-        raise CredentialRefusal(
-            f"only {names[0]} is set; a Modal token is one pair, and {missing} is never taken from "
-            f"another source than {names[0]}. Set both in the shared astrid.env or the environment, "
-            f"or name a complete profile with {MODAL_PROFILE_ENV}", code="credentials_partial")
+    held = {name: _shared_credential(name, env) for name in (TOKEN_ID_ENV, TOKEN_SECRET_ENV)}
+    present = {name: found for name, found in held.items() if found[0]}
+    if present:
+        missing = [name for name in (TOKEN_ID_ENV, TOKEN_SECRET_ENV) if name not in present]
+        sources = {found[1] for found in present.values()}
+        if missing or len(sources) > 1:
+            raise CredentialRefusal(_mixed_pair_message(present, missing), code="credentials_partial")
+        return held[TOKEN_ID_ENV][0], held[TOKEN_SECRET_ENV][0]
     return _profile_pair(env)
+
+
+def _mixed_pair_message(present: Mapping[str, tuple[str, str]],
+                        missing: Sequence[str]) -> str:
+    """Why this pair was refused, naming only the variable names and never a value."""
+    configured = ", ".join(f"{name} in the {_source_name(source)}"
+                           for name, (_value, source) in sorted(present.items()))
+    if missing:
+        reason = f"only {configured} is set, and {' and '.join(missing)} is set nowhere"
+    else:
+        reason = f"{configured} come from different sources"
+    return (f"{reason}; a Modal token is one pair and its two halves are never taken from different "
+            f"sources. Set both in the shared astrid.env or the environment, or name a complete "
+            f"profile with {MODAL_PROFILE_ENV}")
+
+
+def _source_name(source: str) -> str:
+    """One credential source, in the words an operator can act on."""
+    return {"astrid_env_file": "shared astrid.env", "environment": "environment",
+            "explicit": "explicit value", "env_file": "named env file"}.get(source, source or "unknown source")
 
 
 def profile_name(environ: Mapping[str, str] | None = None) -> str | None:
@@ -295,13 +315,14 @@ def profile_name(environ: Mapping[str, str] | None = None) -> str | None:
     return _active_profile(sections)
 
 
-def _shared_value(name: str, environ: Mapping[str, str]) -> str:
-    """One credential from the shared ``astrid.env``, then the process environment."""
+def _shared_credential(name: str, environ: Mapping[str, str]) -> tuple[str, str]:
+    """One credential and the source holding it: the shared ``astrid.env``, then the environment."""
     try:
-        value, _source = load_local_api_key_with_source(name, environ=environ)
+        value, source = load_local_api_key_with_source(name, environ=environ)
     except AstridError:
-        return ""
-    return value.strip()
+        return "", ""
+    stripped = value.strip()
+    return (stripped, source if stripped else "")
 
 
 def _profile_sections(path: Path) -> dict[str, Any]:

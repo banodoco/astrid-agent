@@ -764,11 +764,27 @@ def test_the_image_writes_the_locks_constraints_and_verifies_them_before_the_sea
     """M4: the constraints file is the lock's pins, and the container-side gate refuses any other."""
     recipe = modal_worker.image_recipe()
     constraints = tmp_path / "astrid-constraints.txt"
-    command = modal_worker.constraints_command(recipe).replace(modal_worker.CONSTRAINTS_PATH,
-                                                               str(constraints))
-    subprocess.run(shlex.split(command), check=True)
+    command = modal_worker.constraints_command(recipe)
+    argv = shlex.split(command)
+    assert len(argv) == 3 and argv[:2] == ["python", "-c"]
+    # It is the image's *first* step, running before ``add_local_python_source`` copies the Agent
+    # in, so the script is standard library only: no part of it may import ``astrid``.
+    assert "import astrid" not in argv[2] and "from astrid" not in argv[2]
+    assert "astrid.packs" not in argv[2]
+    # Run it as that layer really does — an isolated interpreter with no site packages, no astrid
+    # source and an empty environment — after proving ``import astrid`` cannot succeed there.
+    isolated = {"PYTHONDONTWRITEBYTECODE": "1"}
+    assert subprocess.run([sys.executable, "-I", "-S", "-c", "import astrid"], cwd=tmp_path,
+                          env=isolated, capture_output=True).returncode != 0
+    script = argv[2].replace(modal_worker.CONSTRAINTS_PATH, str(constraints))
+    assert script != argv[2], "the step must name the constraints path it intends to write"
+    subprocess.run([sys.executable, "-I", "-S", "-c", script], check=True, cwd=tmp_path,
+                   env=isolated)
 
-    assert constraints.read_text(encoding="utf-8").split() == recipe["protected_packages"]
+    # Byte for byte the rows the pin engine writes for the same recipe, in the recipe's own order.
+    assert constraints.read_text(encoding="utf-8") == pinning.write_constraints(
+        tmp_path / "expected.txt", recipe["protected_packages"])
+    assert pinning.read_constraints(constraints) == recipe["protected_packages"]
     # The gate reads the versions this interpreter really holds, so it is exercised for real here.
     assert pinning.verify_versions([f"pytest=={pytest.__version__}"]) == {"pytest": pytest.__version__}
     with pytest.raises(pinning.PinRefusal, match="not the recipe's pinned"):
@@ -785,14 +801,11 @@ def test_the_image_writes_the_locks_constraints_and_verifies_them_before_the_sea
     assert json.dumps(dict(recipe["source_roots"]), sort_keys=True) in patches
 
 
-def test_the_bake_boots_the_engine_at_a_scratch_models_root_and_leaves_the_mount_empty(monkeypatch,
-                                                                                      tmp_path):
-    """M3: the mount is not the collision — but nothing of the build's may ever be left under it."""
+def test_the_bake_boots_the_engine_at_a_scratch_models_root_and_never_clears_the_mount(monkeypatch,
+                                                                                       tmp_path):
+    """M3: the engine is booted at the build's own scratch root, and ``/models`` is only ever read."""
     models, scratch, baked = tmp_path / "models", tmp_path / "bake-models", tmp_path / "astrid-baked"
-    # What ComfyUI (or a custom node's folder registration) creates the first time it boots.
-    for name in ("checkpoints", "clip", "vae", "hunyuan_foley", ".cache"):
-        (models / name).mkdir(parents=True, exist_ok=True)
-    (models / ".lock").write_text("residue", encoding="utf-8")
+    models.mkdir()
     asked: list = []
 
     def capture(**kwargs):
@@ -812,12 +825,21 @@ def test_the_bake_boots_the_engine_at_a_scratch_models_root_and_leaves_the_mount
     assert not scratch.exists()
     assert models.is_dir()  # the mount point itself is the runtime's; the build never removes it
 
-    # A build that does manage to write under the mount point is refused rather than sealed over.
-    (models / "loras").mkdir()
-    with pytest.raises(RuntimeError, match="left loras inside"):
+    # A model an operator put under the mount point is not the build's to delete: the bake refuses,
+    # and the model is still there, byte for byte, when it has.
+    model = models / "hunyuan_foley" / "hunyuan_foley.safetensors"
+    model.parent.mkdir()
+    model.write_bytes(b"a real model nobody asked the build to touch")
+    with pytest.raises(RuntimeError, match="found hunyuan_foley inside"):
+        bake.main(destination=baked, models_root=scratch)
+    assert model.read_bytes() == b"a real model nobody asked the build to touch"
+    assert sorted(entry.name for entry in models.iterdir()) == ["hunyuan_foley"]
+    with pytest.raises(RuntimeError, match="found hunyuan_foley inside"):
         bake.assert_empty_mountpoint(models)
-    assert bake.empty_mountpoint(models) == ["loras"]
-    assert bake.assert_empty_mountpoint(models) == models
+    assert model.is_file()
+    # The mount point is not a scratch root either: a bake pointed at it refuses before it starts.
+    with pytest.raises(RuntimeError, match="is mounted over"):
+        bake.scratch_models_root(models)
 
 
 def test_the_worker_bundle_is_staged_from_the_admitted_files_only(tmp_path):

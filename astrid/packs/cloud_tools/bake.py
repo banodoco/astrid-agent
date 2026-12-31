@@ -9,10 +9,12 @@ It imports only :mod:`astrid.core.generation.baked_object_info`: importing
 :mod:`astrid.packs.cloud_tools.modal_worker` would build the ``modal.App`` at import time and
 cannot run on the build layer, where the ``astrid`` distribution is not installed.
 
-Boot the engine once and it creates its model directories under ``--models-directory``. The deployed
-container mounts the models Volume *at* ``/models``, so anything the build left there is shadowed at
-best and a stale directory tree at worst. :func:`empty_mountpoint` is therefore the bake's own last
-act, and :func:`assert_empty_mountpoint` refuses a build that could not leave it empty.
+Boot the engine once and it creates its model directories under ``--models-directory``, which the
+build points at its own scratch root (``BAKE_MODELS_ROOT``). The deployed container mounts the models
+Volume *at* ``/models``, so anything the build left there would be shadowed at best and a stale
+directory tree at worst — and the mount point is not the build's to write in. The bake therefore only
+ever *reads* ``/models``: :func:`assert_empty_mountpoint` refuses a build that finds anything under
+it, and the build removes nothing but its own scratch root.
 """
 from __future__ import annotations
 
@@ -99,36 +101,29 @@ def capture_object_info(*, port: int = PORT, models_root: str = BAKE_MODELS_ROOT
                 server.kill()
 
 
-def empty_mountpoint(path: str | Path = MODELS_MOUNT) -> list[str]:
-    """Leave ``path`` empty, and report the entries the build's own engine created there.
-
-    The bake boots ComfyUI once, and ComfyUI — or a custom node it imports — creates its model
-    directories the first time it runs. The deployed container mounts the models Volume at ``path``,
-    so those directories would be shadowed by the mount and could never hold a model: they are build
-    residue, and the image is sealed without them.
-    """
-    root = Path(path)
-    if not root.exists():
-        return []
-    removed = []
-    for entry in sorted(root.iterdir()):
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry)
-        else:
-            entry.unlink()
-        removed.append(entry.name)
-    assert_empty_mountpoint(root)
-    return removed
-
-
 def assert_empty_mountpoint(path: str | Path = MODELS_MOUNT) -> Path:
-    """The models mount point, refused while it still holds a file or a directory, hidden ones too."""
+    """The models mount point, refused while it still holds a file or a directory, hidden ones too.
+
+    The mount point belongs to the runtime, not to the build: whatever is found under it — a model an
+    operator put there, a directory the engine created — is reported and the build stops, leaving it
+    exactly as it was. Nothing here removes, moves or rewrites a single entry.
+    """
     root = Path(path)
     leftovers = sorted(entry.name for entry in root.iterdir()) if root.is_dir() else []
     if leftovers:
         raise RuntimeError(
-            f"the image build left {', '.join(leftovers)} inside {root}; the models Volume is "
-            "mounted there, so nothing may be sealed underneath it")
+            f"found {', '.join(leftovers)} inside {root}; the models Volume is mounted there and is "
+            "not the build's to change, so nothing may be sealed over it")
+    return root
+
+
+def scratch_models_root(models_root: str | Path = BAKE_MODELS_ROOT) -> Path:
+    """The build's own models directory, refused where it names the runtime's mount point."""
+    root = Path(models_root)
+    if root == Path(MODELS_MOUNT):
+        raise RuntimeError(
+            f"{MODELS_MOUNT} is the path the models Volume is mounted over, and the build never "
+            "writes or removes anything under it")
     return root
 
 
@@ -145,9 +140,10 @@ def main(*, destination: str | Path = BAKED_DIR,
                          provenance=provenance, required_nodes=required)
     # The engine is sealed. The build then proves the runtime mount point is exactly as the runtime
     # will find it — empty, with nothing of the image's own underneath to shadow the Volume — and
-    # refuses to seal an image that wrote there; its own scratch root goes with it.
-    empty_mountpoint(MODELS_MOUNT)
-    shutil.rmtree(models_root, ignore_errors=True)
+    # refuses to seal an image that wrote there, leaving whatever it found untouched. The only
+    # directory the build removes is its own scratch root, never the mount point.
+    assert_empty_mountpoint(MODELS_MOUNT)
+    shutil.rmtree(scratch_models_root(models_root), ignore_errors=True)
     return 0
 
 

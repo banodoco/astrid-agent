@@ -355,9 +355,16 @@ def constraints_command(recipe: Mapping[str, Any]) -> str:
 
     It runs before the first install, so the engine, its nodes, the Agent and any overlay are all
     resolved against the versions ``recipe.linux-cu130.json`` actually ships.
+
+    It is also the image's *first* step, which runs before ``add_local_python_source`` copies the
+    Agent in: the script is therefore standard-library-only and imports nothing of ``astrid``. The
+    pins are written as literal data in the recipe's own order, exactly as ``pinning``'s
+    ``write_constraints`` would write them, and the version gate later reads them back from the
+    ``astrid`` source the image then holds.
     """
-    script = ("from astrid.packs.cloud_tools.pinning import write_constraints; "
-              f"write_constraints({CONSTRAINTS_PATH!r}, {list(recipe['protected_packages'])!r})")
+    text = "".join(f"{pin.strip()}\n" for pin in recipe["protected_packages"] if str(pin).strip())
+    script = ("from pathlib import Path; "
+              f"Path({CONSTRAINTS_PATH!r}).write_text({text!r}, encoding='utf-8')")
     return f"python -c {shlex.quote(script)}"
 
 
