@@ -12,9 +12,14 @@
  *
  * The rehearsal keys work the same here: the arrows and Space move to the
  * previous and next card, except in a field or on a button.
+ *
+ * In lens view (`lens.tsx`) the words are at the very top of the window with the
+ * person's own picture behind them, and the bar is the panel's one bar at the bottom.
+ * The take is the same: only where things are drawn changes.
  */
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { RecorderEngine } from '../../engine';
+import { LensEnterButton, LensStage, LensWords, useLens } from '../../lens';
 import { clock, editorKey, readingKey } from '../../readingKeys';
 import { LevelMeter, LivePreview } from './Widgets';
 import type { RecorderState } from './useRecorder';
@@ -45,6 +50,7 @@ export function LiveStage({
   const card = run.cards[recorder.flow.index] ?? run.cards[0]!;
   const area = useRef<HTMLDivElement | null>(null);
   const now = useNow(kind === 'recording' && visible);
+  const lens = useLens();
 
   // The keyboard is on the reading from the first moment, so the keys work at once.
   const counting = kind === 'countdown';
@@ -60,6 +66,8 @@ export function LiveStage({
       flow.cancel();
       return;
     }
+    // In lens view the window's own way out (Escape) leaves it, and never the take.
+    if (event.key === 'Escape' && lens.bare) return;
     if (kind === 'recording' || kind === 'starting') {
       const key = readingKey(event);
       if (key !== null) {
@@ -80,6 +88,32 @@ export function LiveStage({
         className={big ? 'h-24 w-auto rounded-md border border-border bg-muted object-cover' : 'aspect-video max-h-40 w-full rounded-md bg-muted object-cover'}
       />
     ) : null;
+
+  if (lens.bare) {
+    return (
+      <LensStage
+        engine={run.capture === 'camera' ? engine : null}
+        cardKey={card.promptId}
+        label="What to read"
+        testId="astrid-recorder-live"
+        areaRef={area}
+        onKeyDown={onKeyDown}
+        bar={
+          <>
+            <Status recorder={recorder} run={run} card={card} kind={kind} now={now} />
+            <Controls recorder={recorder} run={run} engine={engine} kind={kind} />
+            {run.capture === 'voice' ? (
+              <div className="w-28">
+                <LevelMeter engine={engine} />
+              </div>
+            ) : null}
+          </>
+        }
+      >
+        <LensWords card={card} />
+      </LensStage>
+    );
+  }
 
   return (
     <div
@@ -106,6 +140,7 @@ export function LiveStage({
         <Status recorder={recorder} run={run} card={card} kind={kind} now={now} />
         <Controls recorder={recorder} run={run} engine={engine} kind={kind} />
         <div className="ml-auto flex min-w-0 items-center gap-2">
+          <LensEnterButton />
           {run.capture === 'voice' ? (
             <div className="w-28">
               <LevelMeter engine={engine} />

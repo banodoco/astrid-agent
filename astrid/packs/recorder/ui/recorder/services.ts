@@ -16,6 +16,7 @@ import { listInputDevices, type ChosenInputs, type InputDeviceList } from './aud
 import { browserDeps } from './engineDeps';
 import { createRecorderEngine, type RecorderEngine } from './engine';
 import { openLocalTakes, type LocalTakes } from './localTakes';
+import { DEFAULT_LENS_CHOICE, type LensChoice } from './lens';
 import { createRecordFlow, type RecordFlow } from './views/record/flow';
 
 /** The cameras and microphones the browser lists. Names appear once the browser has allowed them. */
@@ -29,6 +30,12 @@ export interface DeviceSource {
 export interface InputPrefs {
   load(person: string): ChosenInputs;
   save(person: string, inputs: ChosenInputs): void;
+}
+
+/** What a person chose for lens view, kept in this browser (not per person: it is how this screen is used). */
+export interface LensPrefs {
+  load(): LensChoice;
+  save(choice: LensChoice): void;
 }
 
 /** Playing and downloading what is on this device. Nothing here leaves it. */
@@ -46,11 +53,12 @@ export interface RecorderServices {
   readonly flow: RecordFlow;
   readonly devices: DeviceSource;
   readonly prefs: InputPrefs;
+  readonly lens: LensPrefs;
   readonly files: FileSink;
 }
 
 /** What a test supplies in place of the browser's own. Anything left out is the real one. */
-export type RecorderOverrides = Partial<Pick<RecorderServices, 'engine' | 'takes' | 'adder' | 'devices' | 'prefs' | 'files'>>;
+export type RecorderOverrides = Partial<Pick<RecorderServices, 'engine' | 'takes' | 'adder' | 'devices' | 'prefs' | 'lens' | 'files'>>;
 
 const PREFS_KEY = 'astrid.recorder.inputs.v1';
 
@@ -75,6 +83,34 @@ const browserPrefs: InputPrefs = {
         `${PREFS_KEY}:${person}`,
         JSON.stringify({ microphoneId: inputs.microphoneId ?? null, cameraId: inputs.cameraId ?? null }),
       );
+    } catch {
+      // The choice still holds for this visit; it is only not remembered for the next.
+    }
+  },
+};
+
+const LENS_KEY = 'astrid.recorder.lens.v1';
+
+const browserLens: LensPrefs = {
+  load() {
+    try {
+      const saved: unknown = JSON.parse(window.localStorage.getItem(LENS_KEY) ?? 'null');
+      if (typeof saved !== 'object' || saved === null) return DEFAULT_LENS_CHOICE;
+      const { lens, visibility } = saved as Record<string, unknown>;
+      return {
+        lens: lens === true,
+        visibility:
+          typeof visibility === 'number' && visibility >= 0 && visibility <= 100
+            ? Math.round(visibility)
+            : DEFAULT_LENS_CHOICE.visibility,
+      };
+    } catch {
+      return DEFAULT_LENS_CHOICE;
+    }
+  },
+  save(choice) {
+    try {
+      window.localStorage.setItem(LENS_KEY, JSON.stringify(choice));
     } catch {
       // The choice still holds for this visit; it is only not remembered for the next.
     }
@@ -126,6 +162,7 @@ export function createServices(ctx: ExtensionContext, overrides: RecorderOverrid
     flow: createRecordFlow(engine),
     devices: overrides.devices ?? browserDevices,
     prefs: overrides.prefs ?? browserPrefs,
+    lens: overrides.lens ?? browserLens,
     files: overrides.files ?? browserFiles,
   };
 }

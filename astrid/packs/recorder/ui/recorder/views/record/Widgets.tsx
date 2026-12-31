@@ -7,7 +7,7 @@
  * directly, because it changes many times a second and the panel has nothing
  * else to redraw for it.
  */
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type CSSProperties } from 'react';
 import type { RecorderEngine } from '../../engine';
 
 /** A level above this, on the meter's 0 to 1, is a voice and not the room. */
@@ -21,10 +21,12 @@ export function LivePreview({
   engine,
   className,
   label,
+  style,
 }: {
   readonly engine: RecorderEngine;
   readonly className: string;
   readonly label: string;
+  readonly style?: CSSProperties;
 }) {
   const video = useRef<HTMLVideoElement | null>(null);
   // Read while drawing: the stream changes only when the engine's phase does, and so does this.
@@ -33,7 +35,14 @@ export function LivePreview({
     const element = video.current;
     if (element === null) return;
     element.srcObject = stream as unknown as MediaStream | null;
+    // A preview is never paused by anyone: when the page moves the element (full screen, lens
+    // view) the browser can pause it, and it plays on again.
+    const resume = (): void => {
+      if (element.srcObject !== null && element.paused) void element.play()?.catch(() => undefined);
+    };
+    element.addEventListener('pause', resume);
     return () => {
+      element.removeEventListener('pause', resume);
       element.srcObject = null;
     };
   }, [stream]);
@@ -45,7 +54,7 @@ export function LivePreview({
       autoPlay
       aria-label={label}
       className={className}
-      style={{ transform: 'scaleX(-1)' }}
+      style={{ transform: 'scaleX(-1)', ...style }}
       data-testid="astrid-recorder-preview"
     />
   );

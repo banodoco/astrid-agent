@@ -11,20 +11,25 @@
  * finished take on screen is the same as Done. A take under way is never touched
  * by anything here going away: the view is not what is recording.
  *
+ * In lens view (`lens.tsx`) the setup sits below the first card's words, so the person can
+ * settle in front of the camera before pressing Record, and Record from the sidebar opens
+ * lens view when that is how the panel was last used.
+ *
  * The state of a recording is told to a screen reader once, when it begins and
  * when it ends, by a status line that does not change in between; the clocks are
  * not read out.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CaptureKind, ChosenInputs } from '../../audioSettings';
 import type { RecorderSession } from '../../session';
 import type { PanelScope } from '@astrid/editor-sdk';
 import type { AstridHost } from '../../addToAstrid';
+import { LensStage, LensWords, useLens } from '../../lens';
 import { AfterStage } from './AfterStage';
 import { LiveStage, type LiveKind } from './LiveStage';
 import { SetupStage } from './SetupStage';
 import { TakesList } from './TakesList';
-import type { ScopeChoice } from './run';
+import { buildRun, type ScopeChoice } from './run';
 import type { RecorderState } from './useRecorder';
 
 export interface RecordViewProps {
@@ -44,6 +49,8 @@ export function RecordView({ recorder, session, scope, host, big, visible }: Rec
   const [choice, setChoice] = useState<ScopeChoice>({ kind: 'whole', cardId: null });
   const [inputs, setInputs] = useState<ChosenInputs>({});
   const person = scope?.person;
+  const lens = useLens();
+  const area = useRef<HTMLDivElement | null>(null);
 
   // What was chosen last time, for this person, in this browser.
   useEffect(() => {
@@ -91,6 +98,56 @@ export function RecordView({ recorder, session, scope, host, big, visible }: Rec
   const scopeIds =
     scope === undefined ? null : { personId: scope.person, workspaceId: scope.workspace, projectId: scope.project };
 
+  const lensSetup = lens.bare && kind === null && !done;
+  // What the first take would read, shown for the person to settle in front of the camera.
+  const first = useMemo(
+    () =>
+      script === null
+        ? null
+        : (buildRun(script, { ...choice, cardId }, { documentId: '', version: 0 }, capture)?.cards[0] ?? null),
+    [script, choice, cardId, capture],
+  );
+  const setup =
+    script === null ? null : (
+      <SetupStage
+        recorder={recorder}
+        script={script}
+        person={person}
+        capture={capture}
+        onCapture={setCapture}
+        choice={{ ...choice, cardId }}
+        onChoice={setChoice}
+        inputs={inputs}
+        onInputs={(next) => {
+          setInputs(next);
+          if (person !== undefined) services.prefs.save(person, next);
+        }}
+        big={big && !lens.bare}
+        onRecord={(devices) => {
+          // Lens view is how the panel was last used: it opens from this click, before anything is awaited.
+          if (lens.wanted && lens.canEnter && !lens.bare) lens.enter();
+          void services.flow.begin({
+            capture,
+            devices,
+            choice: { ...choice, cardId },
+            ready: session.readyToRecord,
+          });
+        }}
+      />
+    );
+  const takes =
+    kind === null && scopeIds !== null ? (
+      <TakesList
+        services={services}
+        host={host}
+        scope={scopeIds}
+        scriptId={session.openId}
+        script={script}
+        titles={titles}
+        refresh={`${engine.phase}:${engine.recovered.length}:${flow.run === null ? 'idle' : 'run'}`}
+      />
+    ) : null;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="astrid-recorder-record" data-stage={stage}>
       <p role="status" className="sr-only" data-testid="astrid-recorder-announce">
@@ -118,43 +175,27 @@ export function RecordView({ recorder, session, scope, host, big, visible }: Rec
             void services.engine.openPreview({ capture, devices: { microphoneId: inputs.microphoneId ?? null, cameraId: capture === 'camera' ? inputs.cameraId ?? null : null } });
           }}
         />
-      ) : script === null ? null : (
-        <SetupStage
-          recorder={recorder}
-          script={script}
-          person={person}
-          capture={capture}
-          onCapture={setCapture}
-          choice={{ ...choice, cardId }}
-          onChoice={setChoice}
-          inputs={inputs}
-          onInputs={(next) => {
-            setInputs(next);
-            if (person !== undefined) services.prefs.save(person, next);
-          }}
-          big={big}
-          onRecord={(devices) =>
-            void services.flow.begin({
-              capture,
-              devices,
-              choice: { ...choice, cardId },
-              ready: session.readyToRecord,
-            })
-          }
-        />
+      ) : lensSetup && script !== null ? (
+        // The first card's words at the top, with what to set up below them.
+        <LensStage
+          engine={capture === 'camera' && engine.phase === 'preview' ? services.engine : null}
+          cardKey={first?.promptId ?? ''}
+          label="What to read"
+          testId="astrid-recorder-lens-setup"
+          areaRef={area}
+          bar={null}
+        >
+          {first === null ? null : <LensWords card={first} />}
+          <div className="mx-auto flex w-full max-w-[40rem] flex-col gap-4">
+            {setup}
+            {takes}
+          </div>
+        </LensStage>
+      ) : (
+        setup
       )}
 
-      {kind === null && scopeIds !== null ? (
-        <TakesList
-          services={services}
-          host={host}
-          scope={scopeIds}
-          scriptId={session.openId}
-          script={script}
-          titles={titles}
-          refresh={`${engine.phase}:${engine.recovered.length}:${flow.run === null ? 'idle' : 'run'}`}
-        />
-      ) : null}
+      {lensSetup ? null : takes}
     </div>
   );
 }

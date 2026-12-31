@@ -20,18 +20,29 @@
  * into a control must not move the rehearsal on. Leaving the view, or the host
  * hiding the panel, stops the timer.
  *
+ * In lens view (`lens.tsx`) the card's words are at the very top of the window, with the
+ * person's own picture behind them when the camera is on, and the rest is in the bar at the
+ * bottom, which has Turn on camera when it is not. Leaving lens view, or this view, turns that
+ * camera off again, as leaving Record does.
+ *
  * Where the reader had got to lives above this view (`session.ts`), so leaving
  * Rehearse for the script and coming back puts them on the same card.
  */
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { LensEnterButton, LensStage, LensWords, useLens } from '../../lens';
 import { clock, readingKey } from '../../readingKeys';
 import { openPickups, readPickup } from '../../pickups';
 import type { RehearseSpot } from '../../session';
 import type { Script, ScriptPoint } from '../../script';
+import type { RecorderState } from '../record/useRecorder';
 
 export type RehearseMode = RehearseSpot['mode'];
 
 export interface RehearseViewProps {
+  /** The engine, for the camera in lens view. */
+  readonly recorder: RecorderState;
+  /** Whose devices to ask for: the ones they chose last time. */
+  readonly person?: string | undefined;
   readonly script: Script;
   /** Hidden panels stay mounted; nothing ticks while this is false. */
   readonly visible: boolean;
@@ -87,7 +98,10 @@ const TYPE = {
   },
 } as const;
 
-export function RehearseView({ script, visible, big, spot, onSpot }: RehearseViewProps) {
+const LENS_BUTTON =
+  'rounded-sm border border-border px-3 py-1.5 text-sm text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50';
+
+export function RehearseView({ recorder, person, script, visible, big, spot, onSpot }: RehearseViewProps) {
   const modeField = useId();
   const [elapsed, setElapsed] = useState(0);
   const [run, setRun] = useState(0);
@@ -97,6 +111,14 @@ export function RehearseView({ script, visible, big, spot, onSpot }: RehearseVie
   const index = Math.min(spot.index, Math.max(0, prompts.length - 1));
   const current = prompts[index];
   const type = big ? TYPE.big : TYPE.sidebar;
+  const lens = useLens();
+  const { services } = recorder;
+  const cameraOn = recorder.engine.phase === 'preview' && recorder.engine.capture === 'camera';
+  const asking = recorder.engine.phase === 'asking';
+
+  // The camera belongs to lens view here: it goes off when lens view does, and when this view does.
+  useEffect(() => (lens.bare ? () => cameraOff(services) : undefined), [services, lens.bare]);
+  useEffect(() => () => cameraOff(services), [services]);
 
   // The keys belong to this view, so they work the moment it opens. Full screen is
   // announced to the host the same way, so its own choice of first focus is this.
@@ -121,6 +143,92 @@ export function RehearseView({ script, visible, big, spot, onSpot }: RehearseVie
     if (key === null) return;
     event.preventDefault();
     go(key === 'previous' ? index - 1 : index + 1);
+  }
+
+  if (lens.bare) {
+    const turnOn = (): void => {
+      const chosen = person === undefined ? {} : services.prefs.load(person);
+      void services.engine.openPreview({
+        capture: 'camera',
+        devices: { microphoneId: chosen.microphoneId ?? null, cameraId: chosen.cameraId ?? null },
+      });
+    };
+    return (
+      <LensStage
+        engine={cameraOn ? services.engine : null}
+        cardKey={current?.key ?? ''}
+        label="Rehearsal"
+        testId="astrid-recorder-rehearse"
+        areaRef={area}
+        onKeyDown={onKeyDown}
+        bar={
+          <>
+            {current === undefined ? null : (
+              <p className="text-xs tabular-nums text-muted-foreground">
+                <span data-testid="rehearse-position">
+                  {index + 1} of {prompts.length}
+                </span>
+                {' · '}
+                <span data-testid="rehearse-elapsed">
+                  {clock(elapsed)}
+                  {current.target === null ? null : ` of ${clock(current.target * 1000)}`}
+                  {current.target !== null && elapsed > current.target * 1000 ? ' — over' : null}
+                </span>
+              </p>
+            )}
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              Run
+              <select
+                value={mode}
+                onChange={(event) => onSpot({ mode: event.target.value === 'pickups' ? 'pickups' : 'script', index: 0 })}
+                className={`rounded-sm border border-border bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${TYPE.sidebar.select}`}
+              >
+                <option value="script">The whole script</option>
+                <option value="pickups">{`Open pickups (${openPickups(script).length})`}</option>
+              </select>
+            </label>
+            {current === undefined ? null : (
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={() => go(index - 1)} className={LENS_BUTTON}>
+                  Previous
+                </button>
+                <button type="button" onClick={() => go(index + 1)} className={LENS_BUTTON}>
+                  Next
+                </button>
+                <button type="button" onClick={() => setRun((count) => count + 1)} className={LENS_BUTTON}>
+                  Restart
+                </button>
+                <p className="text-xs text-muted-foreground">← → or Space</p>
+              </div>
+            )}
+            {cameraOn ? null : (
+              <button type="button" className={LENS_BUTTON} disabled={asking} onClick={turnOn}>
+                {asking ? 'Waiting for camera…' : 'Turn on camera'}
+              </button>
+            )}
+          </>
+        }
+      >
+        {current === undefined ? (
+          <p className="mx-auto max-w-[700px] text-center text-base leading-relaxed text-muted-foreground">
+            {mode === 'pickups'
+              ? 'No open pickups to read. Make one from a line in the Script view.'
+              : 'Nothing to rehearse yet. Write the script first.'}
+          </p>
+        ) : (
+          <LensWords
+            card={{
+              lines: current.lines,
+              label: current.label,
+              title: current.title,
+              where: current.where === null ? null : `${current.where}${current.own ? ' · your own words' : ' · the card’s words'}`,
+              points: current.points,
+              direction: current.direction,
+            }}
+          />
+        )}
+      </LensStage>
+    );
   }
 
   return (
@@ -236,6 +344,9 @@ export function RehearseView({ script, visible, big, spot, onSpot }: RehearseVie
               >
                 Restart
               </button>
+              <LensEnterButton
+                className={`rounded-sm border border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${type.button}`}
+              />
               <p className={`ml-auto text-muted-foreground ${type.quiet}`}>← → or Space</p>
             </div>
           </>
@@ -243,6 +354,14 @@ export function RehearseView({ script, visible, big, spot, onSpot }: RehearseVie
       </div>
     </div>
   );
+}
+
+/** The camera, when it is only being looked at: a take under way is never touched. */
+function cameraOff(services: RecorderState['services']): void {
+  const now = services.engine.getSnapshot();
+  if ((now.phase === 'asking' || now.phase === 'preview') && services.flow.getSnapshot().run === null) {
+    void services.engine.stop();
+  }
 }
 
 /** The things to read, in the order they are read. */

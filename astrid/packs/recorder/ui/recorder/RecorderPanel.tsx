@@ -12,10 +12,11 @@
  * only view: the other three are closed, the script picker is held, and nothing
  * can be edited. Everything about recording itself lives in `views/record/`.
  */
-import { useEffect, useMemo, useRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ExtensionPendingWorkService, PanelRenderProps } from '@astrid/editor-sdk';
 import type { AstridHost } from './addToAstrid';
 import { ConflictBox } from './ConflictBox';
+import { LensContext, type LensChoice, type LensValue } from './lens';
 import { TypedContext } from './TypedContext';
 import { useRecorderSession, type RecorderSession, type View } from './session';
 import type { ScriptDocuments } from './records';
@@ -75,6 +76,8 @@ export function RecorderPanel({ documents, projectId, pendingWork, services, sco
     [documents, projectId],
   );
   const inFullscreen = fullscreen?.active === true;
+  const bare = fullscreen?.bare === true;
+  const lens = useLensView(recorder, fullscreen, bare);
   const panel = useRef<HTMLDivElement | null>(null);
   // Where the keyboard was before full screen. The host fills the page with this
   // panel and focuses its first control — usually "New script", which nobody asked
@@ -98,6 +101,45 @@ export function RecorderPanel({ documents, projectId, pendingWork, services, sco
     previous.focus({ preventScroll: true });
   }, [inFullscreen]);
 
+  // What the panel has to say about itself. Above the words in the sidebar and in full screen; in
+  // lens view nothing is above the words, so it is above the bar at the bottom. While a take is
+  // under way only a problem is said, and the rest waits for the stop.
+  const notices: ReactNode = recorder.busy ? (
+    bare ? <Messages session={session} problemsOnly /> : null
+  ) : (
+    <>
+      <Messages session={session} />
+      <RecoveryNotice
+        recovered={recorder.flow.recovered}
+        flow={recorder.services.flow}
+        onShow={() => session.showView('record')}
+      />
+      {session.broken === null ? null : (
+        <section className="m-3 rounded-md border border-border bg-card p-2" data-testid="astrid-recorder-broken">
+          <p className="text-xs">
+            {session.broken.title === '' ? 'That script' : `“${session.broken.title}”`} cannot be opened.
+          </p>
+          <ul className="mt-1 list-disc pl-4 text-xs text-muted-foreground">
+            {session.broken.problems.map((problem) => (
+              <li key={problem}>{problem}</li>
+            ))}
+          </ul>
+          <p className="mt-1 text-xs text-muted-foreground">
+            It has been left exactly as it is: nothing here writes over a script it cannot read.
+          </p>
+        </section>
+      )}
+      {session.conflict === null ? null : (
+        <ConflictBox
+          conflict={session.conflict}
+          onKeepMine={() => void session.keepMine()}
+          onUseTheirs={() => void session.useTheirs()}
+        />
+      )}
+      <Orphans session={session} />
+    </>
+  );
+
   return (
     <div
       ref={panel}
@@ -109,8 +151,11 @@ export function RecorderPanel({ documents, projectId, pendingWork, services, sco
       className="flex h-full min-h-0 w-full flex-col bg-background font-sans text-foreground"
       data-testid="astrid-recorder-panel"
       data-fullscreen={inFullscreen ? 'true' : undefined}
+      data-lens={bare ? 'true' : undefined}
     >
-      <Header session={session} recorder={recorder} fullscreen={fullscreen} inFullscreen={inFullscreen} />
+     <LensContext.Provider value={lens.value}>
+      {/* Lens view puts nothing above the words: the header goes to the bar at the bottom. */}
+      {bare ? null : <Header session={session} recorder={recorder} fullscreen={fullscreen} inFullscreen={inFullscreen} />}
       <main
         tabIndex={-1}
         // Full screen: the host looks for this first, so it lands on the page rather
@@ -126,46 +171,25 @@ export function RecorderPanel({ documents, projectId, pendingWork, services, sco
         ) : (
           <>
             {/* While a take is under way nothing is added above the words: a message there would
-                push them down in the middle of a read. What it would say waits for the stop. */}
-            {recorder.busy ? null : (
-              <>
-                <Messages session={session} />
-                <RecoveryNotice
-                  recovered={recorder.flow.recovered}
-                  flow={recorder.services.flow}
-                  onShow={() => session.showView('record')}
-                />
-                {session.broken === null ? null : (
-                  <section className="m-3 rounded-md border border-border bg-card p-2" data-testid="astrid-recorder-broken">
-                    <p className="text-xs">
-                      {session.broken.title === '' ? 'That script' : `“${session.broken.title}”`} cannot be opened.
-                    </p>
-                    <ul className="mt-1 list-disc pl-4 text-xs text-muted-foreground">
-                      {session.broken.problems.map((problem) => (
-                        <li key={problem}>{problem}</li>
-                      ))}
-                    </ul>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      It has been left exactly as it is: nothing here writes over a script it cannot read.
-                    </p>
-                  </section>
-                )}
-                {session.conflict === null ? null : (
-                  <ConflictBox
-                    conflict={session.conflict}
-                    onKeepMine={() => void session.keepMine()}
-                    onUseTheirs={() => void session.useTheirs()}
-                  />
-                )}
-              </>
-            )}
+                push them down in the middle of a read. What it would say waits for the stop.
+                In lens view none of it is above them, ever: it is at the bottom. */}
+            {bare ? null : notices}
             <TypedContext.Provider value={{ typed: session.typed, documentId: session.openId }}>
-              {recorder.busy ? null : <Orphans session={session} />}
               <Content session={session} recorder={recorder} scope={scope} host={host} big={inFullscreen} />
             </TypedContext.Provider>
           </>
         )}
       </main>
+      {bare ? (
+        <LensBar
+          session={session}
+          recorder={recorder}
+          fullscreen={fullscreen}
+          notices={session.documents === undefined ? null : notices}
+          setSlot={lens.setSlot}
+        />
+      ) : null}
+     </LensContext.Provider>
     </div>
   );
 }
@@ -184,47 +208,18 @@ function Header({
   const choices = pickerChoices(session);
   // Recording closes the other views and holds the script where it is.
   const locked = recorder.busy;
-  const current = recorder.holding ? 'record' : session.view;
-  const saveWord = session.save.kind === 'saving' ? 'Saving…' : session.save.kind === 'saved' ? 'Saved' : '';
   return (
     <header className="flex shrink-0 flex-col gap-2 border-b border-border px-3 py-2">
       <div className="flex items-center gap-2">
         {choices.length > 1 ? (
-          <select
-            aria-label="Script"
-            disabled={locked}
-            className={`${FIELD} min-w-0 flex-1`}
-            value={session.script === null ? '' : session.openId ?? ''}
-            onChange={(event) => {
-              const chosen = choices.find((summary) => summary.documentId === event.target.value);
-              recorder.services.flow.finish();
-              session.openScript(event.target.value, chosen?.title ?? '');
-            }}
-          >
-            {choices.map((summary) => (
-              <option key={summary.documentId} value={summary.documentId}>
-                {summary.title === '' ? 'Untitled script' : summary.title}
-              </option>
-            ))}
-          </select>
+          <ScriptPicker session={session} recorder={recorder} className="min-w-0 flex-1" />
         ) : inFullscreen ? null : (
           // The editor's full-screen frame already names the panel, so the panel's own
           // title is not repeated there. It is a paragraph and not a heading because
           // the editor styles its headings in a reading face; this is interface text.
           <p className="min-w-0 truncate font-sans text-xs font-medium">Recorder</p>
         )}
-        {session.documents === undefined || session.starting || locked ? null : (
-          <button
-            type="button"
-            className={`${QUIET_BUTTON} shrink-0`}
-            onClick={() => {
-              recorder.services.flow.finish();
-              session.startScript();
-            }}
-          >
-            New script
-          </button>
-        )}
+        <NewScriptButton session={session} recorder={recorder} />
         {/* The host owns full screen; the panel only asks for it. In full screen the
             frame's own control is the way back, so this button is not repeated. */}
         {fullscreen && !inFullscreen ? (
@@ -244,39 +239,201 @@ function Header({
 
       {session.script === null && !locked ? null : (
         <div className="flex flex-wrap items-center gap-1">
-          <nav className="flex items-center gap-1" aria-label="Views">
-            {VIEWS.map(({ key, label }) => (
-              <button
-                key={key}
-                type="button"
-                aria-current={current === key ? 'true' : undefined}
-                disabled={locked && key !== 'record'}
-                title={locked && key !== 'record' ? 'Stop the recording first' : undefined}
-                onClick={() => {
-                  // Leaving a take that has stopped is the same as Done.
-                  if (key !== 'record') recorder.services.flow.finish();
-                  session.showView(key);
-                }}
-                // The tab you are on is underlined, and the others fill on hover: a
-                // filled tab and a hovered tab are the same rectangle, so a pointer
-                // left resting on the next one reads as if it were the open view.
-                className={
-                  current === key
-                    ? 'rounded-sm px-1.5 py-0.5 text-xs font-medium text-foreground underline decoration-primary decoration-2 underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
-                    : QUIET_BUTTON
-                }
-              >
-                {key === 'pickups' && session.openCount > 0 ? `${label} (${session.openCount})` : label}
-              </button>
-            ))}
-          </nav>
-          <p className="ml-auto text-xs text-muted-foreground" data-testid="astrid-recorder-save">
-            {saveWord}
-          </p>
+          <ViewTabs session={session} recorder={recorder} />
+          <SaveWord session={session} />
         </div>
       )}
     </header>
   );
+}
+
+/** The scripts to choose between; nothing when there is only the one. */
+function ScriptPicker({
+  session,
+  recorder,
+  className,
+}: {
+  readonly session: RecorderSession;
+  readonly recorder: RecorderState;
+  readonly className: string;
+}) {
+  const choices = pickerChoices(session);
+  if (choices.length <= 1) return null;
+  return (
+    <select
+      aria-label="Script"
+      disabled={recorder.busy}
+      className={`${FIELD} ${className}`}
+      value={session.script === null ? '' : session.openId ?? ''}
+      onChange={(event) => {
+        const chosen = choices.find((summary) => summary.documentId === event.target.value);
+        recorder.services.flow.finish();
+        session.openScript(event.target.value, chosen?.title ?? '');
+      }}
+    >
+      {choices.map((summary) => (
+        <option key={summary.documentId} value={summary.documentId}>
+          {summary.title === '' ? 'Untitled script' : summary.title}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+function NewScriptButton({ session, recorder }: { readonly session: RecorderSession; readonly recorder: RecorderState }) {
+  if (session.documents === undefined || session.starting || recorder.busy) return null;
+  return (
+    <button
+      type="button"
+      className={`${QUIET_BUTTON} shrink-0`}
+      onClick={() => {
+        recorder.services.flow.finish();
+        session.startScript();
+      }}
+    >
+      New script
+    </button>
+  );
+}
+
+function ViewTabs({ session, recorder }: { readonly session: RecorderSession; readonly recorder: RecorderState }) {
+  // Recording closes the other views and holds the script where it is.
+  const locked = recorder.busy;
+  const current = recorder.holding ? 'record' : session.view;
+  return (
+    <nav className="flex items-center gap-1" aria-label="Views">
+      {VIEWS.map(({ key, label }) => (
+        <button
+          key={key}
+          type="button"
+          aria-current={current === key ? 'true' : undefined}
+          disabled={locked && key !== 'record'}
+          title={locked && key !== 'record' ? 'Stop the recording first' : undefined}
+          onClick={() => {
+            // Leaving a take that has stopped is the same as Done.
+            if (key !== 'record') recorder.services.flow.finish();
+            session.showView(key);
+          }}
+          // The tab you are on is underlined, and the others fill on hover: a
+          // filled tab and a hovered tab are the same rectangle, so a pointer
+          // left resting on the next one reads as if it were the open view.
+          className={
+            current === key
+              ? 'rounded-sm px-1.5 py-0.5 text-xs font-medium text-foreground underline decoration-primary decoration-2 underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+              : QUIET_BUTTON
+          }
+        >
+          {key === 'pickups' && session.openCount > 0 ? `${label} (${session.openCount})` : label}
+        </button>
+      ))}
+    </nav>
+  );
+}
+
+function SaveWord({ session }: { readonly session: RecorderSession }) {
+  const saveWord = session.save.kind === 'saving' ? 'Saving…' : session.save.kind === 'saved' ? 'Saved' : '';
+  return (
+    <p className="ml-auto text-xs text-muted-foreground" data-testid="astrid-recorder-save">
+      {saveWord}
+    </p>
+  );
+}
+
+/**
+ * Lens view's one bar at the bottom. The stage on screen puts its own controls into the slot
+ * (status and times, Previous, Next, Stop, the picture's buttons); after them come the
+ * script, the views, New script and the save word, which are left out while a take is under
+ * way, and the way out, which never is. What the panel has to say sits above the bar.
+ */
+function LensBar({
+  session,
+  recorder,
+  fullscreen,
+  notices,
+  setSlot,
+}: {
+  readonly session: RecorderSession;
+  readonly recorder: RecorderState;
+  readonly fullscreen: PanelRenderProps['fullscreen'];
+  readonly notices: ReactNode;
+  readonly setSlot: (slot: HTMLElement | null) => void;
+}) {
+  const busy = recorder.busy;
+  return (
+    <footer className="flex shrink-0 flex-col border-t border-border bg-background" data-testid="astrid-recorder-lens-bar">
+      {notices === null ? null : <div className="max-h-[28vh] shrink-0 overflow-y-auto">{notices}</div>}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
+        <div ref={setSlot} className="contents" />
+        {busy ? null : (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1" style={{ order: 3 }}>
+            <ScriptPicker session={session} recorder={recorder} className="min-w-0 max-w-[16rem]" />
+            <NewScriptButton session={session} recorder={recorder} />
+            {session.script === null ? null : <ViewTabs session={session} recorder={recorder} />}
+            <SaveWord session={session} />
+          </div>
+        )}
+        <button
+          type="button"
+          style={{ order: 4 }}
+          className="ml-auto rounded-sm border border-border px-3 py-1.5 text-sm text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onClick={() => fullscreen?.exit()}
+        >
+          Leave lens view
+        </button>
+      </div>
+    </footer>
+  );
+}
+
+/**
+ * What lens view needs from the panel: whether the host can give one, whether the panel is in it,
+ * what the person chose last time, and where the stage's controls go. Leaving it any way but the
+ * button, between takes, is a choice too; leaving it in the middle of a take is not.
+ */
+function useLensView(
+  recorder: RecorderState,
+  fullscreen: PanelRenderProps['fullscreen'],
+  bare: boolean,
+): { readonly value: LensValue; readonly setSlot: (slot: HTMLElement | null) => void } {
+  const store = recorder.services.lens;
+  const [choice, setChoice] = useState<LensChoice>(() => store.load());
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  const latest = useRef({ choice, fullscreen });
+  latest.current = { choice, fullscreen };
+
+  const remember = useCallback(
+    (change: Partial<LensChoice>) => {
+      const next = { ...latest.current.choice, ...change };
+      latest.current = { ...latest.current, choice: next };
+      setChoice(next);
+      store.save(next);
+    },
+    [store],
+  );
+
+  const enter = useCallback(() => {
+    remember({ lens: true });
+    latest.current.fullscreen?.enter({ bare: true });
+  }, [remember]);
+  const leave = useCallback(() => {
+    remember({ lens: false });
+    latest.current.fullscreen?.exit();
+  }, [remember]);
+  const setVisibility = useCallback((visibility: number) => remember({ visibility }), [remember]);
+
+  const wasBare = useRef(false);
+  const busy = recorder.busy;
+  useEffect(() => {
+    if (wasBare.current && !bare && !busy && latest.current.choice.lens) remember({ lens: false });
+    wasBare.current = bare;
+  }, [bare, busy, remember]);
+
+  const canEnter = fullscreen !== undefined;
+  const value = useMemo<LensValue>(
+    () => ({ bare, canEnter, wanted: choice.lens, enter, leave, visibility: choice.visibility, setVisibility, slot: bare ? slot : null }),
+    [bare, canEnter, choice, enter, leave, setVisibility, slot],
+  );
+  return { value, setSlot };
 }
 
 /**
@@ -317,13 +474,13 @@ function Orphans({ session }: { readonly session: RecorderSession }) {
   );
 }
 
-function Messages({ session }: { readonly session: RecorderSession }) {
+function Messages({ session, problemsOnly = false }: { readonly session: RecorderSession; readonly problemsOnly?: boolean }) {
   // Nothing was read at all, so the person is told that the editor is not answering
   // rather than left with the panel's own vocabulary for it.
   const notAnswering = session.summaries === null && session.problems.length > 0;
   return (
     <>
-      {session.notice === null ? null : (
+      {problemsOnly || session.notice === null ? null : (
         <p className="px-3 pt-2 text-xs leading-relaxed text-muted-foreground" data-testid="astrid-recorder-notice">
           {session.notice}
         </p>
@@ -382,6 +539,8 @@ function Content({
   if (session.view === 'rehearse') {
     return (
       <RehearseView
+        recorder={recorder}
+        person={scope?.person}
         script={session.script}
         visible={session.visible}
         big={big}
