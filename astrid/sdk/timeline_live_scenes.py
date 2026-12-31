@@ -158,8 +158,9 @@ def live_scene_objects(timeline: object) -> dict[str, LiveSceneObject]:
     root = timeline.get(STRUCTURE_KEY) or timeline if isinstance(timeline, Mapping) else None
     if not isinstance(root, Mapping):
         return {}
-    shots = root.get("shots") if isinstance(root.get("shots"), Mapping) else {}
-    placements = root.get("placements") if isinstance(root.get("placements"), list) else []
+    raw_shots, raw_placements = root.get("shots"), root.get("placements")
+    shots: Mapping[Any, Any] = raw_shots if isinstance(raw_shots, Mapping) else {}
+    placements: list[Any] = raw_placements if isinstance(raw_placements, list) else []
     sources: list[tuple[str, list[Any]]] = [("parent.clips", _parent_clips(root.get("parent"), "parent"))]
     for shot_id in dict.fromkeys(str(row.get("shot_id")) for row in placements if isinstance(row, Mapping)):
         shot = shots.get(shot_id)

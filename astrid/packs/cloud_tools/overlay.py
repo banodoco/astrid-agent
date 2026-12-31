@@ -54,7 +54,6 @@ from typing import Any, Callable, Mapping
 from astrid.core.foundation.hash import canonical_json_digest, sha256_file
 from astrid.packs.cloud_tools.pinning import (
     CONSTRAINTS_PATH,
-    PROTECTED_NAMES,
     REFUSED_NAMES,
     SKIPPED_NAMES,
     requirements_filter_command,

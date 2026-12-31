@@ -447,7 +447,12 @@ def _audio_filter(
         effective_gain,
     )
 
-    def frame_sample(frame: int) -> int:
+    def frame_sample(frame: float) -> int:
+        """The sample one frame index maps to.
+
+        A host-sliced clip advances by whole timeline frames at its own speed, so its
+        source index can land between source frames; the index is a number, not a count.
+        """
         return math.floor(frame * rate / fps + 0.5)
 
     at = clip_start_frame(clip, fps)
@@ -463,7 +468,7 @@ def _audio_filter(
     # original clip's end rather than the slice's.
     phase = _slice_phase(clip, original, fps)
     lead = 0  # source samples read before the cut, to be dropped after the tempo stage
-    if phase is None:
+    if phase is None or original is None:
         start_sample = frame_sample(math.floor(source_from * fps + 0.5))
         stop_sample = frame_sample(math.floor((source_from + source_span) * fps + 0.5))
     else:

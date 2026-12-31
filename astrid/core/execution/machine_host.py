@@ -11,13 +11,18 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from runtime_protocol.dirfd import filesystem
 
 from .host_errors import HostCancelled, HostError
 from .machine_attempts import SQLiteMachineAttemptJournal, SubmissionUncertain
 from .machine_run import MachineAttempt, MachineRunError
+
+if TYPE_CHECKING:
+    # Annotation-only: ``placement`` is imported where it is used so the host can run
+    # without loading the generation SDK.
+    from astrid.core.generation.placement import PaidCallApproval
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -120,8 +125,8 @@ def _check_paid_job(job, task_data, metadata):
         if paid_submission_pending(job.policy["approval_ref"], attempt=attempt):
             raise SubmissionUncertain(f"{exc} with an outstanding provider call") from exc
         raise HostError(str(exc)) from exc
-    for field, dimension in _APPROVAL_IDENTITY:
-        if getattr(approval, field) != getattr(attempt, field):
+    for attribute, dimension in _APPROVAL_IDENTITY:
+        if getattr(approval, attribute) != getattr(attempt, attribute):
             raise _paid_mismatch(dimension)
     if approval.request_sha256 != request:
         raise _paid_mismatch("build or inputs")
@@ -144,8 +149,8 @@ class _PaidCallJournal(SQLiteMachineAttemptJournal):
                 approval = PaidCallApproval.read(self._approval_ref)
             except ValueError as exc:
                 raise HostError(str(exc)) from exc
-            for field, dimension in _APPROVAL_IDENTITY:
-                if getattr(approval, field) != getattr(attempt, field):
+            for attribute, dimension in _APPROVAL_IDENTITY:
+                if getattr(approval, attribute) != getattr(attempt, attribute):
                     raise _paid_mismatch(dimension)
             return approval
 
@@ -244,6 +249,17 @@ def admit_paid_script_call(*, approval_ref: str, project_id: str, provider_bindi
     ).read_approval(excluded_roots=excluded_roots)
 
 
+# Every failure the host's own POST path can hand back once the submit slot is held: its own
+# refusals and the transport's own classification (``AstridError`` and ``HostError`` are
+# ``RuntimeError``s), the sockets, TLS sessions and pipes it opens, the payload and response
+# handling that can refuse it, an HTTP client it cannot import, and a provider error it did
+# not classify. The slot is the guard's boundary, so each one is an uncertain submission and
+# never a retry.
+_UNCERTAIN_POST_FAILURES: tuple[type[BaseException], ...] = (
+    RuntimeError, OSError, ImportError, ValueError, TypeError, KeyError,
+)
+
+
 class PaidScriptCallGuard:
     """Let a paid script post exactly once per approval, then never again.
 
@@ -320,7 +336,7 @@ class PaidScriptCallGuard:
             # a lost claim, an approval that no longer matches. A custody decision made
             # before any request leaves, never an uncertain submission.
             raise
-        except Exception as exc:
+        except _UNCERTAIN_POST_FAILURES as exc:
             # The submit slot is already held, so this attempt can never be retried: the
             # handler failed somewhere at or after the transport boundary — building its
             # client included — and the provider may have accepted the call. Only the type
@@ -437,7 +453,6 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
     from astrid.core.contracts.errors import AstridError
     from astrid.core.foundation.paths import REPO_ROOT
     from astrid.sdk.execution_receipt import NOT_FETCHED, RESET_FAILED, SETTLED
-
 
     from . import phase_timing
     from .machine_run import MachineRunCancelled, run_on_machine

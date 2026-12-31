@@ -386,11 +386,20 @@ def _darwin_custody_channel() -> socket.socket:
 _INCOMPLETE: Any = object()
 
 
+# Custody work is best-effort: a launch-scope refusal, a peer exchange, a runtime module that is
+# not installed, a missing identity field and a failing log sink are each reported, and none may
+# stop the launch, the wait or the cleanup that owns the process. These are the failures those
+# steps hand back.
+_CUSTODY_FAILURES: tuple[type[BaseException], ...] = (
+    ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError,
+)
+
+
 def _report_custody(message: str, *args: Any, exc_info: bool = False) -> None:
     """Log a custody diagnostic; a failing log sink must never stop a rejection or cleanup."""
     try:
         logging.getLogger(__name__).warning(message, *args, exc_info=exc_info)
-    except Exception:
+    except _CUSTODY_FAILURES:
         pass
 
 
@@ -659,7 +668,7 @@ def spawn_foreground_scope(launch, argv, **kwargs):
                            process=process, scope=True)
                 setattr(process, "_astrid_darwin_peer", peer)
                 os.write(writer, b"G")
-            except Exception as exc:
+            except _CUSTODY_FAILURES as exc:
                 _report_custody("Darwin task scope gate refused for pid %s (reason=%s)", process.pid,
                                 exc.reason if isinstance(exc, _CustodyRefusal) else type(exc).__name__, exc_info=True)
             return process
@@ -703,7 +712,7 @@ def track_owned_helper(process: subprocess.Popen, tracked: set[subprocess.Popen]
     """
     try:
         admit_darwin_custody_helper(process)
-    except Exception as exc:
+    except _CUSTODY_FAILURES as exc:
         _report_custody("Darwin custody admission refused for pid %s (reason=%s)", process.pid,
                         exc.reason if isinstance(exc, _CustodyRefusal) else type(exc).__name__, exc_info=True)
     finally:

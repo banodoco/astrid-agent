@@ -346,14 +346,23 @@ def _token_from_application_credentials(path: str) -> VertexAccessToken | None:
         return None
     try:
         import google.auth
+        from google.auth.exceptions import GoogleAuthError
         from google.auth.transport.requests import Request
-
+    except ImportError as exc:
+        raise VertexAuthError(
+            f"Vertex application credentials could not be read ({type(exc).__name__})",
+            code="vertex_auth_failed",
+            fix="Install google-auth, or provide GOOGLE_CLOUD_ACCESS_TOKEN.",
+        ) from None
+    try:
         credentials, _project = google.auth.load_credentials_from_file(
             str(credentials_path), scopes=[_CLOUD_PLATFORM_SCOPE]
         )
         credentials.refresh(Request())
         token = credentials.token
-    except Exception as exc:  # google-auth raises many unrelated types
+    except (GoogleAuthError, OSError, TypeError, ValueError) as exc:
+        # google-auth reports every failure of the credential file, its scopes and the refresh
+        # transport under its own error family, alongside the file and JSON errors it reads.
         raise VertexAuthError(
             f"Vertex application credentials could not mint an access token ({type(exc).__name__})",
             code="vertex_auth_failed",

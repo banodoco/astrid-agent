@@ -780,6 +780,13 @@ def _staged_usage(roots: tuple[Path, ...], files: tuple[Path, ...]) -> tuple[int
     return total, entries
 
 
+# What one monitor sample can fail with: the process and staging filesystem refuse it
+# (``OSError``), the foreground wait loses its custody (``RuntimeError``), or the limits and
+# records it was handed do not describe a measurement (``TypeError``, ``ValueError``). A
+# monitor that cannot run must never leave the child unobserved, so each one is a breach.
+_MONITOR_FAILURES: tuple[type[BaseException], ...] = (OSError, RuntimeError, TypeError, ValueError)
+
+
 class _Watchdog:
     """Polls the child's memory and the staging area independently of ``post_handler``.
 
@@ -827,7 +834,7 @@ class _Watchdog:
             return True
         try:
             breach = self._evaluate(sample_memory)
-        except Exception:  # a monitor that cannot run must never leave the child unobserved
+        except _MONITOR_FAILURES:  # a monitor that cannot run must never leave the child unobserved
             breach = ScriptExecutionError("sandbox monitoring failed; failing closed")
         if breach is None:
             return False

@@ -265,7 +265,6 @@ def _bounded_commit_summary(shown, parsed):
     commands that read the accepted revision back.
     """
     import shlex
-    from dataclasses import replace
 
     from astrid.core.receipts.contract import CommandReceipt
     from astrid.sdk.contracts import DomainResult
@@ -401,7 +400,6 @@ def _minimal_preview(shown):
 def _minimal_acceptance(shown, parsed, identity, *, sealed=True):
     """The smallest honest acceptance: the accepted identity, and its receipt if it fits whole."""
     import shlex
-    from dataclasses import replace
 
     from astrid.core.receipts.contract import CommandReceipt
     from astrid.sdk.contracts import DomainResult

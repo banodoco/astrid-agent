@@ -14,8 +14,8 @@ from astrid.core.timeline.asset_dimensions import canonicalize_asset_dimensions
 from astrid.core.timeline.authoring_bundle import compile_authoring_candidate
 from astrid.sdk.timeline._common import TimelineEditError
 from astrid.sdk.timeline.units import LIVE_SCENE
-from astrid.sdk.timeline_live_scenes import live_scene_objects, publication_scene_objects
 from astrid.sdk.timeline_duplicate import _copy_source, copy_content, id_map
+from astrid.sdk.timeline_live_scenes import live_scene_objects, publication_scene_objects
 from astrid.sdk.timeline_restructure import STRUCTURE_KEY
 
 FORMAT = "astrid.timeline/1"

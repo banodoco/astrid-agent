@@ -2420,7 +2420,7 @@ class GenerationFacade:
             client=client, task_id=result.kernel_task_id)
 
     @staticmethod
-    def _script_approval_fix(spec: Any, project: str) -> list[dict[str, Any]]:
+    def _script_approval_fix(spec: Any, project: str) -> builtins.list[dict[str, Any]]:
         return [{'scope': 'read_only', 'details': {
             'who': 'human',
             'action': ('Have the operator approve this exact call as '
@@ -3309,7 +3309,7 @@ class GenerationFacade:
     @staticmethod
     def _resolve_managed_operation(*, execution: str, model: str | None, mode: str | None,
                                    modality: str, expect: str | None, registry: Any,
-                                   project_root: Any, extra_pack_roots: tuple[str, ...]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                                   project_root: Any, extra_pack_roots: tuple[str, ...]) -> tuple[dict[str, Any], builtins.list[dict[str, Any]]]:
         """Bind one explicitly selected managed operation: ``(operation, compatible operations)``.
 
         The selected backend's own declaration supplies its provider credential

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -183,7 +183,11 @@ def execute_host_script_job(
     and the canonical ``manifest.json`` are already in ``output_root``.
     """
     from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
-    from astrid.core.execution.machine_host import AdmittedScriptCall, PaidScriptCallGuard, admit_paid_script_call
+    from astrid.core.execution.machine_host import (
+        AdmittedScriptCall,
+        PaidScriptCallGuard,
+        admit_paid_script_call,
+    )
     from astrid.core.execution.machine_run import MachineAttempt
     from astrid.core.foundation.hash import validate_digest
     from astrid.core.generation.backends.vertex import (
@@ -192,7 +196,11 @@ def execute_host_script_job(
         vertex_generate_content_url,
         vertex_script_price_ceiling_usd_micros,
     )
-    from astrid.core.generation.script import MAX_SCRIPT_BYTES, SUPPORTED_SCRIPT_PROVIDERS, script_provider_binding
+    from astrid.core.generation.script import (
+        MAX_SCRIPT_BYTES,
+        SUPPORTED_SCRIPT_PROVIDERS,
+        script_provider_binding,
+    )
 
     for name, value in (("project", project_id), ("task", task_id), ("attempt", attempt_id)):
         if not isinstance(value, str) or not value.strip():
@@ -294,6 +302,12 @@ class ScriptJobMixin:
 
     _script_http_client_factory: Callable[..., Any] | None = None
     _script_token_provider: Callable[[], Any] | None = None
+    # Supplied by the host this mixin is mixed into (``GenericPackHost``): the envelope it
+    # resolves pack credentials from, and the registry hooks that own every helper process
+    # this job spawns, so nothing it starts outlives the host.
+    credential_source: Mapping[str, str]
+    _track_process: Callable[[Any], None]
+    _untrack_process: Callable[[Any], None]
 
     def _run_script_job(
         self, record: Any, inputs: Mapping[str, Any], output_root: Path, attempt: Path, *,
@@ -322,7 +336,8 @@ class ScriptJobMixin:
                 self.credential_source, "GOOGLE_CLOUD_ACCESS_TOKEN",
                 explicit=getattr(self, "_credential_source_is_explicit", False))
             if credential:
-                token_provider = lambda: VertexAccessToken(token=credential, source="host_credential_source")
+                def token_provider() -> VertexAccessToken:
+                    return VertexAccessToken(token=credential, source="host_credential_source")
         result = execute_host_script_job(
             project_id=identity.get("project_id"), task_id=identity.get("task_id"),
             attempt_id=identity.get("attempt_id"), fence=identity.get("fence"), inputs=inputs,
