@@ -9,7 +9,7 @@ import pytest
 from astrid.sdk.timeline.prepared_scene import parse_prepared_scene
 
 REPO = Path(__file__).resolve().parents[3]
-WORLD = REPO / "astrid" / "packs" / "rendering" / "worlds" / "lantern-valley"
+WORLD = REPO / "astrid" / "packs" / "threejs_worlds" / "worlds" / "lantern-valley"
 
 
 # Default-off ``pack_build_tools`` lane (tests/lanes.py): needs Node plus the world's three/esbuild
