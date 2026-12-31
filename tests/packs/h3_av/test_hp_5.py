@@ -155,6 +155,75 @@ def test_a_loop_provider_in_a_pass_must_declare_its_workload():
     assert row['planned']['windows'] == 3 and row['planned']['model_calls'] == 11
 
 
+def _media_document(*, time_map='preserves', at='init', workload=WORKLOAD, name='fixture.media'):
+    fields = {'sockets': ['media'], 'actions': [], 'lowerings': [],
+              'media': {'wire_type': 'IMAGE', 'at': at, 'time_map': time_map, 'exactness': 'exact'},
+              **({'workload': workload} if workload else {})}
+    return {'providers': [{'id': name, 'fields': fields}], 'selected': [name], 'footprints': {}}
+
+
+def test_a_pass_reading_a_stretched_pass_is_bounded_and_consented_before_claim(tmp_path, monkeypatch):
+    ceiling = {'max_frames': 345, 'max_model_calls': 12}
+    third = {'id': 'pass-3', 'init': {'pass': 'pass-2', 'output': 'latent'}}
+    record = [*passes(budget=ceiling), third]
+    with pytest.raises(CompilationError, match='pass-3: pass reads pass-2, whose length is stretched, so the pass '
+                                               'length is unbounded; declare budget.max_frames'):
+        planned(tmp_path, monkeypatch, record)
+    budget = planned(tmp_path / 'ok', monkeypatch, [*passes(budget=ceiling), {**third, 'budget': {'max_frames': 345,
+                                                                                               'max_model_calls': 8}}])
+    row = budget['passes'][2]
+    assert row['planned']['frames'] == 345 and row['declared'] is True
+    assert budget['consent']['ceilings']['pass-3'] == {'max_frames': 345, 'max_model_calls': 8}
+    # a ceiling below the one inherited is refused, not silently shrunk
+    with pytest.raises(CompilationError, match=r'pass-3: planned 345 frames exceed the consented ceiling of 100'):
+        planned(tmp_path / 'low', monkeypatch, [*passes(budget=ceiling), {**third, 'budget': {'max_frames': 100,
+                                                                                            'max_model_calls': 8}}])
+
+
+def test_a_pass_reading_an_unstretched_pass_keeps_the_ordinary_frame_count():
+    document = _media_document(workload=None)
+    declared = resolve_declared_passes([{'id': 'pass-1'}, {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}},
+                                        {'id': 'pass-3', 'init': {'pass': 'pass-2', 'output': 'latent'}}], {'steps': 8})
+    rows = plan_pass_budgets(declared, document, frames=39)['passes']
+    assert [row['planned']['frames'] for row in rows] == [39, 39, 39]
+
+
+def test_a_media_transform_that_emits_a_time_map_needs_a_ceiling():
+    document = _media_document(time_map='emits')
+    record = [{'id': 'pass-1'}, {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'}}]
+    with pytest.raises(ValueError, match='pass-2: media transform fixture.media emits a time map, so the pass length '
+                                         'is unbounded; declare budget.max_frames'):
+        plan_pass_budgets(resolve_declared_passes(record, {'steps': 8}), document, frames=39)
+    record[1]['budget'] = {'max_frames': 100, 'max_model_calls': 20}
+    row = plan_pass_budgets(resolve_declared_passes(record, {'steps': 8}), document, frames=39)['passes'][1]
+    assert row['planned']['frames'] == 100 and row['ceiling'] == {'max_frames': 100, 'max_model_calls': 20}
+    # named by the pass, it bounds that pass only
+    named = [{'id': 'pass-1'}, {'id': 'pass-2', 'providers': ['fixture.media']}]
+    with pytest.raises(ValueError, match='pass-2: media transform fixture.media emits a time map'):
+        plan_pass_budgets(resolve_declared_passes(named, {'steps': 8}), {**document, 'footprints': {
+            'fixture.media': {'cost': 0}}}, frames=39)
+    # a transform that keeps the clock stretches nothing
+    plain = plan_pass_budgets(resolve_declared_passes(record[:1] + [{'id': 'pass-2', 'init': record[1]['init']}], {'steps': 8}),
+                              _media_document(), frames=39)
+    assert plain['passes'][1]['planned']['frames'] == 39
+
+
+def test_a_media_transform_workload_is_counted_in_sources_and_totals():
+    document = _media_document(at='after_decode')
+    record = [{'id': 'pass-1'}, {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'}}]
+    budget = plan_pass_budgets(resolve_declared_passes(record, {'steps': 8}), document, frames=39)
+    first, last = budget['passes']
+    # runs once, after the final decode
+    assert first['sources'] == []
+    assert last['sources'] == [{'provider': 'fixture.media', 'for': 'pass pass-2',
+                                'workload': {key: WORKLOAD[key] for key in WORKLOAD}}]
+    assert last['planned'] == {'frames': 39, 'windows': 2, 'model_calls': 10, 'pixels': 39 * 100 * 2,
+                               'tiles': 39 * 4 * 2, 'scratch_bytes': 1000}
+    assert budget['totals']['windows'] == 2 and budget['totals']['model_calls'] == 18
+    init = plan_pass_budgets(resolve_declared_passes(record, {'steps': 8}), _media_document(), frames=39)
+    assert [len(row['sources']) for row in init['passes']] == [0, 1]
+
+
 def _costed(cost, *, steps):
     """One pass naming one provider whose footprint declares ``cost`` evaluations per job step."""
     provider = _socket_provider('loop')
