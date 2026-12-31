@@ -437,7 +437,9 @@ describe('a recording that was cut off mid-write', () => {
       const copy = b.slice();
       const seg = nodes(copy, 0, copy.length).find((n) => n.id === ID.segment)!;
       copy.fill(0, seg.start + 4, seg.dataStart);
-      for (const sh of nodes(copy, seg.dataStart, seg.end).filter((n) => n.id === ID.seekHead)) copy.fill(0, sh.start, sh.end);
+      // A cut-off file still states its full Segment size, so stop where its bytes do.
+      const end = Math.min(seg.end, copy.length);
+      for (const sh of nodes(copy, seg.dataStart, end).filter((n) => n.id === ID.seekHead)) copy.fill(0, sh.start, sh.end);
       return [...copy];
     };
     expect(rewritten(out)).toEqual(rewritten(cut.subarray(0, blocks[1].end)));
