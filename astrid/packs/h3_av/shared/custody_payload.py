@@ -41,6 +41,13 @@ _SECTIONS = frozenset(CustodyPayload.__annotations__)
 _LOCATOR_KEYS = frozenset({"path", "local_path", "job_dir", "build_dir", "out_dir", "bundle", "manifest_path"})
 
 
+def _is_file_identity(value: Any) -> bool:
+    """Exactly the admitted content identity a conditioned file is bound through."""
+    return (isinstance(value, Mapping) and set(value) == {"asset", "sha256", "size"}
+            and isinstance(value["asset"], str) and isinstance(value["sha256"], str)
+            and type(value["size"]) is int)
+
+
 def canonical_bytes(document: Mapping[str, Any]) -> bytes:
     """Encode the complete version-one document without silently dropping fields.
 
@@ -64,6 +71,8 @@ def canonical_bytes(document: Mapping[str, Any]) -> bytes:
                 raise ValueError("H3 custody keys must be strings")
             if _LOCATOR_KEYS.intersection(value):
                 raise ValueError("H3 custody payload contains an unprojected locator")
+            if "bound_file" in value and not _is_file_identity(value["bound_file"]):
+                raise ValueError("H3 custody payload contains an unprojected bound file")
             for item in value.values():
                 check(item)
         elif isinstance(value, list):
@@ -252,8 +261,11 @@ def build_payload(state: Mapping[str, Any], compilation: Mapping[str, Any], *,
     # It may be added at controller publication or worker restoration; neither
     # its presence nor its filename may change the compilation's authority.
     prepared = {key: value for key, value in preparation.items() if key != "managed_source"}
-    selected = preparation["job"]["contribution_snapshot"]["document"].get("asset_bindings", {})
-    if any(receipt["kind"] == "library" for receipt in selected.values()):
+    # Every conditioning measurement binds its admitted prepared file by content
+    # identity. A bare locator here would let the directory that happened to
+    # prepare these bytes decide the commitment, so the same bytes in the
+    # controller's and the worker's scratch trees must project identically.
+    if prepared.get("conditioning_measurements"):
         occurrences = {row["occurrence"]: row for row in preparation["occurrence_bindings"]}
         prepared_assets = {row["asset"]: row for row in assets if row.get("status") == "resolved"}
         measurements = []

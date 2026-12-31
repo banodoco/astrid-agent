@@ -45,7 +45,7 @@ def test_permission_bytes_and_associations_affect_commitment(payload, field):
     assert payload_digest(changed) != payload_digest(payload)
 
 
-@pytest.mark.parametrize("change", ["missing", "extra", "locator", "nan"])
+@pytest.mark.parametrize("change", ["missing", "extra", "locator", "bound_file", "nan"])
 def test_incomplete_or_unprojected_document_is_rejected(payload, change):
     if change == "missing":
         del payload["mask_schedule"]
@@ -53,7 +53,18 @@ def test_incomplete_or_unprojected_document_is_rejected(payload, change):
         payload["worker_digest"] = "self-consistent"
     elif change == "locator":
         payload["permission_assets"][0]["path"] = "/worker/mask.png"
+    elif change == "bound_file":
+        payload["resolved_job"]["bound_file"] = "/worker/look.png"
     else:
         payload["resource_estimate"]["bytes"] = float("nan")
+    with pytest.raises(ValueError):
+        canonical_bytes(payload)
+
+
+def test_a_projected_bound_file_identity_is_accepted(payload):
+    """A conditioned file is bound by admitted content identity, not by a locator."""
+    payload["resolved_job"]["bound_file"] = {"asset": "image_ref", "sha256": "a" * 64, "size": 3042}
+    assert b"image_ref" in canonical_bytes(payload)
+    payload["resolved_job"]["bound_file"]["size"] = "3042"
     with pytest.raises(ValueError):
         canonical_bytes(payload)
