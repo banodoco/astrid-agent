@@ -1,0 +1,112 @@
+# The pack_build_tools lane on a hosted runner. tests/lanes.py declares it manual with no CI job, because it needs
+# Node and an esbuild binary pinned by the lock; nothing here comes from PATH, and both tools come from the public
+# registry at the versions the lock names (esbuild 0.27.7, the release pin).
+#
+# This is what proves the lock's singleton list with a real build: a pack panel's `react-dom` import is admitted only
+# when the lock maps every locked singleton, so a six-entry lock fails closed ("Singleton module lock is incomplete").
+# The test builds one rendering pack entry with the pinned builder and asserts nothing else.
+#
+#   gh workflow run pack-build-tools.yml --repo banodoco/astrid-agent --ref release/19/recorder-and-pack-kit \
+#     [-f ref=refs/heads/<branch>]
+name: Pack build tools lane
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Optional branch ref (refs/heads/...); default is the selected workflow ref"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  pack-build-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Validate requested ref
+        id: ref
+        env:
+          REQUESTED_REF: ${{ inputs.ref }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          if [ -n "$REQUESTED_REF" ]; then
+            case "$REQUESTED_REF" in refs/heads/*) ;; *) exit 1 ;; esac
+            git check-ref-format "$REQUESTED_REF"
+            echo "ref=$REQUESTED_REF" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$EVENT_SHA" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # The lock names a Node path, its version and its sha256, and the esbuild binary beside an unmodified
+      # lib/main.js; the lane's tests check all three, so anything but these exact tools fails rather than skips.
+      - name: Install the pinned esbuild and record the tool paths
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/pack-build-tools" esbuild@0.27.7
+          binary="$RUNNER_TEMP/pack-build-tools/node_modules/esbuild/bin/esbuild"
+          test -x "$binary"
+          test -f "$(dirname "$binary")/../lib/main.js"
+          test "$("$binary" --version)" = "0.27.7"
+          node_path="$(command -v node)"
+          test -x "$node_path"
+          {
+            echo "ASTRID_BUILD_TEST_NODE=$node_path"
+            echo "ASTRID_BUILD_TEST_NODE_VERSION=$(node --version | sed 's/^v//')"
+            echo "ASTRID_BUILD_TEST_ESBUILD=$binary"
+          } >> "$GITHUB_ENV"
+          {
+            echo "- Node $(node --version) at $node_path (sha256 $(sha256sum "$node_path" | cut -d' ' -f1))"
+            echo "- esbuild $("$binary" --version) at $binary (sha256 $(sha256sum "$binary" | cut -d' ' -f1))"
+            echo "- esbuild JS API $(sha256sum "$(dirname "$binary")/../lib/main.js" | cut -d' ' -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Install the Agent
+        run: |
+          python -m pip install --disable-pip-version-check --upgrade pip
+          python -m pip install --disable-pip-version-check -e '.[dev]'
+      - name: The lock the lane must match
+        run: |
+          python - <<'PY' | tee "$RUNNER_TEMP/singletons.txt"
+          import sys
+          from astrid import pack_build
+          print("locked singletons:", ", ".join(pack_build._SINGLETONS))
+          print("count:", len(pack_build._SINGLETONS))
+          sys.exit(0 if len(pack_build._SINGLETONS) == 7 else 1)
+          PY
+          {
+            echo "### The lock this run proved"
+            echo '```'
+            cat "$RUNNER_TEMP/singletons.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Run the pack_build_tools lane
+        run: |
+          set -o pipefail
+          python -m pytest -q -rA -m pack_build_tools tests/pack_builder/test_pack_build.py \
+            --junitxml="$RUNNER_TEMP/pack-build-tools.xml" 2>&1 | tee "$RUNNER_TEMP/pack-build-tools.log"
+      - name: Collect the results
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack-build-tools-artifacts"
+          for file in pack-build-tools.log pack-build-tools.xml singletons.txt; do
+            cp "$RUNNER_TEMP/$file" "$RUNNER_TEMP/pack-build-tools-artifacts/" 2>/dev/null || true
+          done
+          ls -l "$RUNNER_TEMP/pack-build-tools-artifacts"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: pack-build-tools-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pack-build-tools-artifacts
+          if-no-files-found: warn
+          retention-days: 30
