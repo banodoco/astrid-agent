@@ -490,6 +490,12 @@ def baked_manifest_command(recipe: Mapping[str, Any]) -> str:
     It runs after the engine, its packages and the Agent are installed, so the seal records
     what the image really holds: the interpreter that starts ComfyUI, the engine's own flags
     and the mount its models come from. A run reads that seal back and never re-derives it.
+
+    It is :data:`ENGINE_PYTHON`, so the ``sys.executable`` it records is the engine's own: a
+    bare ``python`` in a ``RUN`` is Modal's base interpreter, which holds none of the engine's
+    packages, and preparation starts ComfyUI with whatever this step recorded. A container
+    booted from such a seal dies on the first import (``sqlalchemy``, ``alembic``) before it
+    ever answers on its loopback port, for every job, however valid the call.
     """
     script = (
         "import sys; from pathlib import Path; "
@@ -499,7 +505,7 @@ def baked_manifest_command(recipe: Mapping[str, Any]) -> str:
         f"argv=[sys.executable, 'main.py', *{list(recipe['start_flags'])!r}])"
     )
     return (f"mkdir -p {MODELS_MOUNT} {PurePosixPath(BAKED_MANIFEST_PATH).parent} && "
-            f"python -c {shlex.quote(script)}")
+            f"{ENGINE_PYTHON} -c {shlex.quote(script)}")
 
 
 def overlay_marker_command(overlay: Mapping[str, Any]) -> str:

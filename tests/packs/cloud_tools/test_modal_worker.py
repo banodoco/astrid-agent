@@ -689,7 +689,7 @@ def test_the_build_seals_the_baked_engine_the_run_reads_back():
     """The image's last build step records the engine facts every attempt reads back."""
     recipe = modal_worker.image_recipe()
     command = modal_worker.baked_manifest_command(recipe)
-    assert command.startswith("mkdir -p /models /astrid-baked && python -c ")
+    assert command.startswith(f"mkdir -p /models /astrid-baked && {modal_worker.ENGINE_PYTHON} -c ")
     assert "\n" not in command
     assert modal_worker.BAKED_MANIFEST_PATH == "/astrid-baked/baked-engine.json"
     script = shlex.split(command)[shlex.split(command).index("-c") + 1]
@@ -745,10 +745,19 @@ def test_the_bake_step_names_a_container_interpreter_and_never_the_hosts(monkeyp
     # ``bake`` boots ComfyUI with its own ``sys.executable``: running the step under
     # ``ENGINE_PYTHON`` is what captures the engine's interpreter rather than the base one.
     assert f"{modal_worker.ENGINE_PYTHON} -m astrid.packs.cloud_tools.bake" == bake
-    # The contrast is deliberate: this script runs *inside* the container, where ``sys.executable``
-    # is that container's own interpreter, so it is quoted as data rather than resolved on the host.
-    assert "argv=[sys.executable, 'main.py'" in shlex.split(
-        modal_worker.baked_manifest_command(modal_worker.image_recipe()))[-1]
+    # The script is quoted as data rather than resolved on the host: it runs *inside* the container,
+    # where ``sys.executable`` is the interpreter the step was started with. That step names
+    # ``ENGINE_PYTHON``, so the manifest records the engine's own interpreter and not Modal's base
+    # one, which holds none of ComfyUI's packages (#6726: preparation starts the engine it names).
+    manifest_command = modal_worker.baked_manifest_command(modal_worker.image_recipe())
+    assert manifest_command.startswith(
+        f"mkdir -p /models /astrid-baked && {modal_worker.ENGINE_PYTHON} -c ")
+    assert "argv=[sys.executable, 'main.py'" in shlex.split(manifest_command)[-1]
+    # ``bake`` boots the engine with its own ``sys.executable``, and preparation starts whatever
+    # interpreter the manifest names: the two steps must be the one interpreter the image's ComfyUI
+    # was installed into, or the engine a call starts is not the engine the image sealed.
+    tokens = shlex.split(manifest_command)
+    assert tokens[tokens.index("-c") - 1] == shlex.split(bake)[0] == modal_worker.ENGINE_PYTHON
 
 
 def test_the_engine_is_its_own_venv_and_modal_s_base_interpreter_is_never_a_target(monkeypatch):
