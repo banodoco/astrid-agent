@@ -12,6 +12,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
+import shlex
 import socket
 import threading
 from pathlib import Path
@@ -186,6 +188,57 @@ class SlotPod(MachineProviderHTTP):
                     engine_recipe.load_recipe(engine, "linux-x86_64-cu130").health.required_nodes}
         self.comfy = PodComfy(set(classes) | required, self._installed_files, extra=pin_object_info())
         self._outputs = {}
+
+    def command(self, command):
+        """The pod's D2 warm-attestation CLI, run for real on a directory standing for the pod's engine root.
+
+        The base fake knows no ``astrid.packs.runpod.attestation observe`` command, which the claim
+        sends after every install; the pod's real answer for a pod holding no stamp is the observation itself.
+        """
+        observe = "/opt/astrid/bin/python -m astrid.packs.runpod.attestation observe "
+        if not command.startswith(observe):
+            return super().command(command)
+        from astrid.packs.runpod import attestation
+        self.commands.append(command)
+        request = json.loads(shlex.split(command)[-1])
+        request.pop("seconds")
+        request["root"] = str(Path(self.attempts).resolve().parent / "pod-attestation-root")
+        return 0, json.dumps(attestation.observe(**request))
+
+    def _start_generation(self, directory, detached):
+        """The detached start's first step extracts the one handoff archive into the run root; the pod does so here."""
+        import io
+        import tarfile
+        extract = re.search(r"^tar -xf (\S+) -C (\S+) \|\| exit 3$", detached, re.MULTILINE)
+        assert extract, "the detached start does not extract the job-inputs archive"
+        archive, root = extract[1], extract[2]
+        with tarfile.open(fileobj=io.BytesIO(self.files.pop(archive))) as handoff:
+            for member in handoff.getmembers():
+                if member.isreg():
+                    self.files[f"{root}/{member.name}"] = handoff.extractfile(member).read()
+        super()._start_generation(directory, detached)
+
+    def _exit(self, directory, code, stdout):
+        """A generation job's last step on the pod builds its return archive; run that real script on its run root."""
+        super()._exit(directory, code, stdout)
+        job = self.detached.get(directory)
+        if job is None:
+            return
+        import subprocess
+        import sys
+        import tempfile
+        from astrid.packs.runpod import remote_placement
+        root = job["root"]
+        self.files[f"{root}/{remote_placement.REPORT_NAME}"] = stdout
+        with tempfile.TemporaryDirectory() as scratch:
+            for path, data in self.files.items():
+                if path.startswith(root + "/"):
+                    target = Path(scratch) / path[len(root) + 1:]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+            subprocess.run([sys.executable, "-c", remote_placement._RETURN_ARCHIVE_SCRIPT, scratch], check=True, timeout=60)
+            self.files[f"{root}/{remote_placement.RETURN_ARCHIVE_NAME}"] = (
+                Path(scratch) / remote_placement.RETURN_ARCHIVE_NAME).read_bytes()
 
     def _installed_files(self):
         files = []
@@ -835,7 +888,9 @@ def test_capability_reaches_generation_on_each_target(capability, target_kind, a
         assets.write_text(json.dumps({request["media"][0]["asset"]["id"]: str(source), "source": str(source)}))
         h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
                                      / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
-        h3_classes |= _h3_built_classes(H3_REQUEST, json.loads(assets.read_text()), tmp_path)
+        registry_cache = tmp_path / "vibecomfy-registry-cache"
+        monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
+        h3_classes |= _h3_built_classes(H3_REQUEST, json.loads(assets.read_text()), tmp_path, registry_cache)
         def call(facade, controls, tmp):
             return facade.video(entry="h3", request=str(H3_REQUEST), asset_map=str(assets), **controls)
         drive = dict(extra_classes=h3_classes, call=call, machine_identity=True, h3_output=True)
@@ -901,7 +956,9 @@ def test_h3_facade_passes_its_after_outputs_job_and_the_hook_composes_the_candid
     assets_path.write_text(json.dumps(assets))
     h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
                                  / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
-    h3_classes |= _h3_built_classes(H3_REQUEST, assets, tmp_path)
+    registry_cache = tmp_path / "vibecomfy-registry-cache"
+    monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
+    h3_classes |= _h3_built_classes(H3_REQUEST, assets, tmp_path, registry_cache)
     captured = {}
 
     class Stop(Exception):
