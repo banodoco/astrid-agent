@@ -134,6 +134,9 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
         source_digest = client.media.import_file(project='demo', path=source).data['object_id']
         h3_request = json.loads(H3_REQUEST.read_text())
         h3_request['media'][0]['asset']['id'] = source_digest
+        # The shared fixture still carries the retired top-level switch (other consumers delete it
+        # themselves); request v2 now refuses it, so this seam's own copy must not send it.
+        del h3_request['continuation']
         h3_request_path = tmp_path / H3_REQUEST.name
         h3_request_path.write_text(json.dumps(h3_request))
         assets = tmp_path / 'assets.json'
