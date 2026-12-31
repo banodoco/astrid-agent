@@ -2,7 +2,7 @@
   "template": {
     "namespace": "h3",
     "name": "de-rope",
-    "purpose": "Generate a clip, then re-denoise a time-stretched copy of its fast motion and recover the real length. Needs the mainodes_derope provider pack installed and admitted by the host.",
+    "purpose": "Generate a clip, then re-denoise a time-stretched copy of its fast motion and recover the real length. Needs the mainodes_derope provider pack installed and admitted by the host. That pack is not published: it ships in this repository as a CPU proof fixture at tests/fixtures/h3_mainodes_derope/mainodes_derope.",
     "holes": [
       {
         "name": "duration",
