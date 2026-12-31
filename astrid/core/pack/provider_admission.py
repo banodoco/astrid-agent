@@ -8,6 +8,13 @@ than self-attested. ``astrid.packs.h3_av.shared.contributions`` is the
 ``h3_av.provider`` adapter over this module and keeps no admission copy of its
 own.
 
+149 `MOD-5b` absorbs the last two admission surfaces Steerable-Motion held on its
+own copy of this module: the ``conditioning_pair`` reducer socket — one pair
+lowering per pass, binding ``conditioning_a`` and ``conditioning_b`` once each
+from two distinct named branches — and projection-sourced input bindings, whose
+representation is compared with the wire type of the port they feed. Both are
+stated here and nowhere else.
+
 Two rules keep the bans honest:
 
 * **No undeclared mutating capability.** The host reports what executed through
@@ -43,8 +50,8 @@ from referencing import Registry
 from referencing.exceptions import NoSuchResource, Unresolvable
 
 API_VERSION = 1
-SOCKETS = ('actions', 'conditioning', 'model', 'guider', 'sampler_wrap', 'loop', 'media')
-EXCLUSIVE_SOCKETS = ('guider', 'loop')
+SOCKETS = ('actions', 'conditioning', 'conditioning_pair', 'model', 'guider', 'sampler_wrap', 'loop', 'media')
+EXCLUSIVE_SOCKETS = ('guider', 'loop', 'conditioning_pair')
 QUALIFIED = re.compile(r'^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*$')
 #: The generated point schemas admission reads: the write vocabulary and the
 #: library metadata contract. Their directory is the adapter's to name, since
@@ -343,12 +350,14 @@ def validate_pair_provenance(rows: Mapping[str, Any]) -> None:
                     raise ValueError(f'{kind}: model_failure pair requires observed evidence with run_reference and date') from None
 
 
-SOCKET_OUTPUTS = {'model': 'MODEL', 'conditioning': 'CONDITIONING', 'guider': 'GUIDER',
-                  'sampler_wrap': 'SAMPLER', 'loop': 'LATENT'}
+SOCKET_OUTPUTS = {'model': 'MODEL', 'conditioning': 'CONDITIONING', 'conditioning_pair': 'CONDITIONING',
+                  'guider': 'GUIDER', 'sampler_wrap': 'SAMPLER', 'loop': 'LATENT'}
 SOCKET_INPUTS = {'model': {'model'}, 'conditioning': {'conditioning'},
+                 'conditioning_pair': {'conditioning_a', 'conditioning_b'},
                  'guider': {'model', 'conditioning'}, 'sampler_wrap': {'sampler'},
                  'loop': {'guider', 'sampler', 'latent', 'sigmas', 'noise'}}
-COMPILER_PORTS = {'model': 'MODEL', 'conditioning': 'CONDITIONING', 'guider': 'GUIDER',
+COMPILER_PORTS = {'model': 'MODEL', 'conditioning': 'CONDITIONING',
+                  'conditioning_a': 'CONDITIONING', 'conditioning_b': 'CONDITIONING', 'guider': 'GUIDER',
                   'sampler': 'SAMPLER', 'latent': 'LATENT', 'sigmas': 'SIGMAS', 'noise': 'NOISE', 'length': 'INT'}
 
 
@@ -372,6 +381,174 @@ def validate_socket_value(value: Any, wire: str, label: str) -> None:
              or (wire == 'BOOLEAN' and type(value) is bool))
     if not valid:
         raise ValueError(f'{label}: literal value does not match {wire}; graph handles require a compiler source')
+
+
+# --- Projection-sourced input bindings ---------------------------------------
+#
+# 149 `MOD-5b` absorbs the projection half of Steerable-Motion's reference
+# contract here, beside the port tables it is bound to: one projection feeds one
+# input port, so its representation and that port's wire type are compared where
+# the port itself is declared. The occurrence-side contract
+# (``astrid.packs.h3_av.shared.references``) keeps its own, different notion of a
+# typed projection — a mechanism placement — and neither re-spells the other.
+
+#: The representations a projection lowers into. A port's wire type decides
+#: which of them it can carry.
+PROJECTION_OUTPUTS = ('scalar', 'string', 'asset')
+#: The whole of a projection declaration: one signal, exactly one primary
+#: reference (``follow`` or ``pinned``), the preset that lowers it and the
+#: representation it lowers into.
+PROJECTION_FIELDS = frozenset({'signal', 'follow', 'pinned', 'preset', 'output', 'asset_type'})
+#: The closed set of lowerings a projection preset may name.
+LOWERING_PRESETS = ('scalar_per_frame', 'scalar_per_group', 'constant_only', 'events_per_frame', 'custom')
+#: The frozen shape of the projected action result the host returns for a port.
+PROJECTION_RESULT_FIELDS = frozenset({'signal', 'preset', 'source_digest', 'handle', 'value'})
+#: A pinned primary reference is the source digest, never a positional index.
+_PINNED = re.compile(r'^[0-9a-f]{64}$')
+#: A typed asset names its wire type in the port vocabulary's own spelling.
+_ASSET_TYPE = re.compile(r'^[A-Z][A-Z0-9_]{0,63}$')
+
+# The refusal codes a projection binding is refused by name with.
+MALFORMED_BINDING = 'malformed_input_binding'
+MISSING_PRIMARY_REFERENCE = 'missing_primary_reference'
+POSITIONAL_OCCURRENCE_ID = 'positional_occurrence_id'
+UNKNOWN_LOWERING_PRESET = 'unknown_lowering_preset'
+UNKNOWN_PROJECTION_OUTPUT = 'unknown_projection_output'
+MISSING_ASSET_TYPE = 'missing_asset_type'
+UNEXPECTED_ASSET_TYPE = 'unexpected_asset_type'
+MISMATCHED_PROJECTION_PORT = 'mismatched_projection_port'
+DYNAMIC_BINDING_ON_SCALAR = 'dynamic_binding_on_scalar'
+
+
+def _refuse_projection(code: str, detail: str, remedy: str) -> None:
+    """One named projection refusal: its stable code, the detail, one remedy."""
+    raise ValueError(f'{code}: {detail}; {remedy}')
+
+
+def require_static_target(operation_key: str, row: Mapping[str, Any], *, is_dynamic: bool) -> dict[str, Any]:
+    """A dynamic binding sent to a scalar-only operation is refused by name (T14).
+
+    Scalar-only means a numeric value with no media components on the
+    declaration or on any provider choice of the indexed operation.
+    """
+    if (is_dynamic and row.get('schema', {}).get('type') == 'number' and not row.get('components')
+            and not any(choice['components'] for choice in row.get('choices', ()))):
+        _refuse_projection(DYNAMIC_BINDING_ON_SCALAR,
+                           f'dynamic binding sent to the scalar-only operation {operation_key}',
+                           'bind a static value, or target an operation that declares a sampling spec')
+    return {'status': 'accepted', 'operation': operation_key}
+
+
+def admit_projection_binding(owner: str, binding: Any, *, target: Mapping[str, Any] | None = None,
+                             is_dynamic: bool = False) -> dict[str, Any]:
+    """Admit a ``projection``-sourced input binding.
+
+    A projection binding is exactly ``{"projection": {...}}``. Its inner object
+    names one ``signal`` and exactly one primary reference — ``follow`` (the
+    occurrence it tracks, the default) or ``pinned`` (the source digest it is
+    frozen to) — plus the ``preset`` that lowers it and the ``output`` the preset
+    lowers into. When the caller has already resolved the operation this port
+    feeds (``target``), a dynamic binding sent to a scalar-only target is refused
+    by name (``T14``).
+    """
+    if not isinstance(binding, Mapping) or set(binding) != {'projection'}:
+        _refuse_projection(MALFORMED_BINDING, f"{owner}: a projection source is exactly {{'projection': {{...}}}}",
+                           "wrap the projection in a single 'projection' key")
+    projection = binding['projection']
+    if not isinstance(projection, Mapping):
+        _refuse_projection(MALFORMED_BINDING, f'{owner}: projection must be an object',
+                           'declare the projection as an object')
+    projection = thaw(projection)
+    unknown = sorted(set(projection) - PROJECTION_FIELDS)
+    if unknown:
+        _refuse_projection(MALFORMED_BINDING, f'{owner}: projection has unknown fields {unknown}',
+                           f'use only {sorted(PROJECTION_FIELDS)}')
+
+    signal = projection.get('signal')
+    if not isinstance(signal, str) or not signal.strip():
+        _refuse_projection(MISSING_PRIMARY_REFERENCE, f'{owner}: projection must name its signal',
+                           'name the signal this port is projected from')
+    if ('follow' in projection) == ('pinned' in projection):
+        _refuse_projection(MISSING_PRIMARY_REFERENCE,
+                           f'{owner}: projection {signal} must carry exactly one primary reference, a follow or a pinned digest',
+                           'follow the song by default, or pin the source digest explicitly')
+    if 'follow' in projection:
+        follow = projection['follow']
+        if not isinstance(follow, str) or not follow.strip() or follow.lstrip('+-').isdigit():
+            _refuse_projection(POSITIONAL_OCCURRENCE_ID,
+                               f'{owner}: projection {signal} follows {follow!r}, which is not a durable occurrence id',
+                               'name the occurrence with a durable identity, not a positional index')
+    else:
+        pinned = projection['pinned']
+        if not isinstance(pinned, str) or not _PINNED.fullmatch(pinned):
+            _refuse_projection(MISSING_PRIMARY_REFERENCE, f'{owner}: projection {signal} is not pinned to a sha256 digest',
+                               'pin the source digest as 64 lowercase hex characters')
+
+    preset = projection.get('preset')
+    if preset not in LOWERING_PRESETS:
+        _refuse_projection(UNKNOWN_LOWERING_PRESET,
+                           f'{owner}: projection {signal} declares unknown lowering preset {preset!r}',
+                           f'use one of {list(LOWERING_PRESETS)}')
+    output = projection.get('output')
+    if output not in PROJECTION_OUTPUTS:
+        _refuse_projection(UNKNOWN_PROJECTION_OUTPUT,
+                           f'{owner}: projection {signal} lowers to unknown representation {output!r}',
+                           f'use one of {list(PROJECTION_OUTPUTS)}')
+    asset_type = projection.get('asset_type')
+    if output == 'asset':
+        if not isinstance(asset_type, str) or not _ASSET_TYPE.fullmatch(asset_type):
+            _refuse_projection(MISSING_ASSET_TYPE,
+                               f'{owner}: projection {signal} lowers to a typed asset, but declares no asset_type',
+                               "name the asset's wire type, e.g. CURVE")
+    elif asset_type is not None:
+        _refuse_projection(UNEXPECTED_ASSET_TYPE,
+                           f'{owner}: projection {signal} declares asset_type {asset_type!r} but lowers to {output}',
+                           'drop asset_type, or lower to an asset')
+
+    if target is not None:
+        require_static_target(f'{target["operation"]}@{target["version"]}', target, is_dynamic=is_dynamic)
+    return {'status': 'accepted', 'binding': {'projection': projection}, 'output': output}
+
+
+def mismatched_projection_port(owner: str, projection: Mapping[str, Any], port_wire: str) -> dict[str, Any]:
+    """A projection must lower into a representation its port's wire type carries."""
+    output = projection['output']
+    if output == 'scalar':
+        matches = port_wire in ('FLOAT', 'INT')
+    elif output == 'string':
+        matches = port_wire == 'STRING'
+    else:
+        matches = projection.get('asset_type') == port_wire
+    if not matches:
+        _refuse_projection(MISMATCHED_PROJECTION_PORT,
+                           f'{owner}: a {output} projection cannot feed a {port_wire} port',
+                           "lower the projection into the port's declared representation")
+    return {'status': 'accepted', 'output': output, 'port': port_wire}
+
+
+def _validate_pair_record(label: str, row: Mapping[str, Any], ports: Mapping[str, str]) -> None:
+    """One reducer takes exactly A and B, each once, from two distinct named branches."""
+    pair = row.get('pair')
+    if (not isinstance(pair, Mapping) or set(pair) != {'a', 'b'}
+            or not all(isinstance(pair[key], str) and pair[key].strip() for key in ('a', 'b'))):
+        raise ValueError(f'{label}: conditioning_pair requires pair.a and pair.b branch ids')
+    if pair['a'] == pair['b']:
+        raise ValueError(f"{label}: duplicate pair target {pair['a']}; the pair needs two distinct branches")
+    sources = [binding['source'] for binding in row['inputs'].values() if 'source' in binding]
+    if len(row['inputs']) != 2 or sorted(sources) != ['conditioning_a', 'conditioning_b']:
+        raise ValueError(f'{label}: conditioning_pair binds conditioning_a and conditioning_b once each, on two ports')
+    report = row.get('report')
+    if report is not None and (report not in row['outputs'] or report == row['output']
+                               or ports[report] != 'STRING'):
+        raise ValueError(f'{label}: report must name one declared STRING output other than the joined conditioning')
+
+
+def pair_lowering(fields: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The one data-only pair reducer a provider declares, or ``None``."""
+    rows = [row for row in fields.get('lowerings', ()) if row['socket'] == 'conditioning_pair']
+    if len(rows) > 1:
+        raise ValueError('two conditioning_pair lowerings in one pass')
+    return rows[0] if rows else None
 
 
 def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
@@ -444,6 +621,9 @@ def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
                 raise ValueError(f'{label}.{port}: parameter is not declared in parameters_schema.properties')
             elif 'value' in binding:
                 validate_socket_value(binding['value'], ports[port], f'{label}.{port}')
+            elif 'projection' in binding:
+                admit_projection_binding(f'{label}.{port}', binding)
+                mismatched_projection_port(f'{label}.{port}', binding['projection'], ports[port])
         if (not SOCKET_INPUTS[socket].issubset(supplied)
                 or supplied - SOCKET_INPUTS[socket] - ({'length'} if socket == 'loop' else set())):
             raise ValueError(f'{label}: {socket} requires exactly compiler inputs {sorted(SOCKET_INPUTS[socket])}')
@@ -459,6 +639,10 @@ def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
                 raise ValueError(f'{label}: a branch selector requires per_branch conditioning')
         elif 'stage' in row or 'branch' in row:
             raise ValueError(f'{label}: only conditioning lowerings select a branch stage')
+        if socket == 'conditioning_pair':
+            _validate_pair_record(label, row, ports)
+        elif 'pair' in row or 'report' in row:
+            raise ValueError(f'{label}: only a conditioning_pair lowering names a pair or report')
     for claim in fields.get('mask_claims', ()):
         clock = fields.get('clocks', {}).get(claim['during'], {})
         if (claim['during'] not in parameters or clock.get('clock') != 'mask_time'

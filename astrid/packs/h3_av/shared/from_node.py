@@ -40,9 +40,24 @@ COMMIT = re.compile(r'^[0-9a-f]{40}$')
 #: A ComfyUI node class is an ordinary Python class name.
 CLASS = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
-#: ComfyUI handle type -> H3 socket, read from the frozen point rather than
-#: re-spelled. The two media handles have their own socket the point names.
-WIRE_SOCKETS: dict[str, str] = {wire: socket for socket, wire in SOCKET_OUTPUTS.items()}
+
+def _wire_sockets(outputs: Mapping[str, str]) -> dict[str, str]:
+    """ComfyUI handle type -> the first H3 socket the point declares it on.
+
+    Two sockets may name one wire — the ``conditioning`` socket and the
+    ``conditioning_pair`` reducer both carry ``CONDITIONING`` — and a drafted
+    handle is the generic one, so the earliest declaration owns the wire type
+    rather than whichever happens to be written last.
+    """
+    resolved: dict[str, str] = {}
+    for socket, wire in outputs.items():
+        resolved.setdefault(wire, socket)
+    return resolved
+
+
+#: The wiring table, read from the frozen point rather than re-spelled. The two
+#: media handles have their own socket the point names.
+WIRE_SOCKETS: dict[str, str] = _wire_sockets(SOCKET_OUTPUTS)
 WIRE_SOCKETS.update({'IMAGE': 'media', 'AUDIO': 'media'})
 
 #: ComfyUI widget type -> the JSON Schema type its parameter gets.

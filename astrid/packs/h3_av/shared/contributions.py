@@ -30,23 +30,40 @@ _API = admission()
 
 API_VERSION = _API.API_VERSION
 COMPILER_PORTS = _API.COMPILER_PORTS
+DYNAMIC_BINDING_ON_SCALAR = _API.DYNAMIC_BINDING_ON_SCALAR
 EXCLUSIVE_SOCKETS = _API.EXCLUSIVE_SOCKETS
+LOWERING_PRESETS = _API.LOWERING_PRESETS
+MALFORMED_BINDING = _API.MALFORMED_BINDING
+MISMATCHED_PROJECTION_PORT = _API.MISMATCHED_PROJECTION_PORT
+MISSING_ASSET_TYPE = _API.MISSING_ASSET_TYPE
+MISSING_PRIMARY_REFERENCE = _API.MISSING_PRIMARY_REFERENCE
+POSITIONAL_OCCURRENCE_ID = _API.POSITIONAL_OCCURRENCE_ID
+PROJECTION_FIELDS = _API.PROJECTION_FIELDS
+PROJECTION_OUTPUTS = _API.PROJECTION_OUTPUTS
+PROJECTION_RESULT_FIELDS = _API.PROJECTION_RESULT_FIELDS
 QUALIFIED = _API.QUALIFIED
 SOCKET_INPUTS = _API.SOCKET_INPUTS
 SOCKET_OUTPUTS = _API.SOCKET_OUTPUTS
 SOCKETS = _API.SOCKETS
+UNEXPECTED_ASSET_TYPE = _API.UNEXPECTED_ASSET_TYPE
+UNKNOWN_LOWERING_PRESET = _API.UNKNOWN_LOWERING_PRESET
+UNKNOWN_PROJECTION_OUTPUT = _API.UNKNOWN_PROJECTION_OUTPUT
 ContributionSnapshot = _API.ContributionSnapshot
 ExecutionCounters = _API.ExecutionCounters
 IsolatedTarget = _API.IsolatedTarget
 ProtectedWrites = _API.ProtectedWrites
 ProviderContribution = _API.ProviderContribution
 WriteEvent = _API.WriteEvent
+admit_projection_binding = _API.admit_projection_binding
 core_function_findings = _API.core_function_findings
 core_function_identity = _API.core_function_identity
 enforcement_plan = _API.enforcement_plan
 execution_counters = _API.execution_counters
 freeze = _API.freeze
 load_provider_schema = _API.load_provider_schema
+mismatched_projection_port = _API.mismatched_projection_port
+pair_lowering = _API.pair_lowering
+require_static_target = _API.require_static_target
 resource_of = _API.resource_of
 resource_rank = _API.resource_rank
 resolve_provider_parameters = _API.resolve_provider_parameters
@@ -63,18 +80,21 @@ admit_snapshot = _API.assemble_snapshot
 
 __all__ = [
     'API_VERSION', 'ArchivedBindings', 'COMPILER_PORTS', 'ContributionSnapshot',
-    'EXCLUSIVE_SOCKETS', 'ExecutionCounters', 'IsolatedTarget', 'POINT_DIR',
-    'ProtectedWrites', 'ProviderContribution', 'ProviderInputs', 'SOCKET_INPUTS',
-    'SOCKET_OUTPUTS', 'SOCKETS', 'SURFACE', 'WRITE_MODES', 'WriteEvent',
-    'assemble_snapshot', 'core_function_findings', 'core_function_identity',
-    'enforcement_plan', 'execution_counters', 'freeze', 'host_library_inputs',
-    'host_provider_inputs', 'job_snapshot_facts', 'load_provider_schema',
-    'resource_of', 'resource_rank', 'resolve_provider_parameters',
-    'selected_provider_metadata', 'snapshot_for_job', 'snapshot_from_job',
-    'surfaces_overlap', 'thaw', 'validate_lowering_records',
-    'validate_pair_provenance', 'validate_snapshot_job', 'validate_socket_data',
-    'validate_socket_value', 'verify_core_function_identity', 'wrapper_order',
-    'write_grammar',
+    'DYNAMIC_BINDING_ON_SCALAR', 'EXCLUSIVE_SOCKETS', 'ExecutionCounters', 'IsolatedTarget',
+    'LOWERING_PRESETS', 'MALFORMED_BINDING', 'MISMATCHED_PROJECTION_PORT', 'MISSING_ASSET_TYPE',
+    'MISSING_PRIMARY_REFERENCE', 'POINT_DIR', 'POSITIONAL_OCCURRENCE_ID', 'PROJECTION_FIELDS',
+    'PROJECTION_OUTPUTS', 'PROJECTION_RESULT_FIELDS', 'ProtectedWrites', 'ProviderContribution',
+    'ProviderInputs', 'QUALIFIED', 'SOCKET_INPUTS', 'SOCKET_OUTPUTS', 'SOCKETS', 'SURFACE',
+    'UNEXPECTED_ASSET_TYPE', 'UNKNOWN_LOWERING_PRESET', 'UNKNOWN_PROJECTION_OUTPUT', 'WRITE_MODES',
+    'WriteEvent', 'admit_projection_binding', 'assemble_snapshot', 'core_function_findings',
+    'core_function_identity', 'enforcement_plan', 'execution_counters', 'freeze',
+    'host_library_inputs', 'host_provider_inputs', 'job_snapshot_facts', 'load_provider_schema',
+    'mismatched_projection_port', 'pair_branches', 'pair_lowering', 'require_static_target',
+    'resource_of', 'resource_rank', 'resolve_provider_parameters', 'selected_provider_metadata',
+    'snapshot_for_job', 'snapshot_from_job', 'surfaces_overlap', 'thaw',
+    'validate_lowering_records', 'validate_pair_provenance', 'validate_snapshot_job',
+    'validate_socket_data', 'validate_socket_value', 'verify_core_function_identity',
+    'wrapper_order', 'write_grammar',
 ]
 
 #: The point whose canonical generated schemas bound this adapter. R18 owns the
@@ -112,6 +132,26 @@ class ProviderInputs:
             object.__setattr__(self, name, tuple(getattr(self, name)))
         object.__setattr__(self, 'parameters', freeze(self.parameters or {}))
         object.__setattr__(self, 'libraries', tuple(freeze(row) for row in self.libraries))
+
+
+def pair_branches(inputs: Any) -> tuple[dict[str, str], ...] | None:
+    """The two Omni branches a selected pair reducer joins, in canonical order.
+
+    Branch order fixes the target identities (and which latent seeds the one
+    sampler), so it sorts by id and never by role: swapping A and B swaps roles
+    only. A pass admits one ``conditioning_pair`` writer, so a second one is
+    refused rather than picked.
+    """
+    if not isinstance(inputs, ProviderInputs):
+        return None
+    rows = [row for provider in inputs.contributions if provider.id in inputs.selected
+            for row in [pair_lowering(provider.fields)] if row is not None]
+    if not rows:
+        return None
+    if len(rows) > 1:
+        raise ValueError('two conditioning_pair writers in one pass')
+    pair = rows[0]['pair']
+    return tuple({'id': name, 'encoder': 'Omni'} for name in sorted({pair['a'], pair['b']}))
 
 
 def host_provider_inputs(engine: Any) -> ProviderInputs:

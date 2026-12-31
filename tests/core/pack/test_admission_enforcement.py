@@ -1242,3 +1242,337 @@ def test_rs111_a_wildcard_declaration_fully_contains_the_observation():
         job_facts={'steps': 1, 'observed_writes': {'turbo.stack': [WEIGHT_KEY]}})
     assert writes_of(snapshot, 'turbo.stack') == [
         {'surface': 'weights:*', 'mode': 'chain', 'scope': 'global'}]
+
+
+# --------------------------------------------------------------------------- #
+# Plan 149 `MOD-5b` absorption prerequisite: the two admission surfaces
+# Steerable-Motion still holds on its own copy —
+# `Steerable-Motion:release/19/main@9d6d4b2a` `providers/contributions.py`'s
+# `conditioning_pair` reducer socket, and `...:release/19/plan-149@269fcbc70`
+# `providers/reference_contract.py`'s projection-sourced input bindings. Both
+# are stated once, in `astrid.core.pack.provider_admission`, and read here
+# through the `h3_av.provider` adapter that re-publishes that one authority.
+#
+# The generated point schema is R18's to publish and is pinned to
+# `Steerable-Motion:release/18/main@0a9f98e5`, so it does not yet name the pair
+# socket: these cases exercise the canonical rule itself, not a manifest.
+# --------------------------------------------------------------------------- #
+
+def api():
+    """The one admission authority, through its `h3_av.provider` adapter.
+
+    Imported at call time on purpose: a case must fail on the rule it names —
+    the surface is missing from the canonical module — not on collection.
+    """
+    from astrid.packs.h3_av.shared import contributions
+
+    return contributions
+
+
+PAIR_NODE = {'repository': 'https://example.org/fixture/comfy-nodes.git', 'commit': 'c' * 40,
+             'classes': ['FixturePairReducer']}
+PAIR_IDENTITY = {'repository': PAIR_NODE['repository'], 'commit': PAIR_NODE['commit'],
+                 'class': 'FixturePairReducer'}
+PAIR_INPUTS = {'first': {'source': 'conditioning_a'}, 'second': {'source': 'conditioning_b'}}
+PAIR_PORTS = {'first': 'CONDITIONING', 'second': 'CONDITIONING',
+              'joined': 'CONDITIONING', 'report': 'STRING'}
+SOCKET_ORDER = ('actions', 'conditioning', 'conditioning_pair', 'model', 'guider', 'sampler_wrap',
+                'loop', 'media')
+PROJECTION = {'signal': 'kick', 'follow': 'song', 'preset': 'scalar_per_frame', 'output': 'scalar'}
+
+
+def pair_record(**overrides):
+    """One data-only pair reducer: A and B once each, from two distinct branches."""
+    return {'id': 'apply', 'socket': 'conditioning_pair', 'node': dict(PAIR_IDENTITY),
+            'inputs': {key: dict(binding) for key, binding in PAIR_INPUTS.items()},
+            'outputs': ['joined', 'report'], 'output': 'joined', 'report': 'report',
+            'pair': {'a': 'left', 'b': 'right'}, **overrides}
+
+
+def lowering_fields(lowerings, **overrides):
+    """The declared surface `validate_lowering_records` reconciles a pass against."""
+    return {'sockets': ['conditioning_pair'], 'nodes': [dict(PAIR_NODE)], 'ports': dict(PAIR_PORTS),
+            'parameters_schema': {'type': 'object', 'additionalProperties': False, 'properties': {}},
+            'clocks': {}, 'lowerings': list(lowerings), **overrides}
+
+
+def projected(**overrides):
+    """One projection-sourced input binding, well formed unless overridden."""
+    return {'projection': {**PROJECTION, **overrides}}
+
+
+def pair_contribution(identifier, a, b):
+    """One admitted pair-writer contribution, for the pass-level writer rule."""
+    return provider(identifier, [], sockets=['conditioning_pair'], nodes=[dict(PAIR_NODE)],
+                    ports=dict(PAIR_PORTS), lowerings=[pair_record(pair={'a': a, 'b': b})])
+
+
+def test_pair_the_reducer_socket_is_declared_exactly_once():
+    """The socket, its exclusivity, its wire types and its two compiler inputs."""
+    adapter = api()
+    assert adapter.SOCKETS == SOCKET_ORDER
+    assert 'conditioning_pair' in adapter.EXCLUSIVE_SOCKETS
+    assert adapter.SOCKET_OUTPUTS['conditioning_pair'] == 'CONDITIONING'
+    assert adapter.SOCKET_INPUTS['conditioning_pair'] == {'conditioning_a', 'conditioning_b'}
+    assert adapter.COMPILER_PORTS['conditioning_a'] == 'CONDITIONING'
+    assert adapter.COMPILER_PORTS['conditioning_b'] == 'CONDITIONING'
+
+
+def test_pair_a_well_formed_reducer_is_admitted():
+    """One pair lowering binding A and B once each, and its report, is admitted."""
+    adapter = api()
+    fields = lowering_fields([pair_record()])
+    assert adapter.validate_lowering_records('fixture.pair', fields) is None
+    assert adapter.pair_lowering(fields)['pair'] == {'a': 'left', 'b': 'right'}
+    assert adapter.pair_lowering({'lowerings': []}) is None
+
+
+def test_pair_a_duplicate_branch_target_is_refused_by_name():
+    """A pair needs two distinct named branches; A == B is not a pair."""
+    with pytest.raises(ValueError, match='duplicate pair target left'):
+        api().validate_lowering_records('fixture.pair',
+            lowering_fields([pair_record(pair={'a': 'left', 'b': 'left'})]))
+
+
+@pytest.mark.parametrize('only', ['conditioning_a', 'conditioning_b'])
+def test_pair_a_branch_bound_twice_is_not_two_ports(only):
+    """The same compiler input on both ports is one input, not the pair."""
+    inputs = {'first': {'source': only}, 'second': {'source': only}}
+    with pytest.raises(ValueError, match='requires exactly compiler inputs'):
+        api().validate_lowering_records('fixture.pair', lowering_fields([pair_record(inputs=inputs)]))
+
+
+def test_pair_a_third_input_is_refused_by_name():
+    """A third binding on the reducer refuses: the pair is A and B, nothing else."""
+    fields = lowering_fields([pair_record(inputs={**PAIR_INPUTS, 'extra': {'value': 0.5}})])
+    fields['ports']['extra'] = 'FLOAT'
+    with pytest.raises(ValueError, match='binds conditioning_a and conditioning_b once each, on two ports'):
+        api().validate_lowering_records('fixture.pair', fields)
+
+
+def test_pair_missing_branch_ids_are_refused_by_name():
+    """Both branch ids are required and nonempty; one id is not a pair."""
+    with pytest.raises(ValueError, match='requires pair.a and pair.b branch ids'):
+        api().validate_lowering_records('fixture.pair', lowering_fields([pair_record(pair={'a': 'left'})]))
+
+
+def test_pair_a_second_writer_in_one_pass_is_refused_by_name():
+    """One pair per manifest, one pair lowering per provider, one pair writer per pass."""
+    adapter = api()
+    with pytest.raises(ValueError, match='two conditioning_pair lowerings in one pass'):
+        adapter.validate_lowering_records('fixture.pair',
+            lowering_fields([pair_record(), pair_record(id='apply2')]))
+    with pytest.raises(ValueError, match='two conditioning_pair lowerings in one pass'):
+        adapter.pair_lowering({'lowerings': [pair_record(), pair_record(id='apply2')]})
+    writers = (pair_contribution('aa.pair', 'left', 'right'),
+               pair_contribution('zz.pair', 'up', 'down'))
+    with pytest.raises(ValueError, match='two conditioning_pair writers in one pass'):
+        adapter.pair_branches(adapter.ProviderInputs(contributions=writers,
+                                                     selected=('aa.pair', 'zz.pair')))
+
+
+def test_pair_branches_are_sorted_by_id_and_never_by_role():
+    """Swapping A and B swaps roles only: the branch order is the sorted ids."""
+    adapter = api()
+    forward = pair_contribution('fixture.pair', 'left', 'right')
+    swapped = pair_contribution('fixture.pair', 'right', 'left')
+    assert adapter.pair_branches(adapter.ProviderInputs(contributions=(forward,),
+        selected=('fixture.pair',))) == ({'id': 'left', 'encoder': 'Omni'},
+                                         {'id': 'right', 'encoder': 'Omni'})
+    assert adapter.pair_branches(adapter.ProviderInputs(contributions=(swapped,),
+        selected=('fixture.pair',))) == ({'id': 'left', 'encoder': 'Omni'},
+                                         {'id': 'right', 'encoder': 'Omni'})
+    assert adapter.pair_branches(adapter.ProviderInputs()) is None
+    assert adapter.pair_branches(None) is None
+    unselected = adapter.pair_branches(adapter.ProviderInputs(contributions=(forward,), selected=()))
+    assert unselected is None
+    assert adapter.pair_branches(adapter.ProviderInputs(contributions=(provider('fixture.tint', []),),
+        selected=('fixture.tint',))) is None
+
+
+@pytest.mark.parametrize('change', [
+    pytest.param({'pair': {'a': 'left', 'b': 'right'}}, id='pair'),
+    pytest.param({'report': 'joined'}, id='report'),
+])
+def test_pair_only_a_pair_lowering_names_a_pair_or_report(change):
+    """A conditioning lowering cannot borrow the pair's own fields."""
+    fields = lowering_fields([conditioning_lowering(**change)], sockets=['conditioning'], nodes=NODES,
+        ports={'conditioning': 'CONDITIONING', 'output': 'CONDITIONING'})
+    with pytest.raises(ValueError, match='only a conditioning_pair lowering names a pair or report'):
+        api().validate_lowering_records('fixture.projected', fields)
+
+
+def test_pair_a_report_must_be_a_declared_string_output_other_than_the_join():
+    """The report is a second, declared STRING output; it is never the joined handle."""
+    with pytest.raises(ValueError, match='report must name one declared STRING output'):
+        api().validate_lowering_records('fixture.pair', lowering_fields([pair_record(report='joined')]))
+
+
+def test_pair_a_reducer_cannot_select_a_branch_stage_or_anchor():
+    """Stage and anchor belong to the conditioning and model sockets, not the pair."""
+    adapter = api()
+    with pytest.raises(ValueError, match='only conditioning lowerings select a branch stage'):
+        adapter.validate_lowering_records('fixture.pair', lowering_fields([pair_record(stage='post_join')]))
+    with pytest.raises(ValueError, match='only model lowerings select an anchor'):
+        adapter.validate_lowering_records('fixture.pair', lowering_fields([pair_record(anchor='loaded')]))
+
+
+def test_projection_a_well_formed_binding_is_admitted():
+    """A signal, one primary reference, a preset and a representation."""
+    adapter = api()
+    assert adapter.admit_projection_binding('fixture.port', projected()) == {
+        'status': 'accepted', 'binding': {'projection': dict(PROJECTION)}, 'output': 'scalar'}
+    pinned = adapter.admit_projection_binding('fixture.port', {'projection': {
+        'signal': 'kick', 'pinned': 'a' * 64, 'preset': 'custom', 'output': 'scalar'}})
+    assert pinned['binding']['projection']['pinned'] == 'a' * 64
+    assert pinned['output'] == 'scalar'
+    asset = adapter.admit_projection_binding('fixture.port',
+                                             projected(output='asset', asset_type='CURVE'))
+    assert asset['output'] == 'asset'
+    assert adapter.PROJECTION_OUTPUTS == ('scalar', 'string', 'asset')
+    assert adapter.PROJECTION_RESULT_FIELDS == frozenset(
+        {'signal', 'preset', 'source_digest', 'handle', 'value'})
+    assert adapter.PROJECTION_FIELDS == frozenset(
+        {'signal', 'follow', 'pinned', 'preset', 'output', 'asset_type'})
+
+
+@pytest.mark.parametrize('change,code', [
+    pytest.param({'output': 'envelope'}, 'unknown_projection_output', id='unknown-output'),
+    pytest.param({'preset': 'per_beat'}, 'unknown_lowering_preset', id='unknown-preset'),
+])
+def test_projection_unknown_vocabulary_is_refused_by_name(change, code):
+    """The representation and the preset are closed sets, refused by their code."""
+    with pytest.raises(ValueError, match=code):
+        api().admit_projection_binding('fixture.port', projected(**change))
+
+
+def test_projection_a_mismatched_port_is_refused_by_name():
+    """A projection's representation must be one its port's wire type carries."""
+    adapter = api()
+    scalar = dict(PROJECTION)
+    assert adapter.mismatched_projection_port('fixture.port', scalar, 'FLOAT')['port'] == 'FLOAT'
+    assert adapter.mismatched_projection_port('fixture.port', scalar, 'INT')['port'] == 'INT'
+    with pytest.raises(ValueError, match='mismatched_projection_port'):
+        adapter.mismatched_projection_port('fixture.port', scalar, 'CONDITIONING')
+    texture = {'signal': 'grain', 'pinned': 'b' * 64, 'preset': 'custom', 'output': 'asset',
+               'asset_type': 'CURVE'}
+    assert adapter.mismatched_projection_port('fixture.port', texture, 'CURVE')['output'] == 'asset'
+    with pytest.raises(ValueError, match='mismatched_projection_port'):
+        adapter.mismatched_projection_port('fixture.port', texture, 'IMAGE')
+    text = {'signal': 'lyric', 'follow': 'song', 'preset': 'events_per_frame', 'output': 'string'}
+    assert adapter.mismatched_projection_port('fixture.port', text, 'STRING')['output'] == 'string'
+    with pytest.raises(ValueError, match='mismatched_projection_port'):
+        adapter.mismatched_projection_port('fixture.port', text, 'FLOAT')
+
+
+def test_projection_needs_exactly_one_primary_reference():
+    """Follow the song or pin its digest — never both, and never neither."""
+    adapter = api()
+    with pytest.raises(ValueError, match='missing_primary_reference'):
+        adapter.admit_projection_binding('fixture.port',
+            {'projection': {'signal': 'kick', 'preset': 'custom', 'output': 'scalar'}})
+    with pytest.raises(ValueError, match='missing_primary_reference'):
+        adapter.admit_projection_binding('fixture.port', projected(follow='song', pinned='b' * 64))
+    with pytest.raises(ValueError, match='missing_primary_reference'):
+        adapter.admit_projection_binding('fixture.port', projected(pinned='b' * 63))
+    with pytest.raises(ValueError, match='positional_occurrence_id'):
+        adapter.admit_projection_binding('fixture.port', projected(follow='3'))
+    with pytest.raises(ValueError, match='missing_primary_reference'):
+        adapter.admit_projection_binding('fixture.port', {'projection': {'pinned': 'b' * 64}})
+
+
+def test_projection_asset_type_belongs_to_an_asset_output_only():
+    """An asset names its wire type; nothing else may carry one."""
+    adapter = api()
+    with pytest.raises(ValueError, match='missing_asset_type'):
+        adapter.admit_projection_binding('fixture.port', projected(output='asset'))
+    with pytest.raises(ValueError, match='missing_asset_type'):
+        adapter.admit_projection_binding('fixture.port',
+                                         projected(output='asset', asset_type='curve'))
+    with pytest.raises(ValueError, match='unexpected_asset_type'):
+        adapter.admit_projection_binding('fixture.port', projected(asset_type='CURVE'))
+
+
+def test_projection_shape_and_unknown_fields_are_refused_by_name():
+    """A projection source is exactly `{'projection': {...}}` and nothing more."""
+    adapter = api()
+    with pytest.raises(ValueError, match='malformed_input_binding'):
+        adapter.admit_projection_binding('fixture.port', {'source': 'conditioning'})
+    with pytest.raises(ValueError, match='malformed_input_binding'):
+        adapter.admit_projection_binding('fixture.port', {'projection': 'kick'})
+    with pytest.raises(ValueError, match='unknown fields'):
+        adapter.admit_projection_binding('fixture.port', projected(tag='intro'))
+
+
+def test_a_projection_input_port_is_admitted_and_checked_in_the_lowering_loop():
+    """The loop runs both predicates per port, so the declared wire type decides."""
+    adapter = api()
+    ports = {'conditioning': 'CONDITIONING', 'amount': 'FLOAT', 'output': 'CONDITIONING'}
+    record = conditioning_lowering(inputs={'conditioning': {'source': 'conditioning'},
+                                           'amount': projected()})
+    assert adapter.validate_lowering_records('fixture.projected',
+        lowering_fields([record], sockets=['conditioning'], nodes=NODES, ports=ports)) is None
+    with pytest.raises(ValueError, match='mismatched_projection_port'):
+        adapter.validate_lowering_records('fixture.projected',
+            lowering_fields([record], sockets=['conditioning'], nodes=NODES,
+                            ports={**ports, 'amount': 'STRING'}))
+    with pytest.raises(ValueError, match='unknown_projection_output'):
+        adapter.validate_lowering_records('fixture.projected',
+            lowering_fields([conditioning_lowering(inputs={'conditioning': {'source': 'conditioning'},
+                'amount': projected(output='envelope')})],
+                sockets=['conditioning'], nodes=NODES, ports=ports))
+
+
+def test_a_dynamic_binding_on_a_scalar_only_operation_is_refused_by_name():
+    """T14: a sampled value never feeds a scalar-only operation."""
+    adapter = api()
+    scalar_only = {'operation': 'colour.gain', 'version': 1, 'schema': {'type': 'number'}}
+    with pytest.raises(ValueError, match='dynamic_binding_on_scalar'):
+        adapter.admit_projection_binding('fixture.port', projected(), target=scalar_only, is_dynamic=True)
+    assert adapter.admit_projection_binding('fixture.port', projected(),
+                                            target=scalar_only)['output'] == 'scalar'
+    sampled = {**scalar_only, 'components': ['video']}
+    assert adapter.require_static_target('colour.gain@1', sampled, is_dynamic=True) == {
+        'status': 'accepted', 'operation': 'colour.gain@1'}
+    with pytest.raises(ValueError, match='dynamic_binding_on_scalar'):
+        adapter.require_static_target('colour.gain@1',
+            {'operation': 'colour.gain', 'version': 1, 'schema': {'type': 'number'},
+             'choices': [{'components': []}]}, is_dynamic=True)
+
+
+def test_a_projection_binding_is_accepted_from_a_frozen_manifest():
+    """A manifest reaches admission frozen; the accepted binding is detached JSON."""
+    from types import MappingProxyType
+
+    fields = {'signal': 'grain', 'pinned': 'c' * 64, 'preset': 'events_per_frame', 'output': 'string'}
+    accepted = api().admit_projection_binding('fixture.port',
+        MappingProxyType({'projection': MappingProxyType(fields)}))
+    assert accepted['binding'] == {'projection': fields}
+
+
+def test_the_adapter_re_publishes_the_absorbed_surface():
+    """One implementation: the adapter's names are the canonical module's own."""
+    from astrid.core.pack.provider_admission import (
+        LOWERING_PRESETS,
+        PROJECTION_FIELDS,
+        PROJECTION_OUTPUTS,
+        PROJECTION_RESULT_FIELDS,
+        admit_projection_binding,
+        mismatched_projection_port,
+        pair_lowering,
+        require_static_target,
+    )
+
+    adapter = api()
+    assert adapter.admit_projection_binding is admit_projection_binding
+    assert adapter.mismatched_projection_port is mismatched_projection_port
+    assert adapter.pair_lowering is pair_lowering
+    assert adapter.require_static_target is require_static_target
+    assert adapter.LOWERING_PRESETS is LOWERING_PRESETS
+    assert adapter.PROJECTION_FIELDS is PROJECTION_FIELDS
+    assert adapter.PROJECTION_OUTPUTS is PROJECTION_OUTPUTS
+    assert adapter.PROJECTION_RESULT_FIELDS is PROJECTION_RESULT_FIELDS
+    assert (adapter.MISMATCHED_PROJECTION_PORT, adapter.UNKNOWN_PROJECTION_OUTPUT,
+            adapter.DYNAMIC_BINDING_ON_SCALAR) == ('mismatched_projection_port',
+                                                   'unknown_projection_output',
+                                                   'dynamic_binding_on_scalar')
