@@ -101,6 +101,19 @@ def captured_pack_command(selected, argv: list[str]) -> str:
     return json.dumps(control)
 
 
+def external_pack_command(channel, argv: list[str]) -> str:
+    """Encode the descriptor the worker inherits for a folder executor's command.
+
+    A folder executor's source_root names its executor directory, not the pack
+    selected by Runtime, so the very descriptor inherited by the worker is
+    encoded, including any verified relocation. The channel is rewound for
+    the worker; the caller closes it when encoding fails.
+    """
+    control = captured_pack_command(json.load(channel), argv)
+    channel.seek(0)
+    return control
+
+
 def _captured_pack_relocation(record, pack_id: str, pack_root: Path, digest: str):
     """Return the verified relocation for a record the host captured as a byte copy.
 

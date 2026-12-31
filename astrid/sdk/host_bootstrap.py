@@ -1522,7 +1522,7 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         except ProcessLookupError:
             pass
         except OSError as exc:
-            raise PackHostBootstrapError("prior host group cannot be signalled safely") from exc
+            raise PackHostBootstrapError(f"prior host group cannot be signalled safely: {exc}") from exc
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth,
                                                                deadline=deadline):

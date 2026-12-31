@@ -570,7 +570,10 @@ def test_final_group_absence_census_is_resampled(monkeypatch):
     assert len(taken) == 1 + pg._CENSUS_RESAMPLES
 
 
-def _leaderless(monkeypatch, members, *, leader_now=None, extra=None):
+PIN = object()  # the launcher's retained pidfd anchor on the leader, as task_scope.spawn records it
+
+
+def _leaderless(monkeypatch, members, *, leader_now=None, extra=None, pin=False):
     from astrid.core.execution import platform_helpers
 
     census = _census(live=[SIBLING, *members])
@@ -579,6 +582,8 @@ def _leaderless(monkeypatch, members, *, leader_now=None, extra=None):
     monkeypatch.setattr(platform_helpers, "sys", SimpleNamespace(**{**vars(sys), "platform": "linux"}))
     monkeypatch.setattr(platform_helpers.os, "geteuid", lambda: 1000)
     monkeypatch.setattr(pg, "_process_snapshot", lambda: census)
+    if pin:
+        monkeypatch.setattr(platform_helpers, "_pinned_pid", lambda anchor, pid: anchor is PIN and pid == TARGET)
 
     def identity(pid):
         if pid == TARGET:
@@ -593,14 +598,52 @@ def _leaderless(monkeypatch, members, *, leader_now=None, extra=None):
     return platform_helpers, census, sent
 
 
-def test_reaped_leader_group_members_are_signalled_only_with_proven_membership(linux, monkeypatch):
+@pytest.mark.parametrize("continuity", ["reaped-unpinned", "unreaped-zombie", "pinned"])
+def test_group_without_a_live_leader_is_walked_only_with_positive_continuity(linux, monkeypatch, continuity):
+    """The journalled leader's own incarnation must still hold the group's pid.
+
+    A session that took a reaped leader's pid over after an unwitnessed pid wrap
+    looks exactly like the leader's own orphans: same session, same group, same
+    user, started after the leader. Row evidence cannot tell them apart, so it
+    never admits. Only an unreaped zombie of the exact journalled birth or the
+    launcher's retained pidfd pin proves the group id was never reusable.
+    """
     member = (930, 1, TARGET, TARGET, 1001)  # the leader's session and group, reparented to init
-    helpers, _census_, sent = _leaderless(monkeypatch, [member])
-    helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000))
-    assert sent == [930]
-    zombie = _leaderless(monkeypatch, [member], extra={"exited": {TARGET: _birth(1000)}})
-    zombie[0]._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000))
-    assert zombie[2] == [930]  # the exact journalled leader as a zombie is the leader itself
+    extra = {"exited": {TARGET: _birth(1000)}} if continuity == "unreaped-zombie" else None
+    helpers, census, sent = _leaderless(monkeypatch, [member], extra=extra, pin=continuity == "pinned")
+    anchor = PIN if continuity == "pinned" else None
+    proven = helpers._linux_leaderless_members_proven(census, TARGET, _birth(1000), {930: census[930]}, anchor=anchor)
+    assert proven is (continuity != "reaped-unpinned")
+    if proven:
+        helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000), anchor=anchor)
+        assert sent == [930]
+    else:
+        with pytest.raises(OSError, match="reaped and unpinned"):
+            helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000), anchor=anchor)
+        assert sent == []  # an unverified group is reported, never signalled
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or not hasattr(os, "pidfd_open"),
+                    reason="needs Linux pidfds")
+def test_scope_pin_holds_a_reaped_leader_pid_until_released():
+    """A pidfd anchor keeps the kernel's pid record for a reaped leader; releasing it frees the number."""
+    from astrid.core.execution import platform_helpers
+
+    child = subprocess.Popen([PY, "-c", "import time;time.sleep(30)"], start_new_session=True)
+    try:
+        anchor = platform_helpers.pin_process_pid(child.pid)
+        assert isinstance(anchor, tuple)
+        child.kill()
+        child.wait()  # reaped: its row is gone, the pin still names the leader's pid record
+        assert platform_helpers._pinned_pid(anchor, child.pid)
+        assert not platform_helpers._pinned_pid((anchor[0], "another-inode"), child.pid)
+        platform_helpers.release_process_pid(anchor)
+        assert not platform_helpers._pinned_pid(anchor, child.pid)  # the descriptor is closed
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    assert platform_helpers.pin_process_pid(child.pid) is None  # nothing holds the pid any more
 
 
 @pytest.mark.parametrize("breakage", [
@@ -608,7 +651,7 @@ def test_reaped_leader_group_members_are_signalled_only_with_proven_membership(l
     "other-zombie-at-pid", "classified-row-at-pid", "census-other-boot", "pid-reappears",
     "replaced-leader-then-gone", "session-changed-before-signal",
 ])
-def test_reaped_leader_group_walk_refuses_unproven_membership(linux, monkeypatch, breakage):
+def test_pinned_leader_group_walk_refuses_unproven_membership(linux, monkeypatch, breakage):
     member, extra, leader_now = (930, 1, TARGET, TARGET, 1001), None, None
     if breakage == "other-session":
         member = (930, 1, TARGET, 77, 1001)
@@ -622,7 +665,7 @@ def test_reaped_leader_group_walk_refuses_unproven_membership(linux, monkeypatch
         extra = {"topology_scope": {"boot_id": "another-boot", "pidns_inode": PIDNS}}
     elif breakage == "pid-reappears":
         leader_now = {"pid": TARGET, "birth_id": _birth(5000), "process_group": TARGET, "uid": 1000}
-    helpers, census, sent = _leaderless(monkeypatch, [member], leader_now=leader_now, extra=extra)
+    helpers, census, sent = _leaderless(monkeypatch, [member], leader_now=leader_now, extra=extra, pin=True)
     if breakage == "other-user":
         census[930] = pg._ProcessInfo(930, 1, TARGET, _birth(1001), uid=0, session=TARGET)
     elif breakage == "other-pidns-member":
@@ -633,17 +676,17 @@ def test_reaped_leader_group_walk_refuses_unproven_membership(linux, monkeypatch
         signalled = pg.scoped_linux_identity
         monkeypatch.setattr(pg, "scoped_linux_identity",
                             lambda pid: signalled(pid) and {**signalled(pid), "session_id": 77})
-    with pytest.raises(OSError, match="census incomplete|leader is absent or changed|member changed"):
-        helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000))
+    with pytest.raises(OSError, match="census incomplete|leader is absent or changed|member changed|reaped and unpinned"):
+        helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000), anchor=PIN)
     assert sent == []
     if breakage == "classified-row-at-pid":  # refused by the helper itself, not only by the census gate
-        assert not helpers._linux_leaderless_members_proven(census, TARGET, _birth(1000), {930: census[930]})
+        assert not helpers._linux_leaderless_members_proven(census, TARGET, _birth(1000), {930: census[930]}, anchor=PIN)
 
 
 @pytest.mark.parametrize("witness", [
     ("live", 400, 1500), ("classified", 400, 1500), ("zombie", 400, 1500),
 ])
-def test_reaped_leader_walk_refuses_on_pid_wrap_evidence(linux, monkeypatch, witness):
+def test_pinned_leader_walk_refuses_on_pid_wrap_evidence(linux, monkeypatch, witness):
     kind, pid, ticks = witness
     member = (930, 1, TARGET, TARGET, 1001)
     extra = {
@@ -651,25 +694,25 @@ def test_reaped_leader_walk_refuses_on_pid_wrap_evidence(linux, monkeypatch, wit
         "classified": {"outside_scope": {pid: "Linux PID namespace observation unavailable"}},
         "zombie": {"exited": {pid: _birth(ticks)}},
     }[kind]
-    helpers, census, sent = _leaderless(monkeypatch, [member], extra=extra)
+    helpers, census, sent = _leaderless(monkeypatch, [member], extra=extra, pin=True)
     if kind == "live":
         census[pid] = pg._ProcessInfo(pid, 1, pid, _birth(ticks), uid=1000, session=pid)
     if kind != "live":  # a live row is wrap evidence by itself, even without its topology row
         census.topology[pid] = _row(pid, 1, pid, pid, ticks, "exited" if kind == "zombie" else "live")
     # Started after the leader with a lower pid: the pid counter wrapped since the leader.
-    assert not helpers._linux_leaderless_members_proven(census, TARGET, _birth(1000), {930: census[930]})
-    with pytest.raises(OSError, match="census incomplete|leader is absent or changed"):
-        helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000))
+    assert not helpers._linux_leaderless_members_proven(census, TARGET, _birth(1000), {930: census[930]}, anchor=PIN)
+    with pytest.raises(OSError, match="census incomplete|leader is absent or changed|reaped and unpinned"):
+        helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000), anchor=PIN)
     assert sent == []
 
 
 @pytest.mark.parametrize("row", [(400, 999), (400, 1000), (600, 1500)])
-def test_reaped_leader_walk_ignores_rows_that_are_no_wrap_evidence(linux, monkeypatch, row):
+def test_pinned_leader_walk_ignores_rows_that_are_no_wrap_evidence(linux, monkeypatch, row):
     pid, ticks = row  # lower pid started no later than the leader, or a higher pid started after it
     member = (930, 1, TARGET, TARGET, 1001)
-    helpers, census, sent = _leaderless(monkeypatch, [member, (pid, 1, pid, pid, ticks)])
-    assert helpers._linux_leaderless_members_proven(census, TARGET, _birth(1000), {930: census[930]})
-    helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000))
+    helpers, census, sent = _leaderless(monkeypatch, [member, (pid, 1, pid, pid, ticks)], pin=True)
+    assert helpers._linux_leaderless_members_proven(census, TARGET, _birth(1000), {930: census[930]}, anchor=PIN)
+    helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000), anchor=PIN)
     assert sent == [930]
 
 
@@ -681,12 +724,27 @@ def test_descendant_age_proof_needs_a_strictly_older_row(linux):
     assert pg._census_complete_for(older, anchor_birth=anchor, descendants_of=TARGET)
 
 
-SCOPE_CASES = ["proven", "other-session", "wrap-evidence", "reallocated-leader-pid"]
+def test_reaped_descendant_target_is_dated_only_by_its_own_journalled_birth(linux):
+    """A reaped leader's descendants are still proved by age, but only against the leader's recorded birth."""
+    anchor = _birth(1000)
+    orphan_older_row = _census(live=[SIBLING], outside=[(915, 916, 915, 915, 9)])
+    assert not pg._census_complete_for(orphan_older_row, anchor_birth=anchor, descendants_of=TARGET)
+    assert pg._census_complete_for(orphan_older_row, anchor_birth=anchor, descendants_of=TARGET, target_birth=anchor)
+    # A young row still needs its chain, and a birth from another namespace dates nothing.
+    young = _census(live=[SIBLING], outside=[(915, 916, 915, 915, 2000)])
+    assert not pg._census_complete_for(young, anchor_birth=anchor, descendants_of=TARGET, target_birth=anchor)
+    other_ns = _census(live=[SIBLING], outside=[(915, 916, 915, 915, 9)])
+    assert not pg._census_complete_for(other_ns, anchor_birth=anchor, descendants_of=TARGET,
+                                       target_birth=_birth(1000, PIDNS + 1))
 
 
-def _scope_case(monkeypatch, case):
+SCOPE_CASES = ["pinned", "reaped-unpinned", "other-session", "wrap-evidence", "reallocated-leader-pid"]
+
+
+def _scope_case(monkeypatch, case, *, pin=True):
     member = (930, 1, TARGET, 77 if case == "other-session" else TARGET, 1001)
-    helpers, census, sent = _leaderless(monkeypatch, [member])
+    extra = {"exited": {TARGET: _birth(1000)}} if case == "unreaped-zombie" else None
+    helpers, census, sent = _leaderless(monkeypatch, [member], extra=extra, pin=pin)
     if case == "wrap-evidence":
         census[400] = pg._ProcessInfo(400, 1, 400, _birth(1500), uid=1000, session=400)
         census.topology[400] = _row(400, 1, 400, 400, 1500)
@@ -704,10 +762,11 @@ def _scope_case(monkeypatch, case):
 
 @pytest.mark.parametrize("case", SCOPE_CASES)
 def test_launch_side_stop_after_the_caller_reaped_the_leader(linux, monkeypatch, case):
-    """task_scope._killpg: signal_tree finds no leader; the journalled birth anchors the walk."""
+    """task_scope._killpg: signal_tree finds no leader; the journalled birth and the launcher's pin anchor the walk."""
     census, sent = _scope_case(monkeypatch, case)
     class Owner:  # a retained Popen stand-in (the owner table holds weak references)
         pid, _astrid_scope_birth = TARGET, _birth(1000)
+        _astrid_scope_anchor = None if case == "reaped-unpinned" else PIN
 
     owner = Owner()
     monkeypatch.setitem(task_scope._owners, TARGET, owner)
@@ -717,21 +776,26 @@ def test_launch_side_stop_after_the_caller_reaped_the_leader(linux, monkeypatch,
 
     monkeypatch.setattr(task_scope.platform, "signal_tree", reaped)
     note = task_scope._killpg(TARGET, signal.SIGTERM)
-    if case == "proven":
+    if case == "pinned":
         assert note == "" and sent == [930]
     else:
         assert note.startswith("scope signal(15):") and sent == []
+        if case == "reaped-unpinned":
+            assert "reaped and unpinned" in note
 
 
-@pytest.mark.parametrize("case", SCOPE_CASES)
-def test_orphan_sweep_after_a_crashed_host_with_a_reaped_leader(linux, monkeypatch, tmp_path, case):
-    """task_scope.reap_orphans: the journalled leader is gone, its group may still hold members."""
-    census, sent = _scope_case(monkeypatch, case)
+SWEEP_CASES = ["unreaped-zombie", "reaped-unpinned", "other-session", "wrap-evidence", "reallocated-leader-pid"]
+
+
+@pytest.mark.parametrize("case", SWEEP_CASES)
+def test_orphan_sweep_after_a_crashed_host(linux, monkeypatch, tmp_path, case):
+    """task_scope.reap_orphans: a journal holds no pin, so only the leader's unreaped zombie lets a member walk."""
+    census, sent = _scope_case(monkeypatch, case, pin=False)
     monkeypatch.setattr(task_scope, "sys", SimpleNamespace(**{**vars(sys), "platform": "linux"}))
     journal = tmp_path / "scopes.json"
     journal.write_text(json.dumps([{"pid": TARGET, "pgid": TARGET, "start": _birth(1000), "task": "t"}]))
     notes = task_scope.reap_orphans(journal)
-    if case == "proven":
+    if case == "unreaped-zombie":
         assert sent == [930] and json.loads(journal.read_text()) == []
         assert any("killed orphan task scope" in note for note in notes)
     elif case == "reallocated-leader-pid":
@@ -739,6 +803,59 @@ def test_orphan_sweep_after_a_crashed_host_with_a_reaped_leader(linux, monkeypat
     else:
         assert sent == [] and json.loads(journal.read_text()) != []
         assert any("unchecked" in note for note in notes)
+
+
+# --- a partial census never settles a task scope ---
+
+def test_scope_census_refuses_a_partial_sample_instead_of_narrowing_the_scope(linux, monkeypatch):
+    """task_scope._scope_census: a member the census could not resolve is never dropped from the scope."""
+    member, hidden = (930, 1, TARGET, TARGET, 1001), (931, 1, TARGET, TARGET, 1002)
+    complete = _census(live=[HOST, member, hidden])
+    partial = _census(live=[HOST, member], unknown={931: "Linux process incarnation or topology changed across census"})
+    monkeypatch.setattr(pg, "_process_snapshot", lambda: complete)
+    assert set(task_scope._scope_census(TARGET, TARGET, _birth(1000))) == {930, 931}
+    monkeypatch.setattr(pg, "_process_snapshot", lambda: partial)
+    with pytest.raises(RuntimeError, match="process census incomplete"):
+        task_scope._scope_census(TARGET, TARGET, _birth(1000))
+
+
+def test_alive_keeps_an_earlier_seen_member_a_sample_cannot_resolve(linux, monkeypatch):
+    """task_scope._alive: a known member absent from a sample counts as gone only when the sample settles it."""
+    settled = _census(live=[HOST])  # the member left with no trace: gone
+    monkeypatch.setattr(pg, "_process_snapshot", lambda: settled)
+    assert task_scope._alive(TARGET, {930: _birth(1001)}, _birth(1000)) == {}
+    zombie = _census(live=[HOST])
+    zombie.exited[930] = _birth(1001)  # its unreaped zombie holds the pid
+    monkeypatch.setattr(pg, "_process_snapshot", lambda: zombie)
+    assert task_scope._alive(TARGET, {930: _birth(1001)}, _birth(1000)) == {}
+    still = _census(live=[HOST, (930, 1, 77, 77, 1001)])  # alive, but it left the group: reported, not signalled
+    monkeypatch.setattr(pg, "_process_snapshot", lambda: still)
+    assert task_scope._alive(TARGET, {930: _birth(1001)}, _birth(1000)) == {930: _birth(1001)}
+    for unresolved in (
+        _census(live=[HOST], unknown={930: "process disappeared during census"}),
+        _census(live=[HOST], outside=[(930, 1, 77, 77, 1001)]),
+        _census(live=[HOST], unavailable=[(930, 1, 77, 77, 1001)]),
+    ):
+        monkeypatch.setattr(pg, "_process_snapshot", lambda: unresolved)
+        with pytest.raises(RuntimeError, match="process census incomplete"):
+            task_scope._alive(TARGET, {930: _birth(1001)}, _birth(1000))
+
+
+def test_orphan_sweep_keeps_an_entry_whose_members_a_partial_census_cannot_resolve(linux, monkeypatch, tmp_path):
+    """task_scope.reap_orphans: a partial census with no visible member keeps the journal entry."""
+    monkeypatch.setattr(task_scope, "sys", SimpleNamespace(**{**vars(sys), "platform": "linux"}))
+    journal = tmp_path / "scopes.json"
+    entry = {"pid": TARGET, "pgid": TARGET, "start": _birth(1000), "task": "t"}
+    journal.write_text(json.dumps([entry]))
+    monkeypatch.setattr(pg, "_process_snapshot", lambda: _census(
+        live=[SIBLING], unknown={930: "process disappeared during census"}))
+    notes = task_scope.reap_orphans(journal)
+    assert json.loads(journal.read_text()) == [entry]  # left for the next start, never assumed empty
+    assert any("census incomplete" in note for note in notes)
+    monkeypatch.setattr(pg, "_process_snapshot", lambda: _census(live=[SIBLING]))  # complete and empty
+    assert task_scope.reap_orphans(journal) == [] and json.loads(journal.read_text()) == []
+
+
 @pytest.mark.parametrize("loss", ["external", "cached", "flag"])
 def test_foreground_scope_requires_the_original_wait(loss):
     process = subprocess.Popen([PY, "-I", "-c", "import sys; sys.stdin.buffer.read()"],

@@ -29,6 +29,7 @@ from typing import Any, Callable, Mapping, Sequence
 from runtime_protocol import platform
 from runtime_protocol.dirfd import filesystem as os
 
+from astrid.core.execution.host_errors import HostError
 from astrid.core.execution.platform_helpers import owned_by_current_user, process_control_report
 
 SOL_LOCAL = 0
@@ -1095,6 +1096,23 @@ class AuthenticatedCleanupActor:
             if primary is None:
                 raise
             primary.add_note(f"native peer close also failed: {close_error}")
+
+
+def verify_control_peer(actor: AuthenticatedCleanupActor | None, frame: Mapping[str, Any]) -> None:
+    """Refuse host-control work that is not from the retained original Runtime peer.
+
+    Only Linux retains a native peer whose identity can be read again; every
+    frame is authenticated before it is dispatched.
+    """
+    if actor is None or not sys.platform.startswith("linux"):
+        return
+    verified = actor.verify()
+    if frame.get("command") == "prepare_local_execution":
+        owner = frame.get("runtime_owner")
+        if not isinstance(owner, Mapping) or any(
+                owner.get(key) != verified.get(key) or type(owner.get(key)) is not type(verified.get(key))
+                for key in ("pid", "uid", "birth_id")):
+            raise HostError("local preparation is not from original Runtime peer")
 
 
 class RetainedChildActor:

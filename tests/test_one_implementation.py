@@ -75,6 +75,9 @@ PAIRS = (
     Pair("astrid/core/execution/custody_broker.py", "pidfd_send_signal(", 1,
          "duplicate-pending-38-15", "Custody broker pidfd signalling remains pending migration.",
          "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/execution/platform_helpers.py", "pidfd_open(", 1,
+         "duplicate-pending-38-15", "Platform-helper pidfd anchor (a reaped leader's pinned pid) remains pending migration.",
+         "38-15", "Release 18", "open"),
     Pair("astrid/core/execution/process_group.py", "proc-start-ticks:", 1,
          "duplicate-pending-38-15", "Process-group birth observation remains pending migration.",
          "38-15", "Release 18", "carry-approved"),
@@ -160,7 +163,8 @@ CLAIMS_LEFT = (
     "identity measurements and remain outside that migration claim. 38-LAND-F2 "
     "reconciled this inventory with release/19/main: three arrivals carry the same "
     "named owner with owner_status `open` until 38-15 accepts them, and three are "
-    "declarative path references."
+    "declarative path references. The 38-LAND remediation recorded one further "
+    "arrival against the same owner: the platform-helper pidfd anchor."
 )
 
 
@@ -226,7 +230,7 @@ def _assert_inventory_current(
 
 
 def test_exact_inventory_has_no_new_or_stale_pairs():
-    assert len([p for p in PAIRS if p.kind == "duplicate-pending-38-15"]) == 24
+    assert len([p for p in PAIRS if p.kind == "duplicate-pending-38-15"]) == 25
     assert len([p for p in PAIRS if p.kind == "declarative-reference"]) == 13
     assert CLAIMS_LEFT.startswith("38-15 (approved Release 18 carry)")
     _assert_inventory_current(scan(REPO))

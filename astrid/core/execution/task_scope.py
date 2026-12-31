@@ -28,7 +28,12 @@ from typing import Any, Sequence
 from runtime_protocol import platform
 from runtime_protocol.dirfd import filesystem as os
 
-from .platform_helpers import process_control_report, signal_observed_group
+from .platform_helpers import (
+    pin_process_pid,
+    process_control_report,
+    release_process_pid,
+    signal_observed_group,
+)
 
 _DARWIN_ZOMBIE = 5
 
@@ -165,30 +170,46 @@ def reap_orphans(path: Path | str) -> list[str]:
             leader = census.get(pid)
             if leader is not None and leader.status != _DARWIN_ZOMBIE and leader.birth != start:
                 continue  # the pid belongs to an unrelated process now
-            members = [p for p, i in census.items() if i.pgid == pgid and i.status != _DARWIN_ZOMBIE]
+            members, resolved = _group_members(census, pgid, pid, start)
             if not members:
+                if not resolved:
+                    remaining.append(entry)
+                    notes.append(f"orphan scope {pgid} unchecked: census incomplete, members unresolved")
                 continue
             for sig, wait in ((platform.TERM, 2.0), (platform.KILL, 3.0)):
                 signal_observed_group(pgid, sig, leader_birth=start)
                 deadline = time.monotonic() + wait
                 while time.monotonic() < deadline:
-                    members = [p for p, i in pg._process_snapshot().items()
-                               if i.pgid == pgid and i.status != _DARWIN_ZOMBIE]
-                    if not members:
+                    census = pg._resampled(pg._process_snapshot(), lambda sample: _group_members(sample, pgid, pid, start)[1], deadline)
+                    members, resolved = _group_members(census, pgid, pid, start)
+                    if not members and resolved:
                         break
                     time.sleep(0.05)
-                if not members:
+                if not members and resolved:
                     break
             notes.append(f"killed orphan task scope {pgid} ({entry.get('task')}) left by a crashed host"
-                         if not members else
-                         f"orphan task scope {pgid} ({entry.get('task')}) still running after KILL: {members}")
-            if members:
+                         if not members and resolved else
+                         f"orphan task scope {pgid} ({entry.get('task')}) still running after KILL: "
+                         + (f"{members}" if members else "census incomplete, members unresolved"))
+            if members or not resolved:
                 remaining.append(entry)
         except Exception as exc:
             remaining.append(entry)
             notes.append(f"orphan scope entry {entry!r} unchecked: {exc}")
     _journal_edit(path, lambda entries: remaining)
     return notes
+
+
+def _group_members(census, pgid: int, pid: int, start) -> tuple[list[int], bool]:
+    """Live members of ``pgid`` in one census, and whether that census settles the group.
+
+    A partial census never settles a scope: a member the census could not
+    resolve keeps the entry, so the next start looks again.
+    """
+    from astrid.core.execution import process_group as pg
+
+    members = [p for p, i in census.items() if i.pgid == pgid and i.status != _DARWIN_ZOMBIE]
+    return members, bool(members) or pg._census_complete_for(census, anchor_birth=start, pid=pid, group=pgid)
 
 
 def spawn_for_host(argv: Sequence[str], **kwargs: Any) -> subprocess.Popen:
@@ -207,6 +228,13 @@ def spawn(argv: Sequence[str], **popen_kwargs: Any) -> subprocess.Popen:
     launch_ancestors = _record_launch_ancestors()
     process = platform.spawn_tree(list(argv), **{**popen_kwargs, "start_new_session": True})
     setattr(process, "_astrid_launch_ancestors", launch_ancestors)
+    # Pin the leader's pid for the scope's life: a pidfd keeps the kernel's pid
+    # record referenced, so a reaped leader's group id can never name another
+    # session. Without a pin (no pidfd here) a reaped leader's group is reported, not signalled.
+    anchor = pin_process_pid(process.pid)
+    if anchor is not None:
+        setattr(process, "_astrid_scope_anchor", anchor)
+        setattr(process, "_astrid_scope_release", weakref.finalize(process, release_process_pid, anchor))
     setattr(process, "_astrid_task_scope", True)
     birth = _birth(process.pid)
     setattr(process, "_astrid_scope_birth", birth)
@@ -274,12 +302,25 @@ def _command_of(pid: int) -> str:
     return out[:200] or "unknown"
 
 
-def _scope_census(pgid: int, leader: int) -> dict[int, str]:
-    """``pid -> birth`` of live processes in the group or descending from it."""
+def _scope_census(pgid: int, leader: int, anchor_birth: str | None = None) -> dict[int, str]:
+    """``pid -> birth`` of live processes in the group or descending from it.
+
+    A census is evidence only when it answers the whole scope: an unresolved
+    row could be a member, so a sample that leaves any raises instead of
+    narrowing the scope. A raced sample is re-read a bounded number of times,
+    as the owned-tree observation does.
+    """
     from astrid.core.execution import process_group as pg
-    census = pg._process_snapshot()
+
+    def answered(sample):
+        return pg._census_complete_for(sample, anchor_birth=anchor_birth, group=pgid, descendants_of=pgid,
+                                     target_birth=anchor_birth)
+
+    census = pg._resampled(pg._process_snapshot(), answered, None)
     if not census:
         raise RuntimeError(pg._census_message("process census unavailable", census))
+    if not answered(census):
+        raise RuntimeError(pg._census_message("process census incomplete", census))
     live = {pid: info for pid, info in census.items()
             if pid != leader and info.status != _DARWIN_ZOMBIE}
     found = {pid for pid, info in live.items() if info.pgid == pgid}
@@ -293,15 +334,31 @@ def _scope_census(pgid: int, leader: int) -> dict[int, str]:
     return {pid: live[pid].birth for pid in found}
 
 
-def _alive(pgid: int, known: dict[int, str]) -> dict[int, str]:
-    """Group members and descendants now, plus earlier-seen ones still alive."""
-    now = _scope_census(pgid, pgid)
+def _alive(pgid: int, known: dict[int, str], anchor_birth: str | None = None) -> dict[int, str]:
+    """Group members and descendants now, plus earlier-seen ones still alive.
+
+    An earlier-seen member absent from a sample is dropped only when that
+    sample positively settles it: the same incarnation is live, a zombie holds
+    its pid, or no row of any kind names the pid. Anything unresolved keeps
+    the scope unresolved.
+    """
+    now = _scope_census(pgid, pgid, anchor_birth)
     from astrid.core.execution import process_group as pg
-    census = pg._process_snapshot()
+
+    census = pg._resampled(pg._process_snapshot(), lambda sample: all(_member_settled(sample, pid, birth) for pid, birth in known.items()), None)
+    if not census or not all(_member_settled(census, pid, birth) for pid, birth in known.items()):
+        raise RuntimeError(pg._census_message("process census incomplete", census))
     kept = {pid: birth for pid, birth in known.items()
             if (info := census.get(pid)) is not None and info.birth == birth
             and info.status != _DARWIN_ZOMBIE}
     return {**kept, **now}
+
+
+def _member_settled(census, pid: int, birth: str) -> bool:
+    """Whether one census settles an earlier-seen member without discarding it unseen."""
+    if pid in census or pid in getattr(census, "exited", {}):
+        return True  # Live (kept only while it is still the same incarnation), or a zombie holds its pid.
+    return not any(pid in getattr(census, name, {}) for name in ("unknown", "outside_scope", "identity_unavailable"))
 
 
 def _killpg(pgid: int, sig: int) -> str:
@@ -314,7 +371,8 @@ def _killpg(pgid: int, sig: int) -> str:
         except ProcessLookupError:
             # Some command callers already reaped the leader. Reconcile the
             # recorded birth before Runtime binds each remaining member.
-            signal_observed_group(pgid, sig, leader_birth=getattr(process, "_astrid_scope_birth"))
+            signal_observed_group(pgid, sig, leader_birth=getattr(process, "_astrid_scope_birth"),
+                                  anchor=getattr(process, "_astrid_scope_anchor", None))
     except ProcessLookupError:
         return ""
     except PermissionError as exc:  # a zombie-only group can answer EPERM on macOS
@@ -345,6 +403,13 @@ def stop(process: subprocess.Popen, grace: float = 2.0, kill_wait: float = 3.0) 
             return ScopeReport("unresolved", process.pid, detail="missing foreground task wait")
     if _journal is not None and report.status == "settled":
         _journal_edit(_journal, lambda entries: [e for e in entries if e.get("pgid") != report.pgid])
+    if report.status == "settled":
+        # The group is gone: release the leader's pid so the kernel can reuse the number.
+        release = getattr(process, "_astrid_scope_release", None)
+        if release is not None:
+            release()
+            delattr(process, "_astrid_scope_anchor")
+            delattr(process, "_astrid_scope_release")
     return report
 
 
@@ -360,7 +425,8 @@ def _stop(process: subprocess.Popen, grace: float, kill_wait: float) -> ScopeRep
             return ScopeReport("unresolved", pgid, detail=str(exc))
     notes: list[str] = []
     try:
-        members = _scope_census(pgid, pgid)  # evidence for naming survivors
+        anchor_birth = getattr(process, "_astrid_scope_birth", None)
+        members = _scope_census(pgid, pgid, anchor_birth)  # evidence for naming survivors
     except Exception as exc:
         members, _ = {}, notes.append(f"pre-census failed: {exc}")
     # A group member is signalled only through the anchored group.
@@ -372,7 +438,7 @@ def _stop(process: subprocess.Popen, grace: float, kill_wait: float) -> ScopeRep
     while True:
         leader_gone = poll(process) is not None  # a live leader may still fork in a TERM handler
         try:
-            alive, problem = _alive(pgid, members), ""
+            alive, problem = _alive(pgid, members, anchor_birth), ""
         except Exception as exc:
             problem = f"census failed: {exc}"
         if (leader_gone and not alive and not problem) or time.monotonic() >= deadline:

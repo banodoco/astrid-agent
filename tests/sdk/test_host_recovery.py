@@ -307,13 +307,21 @@ def test_gone_host_with_empty_group_is_dropped_and_relaunched(harness):
     assert harness.marker()["pid"] == FAKE_PID
 
 
-def test_dead_leader_with_surviving_member_is_killed_then_dropped(harness):
+def test_dead_reaped_leader_group_is_refused_rather_than_signalled_on_row_evidence_alone(harness):
+    """A reaped leader's pid can be reused, so its registration alone never lets the group be signalled.
+
+    The surviving member shows the journalled session, group, user and a start
+    after the leader, exactly as a session that took the pid over would. With
+    no unreaped leader and no launcher-held pin nothing proves the group id was
+    never reusable, so recovery refuses and keeps the registration.
+    """
     proc, member = harness.host(child="child")
     harness.kill_leader(proc)
     assert not _gone(member, 0.2), "the orphan must be alive before recovery"
-    harness.ensure()
-    assert _gone(member), "orphan in the dead host's group must be killed"
-    assert len(harness.launches) == 1 and harness.marker()["pid"] == FAKE_PID
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="cannot be signalled safely"):
+        harness.ensure()
+    assert not _gone(member, 0.2), "an unverified group is never signalled"
+    assert harness.marker()["pid"] == proc.pid and harness.launches == []
 
 
 def test_live_host_with_stale_source_is_retired_by_registration_when_idle(harness):

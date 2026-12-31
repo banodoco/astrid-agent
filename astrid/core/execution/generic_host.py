@@ -83,6 +83,8 @@ from astrid.core.execution.generation_session import (
 from astrid.core.execution.generation_session import (
     _generation_job_frame as _generation_job_frame,
 )
+from astrid.core.execution.generic_host_worker import external_pack_command, pack_command_control
+from astrid.core.execution.host_attempt_inputs import captured_command_env, spill_host_values
 from astrid.core.execution.host_errors import HostError
 from astrid.core.execution.host_matrix import load_matrix as _load_host_matrix
 from astrid.core.execution.host_pack_admission import (
@@ -116,6 +118,9 @@ from astrid.core.execution.storage_envelope import (
     StorageEnvelopeError,
     assert_free_disk_floor,
     task_executed_remotely,
+)
+from astrid.core.execution.vibecomfy_engine_adapter import (
+    selected_birth_matches as _selected_birth_matches,
 )
 from astrid.core.execution.worker_admission import (
     _capability_digest,
@@ -285,9 +290,6 @@ from astrid.core.execution.task_scope import TaskScopeUnresolved
 from astrid.core.execution.task_scope import spawn_for_host as spawn_task_scope
 from astrid.core.execution.terminal_result import serialize_terminal_result
 from astrid.core.execution.thumbnail_settlement import generation_thumbnail_outputs
-from astrid.core.execution.vibecomfy_engine_adapter import (
-    selected_birth_matches as _selected_birth_matches,
-)
 from astrid.core.execution.warm_hold import DEFAULT_IDLE_SECONDS, WarmHolds, WarmLease, idle_seconds
 from astrid.core.foundation.hash import sha256_file
 from astrid.core.generation.engine_local_endpoint import LOCAL_ENGINE_HOST_ENV
@@ -480,33 +482,9 @@ class _RuntimeSourceCustody(measured_hivemind_custody.MeasuredHivemindCustody):
         self._workspace_uuid = preparation["profile"]["workspace_uuid"]
         self._launch_roots = [preparation["profile"].get("host_launch", {}).get("pack_root"),
                               *(source["root"] for source in value["sources"])]
-        self._builtin_hivemind_root = self._measured_hivemind_root(preparation["profile"])
+        self._retain_measured_hivemind(preparation["profile"])
         self._bound = True
         self.verify()
-
-    @staticmethod
-    def _measured_hivemind_root(profile: Mapping[str, Any]) -> Path | None:
-        # The retained host-only profile pins the installed source closure.
-        # Editable/source workers keep their existing builtin root rules.
-        if profile.get("execution_mode") != "host_only_cpu":
-            return None
-        checkout = Path(__file__).absolute().parents[3]
-        launch = profile["host_launch"]
-        if (launch["source_checkout"] != str(checkout)
-                or launch["pack_root"] != str(checkout / "astrid" / "packs")):
-            return None
-        try:
-            closure = source_checkout_closure(checkout)
-        except (OSError, ValueError):
-            return None
-        if closure["digest"] != profile["host_protocol"]["source_closure_digest"]:
-            return None
-        components = {row["component"]: row["path"] for row in closure["components"]}
-        if (components.get("core") == "astrid/core"
-                and components.get("runtime_protocol") == "runtime_protocol"
-                and components.get("astrid_runtime") == "astrid_runtime"):
-            return checkout / "astrid" / "core" / "hivemind"
-        return None
 
     def verify(self, *, require_bound: bool = True) -> None:
         if require_bound and not self._bound:
@@ -556,11 +534,6 @@ class _RuntimeSourceCustody(measured_hivemind_custody.MeasuredHivemindCustody):
         source = self.source_for(record.source_root)
         if source is None:
             if self._is_builtin_source(capability_kind, record):
-                return None
-            hivemind = self._builtin_hivemind_root
-            if (hivemind is not None and capability_kind == "executor"
-                    and record.source_root == hivemind and record.manifest_path == hivemind / "pack.yaml"
-                    and record.id.startswith("hivemind.")):
                 return None
             raise HostError("external source has no Runtime owner grant")
         if _capability_digest(record.definition.to_dict()) != record.capability_digest:
@@ -10247,7 +10220,6 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
         if command is None:
             raise HostError(f"capability {record.id!r} has no dispatchable command")
         pack_root = Path(str(record.definition.metadata.get("pack_root") or record.source_root)).resolve()
-        from .generic_host_worker import pack_command_control
         selected_command = _is_selected_command(record)
         if selected_command:
             from astrid.core.pack.imports import pack_command_args
@@ -10301,34 +10273,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
         )
         # Serialize the final host-owned mapping after binding, because the
         # binder may derive materialized objects from managed registries.
-        materialized_objects = values.get("materialized_objects")
-        if isinstance(materialized_objects, Mapping):
-            materialized_path = (attempt / "inputs" / "materialized-objects.json").resolve()
-            materialized_path.parent.mkdir(parents=True, exist_ok=True)
-            materialized_path.write_text(
-                json.dumps(materialized_objects, sort_keys=True, separators=(",", ":")),
-                encoding="utf-8",
-            )
-            values["materialized_objects"] = str(materialized_path)
-        filmstrip_authority = values.get("filmstrip_authority")
-        if isinstance(filmstrip_authority, str) and len(filmstrip_authority) > 8192:
-            authority_path = (attempt / "inputs" / "filmstrip-authority.json").resolve()
-            authority_path.parent.mkdir(parents=True, exist_ok=True)
-            authority_path.write_text(filmstrip_authority, encoding="utf-8")
-            values["filmstrip_authority"] = str(authority_path)
-        timeline_authority = values.get("timeline_authority")
-        if isinstance(timeline_authority, Mapping) or (
-            isinstance(timeline_authority, str) and len(timeline_authority) > 8192
-        ):
-            authority_path = (attempt / "inputs" / "timeline-authority.json").resolve()
-            authority_path.parent.mkdir(parents=True, exist_ok=True)
-            authority_path.write_text(
-                json.dumps(timeline_authority, sort_keys=True, separators=(",", ":"))
-                if isinstance(timeline_authority, Mapping)
-                else timeline_authority,
-                encoding="utf-8",
-            )
-            values["timeline_authority"] = str(authority_path)
+        spill_host_values(values, attempt)
         for output in record.definition.outputs:
             if output.name == "video" and "output_name" not in values:
                 values["output_name"] = "hype.mp4"
@@ -10455,12 +10400,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 flags = ["-X", "utf8", *flags]
             argv = [sys.executable, *flags, "-m", "astrid.core.execution.generic_host_worker",
                     "--child-command", str(inherited_fds[0]), json.dumps(arguments)]
-        if getattr(record, "captured_from", None) is not None:
-            from astrid.sdk.storage_root import resolve_runtime_data_root
-
-            # Check the relocation against the same private capture area as
-            # the host, even for commands without action_invocation.
-            env["ASTRID_RUNTIME_DATA_ROOT"] = str(resolve_runtime_data_root())
+        captured_command_env(record, env)
         source_channel = _runtime_external_sources.descriptor(record) if _runtime_external_sources is not None else None
         if source_channel is not None:
             if Path(argv[0]).resolve() != Path(sys.executable).resolve():
@@ -10468,19 +10408,13 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 raise HostError("captured external commands require the admitted Python interpreter")
             inherited_fds += (source_channel.fileno(),)
             if child_bridge is None:
-                # A folder executor's source_root names its executor directory,
-                # not the pack selected by Runtime. Encode the very descriptor
-                # inherited by the worker, including any verified relocation.
+                control = None
                 try:
-                    from .generic_host_worker import captured_pack_command
-
-                    control = captured_pack_command(json.load(source_channel), argv[1:])
-                    source_channel.seek(0)
-                except BaseException:
-                    source_channel.close()
-                    raise
-                argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker",
-                        "--pack-command", control]
+                    control = external_pack_command(source_channel, argv[1:])
+                finally:
+                    if control is None:  # a half-read descriptor is never handed to the worker
+                        source_channel.close()
+                argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker", "--pack-command", control]
             worker_index = argv.index("astrid.core.execution.generic_host_worker") + 1
             argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
             # The descriptor proves Runtime selection/custody; execution reads raw source.
@@ -16464,12 +16398,10 @@ class LocalExecutionPreparation:
         peer = self._retained_relay_actor
         verified = peer.verify() if peer is not None else {}
         if peer is None or any(verified.get(k) != request["runtime_owner"].get(k) for k in ("pid", "uid", "birth_id")):
-            raise HostError(
-                "host-only preparation is not from original Runtime peer; peer identity gate: "
-                + ("retained peer is unavailable" if peer is None else
-                   "different fields: " + ", ".join(k for k in ("pid", "uid", "birth_id")
+            gate = ("retained peer is unavailable" if peer is None else
+                    "different fields: " + ", ".join(k for k in ("pid", "uid", "birth_id")
                        if verified.get(k) != request["runtime_owner"].get(k)))
-                + ". Restart Runtime and start a fresh host.")
+            raise HostError("host-only preparation is not from original Runtime peer; peer identity gate: " + gate + ". Restart Runtime and start a fresh host.")
 
         for name in ("profile_digest", "release_digest", "session_config_digest", "host_artifact_digest"):
             if not isinstance(profile[name], str) or not _ACTIVATION_DIGEST.fullmatch(profile[name]):
@@ -16961,17 +16893,6 @@ class LocalExecutionPreparation:
             return {**abort_bound, "status": "unresolved", "custody_capabilities": self.known_custody_capabilities(),
                     "error_code": "cleanup_unresolved"}
 
-    @staticmethod
-    def _verify_linux_control_peer(actor, frame: Mapping[str, Any]) -> None:
-        """Authenticate the retained original Runtime before dispatching work."""
-        verified = actor.verify()
-        if frame.get("command") == "prepare_local_execution":
-            owner = frame.get("runtime_owner")
-            if not isinstance(owner, Mapping) or any(
-                    owner.get(k) != verified.get(k) or type(owner.get(k)) is not type(verified.get(k))
-                    for k in ("pid", "uid", "birth_id")):
-                raise HostError("local preparation is not from original Runtime peer")
-
     def serve_control(self, descriptor: int) -> threading.Thread:
         if descriptor < 3:
             raise HostError("local host-control descriptor is invalid")
@@ -16987,8 +16908,7 @@ class LocalExecutionPreparation:
                 self._retained_relay_actor = actor
                 while True:
                     frame = _read_activation_frame(control, limit=1024 * 1024)
-                    if sys.platform.startswith("linux"):
-                        self._verify_linux_control_peer(actor, frame)
+                    custody_module.verify_control_peer(actor, frame)
                     if frame.get("command") == "abort_local_execution":
                         # Every cleanup protocol owns the CLI exit barrier,
                         # including native cleanup before a claim host exists.
@@ -17026,7 +16946,8 @@ class LocalExecutionPreparation:
                 try:
                     if actor is not None and sys.platform.startswith("linux"):
                         actor.close()
-                except BaseException as exc:
+                # Every BaseException subclass, enumerated so the catch is explicit.
+                except (Exception, KeyboardInterrupt, SystemExit, GeneratorExit) as exc:
                     if self.control_error is None:
                         self.control_error = exc
                     else:
@@ -17039,13 +16960,6 @@ class LocalExecutionPreparation:
 
     def wait_for_shutdown_cleanup(self) -> None:
         self._control_cleanup_done.wait()
-
-
-
-
-
-
-
 
 
 class _NativeEngineGraph:
