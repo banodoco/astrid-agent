@@ -54,6 +54,9 @@ def test_staged_canonical_schema_reaches_strict_consumer(tmp_path, monkeypatch):
             target = product / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / relative, target)
+        lock = product / "astrid/resources/runtime.lock.json"  # package data the reader's pin resolves to
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / "runtime.lock.json", lock)
         return product
 
     monkeypatch.setattr(backend, "_installed_product_root", installed_root)
