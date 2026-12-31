@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -14,6 +13,7 @@ from scripts.gen_capability_index import _in_repo_packs_only
 
 EXACT_VAE = r"FLUX1\ae.safetensors"
 TURBO_UNET = "z_image_turbo_bf16.safetensors"
+SENTINEL = "synthetic-secret-must-not-appear"
 
 
 def test_local_foley_inventory_and_text_project_license(monkeypatch, capsys):
@@ -263,53 +263,111 @@ def test_cloud_presence_only_json_and_filter(monkeypatch, capsys):
     ])
     monkeypatch.setattr(listing, "_targets", Mock(side_effect=AssertionError("cloud listing probed targets")))
     monkeypatch.delenv("FAL_KEY", raising=False)
+    monkeypatch.delenv("ASTRID_ENV_FILE", raising=False)
     assert listing.main(["list", "--kind", "image", "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)
     assert len(rows) == 1 and rows[0]["reason"] == "no key"
     assert "FAL_KEY" in rows[0]["fix"]
-    monkeypatch.setenv("FAL_KEY", "synthetic-secret-must-not-appear")
+    monkeypatch.setenv("FAL_KEY", SENTINEL)
     listing.main(["list", "--json"])
     text = capsys.readouterr().out
-    assert "synthetic-secret-must-not-appear" not in text
+    assert SENTINEL not in text
     assert all(row["ready"] for row in json.loads(text))
+
+
+def _cloud_rows(monkeypatch, backend="cloud"):
+    monkeypatch.setattr(listing, "catalog_rows", lambda: [_row(id="provider", backend=backend)])
+    monkeypatch.setattr(listing, "_targets", Mock(side_effect=AssertionError("cloud listing probed targets")))
 
 
 @pytest.mark.parametrize(
     ("backend", "key_name"),
     [("cloud", "FAL_KEY"), ("wavespeed", "WAVESPEED_API_KEY")],
 )
-def test_cloud_readiness_checks_names_without_reading_credentials(monkeypatch, backend, key_name):
-    class NamesOnlyEnvironment:
-        def __init__(self, names):
-            self.names = tuple(names)
+def test_cloud_readiness_resolves_the_shared_file_before_the_raw_environment(
+    monkeypatch, tmp_path, backend, key_name,
+):
+    """A4/C5: readiness follows the resolver, so a shared-file-only key is present."""
+    shared = tmp_path / "astrid.env"
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(shared))
+    monkeypatch.delenv(key_name, raising=False)
+    _cloud_rows(monkeypatch, backend)
 
-        def __iter__(self):
-            return iter(self.names)
-
-        def __contains__(self, key):
-            raise AssertionError("containment may read a credential value")
-
-        def __getitem__(self, key):
-            raise AssertionError("credential value read")
-
-        def get(self, *args, **kwargs):
-            raise AssertionError("credential value read")
-
-        def items(self):
-            raise AssertionError("credential values enumerated")
-
-        def values(self):
-            raise AssertionError("credential values enumerated")
-
-    monkeypatch.setattr(listing, "catalog_rows", lambda: [_row(id="provider", backend=backend)])
-    monkeypatch.setattr(listing, "os", SimpleNamespace(environ=NamesOnlyEnvironment([key_name])))
+    shared.write_text(f"{key_name}={SENTINEL}\n", encoding="utf-8")
     present = listing.generation_rows("image")[0]
     assert present["ready"] is True
-    assert present["readiness_scope"] == "key_presence"
-    monkeypatch.setattr(listing, "os", SimpleNamespace(environ=NamesOnlyEnvironment([])))
+    assert present["readiness_scope"] == "key_presence" and present["reason"] == "key present"
+    assert present["fix"] == ""
+    assert SENTINEL not in json.dumps(present)
+
+    monkeypatch.delenv("ASTRID_ENV_FILE", raising=False)
+    monkeypatch.setenv(key_name, SENTINEL)
+    environment_only = listing.generation_rows("image")[0]
+    assert environment_only["ready"] is True
+    assert SENTINEL not in json.dumps(environment_only)
+
+
+@pytest.mark.parametrize(
+    ("backend", "key_name"),
+    [("cloud", "FAL_KEY"), ("wavespeed", "WAVESPEED_API_KEY")],
+)
+def test_cloud_readiness_treats_blank_shared_values_as_missing(monkeypatch, tmp_path, backend, key_name):
+    shared = tmp_path / "astrid.env"
+    shared.write_text(f"{key_name}=   \n", encoding="utf-8")
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(shared))
+    monkeypatch.delenv(key_name, raising=False)
+    _cloud_rows(monkeypatch, backend)
+
     missing = listing.generation_rows("image")[0]
-    assert missing["ready"] is False
-    assert key_name in missing["fix"]
+    assert missing["ready"] is False and missing["reason"] == "no key"
+    assert key_name in missing["fix"] and "astrid.env" in missing["fix"]
+
+    # A blank shared value is not a credential: the next tier still resolves.
+    monkeypatch.setenv(key_name, SENTINEL)
+    assert listing.generation_rows("image")[0]["ready"] is True
+
+    monkeypatch.delenv(key_name, raising=False)
+    shared.write_text("", encoding="utf-8")
+    absent = listing.generation_rows("image")[0]
+    assert absent["ready"] is False and key_name in absent["fix"]
+
+
+def test_cloud_readiness_resolves_each_distinct_key_once_per_listing(monkeypatch, tmp_path):
+    calls: list[str] = []
+    real = listing.load_api_key
+
+    def counting(name, *args, **kwargs):
+        calls.append(name)
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(listing, "load_api_key", counting)
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(tmp_path / "astrid.env"))
+    monkeypatch.delenv("FAL_KEY", raising=False)
+    monkeypatch.delenv("WAVESPEED_API_KEY", raising=False)
+    monkeypatch.setattr(listing, "catalog_rows", lambda: [
+        _row(id="cloud-a"), _row(id="cloud-b", mode="i2i"),
+        _row(id="wavespeed-a", backend="wavespeed"),
+    ])
+    assert all(not row["ready"] for row in listing.generation_rows())
+    assert calls == ["FAL_KEY", "WAVESPEED_API_KEY"]
+
+
+def test_cloud_readiness_output_never_echoes_a_resolved_value(monkeypatch, tmp_path, capsys):
+    shared = tmp_path / "astrid.env"
+    shared.write_text(f"FAL_KEY={SENTINEL}\nWAVESPEED_API_KEY={SENTINEL}\n", encoding="utf-8")
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(shared))
+    monkeypatch.delenv("FAL_KEY", raising=False)
+    monkeypatch.delenv("WAVESPEED_API_KEY", raising=False)
+    monkeypatch.setattr(listing, "catalog_rows", lambda: [
+        _row(id="cloud-a"), _row(id="wavespeed-a", backend="wavespeed"),
+    ])
+    monkeypatch.setattr(listing, "_targets", Mock(side_effect=AssertionError("cloud listing probed targets")))
+
+    assert listing.main(["list", "--json"]) == 0
+    assert listing.main(["list"]) == 0
+    printed = capsys.readouterr().out
+    assert SENTINEL not in printed
+    assert all(row["ready"] for row in json.loads(printed.splitlines()[0]))
 
 
 def test_kind_filter_rejects_unknown_value(capsys):
@@ -348,6 +406,7 @@ def test_real_registry_consumes_availability_and_cloud(monkeypatch):
     declaration = declare_wan_actions_unqualified(monkeypatch)
     monkeypatch.setattr(listing, "_targets", lambda: [])
     monkeypatch.delenv("FAL_KEY", raising=False)
+    monkeypatch.delenv("ASTRID_ENV_FILE", raising=False)
     with _in_repo_packs_only():
         rows = listing.generation_rows()
     unavailable = next(row for row in rows if row["id"] == "video_editing.thumbnail_maker")
