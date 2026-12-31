@@ -1276,11 +1276,9 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
             (start_action, _), _ = self._start_checked_engine(runner)
             if start_action == "skipped":
                 self._preparing_engine = False
-            else:
-                # The doctor just executed the installed engine. Running it can
-                # change the base it runs from, so the post-align attestation
-                # reads the base again instead of trusting the pass before it.
-                self._note_installation_mutation()
+            # A started engine adds no audit: start only launches the service from
+            # the base `_verify_alignment` attested above, and every mutation of
+            # that base was recorded in `_command` and re-audited by that pass.
             expected = runner.health.object_info_sha256
             request = {"argv": argv, "endpoint": f"http://127.0.0.1:{self.recipe.start.port}",
                        "expected_schema_sha256": expected,

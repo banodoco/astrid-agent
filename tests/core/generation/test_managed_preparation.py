@@ -1674,14 +1674,16 @@ def test_installation_audit_probes_once_and_reads_each_pinned_source_once(monkey
     assert prep.installation_audits == 2
 
 
-def _aligned_engine(tmp_path, monkeypatch, *, mutation=None, drift=False):
+def _aligned_engine(tmp_path, monkeypatch, *, mutation=None, drift=False, start='skipped'):
     """Drive one managed align job on a real installed engine over the shared FakeContext.
 
     ``mutation`` names the alignment command that changes the installed base: a
     node restore (a dirty node receipt), an engine restart (a warm stamp under a
     live supervisor), or a workflow requirement the installed base does not
     hold. ``drift`` makes that mutation leave the base inconsistent with the
-    install receipt, which only a later audit can observe.
+    install receipt, which only a later audit can observe. ``start`` is what the
+    doctor's engine start reports: ``'skipped'`` for a healthy warm engine,
+    otherwise the engine was launched by this job.
     """
     import sys
     import types
@@ -1755,7 +1757,7 @@ def _aligned_engine(tmp_path, monkeypatch, *, mutation=None, drift=False):
         started.append(runner)
         runner.health = SimpleNamespace(healthy=True, object_info_sha256='d' * 64,
                                         required_nodes_present=True, status='healthy')
-        return ('skipped', {}), ('skipped', {})
+        return (start, {}), (start, {})
 
     prep._start_checked_engine = start_checked
     real_runner = engine_runner._Runner
@@ -1801,18 +1803,20 @@ def _aligned_engine(tmp_path, monkeypatch, *, mutation=None, drift=False):
                            invalidated=invalidated)
 
 
-def test_clean_alignment_audits_the_installation_once(tmp_path, monkeypatch):
-    """An alignment that changed nothing is attested by the one pass before it."""
-    lease = _aligned_engine(tmp_path, monkeypatch)
+@pytest.mark.parametrize('start', ['skipped', 'executed'])
+def test_clean_alignment_audits_the_installation_once(tmp_path, monkeypatch, start):
+    """An alignment that changed nothing is attested by the one pass before it, started engine or not."""
+    lease = _aligned_engine(tmp_path, monkeypatch, start=start)
     lease.run()
     assert lease.prep.installation_audits == 1
     assert 'nodes_restore' not in lease.native  # the clean lease ran no node restore
 
 
+@pytest.mark.parametrize('start', ['skipped', 'executed'])
 @pytest.mark.parametrize('mutation', ['node_restore', 'engine_restart', 'changed_requirement'])
-def test_alignment_that_changed_the_installed_base_audits_again(tmp_path, monkeypatch, mutation):
+def test_alignment_that_changed_the_installed_base_audits_again(tmp_path, monkeypatch, mutation, start):
     """A node install, a restart or a changed requirement re-reads the base once more."""
-    lease = _aligned_engine(tmp_path, monkeypatch, mutation=mutation)
+    lease = _aligned_engine(tmp_path, monkeypatch, mutation=mutation, start=start)
     lease.run()
     assert lease.prep.installation_audits == 2
 
