@@ -1,6 +1,7 @@
 """Remotion admission consumes launch-bound Runtime validation."""
 from __future__ import annotations
 
+import shutil
 import stat
 import sys
 from astrid.core.subprocess_env import build_child_subprocess_env
@@ -542,41 +543,69 @@ def test_real_owned_probe_timeout_with_verified_cleanup_degrades(parent_installe
     assert "timed out" in status.reason
     assert not runtime._UNRESOLVED_PROBE_CUSTODY
 
-def test_missing_home_preserves_windows_probe_environment(parent_installed_runtime, monkeypatch):
-    # Simulate win32 only inside the probe-environment projection: the launch
-    # artefact pins the recording platform, so a global platform mock would
-    # leak into the launch-bound checks. HOME is dropped for the projection
-    # alone, as on a Windows host that never set it. Admission itself runs for
-    # real through the public status call.
-    world = parent_installed_runtime
-    original_projection = runtime._probe_environment
+def test_missing_home_preserves_windows_probe_environment(tmp_path, monkeypatch):
+    # The whole status path runs on a simulated win32, HOME-less host: launch
+    # validation (prepare_remotion_validation) and status admission both see
+    # the same platform and environment. The win32 mock is scoped to the two
+    # modules that branch on it, never to the global sys, and the import-time
+    # Windows key tuples are extended exactly as the product does on Windows.
+    from astrid.core import subprocess_env
+    from tests.packs.rendering.test_render_export_task_adapter import _owned_validation_fixture
 
-    def win32_projection(environment=None):
-        with monkeypatch.context() as scoped:
-            scoped.delenv("HOME", raising=False)
-            scoped.setenv("USERPROFILE", str(world.project.parent))
-            scoped.setenv("SYSTEMROOT", r"C:\Windows")
-            scoped.setenv("NODE_OPTIONS", "--require task-controlled.js")
-            scoped.setenv("PYTHONPATH", "/task-controlled")
-            scoped.setattr(runtime.sys, "platform", "win32")
-            return original_projection(environment)
+    class Win32Sys:
+        platform = "win32"
 
-    monkeypatch.setattr(runtime, "_probe_environment", win32_projection)
+        def __getattr__(self, name):
+            return getattr(sys, name)
+
+    proxy = Win32Sys()
+    monkeypatch.setattr(runtime, "sys", proxy)
+    monkeypatch.setattr(subprocess_env, "sys", proxy)
+    windows_keys = tuple(sorted(subprocess_env._WINDOWS_BASE_ENV))
+    monkeypatch.setattr(runtime, "_NODE_ENV_KEYS", runtime._NODE_ENV_KEYS + windows_keys)
+    monkeypatch.setattr(runtime, "_SCHEMA_ENV_KEYS", runtime._SCHEMA_ENV_KEYS + windows_keys)
+
+    # The launch fixture's schema reply reports the simulated host's platform.
+    def win32_schema_reply(closure, _call_number):
+        closure["startup"]["platform"] = "win32"
+
+    project, _schema, node, environment, _reference, calls = _owned_validation_fixture(
+        tmp_path, monkeypatch, schema_result_transform=win32_schema_reply,
+    )
+    # The fixture's own (HOME-ful) launch record is not this host's: discard it
+    # so the HOME-less launch below starts from an empty artifact directory.
+    shutil.rmtree(tmp_path / "artifacts")
+    userprofile = str(tmp_path)
+    host = {name: value for name, value in environment.items() if name != "HOME"}
+    host.update({
+        "USERPROFILE": userprofile, "SYSTEMROOT": r"C:\Windows",
+        "NODE_OPTIONS": "--require task-controlled.js", "PYTHONPATH": "/task-controlled",
+    })
+    assert "HOME" not in host
+
+    # Admission runs for real on the HOME-less host: launch validation first,
+    # then the public status call under that same environment.
+    reference = runtime.prepare_remotion_validation(
+        artifact_directory=tmp_path / "artifacts", host_environment=host,
+        python_executable=sys.executable, launch_id="b" * 32, contexts={"host": host},
+    )
+    server = {name: str(value) for name, value in {**host, **reference}.items()}
+    assert "HOME" not in server
+    monkeypatch.setattr(os, "environ", server)
+    calls.clear()
     status = runtime.remotion_runtime_status(require_explicit_project=True)
     assert status.available, status.reason
-    assert len(world.calls) == 1
-    probe_env = world.calls[0][1]["env"]
+    assert (status.project_dir, status.node_executable) == (project, node)
+    assert [argv for argv, _ in calls] == [[str(node), "--version"]]
+    probe_env = calls[0][1]
     assert "HOME" not in probe_env
-    assert probe_env["USERPROFILE"] == str(world.project.parent)
+    assert probe_env["USERPROFILE"] == userprofile
     assert probe_env["SYSTEMROOT"] == r"C:\Windows"
     assert "NODE_OPTIONS" not in probe_env and "PYTHONPATH" not in probe_env
     # Admission's HOME->USERPROFILE fallback is what the projection preserves.
-    with monkeypatch.context() as scoped:
-        scoped.setattr(runtime.sys, "platform", "win32")
-        home = str(world.project.parent)
-        runtime.probe_context(environment={"USERPROFILE": home}, python_executable=sys.executable)
-        with pytest.raises(runtime.RemotionValidationError, match="absolute HOME"):
-            runtime.probe_context(environment={"USERPROFILE": "relative"}, python_executable=sys.executable)
+    runtime.probe_context(environment={"USERPROFILE": userprofile}, python_executable=sys.executable)
+    with pytest.raises(runtime.RemotionValidationError, match="absolute HOME"):
+        runtime.probe_context(environment={"USERPROFILE": "relative"}, python_executable=sys.executable)
 
 def test_windows_stat_fstat_mode_divergence_cannot_block_status(parent_installed_runtime, monkeypatch):
     original = os.fstat
