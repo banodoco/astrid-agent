@@ -368,6 +368,7 @@ def test_pack_descriptor_roundtrip_and_discovery_are_inert(tmp_path, monkeypatch
     import importlib
     import socket
     import subprocess
+    from astrid import pack_api
     from astrid.core.generation.backends.registry import descriptors_from_pack, discover_generation_backend_descriptors
     from astrid.core.generation.engine_contracts import PlacementDescriptor
     from astrid.core.pack import PackDefinition, load_pack_manifest
@@ -389,7 +390,9 @@ def test_pack_descriptor_roundtrip_and_discovery_are_inert(tmp_path, monkeypatch
     raw = descriptor.to_dict()
     pack_root = tmp_path / "probe"
     pack_root.mkdir()
-    manifest = {"schema_version": 2, "id": "probe", "name": "Probe", "version": "1.0.0",
+    manifest = {"schema_version": 3, "id": "probe", "name": "Probe", "version": "1.0.0",
+                "pack_api": "%d.%d" % pack_api.VERSION,
+                "documentation": {"kind": "none", "reason": "Inert discovery fixture."},
                 "extensions": {"generation": {"backends": [raw]}}}
     (pack_root / "pack.yaml").write_text(yaml.safe_dump(manifest))
     pack = load_pack_manifest(pack_root / "pack.yaml")

@@ -17,7 +17,7 @@ from runtime_protocol.dirfd import filesystem
 
 from .host_errors import HostCancelled, HostError
 from .machine_attempts import SQLiteMachineAttemptJournal, SubmissionUncertain
-from .machine_run import MachineAttempt
+from .machine_run import MachineAttempt, MachineRunError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -250,8 +250,10 @@ class PaidScriptCallGuard:
     ``call`` rereads the approval, takes the durable submit slot and runs the
     handler. The handler's ``before_post`` hook fires after its own handshake and
     token acquisition, immediately before the request leaves the host: it rechecks
-    cancellation and the approval, then marks the transport boundary. A failure
-    after that point is uncertain, never retried; a replay never spends twice.
+    cancellation and the approval, then marks the transport boundary. The slot is
+    the guard's own boundary: once it is won this attempt can never be retried, so
+    every failure the guard did not itself refuse — wherever in the handler it
+    happens — is reported as an uncertain submission. A replay never spends twice.
     """
 
     def __init__(self, post_handler: Callable[..., Mapping[str, Any]], *,
@@ -297,10 +299,8 @@ class PaidScriptCallGuard:
         # The approval is read again after the slot is won: a competing writer
         # can delay the reservation past expiry or an account replacement.
         self._read_bound_approval()
-        entered = False
 
         def before_post() -> None:
-            nonlocal entered
             if self._cancelled and self._cancelled():
                 raise HostCancelled("script execution cancelled immediately before paid POST")
             # Handshake, token acquisition and client setup take time: recheck owner, expiry and cancellation.
@@ -308,7 +308,6 @@ class PaidScriptCallGuard:
             journal.mark_paid_script_transport(attempt)
             if self._cancelled and self._cancelled():
                 raise HostCancelled("script execution cancelled immediately before paid POST")
-            entered = True
 
         try:
             if "before_post" in inspect.signature(self._post).parameters:
@@ -316,10 +315,16 @@ class PaidScriptCallGuard:
             else:
                 before_post()
                 response = self._post(validated)
+        except (HostError, MachineRunError):
+            # The guard's own refusal, or one the handler already classified: cancellation,
+            # a lost claim, an approval that no longer matches. A custody decision made
+            # before any request leaves, never an uncertain submission.
+            raise
         except Exception as exc:
-            if not entered:
-                raise
-            # Only the type is carried: the provider may have accepted the call.
+            # The submit slot is already held, so this attempt can never be retried: the
+            # handler failed somewhere at or after the transport boundary — building its
+            # client included — and the provider may have accepted the call. Only the type
+            # is carried.
             raise SubmissionUncertain(f"the paid script request ended with {type(exc).__name__}") from None
         call_id = response.get("responseId") if isinstance(response, Mapping) else None
         if not isinstance(call_id, str) or not call_id.strip():
