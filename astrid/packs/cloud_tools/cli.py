@@ -11,7 +11,9 @@ Five subcommands, each reached as ``astrid cloud_tools <command>``:
                      auto-pins;
     ``emit-overlay`` compile a resolved requirements plan into an overlay document, offline;
     ``deploy``       print (``--dry-run``) or run the one ``modal deploy`` command for this pack,
-                     then report the deployed image, its build identity and its own two seals;
+                     then report the deployed image, its build identity and its own two seals — or
+                     fail ``seals_unavailable``: a deployment whose seals cannot be read is deployed
+                     but unverified, and never reported as done;
     ``sync-models``  print (``--dry-run``) or invoke the CPU-only model sync, and report its digests.
 
 Every subcommand is offline or read-only unless it is asked to act, ``--json`` prints one stable
@@ -21,6 +23,12 @@ Modal profile), handed privately to the SDK client and to the ``modal deploy`` s
 its presence and the account digest it binds are ever reported. No subcommand issues, reads or widens
 a paid call approval — approving a paid call stays the host's job (Plan 133 custody separation),
 which is why there is no ``approve-paid-call`` here.
+
+No subcommand waits on a deployed call indefinitely either: ``deployed_seals`` and
+``sync_models_remote`` spawn the call and read it back under ``CHECK_DEADLINE_S``, so a deployment
+whose container crash-loops — a broken ``protobuf`` import, say — is reported in seconds rather than
+waited on for as long as the provider keeps the call alive. A client that stops waiting has not
+stopped the deployment, and every such refusal says so.
 """
 
 from __future__ import annotations
@@ -61,13 +69,14 @@ except ModuleNotFoundError as exc:  # pragma: no cover - needs the interpreter t
 #: The literals ``modal_worker`` declares for the names the CLI derives from it. A test keeps this
 #: table equal to the worker module, so a machine without the SDK still refuses in the worker's own
 #: words and the SDK-free CLI never drifts from the code that ships.
-WORKER_FALLBACK: dict[str, str] = {
+WORKER_FALLBACK: dict[str, Any] = {
     "APP_NAME": "astrid-cloud-tools",
     "JOB_FUNCTION": "run_job",
     "CHECK_FUNCTION": "check_job",
     "SYNC_FUNCTION": "sync_models",
     "VOLUME": "astrid-r18-h3av-weights",
     "OVERLAY_ENV": "ASTRID_MODAL_OVERLAY",
+    "CHECK_DEADLINE_S": 600,
 }
 
 
@@ -87,6 +96,10 @@ SYNC_FUNCTION = _worker_name("SYNC_FUNCTION")
 CACHE_VOLUME = _worker_name("VOLUME")
 #: The variable the worker's image reads to decide which overlay it bakes, at ``modal deploy`` time.
 OVERLAY_ENV = _worker_name("OVERLAY_ENV")
+#: The host's own deadline for one deployed call, declared beside the function it bounds and read
+#: from there. A crash-looping deployment never answers, and no provider-side timeout saves the
+#: operator from waiting for it: every call this CLI makes is spawned and then bounded here.
+CHECK_DEADLINE_S = _worker_name("CHECK_DEADLINE_S")
 #: The one file ``modal deploy`` is pointed at.
 WORKER = (Path(modal_worker.__file__).resolve() if modal_worker is not None
           else Path(__file__).resolve().parent / "modal_worker.py")
@@ -203,6 +216,33 @@ def _client(modal: Any, credentials: tuple[str, str] | None = None):
     """One SDK client for this command, on the pair this command resolved or the shared one."""
     token_id, token_secret = credentials if credentials is not None else _credentials()
     return modal.Client.from_credentials(token_id, token_secret)
+
+
+def _bounded(function: Any, payload: Any) -> Any:
+    """One deployed call, spawned and then awaited under the host's own deadline.
+
+    ``Function.remote`` waits as long as the provider keeps the call alive: a container that
+    crash-loops on import never answers, and the operator's shell waits with it. ``spawn`` returns a
+    call handle immediately, so the wait is the host's (``CHECK_DEADLINE_S``) and a call that
+    outlives it is reported instead of waited on.
+
+    Nothing here stops the call: a client that stops waiting has not stopped the deployment, and no
+    caller may describe it as though it had.
+    """
+    call = function.spawn(payload)
+    return call.get(timeout=CHECK_DEADLINE_S)
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    """Whether ``exc`` is a wait that ran out of time, from either side of the SDK boundary.
+
+    The SDK raises its own ``TimeoutError`` family — a poll that ran out, an expired output — and
+    ``concurrent.futures`` raises the builtin one. Both mean the same thing: the *client* stopped
+    waiting, which says nothing about the call, and every refusal built from them says so.
+    """
+    import modal.exception
+
+    return isinstance(exc, (TimeoutError, modal.exception.TimeoutError))
 
 
 def _provider_binding() -> dict[str, Any]:
@@ -569,14 +609,25 @@ def deployed_seals(app: str, environment: str, *, client: Any = None) -> dict[st
     projection it sealed — so the image is asked about itself, with an empty job that names no graph
     and holds no GPU. Nothing is derived here: a pin records what the image reported, and a function
     or app id is never taken for an image id.
+
+    The call is spawned and then bounded by the host's own deadline: a deployment that crash-loops
+    on import never answers, and a read-only receipt must not hang the command that asked for it.
     """
     modal = _modal()
-    report = modal.Function.from_name(
-        app, CHECK_FUNCTION, environment_name=environment,
-        client=client if client is not None else _client(modal)).remote(b"{}")
     worker = modal_worker
     if worker is None:  # pragma: no cover - the SDK imported, so the worker module imports with it
         raise CliRefusal(f"the Modal SDK is not installed; run {install_hint()}", code="sdk_unavailable")
+    function = modal.Function.from_name(app, CHECK_FUNCTION, environment_name=environment,
+                                        client=client if client is not None else _client(modal))
+    try:
+        report = _bounded(function, b"{}")
+    except Exception as exc:  # noqa: BLE001 - an unreadable receipt is refused in these words
+        if not _is_timeout(exc):
+            raise
+        raise CliRefusal(
+            f"the deployed CPU preflight at {app}/{environment} did not answer within "
+            f"{CHECK_DEADLINE_S:.0f}s, so its seals were not read back; the deployment may still be "
+            "running the call", code="check_timeout") from exc
     decoded = report.decode("utf-8") if isinstance(report, bytes) else report
     try:
         document = json.loads(decoded)
@@ -584,6 +635,30 @@ def deployed_seals(app: str, environment: str, *, client: Any = None) -> dict[st
         raise CliRefusal(f"the deployment's check report is not JSON: {exc}",
                          code="invalid_report") from exc
     return worker.report_seals(document)
+
+
+def _deploy_seals(app: str, environment: str, client: Any, image_id: str) -> dict[str, str]:
+    """The two build seals a successful deploy must read back, or refuse in ``seals_unavailable``.
+
+    A deploy that cannot state them is *deployed but unverified*: the image is there, its identity
+    is unknown, and it must not be pinned. The refusal names the app, the environment and the image
+    id it is about, and never claims a rollback this command did not perform — nothing was undone,
+    and the deployment is still running.
+    """
+    reason: str | None = None
+    try:
+        seals = deployed_seals(app, environment, client=client)
+    except Exception as exc:  # noqa: BLE001 - every failure is the same refusal, in the same words
+        reason = f"{type(exc).__name__}: {exc}"
+    else:
+        missing = sorted(name for name, value in seals.items() if value is None)
+        if missing:
+            reason = f"its own report states no {', '.join(missing)}"
+        else:
+            return seals
+    raise CliRefusal(
+        f"{app}/{environment} is deployed as image {image_id}, but its build seals could not be "
+        f"read: {reason}. deployed but unverified; do not pin", code="seals_unavailable")
 
 
 def _deploy(args: argparse.Namespace) -> int:
@@ -627,12 +702,18 @@ def _deploy(args: argparse.Namespace) -> int:
                      f" {JOB_FUNCTION}", as_json=args.json, exit_code=EXIT_FAILED)
     payload["image_id"] = report["image_id"]
     payload["credentials"] = _provider_binding()
-    payload["seals"] = _seals_or_reason(DEFAULT_APP, environment_name, client)
+    # A deploy reports success only once the image it deployed has stated its own two seals: a
+    # receipt this host cannot read is a deployment nobody may pin, not a deployment to report as
+    # done. (``_seals_or_reason`` — best effort, for the informational ``status`` — is deliberately
+    # not used here.)
+    try:
+        payload["seals"] = _deploy_seals(DEFAULT_APP, environment_name, client, report["image_id"])
+    except CliRefusal as exc:
+        return _fail("deploy", exc.code, str(exc), as_json=args.json, exit_code=EXIT_FAILED)
     payload["autoscaler"] = _autoscaler_report(modal, client, DEFAULT_APP, environment_name,
                                                JOB_FUNCTION)
-    human = f"deployed {DEFAULT_APP}/{environment_name} image {report['image_id']}"
-    if "unavailable" not in payload["seals"]:
-        human += f"\n  {_seals_human(payload['seals'])}"
+    human = (f"deployed {DEFAULT_APP}/{environment_name} image {report['image_id']}\n"
+             f"  {_seals_human(payload['seals'])}")
     return _succeed(payload, as_json=args.json, human=human)
 
 
@@ -731,10 +812,25 @@ def _pin(args: argparse.Namespace) -> int:
 
 
 def sync_models_remote(app: str, environment: str, overlay_json: str) -> bytes:
-    """Invoke the CPU-only ``sync_models`` on the deployed app and return the worker's own bytes."""
+    """Invoke the CPU-only ``sync_models`` on the deployed app and return the worker's own bytes.
+
+    The call is spawned and then bounded by the host's own deadline. A client that stops waiting has
+    not stopped the sync, so the refusal says exactly that: the container may still be fetching and
+    publishing into the volume, and the report — not the client — is what says what moved.
+    """
     modal = _modal()
-    return modal.Function.from_name(app, SYNC_FUNCTION, environment_name=environment,
-                                    client=_client(modal)).remote(overlay_json)
+    function = modal.Function.from_name(app, SYNC_FUNCTION, environment_name=environment,
+                                        client=_client(modal))
+    try:
+        return _bounded(function, overlay_json)
+    except Exception as exc:  # noqa: BLE001 - the sync's own failure is refused in these words
+        if not _is_timeout(exc):
+            raise
+        raise CliRefusal(
+            f"the deployed model sync at {app}/{environment} did not answer within "
+            f"{CHECK_DEADLINE_S:.0f}s; it may still be fetching and publishing into the volume, so "
+            "read its report before assuming anything did or did not move",
+            code="sync_timeout") from exc
 
 
 def _declared_models(overlay: Mapping[str, Any]) -> list[dict[str, Any]]:

@@ -446,20 +446,32 @@ def _requirements_command(target: str) -> str:
     """Install what a custom node's ``requirements.txt`` asks for, minus the engine image's own.
 
     ``torch``, ``numpy``, ``protobuf``, ``transformers`` and the engine's ComfyUI packages are
-    already in the base image, at the recipe lock's versions; a node that lists one of them (as most
-    do) must not replace, downgrade or re-resolve it, and neither may one of its transitive
-    dependencies: the step is the one ``pinning`` owns and constrains to the recipe's own lock.
+    already in the engine's venv, at the recipe lock's versions; a node that lists one of them (as
+    most do) must not replace, downgrade or re-resolve it, and neither may one of its transitive
+    dependencies: the step is the one ``pinning`` owns and constrains to the recipe's own lock, run
+    by the engine's own interpreter (:func:`modal_worker.engine_install`).
     """
-    return requirements_filter_command(target, destination="/tmp/overlay-requirements.txt")
+    from astrid.packs.cloud_tools.modal_worker import engine_install
+
+    return engine_install(
+        requirements_filter_command(target, destination="/tmp/overlay-requirements.txt"))
 
 
 def overlay_commands(overlay: Mapping[str, Any], *,
                      comfy_root: str = DEFAULT_COMFY_ROOT) -> list[str]:
     """The build steps that layer one overlay onto the recipe's own engine image.
 
+    Every install runs the *engine's* own interpreter, so an overlay's nodes and packages land in
+    the engine's venv beside the engine — and never in Modal's base interpreter, whose ``protobuf``
+    the container imports ``modal_proto`` with. The interpreter is read from ``modal_worker`` (the
+    module that builds the image) rather than restated here; it is imported inside the call so this
+    module stays importable on a machine without the SDK, which the CLI needs.
+
     Every step is a single line: ``modal.Image.run_commands`` renders these as Dockerfile ``RUN``
     instructions, and a newline inside one would end the instruction early.
     """
+    from astrid.packs.cloud_tools.modal_worker import ENGINE_PYTHON
+
     commands = []
     for node in validate_overlay(overlay)["custom_nodes"]:
         target = f"{comfy_root}/custom_nodes/{node['name']}"
@@ -471,7 +483,7 @@ def overlay_commands(overlay: Mapping[str, Any], *,
             # image's own torch, numpy or ComfyUI packages underneath it. ``-c``: a package it names
             # that the engine already holds — ``transformers``, ``protobuf`` — is installed at the
             # recipe lock's version rather than at whatever the index serves today.
-            commands.append(f"pip install --no-deps -c {CONSTRAINTS_PATH}"
+            commands.append(f"{ENGINE_PYTHON} -m pip install --no-deps -c {CONSTRAINTS_PATH}"
                             f" {' '.join(node['pip_packages'])}")
     return commands
 

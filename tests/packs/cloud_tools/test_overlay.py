@@ -197,9 +197,13 @@ def test_a_package_the_engine_holds_is_installed_at_the_lock_version_not_refused
     """
     assert package in PROTECTED_NAMES and package not in PROTECTED_PACKAGES
     overlay = validate_overlay(overlay_document(nodes=[node(pip_packages=[package])]))
-    install = next(command for command in overlay_commands(overlay) if command.startswith("pip install"))
+    install = next(command for command in overlay_commands(overlay)
+                   if command.startswith(modal_worker.ENGINE_PYTHON))
     assert f"-c {modal_worker.CONSTRAINTS_PATH}" in install
     assert install.endswith(package) and "--no-deps" in install
+    # The filter step's own ``pip`` is the engine's too, not whatever ``pip`` the base image has.
+    filtered = next(command for command in overlay_commands(overlay) if "requirements.txt" in command)
+    assert f"{modal_worker.ENGINE_PYTHON} -m pip install" in filtered
 
 
 @pytest.mark.parametrize("changes, match", [
@@ -283,9 +287,16 @@ def test_the_profile_builds_one_line_steps_that_never_replace_the_engine(tmp_pat
         f"git clone {item['repository']} /comfy/custom_nodes/{item['name']}"
         f" && git -C /comfy/custom_nodes/{item['name']} checkout {item['revision']}"
         for item in profile["custom_nodes"]]
-    assert (f"pip install --no-deps -c {modal_worker.CONSTRAINTS_PATH}"
+    assert (f"{modal_worker.ENGINE_PYTHON} -m pip install --no-deps -c {modal_worker.CONSTRAINTS_PATH}"
             " onnxruntime opencv-python-headless") in commands
-    assert all("--no-deps" in command for command in commands if command.startswith("pip install"))
+    # A package the node *names* is installed with ``--no-deps``; a requirements file is filtered
+    # and then installed constrained to the recipe lock instead. Both are the engine's interpreter,
+    # never Modal's base one — whose protobuf the container's own imports need (#6726).
+    assert all("--no-deps" in command for command in commands
+               if command.startswith(modal_worker.ENGINE_PYTHON))
+    assert all(f"{modal_worker.ENGINE_PYTHON} -m pip install" in command
+               for command in commands if "pip install" in command)
+    assert not any(command.startswith("pip install") for command in commands)
     assert overlay_commands(profile, comfy_root="/engine")[0].startswith(
         "git clone https://github.com/systms-ai/ComfyUI-SYSTMS-Pose.git /engine/custom_nodes/")
     # The filter command the image runs is the one exercised here: the engine's own packages survive
@@ -323,21 +334,55 @@ def test_the_overlay_layers_onto_the_cached_engine_and_leaves_the_recipe_image_u
     profile = load_overlay("mozart-exp1")
     modal_worker.worker_image()
     base = list(recorded)
-    # The recipe's install steps, its patch-and-verify gate, the baked seal, then the sealed
-    # deployment manifest (Plan 146 DP-1).
-    assert len(base) == 4
-    assert base[1] == [modal_worker.source_patch_command(recipe),
+    # The engine's own venv and wheel layers, the recipe's engine steps, the Agent's requirements,
+    # the patch-and-verify gate, the baked seal, then the sealed deployment manifest (Plan 146 DP-1).
+    assert len(base) == 8
+    assert base[0] == [modal_worker.engine_venv_command()]
+    assert base[5] == [modal_worker.source_patch_command(recipe),
                        modal_worker.verify_pins_command(recipe)]
-    assert base[2] == [modal_worker.baked_manifest_command(recipe), modal_worker.bake_command()]
-    assert base[3] == [modal_worker.deployment_manifest_command(recipe, None)]
+    assert base[6] == [modal_worker.baked_manifest_command(recipe), modal_worker.bake_command()]
+    assert base[7] == [modal_worker.deployment_manifest_command(recipe, None)]
     recorded.clear()
     modal_worker.worker_image(overlay=profile)
-    assert recorded == [base[0], overlay_commands(profile), base[1], base[2],
+    # The overlay's own layers land after every engine and Agent install and before the patch gate,
+    # so naming an overlay neither rebuilds nor re-resolves the engine the recipe owns.
+    assert recorded == [*base[:5], overlay_commands(profile), base[5], base[6],
                         [modal_worker.overlay_marker_command(profile)],
                         [modal_worker.deployment_manifest_command(recipe, profile)]]
     marker = modal_worker.overlay_marker_command(profile)
     assert "\n" not in marker and modal_worker.BAKED_OVERLAY_PATH in marker
     assert overlay_code_digest(profile) in marker and overlay_full_digest(profile) in marker
+
+
+def test_an_overlay_that_would_drift_a_protected_package_fails_before_anything_is_sealed(monkeypatch):
+    """#6726: an overlay cannot move the engine's own packages — and the gate that proves it runs
+    after the overlay's layers and before the seal, the bake and the deployment manifest.
+
+    Two guards, both before any seal: the document is refused while it is read, so no image is ever
+    rendered for it, and every install an admitted overlay does make is constrained to the recipe
+    lock and followed by ``verify_pins_command``. Drift therefore fails the build, not a deployment.
+    """
+    for package in (*PROTECTED_PACKAGES, "Torch"):
+        with pytest.raises(OverlayRefusal, match="may not pin the engine image's own"):
+            validate_overlay(overlay_document(nodes=[node(pip_packages=[package])]))
+
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(modal.Image, "run_commands",
+                        lambda self, *commands, **kwargs: recorded.append(list(commands)) or self)
+    recipe = modal_worker.image_recipe()
+    profile = load_overlay("mozart-exp1")
+    modal_worker.worker_image(overlay=profile)
+    rendered = [command for batch in recorded for command in batch]
+
+    gate = rendered.index(modal_worker.verify_pins_command(recipe))
+    overlay_steps = [index for index, command in enumerate(rendered)
+                     if command in overlay_commands(profile)]
+    assert overlay_steps and max(overlay_steps) < gate
+    # The seal, the bake and the deployment manifest all come after the gate: an engine that is not
+    # the recipe's is never written into ``/astrid-baked``, and never named by a deployment identity.
+    assert gate < rendered.index(modal_worker.bake_command())
+    assert gate < rendered.index(modal_worker.overlay_marker_command(profile))
+    assert gate < rendered.index(modal_worker.deployment_manifest_command(recipe, profile))
 
 
 def test_the_build_step_writes_the_record_the_image_is_baked_with(tmp_path):
@@ -357,16 +402,17 @@ def test_the_deployable_image_layers_the_overlay_the_operator_names(monkeypatch)
     assert modal_worker.OVERLAY_ENV == "ASTRID_MODAL_OVERLAY"
     modal_worker.deployable_image()
     base = list(recorded)
-    # Install, patch-and-verify, seal-and-bake, then the sealed deployment identity (Plan 146 DP-1).
-    assert len(base) == 4
+    # The engine and the Agent install, the overlay's own layers, patch-and-verify,
+    # seal-and-bake and the overlay marker, then the sealed deployment identity (Plan 146 DP-1).
+    assert len(base) == 8
     for source in ("mozart-exp1", str(PROFILE)):
         recorded.clear()
         monkeypatch.setenv(modal_worker.OVERLAY_ENV, source)
         modal_worker.deployable_image()
-        assert recorded[0] == base[0] and recorded[2:4] == base[1:3]
-        assert recorded[1] == overlay_commands(load_overlay("mozart-exp1"))
+        assert recorded[:5] == base[:5] and recorded[6:8] == base[5:7]
+        assert recorded[5] == overlay_commands(load_overlay("mozart-exp1"))
         # The deployment manifest is sealed last, so its identity names the overlay this image is.
-        assert recorded[5] == [modal_worker.deployment_manifest_command(
+        assert recorded[9] == [modal_worker.deployment_manifest_command(
             modal_worker.image_recipe(), load_overlay("mozart-exp1"))]
     monkeypatch.setenv(modal_worker.OVERLAY_ENV, "no-such-profile")
     with pytest.raises(OverlayRefusal, match="no overlay profile at"):

@@ -20,7 +20,7 @@ import modal.exception
 import modal_proto.api_pb2 as pb
 import pytest
 
-from astrid.packs.cloud_tools import cli, transport
+from astrid.packs.cloud_tools import cli, modal_worker, transport
 from astrid.packs.cloud_tools.overlay import (
     load_overlay,
     overlay_code_digest,
@@ -471,37 +471,151 @@ def test_deploy_reads_the_deployed_images_own_seals_or_says_why_it_cannot(stub, 
     monkeypatch.setattr(cli, "deployed_seals", lambda app, environment, *, client=None: SEALS)
     status, payload, _, _ = run(capsys, ["deploy", "--json"])
     assert status == 0 and payload["seals"] == SEALS
+    # The human block states the two seals too: a successful deploy that cannot name them is not one.
+    status, _, out, _ = run(capsys, ["deploy"])
+    assert status == 0 and SEALS["baked_manifest_sha256"] in out
 
     def unreadable(app, environment, *, client=None):
         raise modal.exception.NotFoundError("Lookup failed for Function")
 
     monkeypatch.setattr(cli, "deployed_seals", unreadable)
     status, payload, _, _ = run(capsys, ["deploy", "--json"])
-    assert status == cli.EXIT_OK  # the deployment happened; only its receipt is missing
-    assert "unavailable" in payload["seals"] and "NotFoundError" in payload["seals"]["unavailable"]
-    assert payload["image_id"] == "im-approved"
+    assert status == cli.EXIT_FAILED
+    assert payload["error"]["code"] == "seals_unavailable"
+    # The refusal is about *this* deployment, says what to do, and never claims a rollback: the
+    # deploy happened, and the image it left behind is still there and running.
+    message = payload["error"]["message"]
+    assert cli.DEFAULT_APP in message and "main" in message and "im-approved" in message
+    assert "deployed but unverified; do not pin" in message
+    assert "NotFoundError" in message and "roll" not in message.lower()
+
+
+@pytest.mark.parametrize("seals", [
+    {"baked_manifest_sha256": None, "object_info_sha256": SEALS["object_info_sha256"]},
+    {"baked_manifest_sha256": SEALS["baked_manifest_sha256"], "object_info_sha256": None},
+    {"baked_manifest_sha256": None, "object_info_sha256": None},
+])
+def test_deploy_refuses_a_deployment_whose_own_report_states_no_seal(stub, monkeypatch, capsys, seals):
+    """A receipt with a missing seal is not a receipt: no pin is filed from it."""
+    monkeypatch.setattr(cli, "run_deploy", lambda command, environment: 0)
+    monkeypatch.setattr(cli, "deployed_seals", lambda app, environment, *, client=None: dict(seals))
+
+    status, payload, _, _ = run(capsys, ["deploy", "--json"])
+
+    assert status == cli.EXIT_FAILED and payload["error"]["code"] == "seals_unavailable"
+    assert "do not pin" in payload["error"]["message"]
+    # No receipt is published at all — not a seals block full of ``None``, and not the autoscaler
+    # read that follows it: nothing downstream of the seals runs for a deployment nobody may pin.
+    assert "seals" not in payload and "autoscaler" not in payload
+
+
+def test_deploy_spawns_calls_under_the_hosts_own_deadline_and_reports_a_call_that_never_answers(
+        stub, monkeypatch):
+    """#6726: a crash-looping deployment is reported in ``CHECK_DEADLINE_S``, not waited on.
+
+    Both the preflight and the sync are spawned and then read back under the host's deadline, so a
+    container that never answers — a broken ``protobuf`` import, say — ends in a refusal instead of
+    a shell that waits as long as the provider keeps the call alive.
+    """
+    spawned: list = []
+
+    class Call:
+        def __init__(self, result):
+            self.result = result
+
+        def get(self, timeout=None):
+            spawned.append(("get", timeout))
+            if isinstance(self.result, BaseException):
+                raise self.result
+            return self.result
+
+    class Function:
+        def __init__(self, result):
+            self.result = result
+
+        def spawn(self, payload):
+            spawned.append(("spawn", payload))
+            return Call(self.result)
+
+    assert cli.CHECK_DEADLINE_S == modal_worker.CHECK_DEADLINE_S == 600
+
+    def sdk(result):
+        return lambda: SimpleNamespace(Function=SimpleNamespace(
+            from_name=lambda *args, **kwargs: Function(result)))
+
+    monkeypatch.setattr(cli, "_client", lambda modal, credentials=None: "the-client")
+    monkeypatch.setattr(cli, "_modal", sdk(json.dumps(dict(SEALS)).encode("utf-8")))
+    assert cli.deployed_seals("astrid-cloud-tools", "main") == SEALS
+    assert spawned == [("spawn", b"{}"), ("get", cli.CHECK_DEADLINE_S)]
+    spawned.clear()
+
+    # A call that runs out of time is a refusal naming the deployment, and it never suggests the
+    # work stopped: the client stopped waiting, and nothing else.
+    monkeypatch.setattr(cli, "_modal", sdk(TimeoutError("too slow")))
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli.deployed_seals("astrid-cloud-tools", "main")
+    assert caught.value.code == "check_timeout" and f"{cli.CHECK_DEADLINE_S:.0f}s" in str(caught.value)
+    assert spawned == [("spawn", b"{}"), ("get", cli.CHECK_DEADLINE_S)]
+    spawned.clear()
+
+    # The SDK's own expiry is the same answer, and the sync's refusal says what is still true: the
+    # container may be fetching and publishing right now, so its report — not the client — decides.
+    monkeypatch.setattr(cli, "_modal", sdk(modal.exception.OutputExpiredError("the call expired")))
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli.sync_models_remote("astrid-cloud-tools", "main", '{"name": "mozart-exp1"}')
+    assert caught.value.code == "sync_timeout"
+    assert "may still be fetching" in str(caught.value)
+    assert spawned == [("spawn", '{"name": "mozart-exp1"}'), ("get", cli.CHECK_DEADLINE_S)]
+
+
+def test_deploy_fails_closed_when_the_reading_call_itself_never_answers(stub, monkeypatch, capsys):
+    """The whole path, not a seam: a preflight that never answers leaves a deployment nobody pins.
+
+    Every other step runs for real against the recorded stand-in, so what fails here is exactly the
+    one call that never comes back — not a stubbed-out deploy.
+    """
+    class Stalled:
+        def get(self, timeout=None):
+            assert timeout == cli.CHECK_DEADLINE_S
+            raise TimeoutError("the container never answered")
+
+    monkeypatch.setattr(cli, "run_deploy", lambda command, environment: 0)
+    monkeypatch.setattr(modal.Function, "spawn", lambda self, *args, **kwargs: Stalled())
+
+    status, payload, _, _ = run(capsys, ["deploy", "--json"])
+
+    assert status == cli.EXIT_FAILED and payload["error"]["code"] == "seals_unavailable"
+    message = payload["error"]["message"]
+    assert "did not answer within" in message and "deployed but unverified; do not pin" in message
+    assert cli.DEFAULT_APP in message and "im-approved" in message
 
 
 def test_the_seals_are_read_back_through_the_deployed_cpu_preflight(monkeypatch):
     """M5: reading them is one ``check_job`` call with an empty payload — no GPU, no derivation."""
     asked: list = []
     payloads: list = []
+    deadlines: list = []
 
     class Report:
-        def remote(self, payload):
+        def spawn(self, payload):
             payloads.append(payload)
-            return json.dumps({"schema": "astrid.cloud_tools.check/v1", **SEALS}).encode("utf-8")
+            return SimpleNamespace(
+                get=lambda timeout=None: deadlines.append(timeout) or json.dumps(
+                    {"schema": "astrid.cloud_tools.check/v1", **SEALS}).encode("utf-8"))
 
     monkeypatch.setattr(cli, "_modal", lambda: SimpleNamespace(
         Function=SimpleNamespace(from_name=lambda *args, **kwargs: asked.append((args, kwargs)) or Report())))
 
     assert cli.deployed_seals("astrid-cloud-tools", "main", client="the-client") == SEALS
     assert payloads == [b"{}"]  # an empty job: no graph is shipped and no GPU is requested
+    # The call is spawned, then read back under the host's own deadline: never ``remote``'s wait.
+    assert deadlines == [cli.CHECK_DEADLINE_S]
     assert asked == [(("astrid-cloud-tools", "check_job"),
                       {"environment_name": "main", "client": "the-client"})]
     # A report that is not JSON, or that omits a seal, is refused rather than filled in.
     monkeypatch.setattr(cli, "_modal", lambda: SimpleNamespace(Function=SimpleNamespace(
-        from_name=lambda *args, **kwargs: SimpleNamespace(remote=lambda payload: b"not json"))))
+        from_name=lambda *args, **kwargs: SimpleNamespace(
+            spawn=lambda payload: SimpleNamespace(get=lambda timeout=None: b"not json")))))
     with pytest.raises(cli.CliRefusal, match="not JSON"):
         cli.deployed_seals("astrid-cloud-tools", "main", client="the-client")
 

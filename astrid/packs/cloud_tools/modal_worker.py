@@ -121,6 +121,16 @@ JOB_NAME = "job.json"
 COMFY_ROOT = "/comfy"
 VIBECOMFY_ROOT = "/vibecomfy"
 RUNTIME_ROOT = "/astrid-runtime"
+#: The engine's own interpreter. ``modal.Image.pip_install`` renders ``python -m pip install``:
+#: Modal's *base* interpreter, the one the SDK's ``modal_proto`` modules are generated for. The
+#: recipe's engine — torch, ComfyUI and the lock's ``protobuf==3.19.6`` — is installed into this
+#: venv and nowhere else, so no engine install can move a package Modal imports at container start.
+#:
+#: The venv is created *without* ``--system-site-packages``, and ``PATH``/``VIRTUAL_ENV`` are never
+#: rewritten: a command that wants the engine names :data:`ENGINE_PYTHON`, and every other process
+#: in the container keeps the base interpreter and its own packages.
+ENGINE_VENV = "/opt/astrid-engine-venv"
+ENGINE_PYTHON = f"{ENGINE_VENV}/bin/python"
 #: Where the image puts the mounted package and the checkout-root files the container imports with it.
 SITE_ROOT = "/root"
 PROJECT_METADATA = "pyproject.toml"
@@ -139,8 +149,51 @@ def bake_command() -> str:
     macOS, a virtualenv path that does not exist in the image). Every other use of
     ``sys.executable`` in this module is evaluated inside the container, where it is the right
     answer; this one is evaluated on the host that renders the build.
+
+    It is :data:`ENGINE_PYTHON`, so ``bake``'s own ``sys.executable`` — the interpreter it boots
+    ComfyUI with — is the engine's too.
     """
-    return "python -m astrid.packs.cloud_tools.bake"
+    return f"{ENGINE_PYTHON} -m astrid.packs.cloud_tools.bake"
+
+
+def engine_venv_command() -> str:
+    """The one build step that creates the engine's own interpreter.
+
+    The official ``python`` base carries ``ensurepip``, so the venv starts with its own ``pip`` and
+    — deliberately — with no ``--system-site-packages``: the engine's ``protobuf==3.19.6`` is in
+    the venv and never in the base interpreter Modal imports ``modal_proto.api_pb2`` with.
+    """
+    return f"python -m venv {ENGINE_VENV}"
+
+
+def engine_pip_command(*requirements: str, index_url: str | None = None,
+                       constraints: str | None = None) -> str:
+    """One install layer, rendered for the engine's own interpreter.
+
+    ``modal.Image.pip_install`` renders ``python -m pip install`` — Modal's base interpreter. The
+    recipe's wheels belong in :data:`ENGINE_VENV`, so its layers are rendered here with the same
+    requirements, the same index and the same constraints ``pip_install`` would have emitted, in
+    the same (sorted) order, against :data:`ENGINE_PYTHON` instead.
+
+    One line: ``modal.Image.run_commands`` renders each step as a Dockerfile ``RUN``, and a newline
+    inside one would end the instruction early.
+    """
+    options = [f"--index-url {shlex.quote(index_url)}"] if index_url is not None else []
+    if constraints is not None:
+        options.append(f"-c {constraints}")
+    return " ".join([ENGINE_PYTHON, "-m", "pip", "install", shlex.join(sorted(requirements)),
+                     *options])
+
+
+def engine_install(command: str) -> str:
+    """One rendered install step, with its ``pip`` run by the engine's own interpreter.
+
+    ``pinning.requirements_filter_command`` renders the filter-and-install step for the pod path,
+    where the ``pip`` on ``PATH`` *is* the engine's. In this image the engine is the venv, so the
+    rendered step is re-pointed at :data:`ENGINE_PYTHON` rather than re-rendered: the filter that
+    keeps a node's requirements from moving the engine's own packages stays in one place.
+    """
+    return command.replace("pip install", f"{ENGINE_PYTHON} -m pip install")
 
 #: The one platform this pack builds and runs: ``recipe.linux-cu130.json`` owns the engine image.
 PLATFORM = "linux-x86_64-cu130"
@@ -333,6 +386,10 @@ def image_recipe() -> dict[str, Any]:
 def engine_commands(recipe: Mapping[str, Any]) -> list[str]:
     """The shell steps that build the pinned engine: ComfyUI and its custom nodes.
 
+    Every step runs the *engine's* interpreter (``ENGINE_PYTHON``), never Modal's base one: the
+    engine and its nodes are installed into the engine's venv, and the base interpreter keeps the
+    ``protobuf`` the SDK's own ``modal_proto`` is generated for.
+
     Every ``pip install`` is constrained to the recipe's own lock (``constraints_command`` writes
     it first). A node's ``requirements.txt`` is a request, not a decision: the engine image holds
     the lock's ``numpy``, ``protobuf``, ``transformers``, ComfyUI and torch versions, and a node
@@ -341,12 +398,13 @@ def engine_commands(recipe: Mapping[str, Any]) -> list[str]:
     comfy = recipe["comfyui"]
     commands = [
         f"git clone {comfy['repository']} {COMFY_ROOT} && git -C {COMFY_ROOT} checkout {comfy['revision']}",
-        f"pip install -c {CONSTRAINTS_PATH} -r {COMFY_ROOT}/requirements.txt",
+        f"{ENGINE_PYTHON} -m pip install -c {CONSTRAINTS_PATH} -r {COMFY_ROOT}/requirements.txt",
     ]
     for node in recipe["custom_nodes"]:
         target = f"{COMFY_ROOT}/custom_nodes/{node['name']}"
         commands.append(f"git clone {node['repository']} {target} && git -C {target} checkout {node['revision']}")
-        commands.append(requirements_filter_command(target, destination="/tmp/node-reqs.txt"))
+        commands.append(engine_install(
+            requirements_filter_command(target, destination="/tmp/node-reqs.txt")))
     return commands
 
 
@@ -389,10 +447,13 @@ def verify_pins_command(recipe: Mapping[str, Any]) -> str:
     It runs after every install the image makes — the engine's, its nodes', the Agent's and any
     overlay's — and before the image is sealed, so a layer that moved a pinned package is a failed
     build rather than a deployment nobody can reason about.
+
+    It reads the versions the *engine's* interpreter holds (``ENGINE_PYTHON``), because that is the
+    interpreter the engine's packages were installed into and the one a run starts ComfyUI with.
     """
     script = ("from astrid.packs.cloud_tools.pinning import verify_versions; "
               f"verify_versions({list(recipe['protected_packages'])!r})")
-    return f"python -c {shlex.quote(script)}"
+    return f"{ENGINE_PYTHON} -c {shlex.quote(script)}"
 
 
 def astrid_commands() -> list[str]:
@@ -405,7 +466,7 @@ def astrid_commands() -> list[str]:
     )["sources"]["vibecomfy"]["revision"]
     return [
         f"git clone https://github.com/banodoco/astrid-runtime {RUNTIME_ROOT} && git -C {RUNTIME_ROOT} checkout {runtime}"
-        f" && pip install --no-deps {RUNTIME_ROOT} {RUNTIME_ROOT}/packages/python",
+        f" && {ENGINE_PYTHON} -m pip install --no-deps {RUNTIME_ROOT} {RUNTIME_ROOT}/packages/python",
         f"git clone https://github.com/banodoco/VibeComfy {VIBECOMFY_ROOT}"
         f" && git -C {VIBECOMFY_ROOT} checkout {vibecomfy}",
     ]
@@ -495,10 +556,16 @@ def worker_image(recipe: Mapping[str, Any] | None = None,
     recipe's engine and pip layers and before the Agent's sources are copied in, so naming an
     overlay never rebuilds — or re-resolves — the engine ``recipe.linux-cu130.json`` owns.
 
+    The engine lives in its own venv (``ENGINE_VENV``): every layer ``pip_install`` used to render
+    against Modal's base interpreter is rendered against ``ENGINE_PYTHON`` instead, and the base
+    interpreter is given the Agent's runtime requirements unconstrained. That separation is what
+    keeps Modal's own ``protobuf`` — the one ``modal_proto.api_pb2`` is imported with when the
+    container starts — out of reach of the recipe lock's ``protobuf==3.19.6``.
+
     Three steps run after every install and before the seal: the recipe's declared source patches
-    are applied in its own order, the recipe lock's versions are verified, and the bake captures the
-    patched engine. A build whose engine is not the recipe's fails there, closed, rather than
-    deploying an environment nobody can reason about.
+    are applied in its own order, the recipe lock's versions are verified against the engine's
+    interpreter, and the bake captures the patched engine. A build whose engine is not the recipe's
+    fails there, closed, rather than deploying an environment nobody can reason about.
     """
     from importlib.metadata import requires
 
@@ -523,14 +590,24 @@ def worker_image(recipe: Mapping[str, Any] | None = None,
         .env({"VIBECOMFY_HEADLESS": "1", "PYTHONPATH": f"{AGENT_MOUNT}:{VIBECOMFY_ROOT}",
               "ASTRID_VIBECOMFY_CHECKOUT": VIBECOMFY_ROOT})
         .apt_install(*recipe["apt"])
-        .pip_install(f"torch=={torch['version']}", *torch["packages"], index_url=torch["index_url"])
-        .pip_install(*recipe["comfy_packages"])
-        # The recipe's own lock is written as constraints before the first install, so nothing the
-        # engine, its nodes or the Agent installs can move a package the recipe pins.
+        # The engine's own interpreter, then the recipe's wheel layers: the same order and the same
+        # three layers ``pip_install`` used to render, but run by ``ENGINE_PYTHON``. Nothing here
+        # touches the base interpreter, whose ``protobuf`` the container's first import needs.
+        .run_commands(engine_venv_command())
+        .run_commands(engine_pip_command(f"torch=={torch['version']}", *torch["packages"],
+                                         index_url=torch["index_url"]))
+        .run_commands(engine_pip_command(*recipe["comfy_packages"]))
+        # The recipe's own lock is written as constraints before the first constrained install, so
+        # nothing the engine, its nodes or an overlay installs can move a package the recipe pins.
         .run_commands(constraints_command(recipe), *engine_commands(recipe), *astrid_commands())
-        # ``-c`` is the recipe's lock: the Agent's own requirements resolve against the versions
-        # the engine is pinned to, so an install here can never move a package the recipe pins.
-        .pip_install(*dependencies, extra_options=f"-c {CONSTRAINTS_PATH}")
+        # The Agent's runtime requirements, into the engine's interpreter too — the run subprocess
+        # is ``ENGINE_PYTHON -m astrid``, so it imports them — and still ``-c``: they resolve
+        # against the versions the engine is pinned to and can never move one.
+        .run_commands(engine_pip_command(*dependencies, constraints=CONSTRAINTS_PATH))
+        # The base interpreter — the one Modal imports this module, ``modal_proto`` and the SDK
+        # with — gets the same requirements *unconstrained*: ``-c`` here would install the engine
+        # lock's ``protobuf==3.19.6`` over Modal's own and crash the container at import.
+        .pip_install(*dependencies)
     )
     if overlay is not None:
         from astrid.packs.cloud_tools.overlay import overlay_commands
@@ -761,9 +838,31 @@ def unpack_selection(staged: Mapping[str, Any], root: Path) -> dict[str, str]:
     return environment
 
 
+def generation_env(staged: Mapping[str, Any], *, root: Path) -> dict[str, str]:
+    """The environment one run subprocess is given: engine-first, and never Modal's own paths.
+
+    ``PATH`` names the engine venv's ``bin`` first, so ``python``, ``pip`` and every tool a custom
+    node shells out to are the engine's. ``PYTHONPATH`` is written out rather than inherited: the
+    interpreter Modal starts this module with carries its own package paths (``/pkg/...``, the
+    SDK's dependencies), and a node must never import its dependencies from the base interpreter's
+    site-packages — the engine's ``protobuf==3.19.6`` is the one the run is pinned to.
+    """
+    return {**os.environ, **unpack_selection(staged, root),
+            "PATH": f"{ENGINE_VENV}/bin:{os.environ.get('PATH', '')}",
+            "PYTHONPATH": f"{AGENT_MOUNT}:{VIBECOMFY_ROOT}",
+            PREPARATION_ENV: BAKED, BAKED_MANIFEST_ENV: BAKED_MANIFEST_PATH,
+            PROGRESS_PATH_ENV: str(root / PROGRESS_NAME),
+            MachineJob.WORKER_DIGEST_ENV: staged["worker_sha256"]}
+
+
 def generation_argv(job: Mapping[str, Any], *, root: Path) -> list[str]:
-    """The one container-side invocation: the same local run the controller would do."""
-    argv = [sys.executable, "-m", "astrid", "generate", job.get("entry") or WORKFLOW_FILE_ENTRY,
+    """The one container-side invocation: the same local run the controller would do.
+
+    The interpreter is the engine's (``ENGINE_PYTHON``), never ``sys.executable``: the module
+    running here is the base interpreter Modal started, and the run must be the engine's — its
+    torch, its ComfyUI and the recipe lock's ``protobuf``.
+    """
+    argv = [ENGINE_PYTHON, "-m", "astrid", "generate", job.get("entry") or WORKFLOW_FILE_ENTRY,
             "--placement", "local", "--job", str(root / JOB_NAME), "--out", str(root / "out"), "--json"]
     if job.get("mode"):
         argv += ["--mode", job["mode"]]
@@ -798,11 +897,7 @@ def run_job(payload: bytes) -> bytes:
     stage_worker_bundle(home / BUNDLE_SRC_NAME, home / BUNDLE_NAME)
     process = subprocess.Popen(
         generation_argv(staged["job"], root=home), cwd=home, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True,
-        env={**os.environ, **unpack_selection(staged, home),
-             PREPARATION_ENV: BAKED, BAKED_MANIFEST_ENV: BAKED_MANIFEST_PATH,
-             PROGRESS_PATH_ENV: str(home / PROGRESS_NAME),
-             MachineJob.WORKER_DIGEST_ENV: staged["worker_sha256"]},
+        text=True, env=generation_env(staged, root=home),
     )
     try:
         stdout, stderr = process.communicate(timeout=TIMEOUT_S - JOB_GRACE_S)

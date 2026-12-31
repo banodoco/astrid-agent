@@ -628,6 +628,10 @@ def test_the_image_is_the_recipe_the_pods_build():
                                                  "transformers==5.22.1", "torch==2.10.0+cu130"}
     assert all(f"-c {modal_worker.CONSTRAINTS_PATH}" in command
                for command in commands if "pip install" in command)
+    # #6726: the engine is its own venv, so every install here runs its interpreter — never the
+    # ``pip`` on ``PATH``, which is Modal's base one.
+    assert all(f"{modal_worker.ENGINE_PYTHON} -m pip install" in command
+               for command in commands if "pip install" in command)
     # #6120 (M-3): the recipe's four patches travel with the image, in the recipe's own order.
     assert [[patch["source"], patch["path"]] for patch in recipe["source_patches"]] == [
         ["comfyui-qwentts", "qwen_tts/core/models/modeling_qwen3_tts.py"],
@@ -705,33 +709,162 @@ def _rendered_run_commands() -> list[list[str]]:
 
 
 def test_the_bake_step_names_a_container_interpreter_and_never_the_hosts(monkeypatch):
-    """M2: the build step is a Dockerfile ``RUN``, where ``sys.executable`` is the host's path."""
+    """M2/#6726: the build step is a Dockerfile ``RUN``, and it is the engine's own interpreter."""
     monkeypatch.setattr(modal_worker.sys, "executable", "/Users/operator/.venv/bin/python")
     recorded = _rendered_run_commands()
 
-    assert modal_worker.bake_command() == "python -m astrid.packs.cloud_tools.bake"
-    assert [command for command in recorded[2] if "astrid.packs.cloud_tools.bake" in command] == [
-        "python -m astrid.packs.cloud_tools.bake"]
+    bake = f"{modal_worker.ENGINE_PYTHON} -m astrid.packs.cloud_tools.bake"
+    assert modal_worker.bake_command() == bake
+    assert [command for command in recorded[6] if "astrid.packs.cloud_tools.bake" in command] == [bake]
     assert not any("/Users/operator/.venv/bin/python" in command
                    for batch in recorded for command in batch)
+    # ``bake`` boots ComfyUI with its own ``sys.executable``: running the step under
+    # ``ENGINE_PYTHON`` is what captures the engine's interpreter rather than the base one.
+    assert f"{modal_worker.ENGINE_PYTHON} -m astrid.packs.cloud_tools.bake" == bake
     # The contrast is deliberate: this script runs *inside* the container, where ``sys.executable``
     # is that container's own interpreter, so it is quoted as data rather than resolved on the host.
     assert "argv=[sys.executable, 'main.py'" in shlex.split(
         modal_worker.baked_manifest_command(modal_worker.image_recipe()))[-1]
 
 
+def test_the_engine_is_its_own_venv_and_modal_s_base_interpreter_is_never_a_target(monkeypatch):
+    """#6726: the recipe's ``protobuf==3.19.6`` lives in the engine's venv, and nowhere else.
+
+    ``modal.Image.pip_install`` renders ``python -m pip install`` — Modal's base interpreter, the
+    one whose ``protobuf`` the SDK's ``modal_proto.api_pb2`` is imported with when a container
+    starts. Every engine layer is therefore rendered against ``ENGINE_PYTHON``, and the base
+    interpreter is asked for the Agent's runtime requirements only, unconstrained.
+    """
+    recipe = modal_worker.image_recipe()
+    assert modal_worker.ENGINE_VENV == "/opt/astrid-engine-venv"
+    assert modal_worker.ENGINE_PYTHON == f"{modal_worker.ENGINE_VENV}/bin/python"
+    # The pin that crashed the container is still the recipe's: this is an isolation fix, not a pin one.
+    assert "protobuf==3.19.6" in recipe["protected_packages"]
+
+    venv = modal_worker.engine_venv_command()
+    assert venv == f"python -m venv {modal_worker.ENGINE_VENV}"
+    # No ``--system-site-packages``: the venv starts empty, so the engine's protobuf cannot escape
+    # into Modal's base interpreter and the base's protobuf cannot leak into the engine's run.
+    assert "--system-site-packages" not in venv
+
+    installs = record_pip_installs(monkeypatch)
+    recorded = _rendered_run_commands()
+    torch = recipe["torch"]
+    assert recorded[0] == [venv]
+    # The recipe's own wheel layers, exactly as ``pip_install`` rendered them — sorted requirements,
+    # the recipe's index — but run by the engine's interpreter.
+    wheel_layer = f"{modal_worker.ENGINE_PYTHON} -m pip install " + " ".join(
+        sorted([f"torch=={torch['version']}", *torch["packages"]])) + f" --index-url {torch['index_url']}"
+    assert recorded[1] == [wheel_layer]
+    assert wheel_layer.split(" ")[4:7] == sorted([f"torch=={torch['version']}", *torch["packages"]])
+    assert recorded[2] == [f"{modal_worker.ENGINE_PYTHON} -m pip install "
+                           + " ".join(sorted(recipe["comfy_packages"]))]
+    # No rendered step is left to whatever ``pip`` the base image has on ``PATH``.
+    assert not any(command.startswith("pip install")
+                   for batch in recorded for command in batch)
+    # The base interpreter's only install is the Agent's own runtime requirements, and it carries no
+    # engine constraint: with ``-c`` it would install the lock's ``protobuf==3.19.6`` over Modal's.
+    assert len(installs) == 1
+    assert installs[0][1] == {}
+    # The engine's copy of those requirements *is* constrained, so nothing they pull can move a pin.
+    assert f"-c {pinning.CONSTRAINTS_PATH}" in recorded[4][0]
+    assert recorded[4][0].startswith(modal_worker.ENGINE_PYTHON)
+
+
+def test_the_run_subprocess_is_the_engines_interpreter_with_the_engines_path(tmp_path, monkeypatch):
+    """#6726: one job runs under ``ENGINE_PYTHON``, with the engine's ``bin`` first.
+
+    ``sys.executable`` here is Modal's *base* interpreter — the one this module is imported with —
+    so the run has to name the engine's explicitly, and must not inherit the package paths Modal
+    injects into the base process: a node resolving its dependencies out of the base interpreter's
+    site-packages is exactly the drift the venv exists to stop.
+    """
+    root = tmp_path / "job"
+    root.mkdir()
+    staged = {"job": {}, "worker_sha256": "sha256:" + "a" * 64}
+
+    argv = modal_worker.generation_argv({"entry": "video", "mode": "draft"}, root=root)
+    assert argv[:4] == [modal_worker.ENGINE_PYTHON, "-m", "astrid", "generate"]
+    assert argv[4] == "video" and argv[argv.index("--job") + 1] == str(root / "job.json")
+    assert argv[-2:] == ["--mode", "draft"]
+    # The base interpreter is what runs this module; it is never what runs the job.
+    assert sys.executable not in argv
+
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    monkeypatch.setenv("PYTHONPATH", "/pkg/modal:/pkg/synchronicity")
+    monkeypatch.setenv("ASTRID_INHERITED_FROM_THE_BASE", "1")
+    environment = modal_worker.generation_env(staged, root=root)
+
+    assert environment["PATH"] == f"{modal_worker.ENGINE_VENV}/bin:/usr/local/bin:/usr/bin:/bin"
+    assert environment["PYTHONPATH"] == f"{modal_worker.AGENT_MOUNT}:{modal_worker.VIBECOMFY_ROOT}"
+    assert "/pkg" not in environment["PYTHONPATH"]
+    assert environment[modal_worker.PREPARATION_ENV] == modal_worker.BAKED
+    assert environment[modal_worker.BAKED_MANIFEST_ENV] == modal_worker.BAKED_MANIFEST_PATH
+    assert environment[MachineJob.WORKER_DIGEST_ENV] == staged["worker_sha256"]
+
+
+def test_the_base_process_reports_the_sealed_build_and_never_its_own_metadata(tmp_path, monkeypatch):
+    """#6726: the CPU preflight runs on Modal's base interpreter, which holds no engine package.
+
+    Every engine fact it reports — the manifest seal, the projection seal, the attested build
+    identity — is read back from the bytes the image sealed under ``/astrid-baked``. Resolving any
+    of them from this interpreter's own distributions would describe the base image rather than the
+    engine, and the base image is precisely where the engine's ``protobuf==3.19.6`` must never be.
+    """
+    import importlib.metadata
+
+    baked = _baked_dir(tmp_path / "astrid-baked", {"LoadImage": {"input": {"required": {}}}})
+    identity = modal_worker.image_build_identity(modal_worker.image_recipe())
+    (baked / PurePosixPath(modal_worker.DEPLOYMENT_MANIFEST_PATH).name).write_text(
+        json.dumps({"schema": modal_worker.DEPLOYMENT_SCHEMA, "build_identity": identity}),
+        encoding="utf-8")
+
+    def refuse(*args, **kwargs):  # pragma: no cover - the assertion is that it is never called
+        raise AssertionError("the base process resolved an engine package from its own metadata")
+
+    monkeypatch.setattr(importlib.metadata, "version", refuse)
+    monkeypatch.setattr(importlib.metadata, "distribution", refuse)
+    monkeypatch.setattr(importlib.metadata, "packages_distributions", refuse)
+
+    payload = json.dumps({"schema": modal_worker.PAYLOAD_SCHEMA, "job": {}, "files": {}}).encode("utf-8")
+    report = modal_worker.check_report(payload, baked_dir=baked)
+    assert report["object_info_sha256"] == read_baked_manifest(
+        baked / MANIFEST_NAME)["object_info_sha256"]
+    assert report["baked_manifest_sha256"] == _engine_seal(baked)
+
+    pin = {modal_worker.DEPLOYMENT_PIN_KEY: {"build_identity": identity,
+                                             "baked_manifest_sha256": _engine_seal(baked),
+                                             "object_info_sha256": report["object_info_sha256"]}}
+    attested = modal_worker.attest_deployment(pin, baked_dir=baked, gpu_device="L40S")
+    assert attested["gpu"] == "L40S" and attested["build_identity"] == identity
+    # The one thing the base interpreter does read about itself is its own GPU, at run time.
+    assert modal_worker.report_seals(report) == {
+        "baked_manifest_sha256": _engine_seal(baked),
+        "object_info_sha256": report["object_info_sha256"]}
+
+
 def test_the_worker_image_installs_patches_verifies_then_seals_and_bakes():
-    """The image's order: resolve the pins, install, patch the engine, verify it, then seal and bake."""
+    """The image's order: the engine's venv, its layers, the Agent's, the patch, the gate, the bake."""
     recipe = modal_worker.image_recipe()
     recorded = _rendered_run_commands()
+    dependencies = recorded[4][0]
 
     assert recorded == [
+        [modal_worker.engine_venv_command()],
+        [modal_worker.engine_pip_command(f"torch=={recipe['torch']['version']}",
+                                         *recipe["torch"]["packages"],
+                                         index_url=recipe["torch"]["index_url"])],
+        [modal_worker.engine_pip_command(*recipe["comfy_packages"])],
         [modal_worker.constraints_command(recipe), *modal_worker.engine_commands(recipe),
          *modal_worker.astrid_commands()],
+        [dependencies],
         [modal_worker.source_patch_command(recipe), modal_worker.verify_pins_command(recipe)],
         [modal_worker.baked_manifest_command(recipe), modal_worker.bake_command()],
         [modal_worker.deployment_manifest_command(recipe, None)]]
     assert all("\n" not in command for batch in recorded for command in batch)
+    # The Agent's requirements are installed into the engine's interpreter, under the recipe's lock.
+    assert dependencies.startswith(f"{modal_worker.ENGINE_PYTHON} -m pip install ")
+    assert dependencies.endswith(f" -c {pinning.CONSTRAINTS_PATH}")
 
 
 def test_the_agent_install_keeps_the_recipes_lock_and_drops_the_hosts_own_dependencies(monkeypatch):
@@ -763,15 +896,21 @@ def test_the_agent_install_keeps_the_recipes_lock_and_drops_the_hosts_own_depend
     requirements, options = installs[-1]
     assert [Requirement(requirement).name for requirement in requirements] == [
         "runpod-lifecycle", "pillow", "numpy"]
-    assert options == {"extra_options": f"-c {pinning.CONSTRAINTS_PATH}"}
-    # The recipe's own layers are untouched: torch keeps the index the recipe pins, the engine's
-    # packages are installed as the recipe declares them, and the Agent's install comes last.
+    # #6726: the base interpreter's install is *unconstrained*, and it is the only ``pip_install``
+    # the image renders: ``-c`` here is what installed the engine's ``protobuf==3.19.6`` over
+    # Modal's own and left the container unable to import ``modal_proto.api_pb2``.
+    assert options == {} and len(installs) == 1
+    # The engine's layers are the recipe's own, rendered for the engine's interpreter: torch keeps
+    # the index the recipe pins and the engine's packages are installed as the recipe declares them.
     recipe = modal_worker.image_recipe()
-    assert [requirements for requirements, _ in installs[:2]] == [
-        (f"torch=={recipe['torch']['version']}", *recipe["torch"]["packages"]),
-        tuple(recipe["comfy_packages"])]
-    assert installs[0][1]["index_url"] == recipe["torch"]["index_url"]
-    assert installs[1][1] == {}
+    torch_pins = sorted([f"torch=={recipe['torch']['version']}", *recipe["torch"]["packages"]])
+    assert modal_worker.engine_pip_command(f"torch=={recipe['torch']['version']}",
+                                           *recipe["torch"]["packages"],
+                                           index_url=recipe["torch"]["index_url"]) == (
+        f"{modal_worker.ENGINE_PYTHON} -m pip install {' '.join(torch_pins)}"
+        f" --index-url {recipe['torch']['index_url']}")
+    assert modal_worker.engine_pip_command(*recipe["comfy_packages"]) == (
+        f"{modal_worker.ENGINE_PYTHON} -m pip install {' '.join(sorted(recipe['comfy_packages']))}")
 
 
 def test_the_image_applies_the_recipes_patches_by_digest_in_the_recipes_order(tmp_path):
@@ -850,7 +989,10 @@ def test_the_image_writes_the_locks_constraints_and_verifies_them_before_the_sea
     # above: the recipe's rows travel to the container as literal data.
     verify = modal_worker.verify_pins_command(recipe)
     assert all(pin in verify for pin in recipe["protected_packages"])
-    assert len(shlex.split(verify)) == 3 and shlex.split(verify)[:2] == ["python", "-c"]
+    assert len(shlex.split(verify)) == 3
+    # The gate runs on the engine's interpreter, which is the one the engine's packages were
+    # installed into: the versions it reads back are the run's, not the base image's.
+    assert shlex.split(verify)[:2] == [modal_worker.ENGINE_PYTHON, "-c"]
     patches = shlex.split(modal_worker.source_patch_command(recipe))[2]
     assert json.dumps(list(recipe["source_patches"]), sort_keys=True) in patches
     assert json.dumps(dict(recipe["source_roots"]), sort_keys=True) in patches
