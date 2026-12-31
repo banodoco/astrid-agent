@@ -102,6 +102,40 @@ def check_commit_size(scene, *, limit=None):
     return size
 
 
+def check_clip_byte_cap(row, *, limit=None):
+    """Refuse a newly authored clip row that cannot fit one commit request.
+
+    The cap applies only where a clip is authored (``clip.add`` and import).
+    A legacy clip that already carries its scene inline is never re-checked, so
+    it stays editable, movable, splittable and deletable at any size.
+    """
+    from .outbox import request_bytes
+    from .sync import TIMELINE_COMMIT_BODY_LIMIT
+
+    limit = TIMELINE_COMMIT_BODY_LIMIT if limit is None else limit
+    size = len(request_bytes(row))
+    if size + _COMMIT_ENVELOPE_MARGIN > limit:
+        raise ValueError(
+            f'The new clip is too large to add: its row is {size:,} bytes but a timeline commit '
+            f'request is limited to {limit:,} bytes. Reference the scene by its project objects '
+            f'instead of carrying its bytes inside the clip.')
+    return size
+
+
+def resolve_scene(client, project, scene):
+    """Read a clip's ``app.liveScene`` as an inline package, whichever way it was authored.
+
+    A legacy inline scene is returned as the same object, unread and unchanged.
+    A ref-only scene is read from ``project``'s own objects; a missing, corrupt or
+    other-project object raises ``SceneRefusal`` (a ``ValueError``) instead of
+    yielding a substitute or empty scene.
+    """
+    from astrid.packs.rendering.shared.live_scenes.package import is_ref_scene
+    from astrid.packs.rendering.shared.live_scenes.ref import resolve_ref_scene
+
+    return resolve_ref_scene(scene, project=project, client=client) if is_ref_scene(scene) else scene
+
+
 def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=None, client=None,
                           from_=None, to=None):
     """Validate, ingest and commit a prepared scene; return the placement and a compact receipt summary."""
