@@ -661,6 +661,28 @@ def test_the_vibecomfy_checkout_is_the_pr_240_head_the_plan_names():
     assert not re.search(r"\b[0-9a-f]{40}\b", product)
 
 
+def test_the_base_interpreter_installs_the_agent_sources_it_imports_and_no_lock_beside_them():
+    """#6726: the interpreter Modal imports this module with gets the Agent's sources, unpinned.
+
+    ``modal_worker`` imports ``astrid.core``, which imports ``runtime_protocol`` out of the Runtime
+    source tree at module scope. An image that installed the Agent for the engine alone therefore
+    built, deployed and then crash-looped every container on ``ModuleNotFoundError: No module named
+    'runtime_protocol'`` before it could run a line. What the base interpreter must never get is the
+    recipe lock's pins: the same install under ``-c`` is what put the lock's ``protobuf==3.19.6``
+    over Modal's own and broke the boot in the first place.
+    """
+    runtime = modal_worker.RUNTIME_ROOT
+    sources = f"{runtime} {runtime}/packages/python"
+    installs = [command for command in modal_worker.astrid_commands()
+                if "pip install" in command and "VibeComfy" not in command]
+
+    assert len(installs) == 1
+    # The base interpreter's own ``python``, beside the engine's — never ``-c`` on either.
+    assert f"python -m pip install --no-deps {sources}" in installs[0]
+    assert f"{modal_worker.ENGINE_PYTHON} -m pip install --no-deps {sources}" in installs[0]
+    assert pinning.CONSTRAINTS_PATH not in installs[0]
+
+
 def test_the_build_seals_the_baked_engine_the_run_reads_back():
     """The image's last build step records the engine facts every attempt reads back."""
     recipe = modal_worker.image_recipe()

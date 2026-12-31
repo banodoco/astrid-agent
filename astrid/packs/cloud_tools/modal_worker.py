@@ -457,16 +457,28 @@ def verify_pins_command(recipe: Mapping[str, Any]) -> str:
 
 
 def astrid_commands() -> list[str]:
-    """The shell steps that install the Agent's pinned Runtime and VibeComfy sources."""
+    """The shell steps that install the Agent's pinned Runtime and VibeComfy sources.
+
+    The Runtime sources are installed for *both* interpreters, always ``--no-deps``. Modal imports
+    this very module with the base interpreter before any container starts, and ``astrid.core``
+    imports ``runtime_protocol`` from these sources at module scope, so the base interpreter is not
+    free to go without them; the engine runs the Agent itself and needs them too. ``--no-deps`` is
+    what makes either install safe: it adds these two source trees and can never move a package the
+    base image already ships — which is exactly how the recipe lock's ``protobuf`` broke the boot.
+    """
     from astrid.core.foundation.paths import REPO_ROOT
 
     runtime = json.loads((REPO_ROOT / "runtime.lock.json").read_text(encoding="utf-8"))["source_commit"]
     vibecomfy = json.loads(
         (REPO_ROOT / "astrid/packs/vibecomfy/pins.json").read_text(encoding="utf-8")
     )["sources"]["vibecomfy"]["revision"]
+    sources = f"{RUNTIME_ROOT} {RUNTIME_ROOT}/packages/python"
     return [
         f"git clone https://github.com/banodoco/astrid-runtime {RUNTIME_ROOT} && git -C {RUNTIME_ROOT} checkout {runtime}"
-        f" && {ENGINE_PYTHON} -m pip install --no-deps {RUNTIME_ROOT} {RUNTIME_ROOT}/packages/python",
+        # The base interpreter first: it is the one that imports this module, so a build that
+        # installed the Agent for the engine alone would not even start a container to fail in.
+        f" && python -m pip install --no-deps {sources}"
+        f" && {ENGINE_PYTHON} -m pip install --no-deps {sources}",
         f"git clone https://github.com/banodoco/VibeComfy {VIBECOMFY_ROOT}"
         f" && git -C {VIBECOMFY_ROOT} checkout {vibecomfy}",
     ]
