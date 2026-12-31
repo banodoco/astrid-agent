@@ -439,6 +439,16 @@ class _RenderingRegistry(CapabilityRegistry[str, RenderingCandidate[ManifestT]],
         return current, tuple(chain)
 
 
+# The runner families bound by
+# ``astrid.packs.rendering.rendering.renderers.clip_runner`` whose prepared
+# window renders a renderer-owned intermediate on its own.  The managed
+# clip-copy task and the pre-admission eligibility check admit exactly these
+# families; any other resolved claim is refused with the native-clip guidance.
+# Named beside the built-in claims so one home states which resolved renderers
+# can draw a copy.
+COPY_RUNNER_FAMILIES = frozenset({"pack", "remotion"})
+
+
 @dataclass(frozen=True)
 class ClipRendererClaim:
     """One runtime id, one owner, one internal runner family (no executable imports).
@@ -953,6 +963,7 @@ def _alias_target_can_participate(
 
 
 __all__ = [
+    "COPY_RUNNER_FAMILIES",
     "ClipRendererClaim",
     "ClipRendererRegistry",
     "ExecutionEligibility",

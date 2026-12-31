@@ -466,7 +466,8 @@ def test_clip_identity_hashes_the_contract_and_fields_the_binding_names(monkeypa
         return _clip_identity(
             {"ref": {"digest": digest, "timeline_id": timeline_id, "revision_id": revision_id}},
             clip_id,
-            SimpleNamespace(identity=prepared.identity if sources is None else sources),
+            renderer=python_adapter.renderer_digest(),
+            checked_sources=prepared.identity if sources is None else sources,
             clip=clip if declaration is None else declaration,
             config=config if context is None else context,
             registry=registry,

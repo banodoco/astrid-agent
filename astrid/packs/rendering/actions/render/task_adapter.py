@@ -675,14 +675,16 @@ def select_clip(config: Mapping[str, Any], clip_id: str) -> Mapping[str, Any]:
     return clip
 
 
-def clip_renders_in_pack_runner(config: Mapping[str, Any], clip: Mapping[str, Any]) -> bool:
-    """Whether the clip's resolved renderer is a pack runner, the only kind that draws a copy.
+def clip_draws_renderer_copy(config: Mapping[str, Any], clip: Mapping[str, Any]) -> bool:
+    """Whether the clip's resolved renderer draws a copy on its own runner.
 
-    A browser-rendered (Remotion) element names a pack but has no renderer
-    here, so its elementRef alone does not make it eligible. An element or
-    renderer that cannot be resolved raises rather than answering.
+    Every runner family in ``COPY_RUNNER_FAMILIES`` prepares one window this
+    task encodes: the admitted pack renderers and the browser-backed Remotion
+    renderer.  An element or renderer that cannot be resolved raises rather
+    than answering.
     """
     from astrid.core.rendering.project_elements import selections, stage_project_elements
+    from astrid.core.rendering.registry import COPY_RUNNER_FAMILIES
     from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
 
     with tempfile.TemporaryDirectory(prefix=".clip-eligibility-") as scratch:
@@ -691,7 +693,7 @@ def clip_renders_in_pack_runner(config: Mapping[str, Any], clip: Mapping[str, An
             registry, _ = stage_project_elements(config, Path(scratch) / "project-elements")
         lookup = elements._ElementLookup(None, registry=registry)
         definition, _ = lookup.find(clip)
-        return lookup.renderers.renderer_for(clip, definition).runner == "pack"
+        return lookup.renderers.renderer_for(clip, definition).runner in COPY_RUNNER_FAMILIES
 
 
 def _isolated_clip(config: Mapping[str, Any], clip: Mapping[str, Any]):
@@ -758,24 +760,25 @@ def clip_identity_context(clip: Mapping[str, Any], config: Mapping[str, Any],
     return context
 
 
-def _clip_identity(binding: Mapping[str, Any], clip_id: str, prepared: Any,
-                   quality: str = "full", *, clip: Mapping[str, Any],
+def _clip_identity(binding: Mapping[str, Any], clip_id: str, *, renderer: Any, checked_sources: Any,
+                   quality: str = "full", clip: Mapping[str, Any],
                    config: Mapping[str, Any], registry: Mapping[str, Any]) -> str:
-    from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
-
     # Identity is the timeline, the clip as authored and the context it draws
     # against, never the whole snapshot or the revision that froze it: an
     # unrelated edit must leave a settled check usable for its copy, and an
     # identical clip in another timeline is a different copy. Neither
     # machine-local paths nor an earlier film export enter this key.
+    # ``renderer`` is the bound runner's own renderer identity and
+    # ``checked_sources`` the evidence that identity was derived from, so a
+    # pack copy and a Remotion copy of the same clip are different copies.
     data = {
         "contract": CLIP_COPY_CONTRACT,
         "timeline": binding["ref"]["timeline_id"],
         "clip": clip_id,
         "declaration": clip,
         "context": clip_identity_context(clip, config, registry),
-        "renderer": python_adapter.renderer_digest(),
-        "checked_sources": prepared.identity,
+        "renderer": renderer,
+        "checked_sources": checked_sources,
     }
     # Full is the original CR-3 identity domain; only preview adds a dimension.
     # This preserves the identity of already-settled manual full copies.
@@ -883,21 +886,133 @@ def clip_copy_status(managed_copy: Mapping[str, Any], *, timeline_id: str, revis
     return "stale" if binding["revision"] != revision_id else "reopened"
 
 
-def _clip_ffmpeg(prepared: Any, workspace: Path, *args: str) -> None:
+@dataclass(frozen=True)
+class _CopyWindow:
+    """One prepared clip window: the runner's evidence plus the encoder's context.
+
+    ``renderer`` is the bound runner's renderer contribution to the copy
+    identity, ``checked_sources`` the captured evidence that identity was
+    derived from, ``cache_key`` the shared window-cache key for a quality, and
+    ``verify``/``render`` the runner's own re-check and intermediate.  The
+    remaining fields are the renderer-independent FFmpeg context the managed
+    ``clip_copy`` and its contact sheet are encoded with.
+    """
+
+    renderer: Any
+    checked_sources: Any
+    cache_key: Callable[[str], str]
+    verify: Callable[[], None]
+    render: Callable[[Path], Path]
+    ffmpeg: str
+    environment: Mapping[str, str]
+    width: int
+    height: int
+
+
+def _copy_encode_context(sub_timeline: Mapping[str, Any]) -> tuple[str, dict[str, str], int, int]:
+    """The FFmpeg binary, fixed child environment and canvas every copy encodes with."""
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import _canvas
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise RenderExportRefused("ffmpeg is required to encode a clip copy")
+    width, height, _fps = _canvas(sub_timeline)
+    return ffmpeg, python_adapter._fixed_child_environment(ffmpeg), width, height
+
+
+@contextmanager
+def _copy_window(claim: Any, *, lookup: Any, isolated: Mapping[str, Any], definition: Any,
+                 label: str, assets: Mapping[str, Any], assets_registry: Path, timeline: Path,
+                 workspace: Path, clip: Mapping[str, Any]) -> Iterator[_CopyWindow]:
+    """Prepare the bound runner's one clip window for the copy this task encodes.
+
+    An admitted pack renderer's Python window and the browser-backed Remotion
+    window both supply their own cache identity, verification and intermediate;
+    leaving this context is the runner's cleanup.  A runner family that cannot
+    draw a copy is refused with the native-clip guidance.
+    """
+    from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
+    from astrid.core.rendering.registry import COPY_RUNNER_FAMILIES
+    from astrid.packs.rendering.rendering.renderers import clip_runner
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import elements, python_adapter
+
+    asset_digests = elements.referenced_asset_digests([clip], assets, assets_path=assets_registry)
+    if claim.runner not in COPY_RUNNER_FAMILIES:
+        raise RenderExportRefused(_NATIVE_CLIP_GUIDANCE)
+    if claim.runner == "pack":
+        with python_adapter.prepare_window(
+            isolated, elements=[definition], assets=assets, assets_dir=assets_registry.parent,
+        ) as prepared:
+            yield _CopyWindow(
+                renderer=python_adapter.renderer_digest(),
+                checked_sources=prepared.identity,
+                cache_key=lambda quality: elements.window_identity(
+                    isolated, asset_digests=asset_digests,
+                    # The admitted, host-relocated definition is what renders;
+                    # never re-resolve it through the installed registry here.
+                    element_digests={label: python_adapter.python_source_digest(definition)},
+                    theme_digest=None, renderer_digest=python_adapter.renderer_digest(),
+                    adapter=elements.PYTHON_ADAPTER, prepared=prepared, quality=quality,
+                ),
+                verify=prepared.verify,
+                render=lambda directory: python_adapter.render_window(
+                    RenderRequest(SCHEMA_VERSION, str(timeline), "clip.webm",
+                                  assets_registry_path=str(assets_registry)),
+                    isolated, workspace=directory, config={}, elements=[definition], prepared=prepared,
+                ),
+                ffmpeg=prepared.ffmpeg, environment=prepared.environment,
+                width=prepared.width, height=prepared.height,
+            )
+        return
+    # The browser-backed Remotion renderer captures the window in the
+    # server-owned runtime, so its copy is refused, never silently drawn
+    # elsewhere, when that runtime is not provisioned.
+    from astrid.core.rendering.remotion_runtime import remotion_runtime_status
+
+    status = remotion_runtime_status(require_explicit_project=True)
+    if not status.available or status.project_dir is None:
+        raise RenderExportRefused(
+            "server-owned Remotion runtime unavailable: " + (status.reason or "unknown reason"))
+    ffmpeg, environment, width, height = _copy_encode_context(isolated)
+    element_digest = elements.element_source_digest(Path(definition.root))
+    bound = clip_runner.ClipWindow(
+        request=RenderRequest(SCHEMA_VERSION, str(timeline), "clip.webm",
+                              assets_registry_path=str(assets_registry)),
+        sub_timeline=isolated, workspace=workspace, config={"project_dir": str(status.project_dir)},
+        claim=claim, window=None, lookup=lookup, assets=assets, assets_dir=assets_registry.parent,
+        project_dir=Path(status.project_dir), composition_id="TimelineComposition",
+    )
+    with clip_runner.bind(claim).prepare(bound) as prepared:
+        yield _CopyWindow(
+            renderer=prepared.cache_identity,
+            checked_sources={"renderer": prepared.cache_identity,
+                             "sources": [(element_digest, None)]},
+            cache_key=lambda quality: elements.window_cache_key(
+                isolated, asset_digests=asset_digests,
+                element_digests={label: element_digest}, theme_digest=None,
+                renderer_digest=prepared.cache_identity, quality=quality,
+            ),
+            verify=prepared.verify, render=prepared.render,
+            ffmpeg=ffmpeg, environment=environment, width=width, height=height,
+        )
+
+
+def _clip_ffmpeg(ffmpeg: str, environment: Mapping[str, str], workspace: Path, *args: str) -> None:
     import subprocess
 
     from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
 
     code, _, stderr = python_adapter._communicate_owned(
-        [prepared.ffmpeg, "-nostdin", "-y", "-v", "error", *args],
+        [ffmpeg, "-nostdin", "-y", "-v", "error", *args],
         cwd=str(workspace), payload=b"", timeout=python_adapter.timeout_seconds(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, environment=prepared.environment,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, environment=environment,
     )
     if code:
         raise RenderExportRefused("Clip encoding failed: " + (stderr or b"").decode(errors="replace")[-2000:])
 
 
-def _encode_clip_copy(prepared: Any, source: Path, out: Path, workspace: Path,
+def _encode_clip_copy(window: _CopyWindow, source: Path, out: Path, workspace: Path,
                       *, fps: int, offset: int, speed: float, frames: int, quality: str = "full") -> None:
     from PIL import Image
 
@@ -909,11 +1024,11 @@ def _encode_clip_copy(prepared: Any, source: Path, out: Path, workspace: Path,
     # only the settled copy resolution, after the exact same frame selection.
     scale = ""
     if quality == "preview":
-        width = max(1, (prepared.width + 1) // 2)
-        height = max(1, (prepared.height + 1) // 2)
+        width = max(1, (window.width + 1) // 2)
+        height = max(1, (window.height + 1) // 2)
         scale = f",scale={width}:{height}:flags=area"
     _clip_ffmpeg(
-        prepared, workspace, "-i", str(source), "-an",
+        window.ffmpeg, window.environment, workspace, "-i", str(source), "-an",
         "-vf", f"trim=start_frame={offset},setpts=(PTS-STARTPTS)/{speed:g},"
                f"fps={fps},tpad=stop_mode=clone:stop_duration=1{scale}",
         "-frames:v", str(frames), "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
@@ -923,7 +1038,7 @@ def _encode_clip_copy(prepared: Any, source: Path, out: Path, workspace: Path,
     for index, frame in enumerate((0, frames // 2, frames - 1)):
         target = workspace / f"still-{index}.png"
         _clip_ffmpeg(
-            prepared, workspace, "-c:v", "libvpx-vp9", "-i", str(video),
+            window.ffmpeg, window.environment, workspace, "-c:v", "libvpx-vp9", "-i", str(video),
             "-vf", f"select=eq(n\\,{frame})", "-frames:v", "1",
             "-threads", "1", str(target),
         )
@@ -944,11 +1059,10 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
     """A managed check or render, consuming only the host's verified revision."""
     from datetime import datetime, timezone
 
-    from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
     from astrid.core.rendering.project_elements import selections, stage_project_elements
     from astrid.core.rendering.verified_source import inherited_source
     from astrid.pack_api import build_manifest, write_manifest
-    from astrid.packs.rendering.rendering.renderers.ffmpeg import elements, python_adapter
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
 
     if quality not in CLIP_QUALITIES:
         raise RenderExportRefused("Unknown clip render quality")
@@ -992,12 +1106,12 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
             if relocation.get("original_root") != str(owner_root) or relocation.get("root") != str(selected_root):
                 raise RenderExportRefused("Clip renderer root differs from host capture")
             definition = replace(definition, root=selected_root / Path(definition.root).resolve().relative_to(owner_root))
-        if lookup.renderers.renderer_for(clip, definition).runner != "pack":
-            raise RenderExportRefused(_NATIVE_CLIP_GUIDANCE)
-        with python_adapter.prepare_window(
-            isolated, elements=[definition], assets=assets, assets_dir=assets_registry.parent,
-        ) as prepared:
-            identity = _clip_identity(binding, clip_id, prepared, quality,
+        claim = lookup.renderers.renderer_for(clip, definition)
+        with _copy_window(claim, lookup=lookup, isolated=isolated, definition=definition,
+                          label=label, assets=assets, assets_registry=assets_registry,
+                          timeline=timeline, workspace=workspace, clip=clip) as window:
+            identity = _clip_identity(binding, clip_id, renderer=window.renderer,
+                                      checked_sources=window.checked_sources, quality=quality,
                                       clip=clip, config=config, registry=assets)
             if mode == "check":
                 _write_json(out / "clip-identity.json", {"identity": identity, "quality": quality})
@@ -1008,39 +1122,20 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
             elif mode == "render":
                 if identity != expected_identity:
                     raise RenderExportRefused("Clip renderer identity changed after check; retry the request")
-                prepared.verify()
-                request = RenderRequest(SCHEMA_VERSION, str(timeline), "clip.webm",
-                                        assets_registry_path=str(assets_registry))
+                window.verify()
                 # The window identity carries the requested quality, so a
                 # preview never aliases the full-quality intermediate, and the
                 # shared derived cache — not this task — owns reuse. Regenerating
                 # the copy keeps the retained window.
-                window_key = elements.window_identity(
-                    isolated,
-                    asset_digests=elements.referenced_asset_digests(
-                        [clip], assets, assets_path=assets_registry),
-                    # The admitted, host-relocated definition is what renders;
-                    # never re-resolve it through the installed registry here.
-                    element_digests={label: python_adapter.python_source_digest(definition)},
-                    theme_digest=None,
-                    renderer_digest=python_adapter.renderer_digest(),
-                    adapter=elements.PYTHON_ADAPTER, prepared=prepared, quality=quality,
-                )
-
-                def produce(directory: Path) -> Path:
-                    return python_adapter.render_window(
-                        request, isolated, workspace=directory, config={},
-                        elements=[definition], prepared=prepared,
-                    )
-
+                window_key = window.cache_key(quality)
                 with _scoped_env("ASTRID_RENDER_INHERIT_PROCESS_GROUP", "1"):
                     intermediate, _reused = elements.cached_window(
                         elements._WindowCache(), window_key, window_dir=workspace / "window",
-                        produce=produce, verify=prepared.verify,
+                        produce=window.render, verify=window.verify,
                     )
-                    _encode_clip_copy(prepared, intermediate, out, workspace, fps=fps,
+                    _encode_clip_copy(window, intermediate, out, workspace, fps=fps,
                                       offset=offset, speed=speed, frames=frames, quality=quality)
-                prepared.verify()
+                window.verify()
                 capability = CLIP_COPY_CAPABILITY
                 outputs = [
                     {"name": name, "path": filename, "type": "file",

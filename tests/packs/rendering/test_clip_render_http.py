@@ -21,6 +21,7 @@ from runtime_protocol.store import RealmStore
 from astrid.packs.rendering.actions.render.task_adapter import (
     CLIP_CHECK_CAPABILITY,
     CLIP_COPY_CAPABILITY,
+    RenderExportRefused,
 )
 from tests.helpers.runtime import runtime_checkout
 from tests.packs.rendering.test_clip_render import _lease
@@ -188,18 +189,28 @@ def _browser_rendered(case):
     return clip
 
 
-def test_http_browser_rendered_element_is_refused_before_any_task_is_admitted(clip_http):
+def test_http_browser_rendered_element_is_admitted_then_refused_by_the_unprovisioned_runtime(clip_http):
     world, case = clip_http, clip_http.case
     _browser_rendered(case)
-    for lookup in (False, True):
-        reply = world.request(body={"project": case.project, "revision": "revision-2", "clip": "clip-1"},
-                              lookup=lookup)
-        assert reply.status == 422 and b"browser" in reply.body, reply.body
-    assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+    # The browser-backed Remotion renderer draws a copy on its own runner, so it
+    # is an admitted copy runner: both routes schedule its check instead of
+    # refusing the element before any task is admitted.
+    for key, lookup in (("render", False), ("lookup", True)):
+        reply = world.request(key, lookup=lookup,
+                              body={"project": case.project, "revision": "revision-2", "clip": "clip-1"})
+        assert reply.status == 200, reply.body
+        data = reply.json()["data"]
+        assert data["phase"] == "check" and data["task"]["state"] == "queued", data
+    # The renderer refuses the copy — never a silent draw elsewhere — and only
+    # because this host provisions no server-owned Remotion runtime. The refusal
+    # still names that missing runtime.
+    with pytest.raises(RenderExportRefused, match="server-owned Remotion runtime"):
+        case.run(CLIP_CHECK_CAPABILITY)
+    # A refused render declares no copy.
+    assert world.ok("lookup", lookup=True)["copy"] is None
 
 
-def test_host_preview_skips_browser_rendered_elements_before_admission(clip_http):
-    from astrid.sdk.exceptions import CapabilityValidationError
+def test_host_preview_admits_browser_rendered_elements_and_the_renderer_refuses_without_a_runtime(clip_http):
     from astrid.sdk.invocation import host_clip_preview_eligible, invoke_host_clip_preview
 
     case = clip_http.case
@@ -218,16 +229,19 @@ def test_host_preview_skips_browser_rendered_elements_before_admission(clip_http
     assert host_clip_preview_eligible(clip=live, snapshot=config) is False
     assert host_clip_preview_eligible(clip=native, snapshot=config) is False
     _browser_rendered(case)
-    assert eligible() is False
-    admitted = []
-    with pytest.raises(CapabilityValidationError):
-        invoke_host_clip_preview(
-            case.client, snapshot=case.snapshot, authority=case.authority, clip="clip-1",
-            quality="preview", admission_key="preview-key",
-            submit=lambda *args: admitted.append(args),
-        )
-    assert admitted == []
-    assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+    # The browser-backed Remotion renderer draws a copy of its own, so the
+    # preview scheduler admits it exactly like an admitted pack renderer.
+    assert eligible() is True
+    scheduled = invoke_host_clip_preview(
+        case.client, snapshot=case.snapshot, authority=case.authority, clip="clip-1",
+        quality="preview", admission_key="preview-key", submit=case.submit,
+    )
+    assert scheduled["phase"] == "check" and scheduled["task"]["state"] == "queued"
+    assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+    # The renderer, not the scheduler, refuses the copy: never a silent draw
+    # elsewhere, and it names the server-owned runtime this host has not provisioned.
+    with pytest.raises(RenderExportRefused, match="server-owned Remotion runtime"):
+        case.run(CLIP_CHECK_CAPABILITY)
 
 
 def test_unadmitted_owner_refusal_is_a_capability_error_and_leaves_eligible_clip_admissible(pack, tmp_path, monkeypatch):

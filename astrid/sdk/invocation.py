@@ -1405,7 +1405,7 @@ def _prepare_clip_render_inputs(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     from astrid.packs.rendering.actions.render.managed_timeline import resolve_managed_render_snapshot
     from astrid.packs.rendering.actions.render.task_adapter import (
-        CLIP_QUALITIES, RenderExportRefused, clip_renders_in_pack_runner, select_clip,
+        CLIP_QUALITIES, RenderExportRefused, clip_draws_renderer_copy, select_clip,
     )
 
     if client is None:
@@ -1462,15 +1462,17 @@ def _prepare_clip_render_inputs(
     if len(discovered) != 1:
         raise CapabilityValidationError(f"clip renderer owner {owner!r} is not an admitted source pack")
     # Resolved renderer eligibility, before any task is admitted: an admitted
-    # pack is not enough, since a browser-rendered element has no pack runner and
-    # would otherwise be admitted and only fail later inside the render.
+    # pack is not enough, since an element whose resolved renderer draws no
+    # copy of its own would otherwise be admitted and only fail later inside
+    # the render. Both admitted pack renderers and the browser-backed Remotion
+    # renderer draw a copy; anything else is refused here.
     try:
-        pack_runner = clip_renders_in_pack_runner(config, clip)
+        draws_copy = clip_draws_renderer_copy(config, clip)
     except Exception as exc:  # noqa: BLE001 - an unresolvable renderer is never an eligible one
         raise CapabilityValidationError(f"clip renderer cannot be resolved: {exc}") from exc
-    if not pack_runner:
+    if not draws_copy:
         raise CapabilityValidationError(
-            "clip is rendered in the browser and has no renderer-owned copy; "
+            "clip has no renderer-owned copy; "
             "use timelines show --clip or timelines render --range"
         )
     return {
@@ -1755,12 +1757,13 @@ def host_clip_preview_eligible(*, clip: Mapping[str, Any], snapshot: Mapping[str
     """Resolved renderer eligibility of one frozen element clip, for Runtime's scheduler.
 
     ``snapshot`` is the frozen config without its clips plus its registry, as
-    Runtime sees it. Only a clip whose resolved renderer is a pack runner is
-    eligible; a browser-rendered element, an unresolved element or renderer
-    raises or answers False, and Runtime schedules no task for it.
+    Runtime sees it. Only a clip whose resolved renderer draws a copy of its
+    own — an admitted pack renderer or the browser-backed Remotion renderer —
+    is eligible; an unresolved element or renderer raises or answers False,
+    and Runtime schedules no task for it.
     """
     from astrid.packs.rendering.actions.render.task_adapter import (
-        RenderExportRefused, clip_renders_in_pack_runner, select_clip,
+        RenderExportRefused, clip_draws_renderer_copy, select_clip,
     )
 
     config = {key: value for key, value in snapshot.items() if key != "registry"}
@@ -1772,7 +1775,7 @@ def host_clip_preview_eligible(*, clip: Mapping[str, Any], snapshot: Mapping[str
     ref = clip.get("elementRef")
     if not isinstance(ref, Mapping) or not isinstance(ref.get("packId"), str) or not ref["packId"]:
         return False  # a live clip names no renderer-owned element
-    return clip_renders_in_pack_runner(config, clip)
+    return clip_draws_renderer_copy(config, clip)
 
 
 def invoke_host_clip_preview(client: Any, *, snapshot: Mapping[str, Any],

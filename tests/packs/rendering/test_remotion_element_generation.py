@@ -279,12 +279,16 @@ class RemotionElementGenerationTest(unittest.TestCase):
             workspace = Path(tmp) / "workspace"
             project = workspace / "project"
             local_pack = project / "astrid" / "packs" / "local"
-            element_root = local_pack / "elements" / "effects" / "fingerprint-probe"
+            element_root = local_pack / "rendering" / "elements" / "effects" / "fingerprint-probe"
             assets_root = element_root / "assets"
             assets_root.mkdir(parents=True)
             (local_pack / "pack.yaml").write_text(
-                "schema_version: 2\nid: local\nname: Local\nversion: 0.1.0\n"
-                "capabilities: [elements]\n",
+                'schema_version: 3\nid: local\nname: Local\nversion: 0.1.0\npack_api: "2.0"\n'
+                "capabilities: [elements]\n"
+                "rendering:\n"
+                "  effects/fingerprint-probe:\n"
+                "    type: element\n"
+                "    path: rendering/elements/effects/fingerprint-probe/element.yaml\n",
                 encoding="utf-8",
             )
             component = element_root / "component.tsx"
