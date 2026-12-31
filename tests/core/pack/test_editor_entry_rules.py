@@ -30,7 +30,7 @@ from astrid.core.pack.install import PackInstallError
 from astrid.core.pack.validate import validate_pack
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-BUNDLED_RECORDER = REPO_ROOT / "astrid" / "packs" / "recorder"
+BUNDLED_PACK = REPO_ROOT / "astrid" / "packs" / "rendering"
 PACK_ID = "panel_demo"
 ENTRY = "ui/editor/extension.tsx"
 MANIFEST = "ui/editor/astrid-extension.json"
@@ -114,12 +114,12 @@ def test_the_generated_data_matches_the_format_the_starter_declares(panel: Path)
 
 def test_a_bundled_pack_is_left_to_the_app_build() -> None:
     """Under astrid/packs/ the App's own build is the judge; these rules say nothing."""
-    assert uses_installed_rules(BUNDLED_RECORDER) is False
+    assert uses_installed_rules(BUNDLED_PACK) is False
     # Nonsense that every rule below refuses, under the bundled root: no problems here.
     assert read_editor_entry(
-        BUNDLED_RECORDER,
+        BUNDLED_PACK,
         {"ui": {"editor": {"type": "editor", "entry": "ui/editor/extension.ts"}}},
-        installed=uses_installed_rules(BUNDLED_RECORDER),
+        installed=uses_installed_rules(BUNDLED_PACK),
     ) == (None, [])
 
 

@@ -14,12 +14,12 @@ from scripts.gen_editor_extension_catalog import (
     BUNDLED_PACKS_ROOT,
     DEFAULT_OUTPUT,
     _editor_entries,
+    _module_spec,
     bundled_packs,
     generate,
 )
 
 PACK_ROOT = Path(__file__).resolve().parents[1] / "astrid" / "packs" / "rendering"
-RECORDER_ROOT = PACK_ROOT.parent / "recorder"
 
 
 def test_rendering_pack_declares_both_resolvable_v3_editor_entries() -> None:
@@ -46,21 +46,19 @@ def test_generated_catalog_is_current_and_pack_derived() -> None:
     assert actual == generated
     assert "../ui/threejs-live-editor/extension" in actual
     assert "../ui/transcript/extension" in actual
-    assert "../ui/recorder/extension" not in actual, "sibling packs are imported by alias, not relative path"
     assert "packId: 'rendering', entryPath: 'ui/transcript/extension.tsx'" in actual
-    assert "'@astrid/packs/recorder/ui/recorder/extension'" in actual
-    assert "packId: 'recorder', entryPath: 'ui/recorder/extension.tsx'" in actual
-    assert actual.count("import editorExtension") == 3
+    assert actual.count("import editorExtension") == 2
 
 
-def test_recorder_pack_declares_one_resolvable_v3_editor_entry() -> None:
-    pack = load_pack_manifest(RECORDER_ROOT / "pack.yaml")
+def test_the_owning_pack_is_imported_relatively_and_a_sibling_by_alias() -> None:
+    """One output file serves one pack's entries relatively; a sibling pack imports by package alias."""
+    own = PACK_ROOT / "ui" / "transcript" / "extension.tsx"
+    sibling_pack = PACK_ROOT.parent / "panel_demo"
+    sibling = sibling_pack / "ui" / "editor" / "extension.tsx"
 
-    assert pack.schema_version == "3"
-    assert set(pack.ui) == {"recorder"}
-    assert _editor_entries(pack) == (RECORDER_ROOT / "ui/recorder/extension.tsx",)
-    assert pack.ui["recorder"]["target"] == "video-editor"
-    assert pack.ui["recorder"]["compatibility"] == {"sdk": "1"}
+    assert _module_spec(PACK_ROOT, own, DEFAULT_OUTPUT.resolve(), "rendering") == "../ui/transcript/extension"
+    assert _module_spec(sibling_pack, sibling, DEFAULT_OUTPUT.resolve(), "panel_demo") == \
+        "@astrid/packs/panel_demo/ui/editor/extension"
 
 
 def test_projection_reads_only_the_bundled_source_tree() -> None:
@@ -69,7 +67,7 @@ def test_projection_reads_only_the_bundled_source_tree() -> None:
     packs = bundled_packs()
 
     assert all(pack.root.resolve().is_relative_to(root) for pack in packs)
-    assert {"recorder", "rendering"} <= {pack.id for pack in packs}
+    assert {pack.id for pack in packs} >= {"rendering"}
 
 
 def test_editor_entry_discovery_rejects_paths_outside_pack() -> None:

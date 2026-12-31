@@ -45,7 +45,7 @@
     "astrid/packs/local/rendering/elements/effects/vibe-comfy-bumper/element.yaml": "sha256:f134e11545c2104db341b6c40c34394797e9b7c2889480017dbc3d8b22f3a958",
     "astrid/packs/local/rendering/elements/seam-intent.ts": "sha256:00dcfa82b5378637b7e9da00685e6ea38f077ce729b179491df3691116d4abc2",
     "astrid/packs/local/shared/readiness-image.tsx": "sha256:353c117886d9dcc0932ae16e25ca4b85e2433919ceaebff7834a96142441dd99",
-    "astrid/packs/rendering/editor/catalog.ts": "sha256:3b97ef6d7ecd71d9e00a652ffd5fbe05ff8d15b68d2fc464c629641a1ddc374d",
+    "astrid/packs/rendering/editor/catalog.ts": "sha256:f4fa4077339b35ec91482ca7e6cd51dc79edc21969500122688b040ee500c94d",
     "astrid/packs/rendering/elements/catalog.ts": "sha256:ba52e657246bca69563e8b0efc1acd0d1306a884af813b1724e5c3ec05077123",
     "astrid/packs/rendering/pack.yaml": "sha256:c560235cbae5b20de5150fc6c49a37cfe0bb3bafe1123da54c3cf0422df3b6bd",
     "astrid/packs/rendering/rendering/elements/animations/fade-up/element.yaml": "sha256:cb1d70d85ec4112b684fee0db140d7643cb6ae1a8de9a0f1d5780bfe343db553",
@@ -115,5 +115,5 @@
     "schemas/public-boundary/fixtures/redaction.json": "sha256:d827821a8b1c1bd9b50fa695550deeb770175e283b9949635d1c85ee03bece46"
   },
   "producer": "astrid-agent",
-  "version": "sha256:ce7e17ea22a22546788bb1cdf97ca80c54cdbcec5b70f9600a7bfd33710be1cb"
+  "version": "sha256:b3e330ca17ad8dc89a6b13d0e46a996b79b4cf1a4049e92ff424bd5b0a9c3856"
 }

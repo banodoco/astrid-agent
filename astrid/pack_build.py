@@ -31,7 +31,10 @@ BuildResult = dict[str, Any]
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _VERSION = re.compile(r"\d+\.\d+\.\d+\Z")
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*\Z")
-_SINGLETONS = frozenset({"react", "react/jsx-runtime", "react/jsx-dev-runtime", "react-dom/client", "remotion", "@astrid/editor-sdk"})
+# The host's locked singletons: the modules an installed pack may import instead of bundling. `react-dom` is here
+# beside `react-dom/client` because a panel that moves its own DOM into a host slot needs `createPortal` from the
+# same React that renders the host.
+_SINGLETONS = frozenset({"react", "react/jsx-runtime", "react/jsx-dev-runtime", "react-dom/client", "react-dom", "remotion", "@astrid/editor-sdk"})
 # The esbuild JavaScript API is also executable code. Pin it in addition to the
 # native binary supplied by the release lock (esbuild 0.27.7 npm distribution).
 _API_HASH = "bce772de103e1cbb118f1b7313916caa81f0e85461b3b6e3531607e7ed75ec85"

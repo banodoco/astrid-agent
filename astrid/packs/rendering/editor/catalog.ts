@@ -4,9 +4,8 @@
 // declared browser entries and is consumed by Astrid's trusted extension loader.
 
 import type { AstridExtension } from '@astrid/editor-sdk';
-import editorExtension0 from '@astrid/packs/recorder/ui/recorder/extension';
-import editorExtension1 from '../ui/threejs-live-editor/extension';
-import editorExtension2 from '../ui/transcript/extension';
+import editorExtension0 from '../ui/threejs-live-editor/extension';
+import editorExtension1 from '../ui/transcript/extension';
 
 export type AstridEditorExtensionDescriptor = {
   readonly packId: string;
@@ -15,9 +14,8 @@ export type AstridEditorExtensionDescriptor = {
 };
 
 export const ASTRID_EDITOR_EXTENSION_CATALOG: readonly AstridEditorExtensionDescriptor[] = Object.freeze([
-  { packId: 'recorder', entryPath: 'ui/recorder/extension.tsx', extension: editorExtension0 },
-  { packId: 'rendering', entryPath: 'ui/threejs-live-editor/extension.tsx', extension: editorExtension1 },
-  { packId: 'rendering', entryPath: 'ui/transcript/extension.tsx', extension: editorExtension2 },
+  { packId: 'rendering', entryPath: 'ui/threejs-live-editor/extension.tsx', extension: editorExtension0 },
+  { packId: 'rendering', entryPath: 'ui/transcript/extension.tsx', extension: editorExtension1 },
 ]);
 
 export const ASTRID_EDITOR_EXTENSIONS: readonly AstridExtension[] = Object.freeze(

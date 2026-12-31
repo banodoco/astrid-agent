@@ -20,7 +20,7 @@ NODE = Path(os.environ.get('ASTRID_BUILD_TEST_NODE', '/opt/node22/bin/node'))
 # and then a missing tool is a failure, never a skip.
 pytestmark = pytest.mark.pack_build_tools
 ESBUILD = Path(os.environ.get('ASTRID_BUILD_TEST_ESBUILD', ''))
-SINGLETONS = ('react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom/client', 'remotion', '@astrid/editor-sdk')
+SINGLETONS = ('react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom/client', 'react-dom', 'remotion', '@astrid/editor-sdk')
 
 
 def sha(data):
