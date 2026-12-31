@@ -659,7 +659,7 @@ const hostResourcePlugin = (remotionRoot) => {
 // remotion/src/selected-world-surface.tsx, which names the pack by relative path
 // (a pack gets no alias of its own; only the rendering pack does). When the pack
 // is absent those imports have no file, so map them to an empty module: the
-// surface then renders nothing and the delivery bundle still builds.
+// bundle still builds and selected-world-surface reports the absence as an error.
 const worldSurfaceRequests = [
   '../../astrid/packs/threejs_worlds/ui/threejs-live-editor/SceneSurface',
   '../../astrid/packs/threejs_worlds/ui/threejs-live-editor/runtime',

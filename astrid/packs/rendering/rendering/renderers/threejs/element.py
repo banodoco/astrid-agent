@@ -1,4 +1,8 @@
-"""The built-in world renderer used by FFmpeg's cached element windows."""
+"""The world capture FFmpeg's cached element windows use once the selected pack declares it.
+
+The declaration and its admission live in ``astrid.core.rendering.worlds``; this
+module only draws a window and never decides whether a world may be drawn.
+"""
 
 from __future__ import annotations
 
@@ -10,9 +14,10 @@ from typing import Any
 
 from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
 from astrid.core.rendering.registry import ClipRendererClaim
+from astrid.core.rendering.worlds import LIVE_SCENE_CLIP_TYPE
 from astrid.packs.rendering.shared.live_scenes.package import validate_package
 
-CLIP_TYPE = "haus.astrid.liveScene"
+CLIP_TYPE = LIVE_SCENE_CLIP_TYPE
 CLAIM = ClipRendererClaim("threejs", "threejs")
 
 

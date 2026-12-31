@@ -35,7 +35,15 @@ from typing import Any
 from filelock import FileLock
 
 from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
-from astrid.core.rendering.registry import ClipRendererClaim, ClipRendererRegistry
+from astrid.core.rendering.registry import ClipRendererClaim, ClipRendererRegistry, RendererRegistryError
+from astrid.core.rendering.worlds import (
+    LIVE_SCENE_CLIP_TYPE,
+    WorldsOwner,
+    WorldsUnavailable,
+    missing_worlds_reason,
+    require_worlds,
+    worlds_owner,
+)
 from astrid.core.timeline.duration import clip_end_frame, clip_start_frame
 from astrid.packs.rendering.rendering.renderers.ffmpeg.support import _canvas, is_element_clip
 
@@ -495,9 +503,24 @@ class _ElementLookup:
         # A registry with the timeline's pinned project element snapshots staged in.
         self._registry: Any = registry
         self.renderers = ClipRendererRegistry()
-        from astrid.packs.rendering.rendering.renderers.threejs.element import CLAIM
+        self._worlds: tuple[WorldsOwner | None] | None = None
 
-        self.renderers.claim(CLAIM)
+    def world_claim(self, clip: Mapping[str, Any]) -> ClipRendererClaim:
+        """The live-scene capture claim, bound only while its declaring pack is admitted and enabled.
+
+        Resolved when the first world clip asks, once per lookup; a plain 2D film
+        never reads pack inventory. A missing owner refuses with restore guidance.
+        """
+        if self._worlds is None:
+            self._worlds = (worlds_owner(),)
+        owner = require_worlds([clip], owner=self._worlds[0])
+        assert owner is not None
+        try:
+            return self.renderers.resolve(owner.runner)
+        except RendererRegistryError:
+            claim = ClipRendererClaim(owner.runner, owner.runner)
+            self.renderers.claim(claim)
+            return claim
 
     def find(self, clip: Mapping[str, Any]) -> tuple[Any, str]:
         """``(element definition, label)``; raises ``ValueError`` for an unregistered element."""
@@ -524,10 +547,8 @@ def renderer_for(clip: Mapping[str, Any], *, theme_path: Path | None = None,
                  lookup: _ElementLookup | None = None) -> ClipRendererClaim:
     """One renderer claim for an element clip, including its qualified owner."""
     lookup = lookup or _ElementLookup(theme_path)
-    from astrid.packs.rendering.rendering.renderers.threejs.element import CLAIM, CLIP_TYPE
-
-    if clip.get("clipType") == CLIP_TYPE:
-        return lookup.renderers.resolve(CLAIM.id)
+    if clip.get("clipType") == LIVE_SCENE_CLIP_TYPE:
+        return lookup.world_claim(clip)
     try:
         element, _label = lookup.find(clip)
     except Exception:  # noqa: BLE001
@@ -548,10 +569,12 @@ def clip_adapter(clip: Mapping[str, Any], *, theme_path: Path | None = None,
 
 
 def clip_resolution_problem(clip: Mapping[str, Any], *, lookup: _ElementLookup) -> str | None:
-    """Why an element clip cannot be resolved; native world clips need no definition."""
-    from astrid.packs.rendering.rendering.renderers.threejs.element import CLIP_TYPE
-
-    if clip.get("clipType") == CLIP_TYPE:
+    """Why an element clip cannot be resolved; a native world clip needs its capture owner, not a definition."""
+    if clip.get("clipType") == LIVE_SCENE_CLIP_TYPE:
+        try:
+            lookup.world_claim(clip)
+        except WorldsUnavailable:
+            return missing_worlds_reason(clip)
         return None
     ref = clip.get("elementRef")
     try:
@@ -599,10 +622,13 @@ def _element_digests(
     lookup = _ElementLookup(theme_path, registry=registry)
     digests: dict[str, str] = {}
     for clip in clips:
-        from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
+        if clip.get("clipType") == LIVE_SCENE_CLIP_TYPE:
+            # The owner check precedes the verified package: a missing world is
+            # refused before any digest, cache lookup or capture.
+            lookup.world_claim(clip)
+            from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
 
-        if clip.get("clipType") == threejs.CLIP_TYPE:
-            digests[f"{threejs.CLIP_TYPE}:{clip.get('id')}"] = threejs.source_digest(clip)
+            digests[f"{LIVE_SCENE_CLIP_TYPE}:{clip.get('id')}"] = threejs.source_digest(clip)
             continue
         element, label = lookup.find(clip)
         if label not in digests:

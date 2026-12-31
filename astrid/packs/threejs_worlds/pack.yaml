@@ -53,3 +53,9 @@ ui:
 resources:
 - kind: documentation
   path: docs/references/worlds-authoring.md
+extensions:
+  astrid:
+    live_scene_capture:
+      clip_type: haus.astrid.liveScene
+      runner: threejs
+      surface: ui/threejs-live-editor/SceneSurface.tsx

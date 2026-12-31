@@ -1586,9 +1586,12 @@ def support(
     reasons.extend(structural_reasons(timeline_data, allow_elements=True, element_claim=element_claim))
     elements = element_clips(timeline_data)
     if elements:
+        from astrid.core.rendering.worlds import worlds_owner
         from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
         worlds = [clip for clip in elements if clip.get("clipType") == threejs.CLIP_TYPE]
-        if worlds:
+        # Without an admitted capture owner each world is reported below, with
+        # restore guidance, by its own resolution; no capture support is asked.
+        if worlds and worlds_owner() is not None:
             reasons.extend(threejs.support_reasons(timeline_data))
         unresolved = {}
         for clip in elements:

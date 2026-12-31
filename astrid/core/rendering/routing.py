@@ -20,6 +20,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from astrid.core.rendering.contracts import FFMPEG_RENDERER_ID, REMOTION_RENDERER_ID
+from astrid.core.rendering.worlds import LIVE_SCENE_CLIP_TYPE, WorldsUnavailable, require_worlds, worlds_owner
 
 
 def remotion_routing_reasons(config: Mapping[str, Any]) -> list[str]:
@@ -125,12 +126,11 @@ def _clip_claims(config: Mapping[str, Any], lookup: Any) -> list[tuple[Any, Any]
     from astrid.core.rendering.registry import RendererRegistryError
     from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import renderer_for
     from astrid.packs.rendering.rendering.renderers.ffmpeg.support import element_clips
-    from astrid.packs.rendering.rendering.renderers.threejs.element import CLIP_TYPE
 
     claims = []
     for clip in element_clips(config):
         try:
-            if clip.get("clipType") == CLIP_TYPE:
+            if clip.get("clipType") == LIVE_SCENE_CLIP_TYPE:
                 claim = renderer_for(clip, lookup=lookup)
             else:
                 # Resolve once: renderer_for's legacy unresolved-type fallback
@@ -143,9 +143,23 @@ def _clip_claims(config: Mapping[str, Any], lookup: Any) -> list[tuple[Any, Any]
     return claims
 
 
+def _require_worlds(config: Mapping[str, Any]) -> None:
+    """Refuse a film whose worlds have no admitted, enabled capture owner, before any other work."""
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import element_clips
+
+    worlds = [clip for clip in element_clips(config) if clip.get("clipType") == LIVE_SCENE_CLIP_TYPE]
+    if not worlds:
+        return
+    try:
+        require_worlds(worlds, owner=worlds_owner())
+    except WorldsUnavailable as exc:
+        raise _unsupported(config, [str(exc)]) from exc
+
+
 def remotion_requirements(config: Mapping[str, Any], selector: str) -> list[str]:
     """Why the selected renderers need the server-owned browser capture runtime."""
     if selector in {REMOTION_RENDERER_ID, "rendering.threejs"}:
+        _require_worlds(config)
         return element_pass_reasons(config) or [f"{selector} needs the Remotion capture runtime"]
     if selector != FFMPEG_RENDERER_ID:
         return []

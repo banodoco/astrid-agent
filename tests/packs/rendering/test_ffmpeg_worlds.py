@@ -423,6 +423,146 @@ def test_assembled_world_pixel_cut_and_audio_parity(tmp_path, monkeypatch, remot
 
 # --- TH-4: stage both packs through the approved bundled path ---------------
 
+@pytest.fixture
+def owner(monkeypatch, tmp_path):
+    """Move the admitted state of the pack that declares live-scene capture.
+
+    Real discovery runs once; each state only changes what the host is told is
+    admitted or disabled, so every lookup below is a fresh resolution.
+    """
+    from astrid.core.pack import source_setup
+    from astrid.core.rendering import worlds as ownership
+
+    admitted = list(ownership.discover_pack_metadata())
+    declared = next(row for row in admitted if row.id == "threejs_worlds")
+    state_file = tmp_path / "pack-sources.json"
+    monkeypatch.setenv(source_setup.SOURCE_STATE_ENV, str(state_file))
+
+    def set_state(state):
+        disabled = ["threejs_worlds"] if state == "disabled" else []
+        state_file.write_text(json.dumps({"version": source_setup.SOURCE_STATE_VERSION,
+                                          "active": {}, "cached": {}, "disabled": disabled}))
+        rows = [row for row in admitted if state != "removed" or row.id != "threejs_worlds"]
+        if state == "files-missing":
+            hollow = tmp_path / "hollow"
+            hollow.mkdir(exist_ok=True)
+            rows = [SimpleNamespace(id=declared.id, pack=declared.pack, pack_dir=hollow)
+                    if row is declared else row for row in rows]
+        monkeypatch.setattr(ownership, "discover_pack_metadata", lambda: rows)
+
+    set_state("selected")
+    return set_state
+
+
+def test_world_claim_resolves_only_while_its_selected_pack_is_active(owner):
+    from astrid.core.rendering import worlds as ownership
+
+    clip = _world()
+    timeline = _timeline()
+
+    def refused():
+        with pytest.raises(ValueError, match=r"no capture owner.*threejs_worlds.*Restore.*saved world"):
+            elements.clip_adapter(clip)
+        lookup = elements._ElementLookup(None)
+        assert "no capture owner" in elements.clip_resolution_problem(clip, lookup=lookup)
+        with pytest.raises(ownership.WorldsUnavailable, match="Restore"):
+            elements.renderer_for(clip)
+        with pytest.raises(ValueError, match=r"No renderer.*'world'.*Restore"):
+            choose_renderer(timeline, remotion_ok=True)
+        with pytest.raises(ValueError, match=r"No renderer.*Restore"):
+            remotion_requirements(timeline, "rendering.ffmpeg")
+
+    assert elements.renderer_for(clip) == worlds.CLAIM
+    assert elements.clip_adapter(clip) == worlds.CLAIM.id
+    assert choose_renderer(timeline, remotion_ok=True) == ("rendering.ffmpeg", None)
+
+    for state in ("disabled", "removed", "files-missing"):
+        owner(state)
+        refused()
+        owner("selected")
+        assert elements.renderer_for(clip) == worlds.CLAIM  # restored
+
+    owner("removed")
+    refused()
+    owner("selected")
+    assert choose_renderer(timeline, remotion_ok=True) == ("rendering.ffmpeg", None)
+
+
+def test_legacy_threejs_selector_follows_the_same_owner(owner):
+    timeline = _timeline()
+    plain = _timeline()
+    plain["clips"] = [{"id": "title", "track": "titles", "clipType": "text", "at": 0, "hold": 1,
+                       "text": {"content": "Plain"}}]
+    selected = remotion_requirements(timeline, "rendering.threejs")
+    assert selected
+    plain_requirements = remotion_requirements(plain, "rendering.threejs")
+    for state in ("disabled", "removed"):
+        owner(state)
+        with pytest.raises(ValueError, match=r"No renderer.*'world'.*Restore"):
+            remotion_requirements(timeline, "rendering.threejs")
+        # The alias still serves films that carry no world.
+        assert remotion_requirements(plain, "rendering.threejs") == plain_requirements
+    owner("selected")
+    assert remotion_requirements(timeline, "rendering.threejs") == selected
+
+
+def test_missing_world_is_refused_before_cache_lookup_or_capture_even_when_warm(tmp_path, monkeypatch, owner):
+    timeline = _timeline()
+    calls = []
+    monkeypatch.setattr(elements, "cache_root", lambda: tmp_path / "cache")
+    monkeypatch.setattr(worlds, "renderer_digest", lambda: "capture-v1")
+
+    def capture(request, sub, *, workspace, config):
+        calls.append(sub)
+        workspace.mkdir(parents=True, exist_ok=True)
+        output = workspace / "window.mov"
+        output.write_bytes(b"world")
+        return output
+
+    monkeypatch.setattr(worlds, "render_window", capture)
+
+    def resolve():
+        request = _request(tmp_path, timeline)
+        return elements.resolve_element_clips(request, workspace=tmp_path / "work", timeline_data=timeline,
+                                              assets={"assets": {}}, config={})[-1][0]
+
+    assert not resolve()["cache_hit"]
+    assert resolve()["cache_hit"]  # the cache is warm for this exact world
+    assert len(calls) == 1
+
+    touched = []
+    cached_window = elements.cached_window
+    monkeypatch.setattr(elements, "cached_window", lambda *a, **k: touched.append("cache"))
+    for state in ("disabled", "removed"):
+        owner(state)
+        with pytest.raises(ValueError, match=r"no capture owner.*Restore"):
+            resolve()
+    assert touched == [] and len(calls) == 1
+
+    # Restoring the owner serves the same warm window without a new capture.
+    owner("selected")
+    monkeypatch.setattr(elements, "cached_window", cached_window)
+    assert resolve()["cache_hit"] and len(calls) == 1
+
+
+def test_plain_two_d_film_exports_without_the_worlds_pack(tmp_path, monkeypatch, owner):
+    from astrid.core.rendering import worlds as ownership
+
+    owner("removed")
+
+    def inventory_read():
+        raise AssertionError("a film without worlds must not read pack inventory for capture")
+
+    monkeypatch.setattr(ownership, "discover_pack_metadata", inventory_read)
+    timeline = _timeline()
+    timeline["clips"] = []
+    assert choose_renderer(timeline, remotion_ok=False) == ("rendering.ffmpeg", None)
+    assert remotion_requirements(timeline, "rendering.ffmpeg") == []
+    result = ffmpeg._protocol_render(_request(tmp_path, timeline), workspace=tmp_path)
+    assert (tmp_path / result.video.path).is_file()
+    assert result.video.duration_frames == 1
+
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DISTRIBUTION = REPO_ROOT / "astrid" / "packs"
 EXAMPLE_PACK = REPO_ROOT / "tests" / "fixtures" / "renderer_packs" / "hello_renderer"
