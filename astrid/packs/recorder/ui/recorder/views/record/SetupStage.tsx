@@ -11,6 +11,7 @@
  */
 import { useEffect, useId, useRef, useState } from 'react';
 import { chooseDevice, type CaptureKind, type ChosenInputs, type InputDeviceList } from '../../audioSettings';
+import { InLensBar, LensEnterButton, useLens } from '../../lens';
 import type { Script } from '../../script';
 import type { RecorderServices } from '../../services';
 import { LevelMeter, LivePreview } from './Widgets';
@@ -50,6 +51,8 @@ export function SetupStage(props: SetupProps) {
   const [minutes, setMinutes] = useState<number | null>(null);
   const [heard, setHeard] = useState(false);
   const asked = useRef(false);
+  // In lens view the picture is behind the words, so it is not drawn here as well.
+  const lens = useLens();
 
   const on = state.phase === 'preview';
   const asking = state.phase === 'asking';
@@ -244,7 +247,7 @@ export function SetupStage(props: SetupProps) {
 
       {on || asking ? (
         <div className="flex flex-col gap-2" data-testid="astrid-recorder-check">
-          {capture === 'camera' && on ? (
+          {capture === 'camera' && on && !lens.bare ? (
             <>
               <LivePreview
                 engine={engine}
@@ -307,7 +310,7 @@ export function SetupStage(props: SetupProps) {
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-2">
+      <InLensBar className="flex flex-wrap items-center gap-2">
         {on ? (
           <>
             <button
@@ -341,7 +344,8 @@ export function SetupStage(props: SetupProps) {
             {label}
           </button>
         )}
-      </div>
+        <LensEnterButton />
+      </InLensBar>
     </section>
   );
 }

@@ -31,6 +31,8 @@ export function readingKey(event: KeyboardEvent<HTMLElement>): 'previous' | 'nex
  */
 export function editorKey(event: KeyboardEvent<HTMLElement>): boolean {
   if (event.key === 'Tab' || /^F\d+$/.test(event.key)) return false;
+  // The editor leaves a key typed into a field alone itself, and a slider needs its arrows.
+  if (inField(event.target)) return false;
   if (event.ctrlKey || event.metaKey) return ['z', 'y', 'a'].includes(event.key.toLowerCase());
   if ((event.key === ' ' || event.key === 'Enter') && isControl(event.target)) return false;
   return true;
