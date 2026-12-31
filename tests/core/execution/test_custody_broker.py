@@ -5383,8 +5383,8 @@ def test_linux_descendant_exiting_during_pidfd_bind_is_absent(observed_descendan
 
 
 @pytest.mark.parametrize("fault", [
-    "empty", "denied", "unscoped", "earlier", "equal", "wrong-boot", "wrong-pidns",
-    "missing-clock", "negative-clock", "positive-clock", "changed-clock", "esrch-only",
+    "denied", "unscoped", "earlier", "equal", "wrong-boot", "wrong-pidns",
+    "missing-clock", "negative-clock", "positive-clock", "changed-clock",
     "first-child", "fresh-child", "opaque-child", "first-opaque", "parent-reuse", "replacement-under-root",
 ])
 def test_linux_terminal_candidate_ambiguity_never_grants_authority(observed_descendant, monkeypatch, fault):
@@ -5393,14 +5393,9 @@ def test_linux_terminal_candidate_ambiguity_never_grants_authority(observed_desc
     opened = []
     def no_open(pid):
         opened.append(pid)
-        if fault == "esrch-only":
-            native.pop(pid)
-            raise ProcessLookupError
         pytest.fail("ambiguous candidate captured")
     monkeypatch.setattr(custody.platform, "pidfd_open", no_open, raising=False)
-    if fault == "esrch-only":
-        pass  # Actual bind failure; no independent witness follows.
-    elif fault == "denied":
+    if fault == "denied":
         real = groups.platform.process_identity
         def denied(pid):
             if pid == 103:
@@ -5423,8 +5418,6 @@ def test_linux_terminal_candidate_ambiguity_never_grants_authority(observed_desc
             partial.unknown[104] = "denied"
         else:
             native[100] = {**native[100], "birth_id": replacement}
-    elif fault == "empty":
-        native.pop(103)
     else:
         candidate = replacement
         if fault == "unscoped":
@@ -5455,10 +5448,49 @@ def test_linux_terminal_candidate_ambiguity_never_grants_authority(observed_desc
                              fresh_census=lambda: groups._census_evidence(fresh))
     assert set(owner._handles) == {100}
     assert owner._uncertain is not None
-    assert opened == ([103] if fault == "esrch-only" else [])
+    assert opened == []
     with pytest.raises(custody.CustodyError, match="unresolved"):
         owner.observe_census({}, census=groups._census_evidence(fresh),
                              fresh_census=lambda: groups._census_evidence(fresh))
+
+
+@pytest.mark.parametrize("fault", ["empty", "esrch-only"])
+def test_linux_terminal_candidate_proven_absent_settles_without_authority(observed_descendant, monkeypatch, fault):
+    """A candidate reaped before admission is terminal, not ambiguous.
+
+    Runtime ``process_identity`` returns None only for proven absence (or an
+    exited row) and raises on every unknown observation, so a candidate the
+    census saw live and that is gone before admission has positive terminal
+    evidence: an owned probe's short-lived children take this path whenever
+    their parent reaps them within one census. Refusing it poisoned every
+    later observation of a healthy owned tree. The candidate still gains no
+    capability and its subtree stays UNPROVED, exactly as the other witnesses
+    record; a denied or malformed read still refuses (``denied`` above).
+    """
+    owner, groups, initial, fresh, native, zombies, birth, _, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    opened = []
+    def no_open(pid):
+        opened.append(pid)
+        native.pop(pid)
+        raise ProcessLookupError
+    monkeypatch.setattr(custody.platform, "pidfd_open", no_open, raising=False)
+    if fault == "empty":
+        native.pop(103)
+    assert owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                                fresh_census=lambda: groups._census_evidence(fresh)) == {}
+    assert opened == ([103] if fault == "esrch-only" else [])
+    assert set(owner._handles) == {100} and owner._uncertain is None
+    record = owner._linux_unadmitted_terminal[103]
+    assert record["birth_id"] == birth and record["witness"] == "proven-absent"
+    assert record["replacement_birth"] is None
+    assert record["capability"] == "NONE" and record["subtree"] == "UNPROVED"
+    with pytest.raises(custody.CustodyError, match="retained exact"):
+        owner.signal(103, birth, signal.SIGTERM)
+    # Custody is not poisoned: the next observation of the healthy tree settles.
+    assert owner.observe_census({100: owner._handles[100][0]}, census=groups._census_evidence(fresh),
+                                fresh_census=lambda: groups._census_evidence(fresh)) == {100: owner._handles[100][0]}
+    assert owner._uncertain is None
 
 
 def test_observation_transaction_construction_failure_releases_lock(
