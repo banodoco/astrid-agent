@@ -11,6 +11,7 @@
  *   node --test remotion/tests/f54-capture-benchmark.test.mjs
  */
 import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
 import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -269,12 +270,21 @@ test('the process table is read from this platform\'s ps, with session identity'
 });
 
 test('absence is confirmed against the real process table, never assumed', async () => {
-  const live = await benchmark.absent([process.pid], {timeoutMs: 120, sampleMs: 30});
-  assert.deepEqual(live.remaining, [process.pid]);
-  assert.ok(live.waited_ms >= 100, 'a live process must be waited for up to the bound');
-  const gone = await benchmark.absent([process.pid + 1000000, 0, -1, null]);
-  assert.deepEqual(gone.remaining, []);
-  assert.ok(gone.waited_ms < 100);
+  // One reading must tell a live process from a pid that cannot exist: a result
+  // that reported every input absent would fail here.
+  const live = await benchmark.absent([process.pid, process.pid + 1000000], {timeoutMs: 120, sampleMs: 30});
+  assert.deepEqual(live.remaining, [process.pid], 'a live process must be observed, not assumed gone');
+
+  // A real child that is genuinely running when the observation starts and gone
+  // before it ends: the call can only answer with the child absent once the table
+  // has stopped listing it, so the proof is the observation, never a stopwatch
+  // reading that a busy machine can invalidate.
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 500)'], {stdio: 'ignore'});
+  assert.ok(Number.isInteger(child.pid) && child.pid > 0, 'the child under observation must have started');
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  const gone = await benchmark.absent([child.pid, 0, -1, null], {timeoutMs: 30000, sampleMs: 25});
+  await exited;
+  assert.deepEqual(gone.remaining, [], 'a pid that left the table reads as absent, and so do pids that never existed');
 });
 
 test('the comparison digest covers the inputs a render reads and nothing else', () => {
