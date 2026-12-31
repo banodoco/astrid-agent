@@ -197,42 +197,50 @@ async function readThrough(s: Scene, windowS = fileSeconds + 0.1): Promise<void>
 
 const base64 = async (blob: Blob): Promise<string> => Buffer.from(await blob.arrayBuffer()).toString('base64');
 
-// The pack's tests all run in one file, in one document, so these hooks are at the top
-// level: every test in this file mounts a panel and every one has to take it away again.
-beforeAll(async () => {
-  const measured = await measureWebmLength(new Blob([FIXTURE]));
-  if (!measured.ok) throw new Error(measured.message);
-  fileSeconds = measured.seconds;
-  // jsdom has no media playback: the elements are real, what they would play is not.
-  const media = HTMLMediaElement.prototype;
-  media.play = vi.fn(() => Promise.resolve());
-  media.pause = vi.fn();
-  media.load = vi.fn();
-  Object.defineProperty(media, 'currentTime', {
-    configurable: true,
-    get(this: { _t?: number }) {
-      return this._t ?? 0;
-    },
-    set(this: { _t?: number }, value: number) {
-      this._t = value;
-    },
+/**
+ * The pack's tests all run in one file and one document, so a hook declared at the top
+ * level would reach every other suite's tests as well — and the engine's own tests wait on
+ * the real clock, which fake timers would stop for good. Each suite of this file asks for
+ * these itself, the way the Record view's suite does.
+ */
+function hooksForThisFile(): void {
+  beforeAll(async () => {
+    const measured = await measureWebmLength(new Blob([FIXTURE]));
+    if (!measured.ok) throw new Error(measured.message);
+    fileSeconds = measured.seconds;
+    // jsdom has no media playback: the elements are real, what they would play is not.
+    const media = HTMLMediaElement.prototype;
+    media.play = vi.fn(() => Promise.resolve());
+    media.pause = vi.fn();
+    media.load = vi.fn();
+    Object.defineProperty(media, 'currentTime', {
+      configurable: true,
+      get(this: { _t?: number }) {
+        return this._t ?? 0;
+      },
+      set(this: { _t?: number }, value: number) {
+        this._t = value;
+      },
+    });
   });
-});
 
-beforeEach(() => {
-  window.localStorage.clear();
-  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-});
+  beforeEach(() => {
+    window.localStorage.clear();
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  });
 
-afterEach(async () => {
-  scene?.mounted.unmount();
-  await scene?.tab.engine.dispose();
-  scene = null;
-  window.localStorage.clear();
-  vi.useRealTimers();
-});
+  afterEach(async () => {
+    scene?.mounted.unmount();
+    await scene?.tab.engine.dispose();
+    scene = null;
+    window.localStorage.clear();
+    vi.useRealTimers();
+  });
+}
 
 describe('the copy of a take to Downloads', () => {
+  hooksForThisFile();
+
   it('sends one copy as soon as the take is saved, and says the browser was given it', async () => {
     const s = await openScene();
     await turnOn(s);
@@ -266,6 +274,24 @@ describe('the copy of a take to Downloads', () => {
     await waitFor(() => s.files.downloads.length === 2, 'the hand-made download');
     expect(s.files.downloads[1]!.name).toBe(copy!.name);
     expect(await base64(s.files.downloads[1]!.blob)).toBe(await base64(copy!.blob));
+  });
+
+  it('copies a take that stopped early, with the reason beside it and the length it kept', async () => {
+    const s = await openScene();
+    await turnOn(s);
+    await record(s);
+    for (const part of pieces()) s.tab.recorder.emit(part);
+    // The camera is unplugged while the person is reading.
+    s.tab.media.streams[0]!.getVideoTracks()[0]!.end();
+    await waitFor(() => stage() === 'after', 'the take to be saved');
+    await settle();
+
+    expect(words(find(AFTER))).toContain('This take stopped early.');
+    await waitFor(() => copied()?.textContent === COPY_SENT, 'the copy to be sent');
+    const [copy] = s.files.downloads;
+    const [take] = await takesOf(s);
+    expect(take).toMatchObject({ state: 'partial' });
+    expect(await base64(copy!.blob)).toBe(await base64(await playable(s.tab.takes, take!)));
   });
 
   it('sends one copy only, however often the panel is drawn again or hidden', async () => {
@@ -371,6 +397,8 @@ describe('the copy of a take to Downloads', () => {
 });
 
 describe('asking the browser to keep this site’s storage', () => {
+  hooksForThisFile();
+
   it('says one quiet line when the browser will not promise, and nothing when it will', async () => {
     const refused = await openScene({ keeps: false });
     expect(storageLine()).toBeNull();
