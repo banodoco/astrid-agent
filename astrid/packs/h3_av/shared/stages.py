@@ -526,10 +526,10 @@ def _selected_deployment_pin() -> dict[str, Any] | None:
 
     The modal machine resolves its deployment from the runtime-data-root registry
     (:mod:`astrid.packs.cloud_tools.deployment_registry`), so reading that same one source is
-    what binds an approval to the image and manifest a call will actually ship. A host
-    without that pack, with no profile selected, or whose profile is not a valid pin pins
-    nothing here: the machine still refuses a missing or changed pin at submission, so this
-    read neither grants nor withholds spend authority.
+    what binds an approval to the image, manifest and sealed projection a call will actually
+    ship. A host without that pack, with no profile selected, or whose profile is not a valid
+    pin pins nothing here: the machine still refuses a missing or changed pin at submission, so
+    this read neither grants nor withholds spend authority.
     """
     try:
         from astrid.packs.cloud_tools.deployment_registry import active
@@ -541,12 +541,15 @@ def _selected_deployment_pin() -> dict[str, Any] | None:
         return None
     image_id = record.get("image_id")
     baked_manifest_sha256 = record.get("baked_manifest_sha256")
+    object_info_sha256 = record.get("object_info_sha256")
     identity = record.get("build_identity")
     if not (isinstance(image_id, str) and image_id.strip()
-            and isinstance(baked_manifest_sha256, str) and isinstance(identity, Mapping)):
+            and isinstance(baked_manifest_sha256, str)
+            and isinstance(object_info_sha256, str) and object_info_sha256.strip()
+            and isinstance(identity, Mapping)):
         return None
     return {"image_id": image_id, "baked_manifest_sha256": baked_manifest_sha256,
-            "build_identity": dict(identity)}
+            "object_info_sha256": object_info_sha256, "build_identity": dict(identity)}
 
 
 def build_commitment_proposal(state: Mapping[str, Any], *,
@@ -578,10 +581,16 @@ def build_commitment_proposal(state: Mapping[str, Any], *,
     proposal = {"version": 1, "namespace": "h3_av.build.v1",
                 "digest": payload_digest(build_payload(state, manifest)),
                 "output_roles": ["vibecomfy_run:0"]}
-    seal = object_info_sha256 if object_info_sha256 is not None else sealed_object_info_sha256()
+    pin = _selected_deployment_pin()
+    # The deployment's own sealed projection, in the order it can be spoken for: the seal the
+    # operator's pin records, which is the identity the approval names, the seal a machine handed
+    # off from the deployment, then what this image baked. The worker recomputes this digest inside
+    # the baked image, whose own manifest sealed the same projection, so a pinned host that binds
+    # no seal admits a digest no worker ever reaches.
+    seal = object_info_sha256 if object_info_sha256 is not None else (
+        (pin or {}).get("object_info_sha256") or sealed_object_info_sha256())
     if seal is not None:
         proposal = bind_object_info(proposal, object_info_sha256=seal)
-    pin = _selected_deployment_pin()
     return {**proposal, **pin} if pin is not None else proposal
 
 
