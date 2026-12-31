@@ -321,6 +321,9 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
         # The dry run shows each pass's ceiling and what the consent covers.
         if isinstance(compilation["capabilities"].get("budget"), Mapping):
             view["budget"] = deepcopy(compilation["capabilities"]["budget"])
+        # Steps that run between passes need a host that stages passes; one submitted graph refuses them.
+        if isinstance(compilation["capabilities"].get("run_time_steps"), Mapping):
+            view["run_time_steps"] = deepcopy(compilation["capabilities"]["run_time_steps"])
     # Project the compiler's data-only labels, not a receipt or a new trust
     # decision. Older compilations without socket assembly retain their view.
     assembly = compilation.get("socket_assembly")

@@ -124,9 +124,10 @@ raising `steps` past the pass's `max_model_calls` refuses the job before claim.
 `build_plan.resolved_job_view.media_transforms` marks each transform exact or
 soft. A stretch can grow a pass far past the clip: set the ceiling you will pay
 for. Kept frames come from the source; recovered audio is soft, an approximation
-of the first pass's sound, so listen to it before use. A provider that carries a time
+of the first pass's sound, so listen to it before use. Actions and media transforms run between passes on measured output, so such a job (de-rope, dial-across-passes) runs one pass at a time: H3 runs the steps the host supplies, stops a measured stretch over the ceiling before the next sampler, samples the stretched pass at its measured length and returns the clip at its delivered length. `build_plan.resolved_job_view.run_time_steps` lists the steps; the ComfyUI engine submits one graph, so it refuses such a job before claim, while the dry run still shows the plan.
+A provider that carries a time
 curve as audio (the Dial Rack) may be named by every pass: its dial loads once, and a
 pass that a hold map stretches reads the curve on its own clock, so a point keyed at
 delivered frame N is heard at the same real time in each pass. That pass's curve is a
-run input of its own (named in its receipt's clock record), written once the map exists;
+run input of its own (named in its receipt's clock record), which H3 writes from the pass's composed clock and binds once the map exists;
 a clock-typed value that compiles to a graph literal cannot follow it and is refused.

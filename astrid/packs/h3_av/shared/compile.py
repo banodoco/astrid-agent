@@ -1547,6 +1547,21 @@ def _retimed_passes(passes: Any) -> dict[str, str]:
     return retimed
 
 
+def _run_time_steps(passes: Any, sockets: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The steps a declared pass job runs between its passes or after its decode, or None.
+
+    One submitted graph cannot run them: an action reads an earlier pass's
+    output and a media transform its measured media, so the passes run one stage
+    at a time (``pass_run.run_declared_passes``) or the job is refused before claim.
+    """
+    actions = {declared.id: [item.id for item in declared.actions] for declared in passes if declared.actions}
+    media = {at: sorted({row['provider'] for row in sockets.get('media', ()) if row.get('at') == at})
+             for at in ('init', 'after_decode')}
+    if not actions and not any(media.values()):
+        return None
+    return {'actions': actions, 'media': media}
+
+
 def _job_clocked_inputs(snapshot: Any, rows: Any) -> list[tuple[str, str, str]]:
     """(provider, kind, why) for each fill input that follows the job's own clip clock.
 
@@ -2001,9 +2016,11 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
         return _publish_stills(state)
     if "mask_evidence" in state:
         passes = state.get("pass_receipts")
+        steps = state.get("run_time_steps")
         return _publish_masked(graph, request, destination, context=state["mask_evidence"], active_assets=state["active_assets"],
                                pass_capabilities=({"passes": passes, "pass_count": len(passes),
-                                                   "budget": state["pass_budget"]} if passes else {}))
+                                                   "budget": state["pass_budget"],
+                                                   **({"run_time_steps": steps} if steps else {})} if passes else {}))
     settings, conditioning = state["settings"], state["conditioning"]
     if settings.get("adapter") and not state.get("prefix") and state.get("bridge") is None:
         return _publish_character_swap(graph, request, state["paths"], destination,
@@ -2034,6 +2051,8 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
                                "prefix_context": graph.metadata["prefix_context"]}
     passes = state.get("pass_receipts")
     pass_capabilities = ({"passes": passes, "pass_count": len(passes), "budget": state["pass_budget"]} if passes else {})
+    if passes and state.get("run_time_steps"):
+        pass_capabilities["run_time_steps"] = state["run_time_steps"]
     repeats = [row['repeat']['delivered_frames'] for row in passes or () if 'repeat' in row]
     timing = state["timing"]
     if repeats:
@@ -2131,8 +2150,13 @@ def _validate_snapshot_graph(snapshot: Any, graph: Any) -> None:
 
 def _add_typed_bindings(path: Path, previous: Any,
                        paths: Mapping[str, Path], identities: Mapping[str, Mapping[str, Any]],
-                       workflow_inputs: Mapping[str, Any], receipts: Mapping[str, Any]) -> dict[str, Any]:
-    """Append checked files to a job's verified archive, preserving original members."""
+                       workflow_inputs: Mapping[str, Any], receipts: Mapping[str, Any],
+                       planned: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Append checked files to a job's verified archive, preserving original members.
+
+    ``planned`` binds a run input that only run time can write (a retimed pass's
+    curve) to the binding whose file it starts as; the pass runner replaces it.
+    """
     import tempfile
     import zipfile
 
@@ -2153,6 +2177,10 @@ def _add_typed_bindings(path: Path, previous: Any,
             raise CompilationError(f"typed binding {name} collides with an archive member")
         members[member] = data
         inputs[name] = PurePosixPath(member).name
+    for name, binding in (planned or {}).items():
+        if name in inputs or binding not in inputs:
+            raise CompilationError(f"run input {name} has no planned binding {binding}")
+        inputs[name] = inputs[binding]
     manifest = {**(previous.manifest if previous else manifest),
         "assets": [*(previous.manifest["assets"] if previous else []), *records], "workflow_inputs": inputs}
     content = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
@@ -2186,8 +2214,14 @@ def _bind_snapshot_files(manifest, snapshot, assets, assembly, destination):
     if paths:
         path = destination / 'managed-assets.zip'
         previous = facts().read_archive(manifest['managed_assets']['path']) if 'managed_assets' in manifest else None
+        # A retimed pass's curve follows a clock that exists only once its action has run.
+        # Until the pass runner writes it, it starts as the job's own curve: the stretch
+        # that retimes nothing.
+        planned = {name: name.removesuffix(f"::{row['id']}")
+                   for row in manifest['capabilities'].get('passes', ()) if 'clock' in row
+                   for name in row['clock']['run_inputs']}
         archive = _add_typed_bindings(path, previous, paths, identities, manifest['workflow_inputs'],
-                                      snapshot.document['asset_bindings'])
+                                      snapshot.document['asset_bindings'], planned)
         manifest['managed_assets'] = {'path': str(path), 'manifest': archive, 'sha256': _sha256(path)}
         manifest['workflow_inputs'] = archive['workflow_inputs']
 
@@ -2380,6 +2414,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         state['generation_sockets'] = _without_pass_scoped(sockets, passes)
         state['passes'] = passes
         state['pass_budget'] = pass_budget
+        state['run_time_steps'] = _run_time_steps(passes, sockets)
     _lower_job_model(state)
     _lower_job_references(state)
     _lower_job_masks(state)

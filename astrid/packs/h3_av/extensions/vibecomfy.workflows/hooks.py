@@ -274,6 +274,16 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
                                            _output_check_only=True)
     work = _state_dir(out)
     paths, preparation, compilation = stages.compile_stages(request, asset_map, work / "plan", **options)
+    steps = compilation["capabilities"].get("run_time_steps")
+    if steps and (check_runtime or publish_source is not None):
+        # The engine submits this one graph, in which no action or media transform
+        # runs: sampling it would re-denoise the base-length decode as a plain refine.
+        raise ValueError(
+            "H3 job runs steps between its passes (actions "
+            f"{sorted(name for names in steps['actions'].values() for name in names)}, media transforms "
+            f"{sorted({*steps['media']['init'], *steps['media']['after_decode']})}); this engine submits one "
+            "graph and cannot run them, so the job is refused before claim. Run it through a host that "
+            "stages passes (h3 run_passes), or remove the actions and media transforms")
     if archived_bindings is not None:
         provider_inputs.verify_execution_inputs(compilation["managed_assets"]["manifest"])
     run_logs = facts.run_logs
@@ -396,6 +406,27 @@ def _load_graph(trio: Path):
     from vibecomfy.workflow_bundle import load_bundle
     return load_bundle(trio / "workflow.py", trust=Provenance.USER_CONFIRMED,
                        schema_provider=get_authoring_schema_provider(on_demand_schemas=False)).workflow
+
+
+def run_passes(job_dir, *, sample, steps, execution_context=None):
+    """Run a built job whose passes need steps between them, one stage at a time.
+
+    For a host that can sample one pass at a time: ``sample(stage)`` samples one
+    pass and ``steps`` holds the admitted action and media transform runners
+    (``pass_run.PassSteps``). Reads the state ``build`` saved and never re-runs
+    prepare or compile; retimed curves are written under the job directory.
+    """
+    stages = _shared("stages")
+    work = _state_dir(job_dir)
+    state = stages.load_build_state(work, **({"execution_context": execution_context}
+                                            if execution_context is not None else {}))
+    preparation = state["preparation"]
+    stored_plan = state.get("plan") if isinstance(state.get("plan"), Mapping) else {}
+    compilation = stages.load_compilation_manifest(
+        work, expected_digest=stored_plan.get("compilation_digest"),
+        expected_request_digest=preparation["request_digest"], preparation=preparation)
+    return _shared("pass_run").run_declared_passes(compilation, preparation, sample=sample, steps=steps,
+                                                   out_dir=work / "passes")
 
 
 def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_context=None):

@@ -606,3 +606,134 @@ def test_a_smear_that_grows_past_the_oracles_map_is_stopped_before_the_second_sa
     # the same map with expand_to_end off keeps the plan's length
     held, used, length = runners.time_smear(_world_images(), plan, {'expand_to_end': False}, node=nodes['time_smear'])
     assert length == 158 == len(held)
+
+
+# --- a submitted job: build, then run the passes through the shipped stage runner ------------------------------
+
+RECIPE_WORLD, RECIPE_SAMPLED = 120, 124  # the de-rope recipe at 5 s: a 120-frame clip on a 124-frame run
+
+
+def _derope_build(tmp_path, monkeypatch, **fills):
+    """Build the filled ``h3:de-rope`` recipe through the H3 entry's own build hook, as a dry run."""
+    from PIL import Image
+
+    from astrid.core.generation.engine_facts import comfyui_facts
+    from tests.packs.h3_av.test_hp_9 import _derope_host, _filled
+    from tests.packs.h3_av.test_provider_snapshot_integration import _hooks
+
+    hooks = _hooks()
+    _derope_host(monkeypatch)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    request = tmp_path / 'request.json'
+    request.write_text(json.dumps(_filled('de-rope', **fills)))
+    unused = tmp_path / 'unused.png'
+    Image.new('RGB', (64, 64), 'teal').save(unused)
+    inputs = {'request': str(request), 'asset_map': {'unused': str(unused)}}
+    engine = comfyui_facts()
+    built = hooks.build(inputs, {}, tmp_path / 'job', engine=engine)
+    return hooks, built, inputs, engine
+
+
+class Stages:
+    """A stand-in stage executor: records what each pass is dispatched with and samples nothing."""
+
+    def __init__(self, hooks):
+        self.pass_run, self.generation = hooks._shared('pass_run'), hooks._shared('generation')
+        self.seen = []
+
+    def __call__(self, stage):
+        self.seen.append(stage)
+        frames, media = stage.frames, self.generation.MediaValue
+        if stage.init is None:
+            images = torch.stack([torch.full((8, 8, 3), (index + 1) / 255.0) for index in range(frames)])
+        else:  # regenerate every slot with values the earlier pass never has
+            images = stage.init.images.data * 0.5 + 0.25
+        self.regenerated = images
+        waveform = torch.rand(1, CHANNELS, frames * SAMPLES_PER_FRAME, generator=torch.Generator().manual_seed(21)) - 0.5
+        return self.pass_run.PassOutput(
+            {'samples': _latent()}, media('IMAGE', {'fps': FPS, 'frames': frames, 'width': 8, 'height': 8}, data=images),
+            media('AUDIO', {'sample_rate': RATE, 'channels': CHANNELS, 'samples': frames * SAMPLES_PER_FRAME},
+                  data={'waveform': waveform, 'sample_rate': RATE}))
+
+
+def _steps(hooks, nodes, runners, jerk=None):
+    """The pinned de-rope steps as the host's runners; Time Smear reads the map its action emitted."""
+    budget, generation, timing = (hooks._shared(name) for name in ('budget', 'generation', 'timing'))
+    used = {}
+
+    def oracle(output, parameters):
+        return budget.ActionEmission('hold_map', runners.jerk_oracle(
+            output.latent, output.images.properties['frames'], parameters, node=nodes['jerk_oracle']), 0, 1)
+
+    def transforms(pass_id, results):
+        def smear(media, parameters):
+            held, used['map'], length = runners.time_smear(media.data, results['jerk'].data, parameters,
+                                                           node=nodes['time_smear'])
+            clock = timing.SampledClock.from_frame_map(timing.hold_map_frame_map(used['map'], path='smear'),
+                                                       canvas_frames=media.properties['frames'], padding_frames=0,
+                                                       path='smear')
+            return generation.MediaValue('IMAGE', {**media.properties, 'frames': length}, data=held, clock=clock)
+
+        def exact(media, parameters):
+            picks = media.clock.recovery(path='exact')
+            images = runners.exact_recover(media.data, used['map'], node=nodes['exact_recover'])
+            return generation.MediaValue('IMAGE', {**media.properties, 'frames': len(picks)}, data=images, picks=picks)
+
+        def audio(media, parameters):
+            recovered = runners.audio_recover(media.data, used['map'], node=nodes['audio_recover'])
+            return generation.MediaValue('AUDIO', {**media.properties, 'samples': recovered['waveform'].shape[-1]},
+                                         data=recovered, picks=media.clock.recovery(path='audio'))
+        return {SMEAR: smear, EXACT: exact, AUDIO: audio}
+
+    return hooks._shared('pass_run').PassSteps({JERK: jerk or oracle}, transforms), used
+
+
+def test_a_submitted_derope_job_runs_its_steps_between_passes_and_delivers_the_world_length(
+        tmp_path, monkeypatch, nodes, runners):
+    hooks, built, _, _ = _derope_build(tmp_path, monkeypatch)
+    view = built['plan']['resolved_job_view']
+    assert view['run_time_steps'] == {'actions': {'derope': ['jerk']},
+                                      'media': {'init': [SMEAR], 'after_decode': [AUDIO, EXACT]}}
+    sample = Stages(hooks)
+    steps, used = _steps(hooks, nodes, runners)
+    run = hooks.run_passes(tmp_path / 'job', sample=sample, steps=steps)
+    base, derope = sample.seen
+    assert (base.pass_id, derope.pass_id) == ('base', 'derope')
+    # the base pass samples the job's own run; the oracle reads it and plans the stretch over the clip
+    assert base.frames == RECIPE_SAMPLED and base.init is None
+    holds = run.actions['derope']['jerk'].data['holds']
+    assert len(holds) == RECIPE_WORLD and max(holds) > 1
+    # the second pass is dispatched at the measured stretch, from the stretched clip, inside its ceiling
+    stretched = derope.init.images
+    assert derope.frames == stretched.properties['frames'] == sum(used['map']['holds']) > RECIPE_SAMPLED
+    assert stretched.clock is not None and derope.frames <= 345
+    assert derope.record['denoise'] == {'start': 0.55}
+    # the delivered clip is back on the world clock: the first slot of every hold group of the regenerated pass
+    assert run.images.properties['frames'] == RECIPE_WORLD == run.clocks['derope'].delivered_length
+    assert run.images.clock is None and len(run.images.picks) == RECIPE_WORLD
+    assert torch.equal(run.images.data, sample.regenerated[torch.tensor(run.images.picks)])
+    assert run.audio.properties['samples'] == RECIPE_WORLD * SAMPLES_PER_FRAME
+
+
+def test_an_over_ceiling_measured_stretch_stops_before_the_second_sampler(tmp_path, monkeypatch, nodes, runners):
+    hooks, _, _, _ = _derope_build(tmp_path, monkeypatch, max_frames=180)
+    plan = {'holds': [1] * 96 + [4] * 10 + [1] * 14, 'world_len': RECIPE_WORLD}
+    emission = hooks._shared('budget').ActionEmission
+    # the plan alone pads to 158 frames, inside the ceiling; expand_to_end grows the smear past it
+    steps, _ = _steps(hooks, nodes, runners, jerk=lambda output, parameters: emission('hold_map', plan, 0, 1))
+    sample = Stages(hooks)
+    with pytest.raises(ValueError, match=r'derope: measured stretch of (\d+) frames exceeds the accepted ceiling '
+                                         r'of 180; the pass is not dispatched') as refused:
+        hooks.run_passes(tmp_path / 'job', sample=sample, steps=steps)
+    assert int(re.search(r'stretch of (\d+)', str(refused.value)).group(1)) == 192
+    assert [stage.pass_id for stage in sample.seen] == ['base']
+
+
+def test_a_live_build_of_a_derope_job_is_refused_before_claim(tmp_path, monkeypatch):
+    hooks, _, inputs, engine = _derope_build(tmp_path / 'dry', monkeypatch)
+
+    def publish(path, expected):
+        raise AssertionError('nothing is published for a job the engine refuses')
+    with pytest.raises(ValueError, match='this engine submits one graph and cannot run them, so the job is '
+                                         'refused before claim'):
+        hooks.build(inputs, {}, tmp_path / 'live', engine=engine, publish_source=publish)

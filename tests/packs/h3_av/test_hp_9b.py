@@ -7,10 +7,11 @@ written from its composed clock (job clock composed with the hold map ``run_pass
 keyed at delivered frame N is heard at the same real time N/24 in both passes, heard once per held copy in the
 stretched one. A clock-typed value that would compile to a graph literal cannot follow the retimed clock and is refused.
 
-What it does not prove: nothing is sampled, the Jerk Oracle is a stand-in runner returning a fixed hold map (HP-8
-runs the pinned node), the rack's loader and MAIDialRack are not executed (HP-8 measures the rack), and the
-run-time step that writes the retimed pass's curve and binds it as that pass's input is driven here by the test, not
-by a shipped orchestrator.
+What it does not prove: nothing is sampled, the Jerk Oracle and the stretch are stand-in runners returning a fixed hold
+map (HP-8 runs the pinned nodes), and the rack's loader and MAIDialRack are not executed (HP-8 measures the rack). The
+run-time step that writes the retimed pass's curve and binds it as that pass's input is the shipped pass runner,
+``pass_run.run_declared_passes``, driven with a stand-in stage executor; the recipe is also dry-run through
+``generate.video``.
 """
 from __future__ import annotations
 
@@ -329,3 +330,142 @@ def test_pass_clocks_refuse_a_retime_with_nothing_earlier_to_compose():
     with pytest.raises(ValueError, match='media map reads 5 frames'):
         pass_clocks(declared, base=base, retimes={'b': SampledClock.from_frame_map(
             (0, 1, 2, 3, 4), canvas_frames=5, padding_frames=0, path='short')})
+
+
+# --- the shipped pass runner writes and binds the retimed curve -------------------------------------------------
+
+def _with_derope_steps(rack, *steps):
+    """The rack host plus the named de-rope media providers, admitted like the oracle."""
+    providers = tuple(_provider(step) for step in steps)
+    return replace(rack, contributions=(*rack.contributions, *providers),
+                   selected=(*rack.selected, *(row.id for row in providers)),
+                   parameters={**rack.parameters, **{row.id: {} for row in providers}})
+
+
+def _stand_in(seen):
+    """A stage executor that samples nothing: frame f of a pass is the value f, its picture an array of slots."""
+    import numpy
+
+    from astrid.packs.h3_av.shared.generation import MediaValue
+    from astrid.packs.h3_av.shared.pass_run import PassOutput
+
+    def sample(stage):
+        seen.append(stage)
+        data = numpy.arange(stage.frames) if stage.init is None else stage.init.images.data + 1000
+        return PassOutput(None, MediaValue('IMAGE', {'fps': 24, 'frames': stage.frames, 'width': 64, 'height': 64},
+                                           data=data))
+    return sample
+
+
+def _steps(holds):
+    """A stand-in oracle and stretch: the stretch repeats each frame by its hold and reaches the grid by its last."""
+    from astrid.packs.h3_av.shared.generation import MediaValue
+    from astrid.packs.h3_av.shared.pass_run import PassSteps
+    from astrid.packs.h3_av.shared.timing import hold_map_frame_map, smallest_h3_run_at_least
+
+    def transforms(pass_id, results):
+        def smear(media, parameters):
+            plan = dict(results['jerk'].data)
+            grown = list(plan['holds'])
+            grown[-1] += smallest_h3_run_at_least(sum(grown)) - sum(grown)
+            reads = hold_map_frame_map({**plan, 'holds': grown}, path='smear')
+            clock = SampledClock.from_frame_map(reads, canvas_frames=media.properties['frames'], padding_frames=0,
+                                                path='smear')
+            return MediaValue('IMAGE', {**media.properties, 'frames': len(reads)}, data=media.data[list(reads)],
+                              clock=clock)
+
+        def exact(media, parameters):
+            picks = media.clock.recovery(path='exact')
+            return MediaValue('IMAGE', {**media.properties, 'frames': len(picks)}, data=media.data[list(picks)],
+                              picks=picks)
+        return {'mainodes_derope.time_smear': smear, 'mainodes_derope.exact_recover': exact}
+    oracle = {JERK: lambda output, parameters: ActionEmission('hold_map', {'holds': holds, 'world_len': WORLD}, 0, 1)}
+    return PassSteps(oracle, transforms)
+
+
+def test_the_pass_runner_writes_and_binds_the_retimed_pass_curve(tmp_path, rack):
+    from astrid.packs.h3_av.shared.pass_run import run_declared_passes
+
+    job, prepared = _job(tmp_path, _with_derope_steps(rack, 'time_smear', 'exact_recover'))
+    compiled = compile_job(job, prepared, tmp_path / 'out')
+    curve = _binding_key('dials.rack', 'apply', 'curve_audio')
+    own = pass_audio_input(curve, 'derope')
+    seen = []
+    run = run_declared_passes(compiled, prepared, sample=_stand_in(seen), steps=_steps(HOLDS), out_dir=tmp_path / 'run')
+    base, derope = seen
+    # the base pass reads the curve compile wrote on the job clock; the retimed pass gets its own, bound by name
+    assert base.run_inputs == {} and set(derope.run_inputs) == {own}
+    written = derope.run_inputs[own]
+    assert written.is_file() and written.parent == tmp_path / 'run'
+    clock = run.clocks['derope']
+    blocks = _blocks(written)
+    assert len(blocks) == len(clock.reads) == derope.frames > len(compiled['socket_assembly']['frame_map'])
+    for point in POINTS:
+        heard = [slot for slot, value in enumerate(blocks) if value == point + 1]
+        assert heard and {clock.real_time(slot, path='derope') for slot in heard} == {Fraction(point, 24)}
+    # the held moment is heard once per copy, and the clip comes back at its delivered length
+    assert blocks.count(11) == 10
+    assert run.images.properties['frames'] == WORLD == clock.delivered_length
+    assert list(run.images.data) == [frame + 1000 for frame in range(WORLD)]
+
+
+def test_a_hold_map_that_nothing_stretches_is_refused_before_the_second_sampler(tmp_path, rack):
+    from astrid.packs.h3_av.shared.pass_run import run_declared_passes
+
+    job, prepared = _job(tmp_path, rack)
+    compiled = compile_job(job, prepared, tmp_path / 'out')
+    seen = []
+    with pytest.raises(ValueError, match='derope: action jerk emitted a hold map, but no media transform at the '
+                                         'pass init retimed it; the pass is not dispatched'):
+        run_declared_passes(compiled, prepared, sample=_stand_in(seen), steps=_steps(HOLDS), out_dir=tmp_path / 'run')
+    assert [stage.pass_id for stage in seen] == ['base']
+
+
+def test_the_dial_across_passes_recipe_dry_runs_through_generate_video(tmp_path, monkeypatch, rack):
+    from astrid.core.generation import entries
+    from astrid.sdk.generation import generate
+    from tests.packs.h3_av.test_provider_snapshot_integration import _hooks
+
+    hooks = _hooks()
+    monkeypatch.setattr(hooks._shared('contributions'), 'host_provider_inputs', lambda engine: rack)
+    # the hook installs the engine's own facts; add the two pinned sources the rack fixture provides
+    from astrid.packs.h3_av.shared import engine_facts
+    sources = engine_facts.facts().custom_node_sources()
+    private = hooks._shared('engine_facts')
+    install = private.install
+    monkeypatch.setattr(private, 'install', lambda facts: install(replace(facts, custom_node_sources=lambda: sources)))
+    request = fill(find('h3:dial-across-passes'), [f'{key}={json.dumps(value)}' for key, value in FILL.items()])
+    request['output'] = {'size': [64, 64]}
+    path = tmp_path / 'request.json'
+    path.write_text(json.dumps(request))
+    observed = {}
+    real_build = entries.build_entry
+
+    def capture(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed['graph'] = built['workflow'].compile('api', run_inputs=built['bindings'])
+        return built
+    monkeypatch.setattr(entries, 'build_entry', capture)
+    from astrid.core.generation.preflight import GenerationReadinessError
+    assets = {'curve.wav': str(_curve_wav(tmp_path / 'curve.wav'))}
+    # the rack's two third-party pins need the person's consent first; give exactly the tokens the refusal shows
+    with pytest.raises(GenerationReadinessError) as asked:
+        generate.video(entry='h3', placement='runpod', dry_run=True, request=str(path), asset_map=assets)
+    issue, = asked.value.readiness['issues']
+    fix, = asked.value.readiness['fixes']
+    assert issue['code'] == 'needs_consent'
+    assert f"{LOADER['repository']}@{LOADER['commit']}" in fix['instruction']['step']
+    assert f"{RACK_NODE['repository']}@{RACK_NODE['commit']}" in fix['instruction']['step']
+    tokens = [arg for arg in fix['instruction']['then_argv'] if arg.startswith('code=')]
+    result = generate.video(entry='h3', placement='runpod', dry_run=True, request=str(path), asset_map=assets,
+                            consent=tokens)
+    assert result['status'] == 'ready' and result['issues'] == [] and result['fixes'] == []
+    graph = observed['graph']
+    assert len([key for key, row in graph.items() if row['class_type'] == 'SamplerCustomAdvanced']) == 2
+    view = result['entry']['build_plan']['resolved_job_view']
+    base, derope = view['passes']
+    assert (base['id'], derope['id']) == ('base', 'derope')
+    own = pass_audio_input(_binding_key('dials.rack', 'apply', 'curve_audio'), 'derope')
+    assert derope['clock'] == {'source': 'action', 'action': 'jerk', 'run_inputs': [own]}
+    assert graph[own]['class_type'] == 'LoadAudio'
+    assert view['run_time_steps']['actions'] == {'derope': ['jerk']}
