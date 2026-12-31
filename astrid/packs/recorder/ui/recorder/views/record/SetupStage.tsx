@@ -8,12 +8,23 @@
  * by name and remembered per person in this browser by device id only. Problems
  * are said in plain words with what to do about them, and low space is said before
  * starting, with roughly how many minutes fit.
+ *
+ * Two things here are about keeping a take: whether a finished take is copied to
+ * Downloads, which is remembered in this browser, and the browser's answer when
+ * it is asked to keep this site's storage. A refusal is worth saying, because the
+ * copy in Downloads is then the only take the browser's own housekeeping will not
+ * clear away; a yes is not worth saying at all.
  */
 import { useEffect, useId, useRef, useState } from 'react';
 import { chooseDevice, type CaptureKind, type ChosenInputs, type InputDeviceList } from '../../audioSettings';
 import { InLensBar, LensEnterButton, useLens } from '../../lens';
 import type { Script } from '../../script';
 import type { RecorderServices } from '../../services';
+import {
+  COPY_LABEL,
+  copyAfterEachTake,
+  rememberCopyAfterEachTake,
+} from './downloadsCopy';
 import { LevelMeter, LivePreview } from './Widgets';
 import { LOW_MINUTES, minutesThatFit, scopeSummary, type ScopeChoice } from './run';
 import type { RecorderState } from './useRecorder';
@@ -24,6 +35,10 @@ const PRIMARY =
   'rounded-sm bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50';
 const FIELD =
   'min-w-0 rounded-sm border border-border bg-background px-1.5 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
+/** Said when the browser will not promise to keep this site's storage. */
+const NOT_PERSISTED =
+  'Chrome may clear takes if this computer runs low on space. Keep the Downloads copy on.';
 
 export interface SetupProps {
   readonly recorder: RecorderState;
@@ -50,6 +65,10 @@ export function SetupStage(props: SetupProps) {
   const [devices, setDevices] = useState<InputDeviceList | null>(null);
   const [minutes, setMinutes] = useState<number | null>(null);
   const [heard, setHeard] = useState(false);
+  const [copy, setCopy] = useState(copyAfterEachTake);
+  // The browser's answer to being asked to keep this site's storage: nothing until it
+  // has been asked, then whether it agreed. Only a refusal is ever said out loud.
+  const [kept, setKept] = useState<boolean | null>(null);
   const asked = useRef(false);
   // In lens view the picture is behind the words, so it is not drawn here as well.
   const lens = useLens();
@@ -101,9 +120,11 @@ export function SetupStage(props: SetupProps) {
     if (!asked.current) {
       asked.current = true;
       // A quiet request that the browser keep recordings; whatever it answers, recording goes on.
+      // A no is kept and said below: the copy in Downloads is then the only one the browser
+      // will not clear away on its own. A browser that cannot answer at all says nothing.
       void Promise.resolve()
         .then(() => services.takes.requestPersistence())
-        .catch(() => undefined);
+        .then(setKept, () => undefined);
     }
     void engine.openPreview({ capture: next, devices: chosen });
   }
@@ -277,6 +298,25 @@ export function SetupStage(props: SetupProps) {
           )}
         </div>
       ) : null}
+
+      <div className="flex flex-col gap-1">
+        <label className="flex items-center gap-1.5 text-sm">
+          <input
+            type="checkbox"
+            checked={copy}
+            onChange={(event) => {
+              setCopy(event.target.checked);
+              rememberCopyAfterEachTake(event.target.checked);
+            }}
+          />
+          {COPY_LABEL}
+        </label>
+        {kept === false ? (
+          <p className="text-xs leading-relaxed text-muted-foreground" data-testid="astrid-recorder-storage">
+            {NOT_PERSISTED}
+          </p>
+        ) : null}
+      </div>
 
       {minutes === null ? null : (
         <p

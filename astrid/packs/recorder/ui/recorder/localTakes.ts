@@ -28,6 +28,16 @@
  * the whole recovery story — after any stop, reopening reads exactly the pieces
  * that were saved, and nothing more.
  *
+ * **A write is not reported done until the disk has it.** Every read-write
+ * transaction is opened `strict`, which is not the browser's default: without it
+ * a commit is allowed to stay in the operating system's cache while being
+ * reported done, so a crash or a power cut loses a take the store already said
+ * it had. Reads are left as they were.
+ *
+ * **This is the only copy of a take.** A copy in the person's Downloads folder
+ * is the other one; nothing here uploads a take, and clearing this browser's
+ * site data takes every take with it.
+ *
  * **Opening changes nothing.** A take left in `recording` is a take that never
  * finished, but the module cannot know whether it is still being recorded in
  * another tab, so it marks nothing on its own. `recoverInterrupted` marks one
@@ -333,10 +343,21 @@ function result<T>(request: IDBRequest<T>): Promise<T> {
 }
 
 /**
+ * How a write is opened. `strict` is not the browser's default: without it a
+ * commit is allowed to sit in the operating system's cache and be reported done,
+ * so a crash or a power cut can lose a take the store already said it had. With
+ * it, a write is reported done once its bytes are on the disk, which is what a
+ * take being "saved" has to mean. Reads are left exactly as they were: there is
+ * nothing to flush, and a read is not a promise about the disk.
+ */
+const WRITE_OPTIONS: IDBTransactionOptions = { durability: 'strict' };
+
+/**
  * Run one transaction. A write is reported done only once the store has
  * committed it — a blob is allowed to fail at commit, and a caller that was
- * told "saved" must have been told the truth. A read is done when its answer
- * arrives; waiting for the commit of a read would say nothing more.
+ * told "saved" must have been told the truth. A write is opened `strict`, so
+ * "committed" means on the disk and not merely in memory. A read is done when
+ * its answer arrives; waiting for the commit of a read would say nothing more.
  *
  * Nothing outside the database is awaited inside `run`: a transaction closes
  * when the page returns to the event loop, so reading the clock or asking for
@@ -348,7 +369,7 @@ async function transact<T>(
   mode: IDBTransactionMode,
   run: (transaction: IDBTransaction) => Promise<T>,
 ): Promise<T> {
-  const transaction = database.transaction([...stores], mode);
+  const transaction = database.transaction([...stores], mode, mode === 'readwrite' ? WRITE_OPTIONS : undefined);
   const finished = mode === 'readwrite' ? completed(transaction) : null;
   // The caller sees whatever `run` threw; a transaction error is not reported twice.
   finished?.catch(() => undefined);

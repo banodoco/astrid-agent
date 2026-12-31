@@ -915,11 +915,39 @@ describe('across tabs', () => {
     await settled(second, 2);
   });
 
-  it('a recovered take whose length cannot be read is still kept, partial, with the reason', async () => {
+  it('a recovered take that stopped mid-element gets its length from its last whole frame', async () => {
     const world = new World();
     const first = await openTab(world, { tab: 'A' });
     await first.engine.start(request());
+    // A piece boundary is not an element boundary: a recorder that was killed
+    // stops wherever it was, which is usually inside a block.
     first.recorder.emit(pieces(3)[0]);
+    await until(() => (first.engine.getSnapshot().take?.piecesSaved ?? 0) === 1);
+    const id = first.engine.getSnapshot().take!.id;
+    const saved = await first.takes.read(id);
+    expect((await measureWebmLength(saved)) as { reason?: string }).toMatchObject({ ok: false, reason: 'cut-off' });
+    world.locks.closeTab('A');
+
+    const second = await openTab(world, { tab: 'B' });
+    const [recovered] = second.engine.getSnapshot().recovered;
+    expect(recovered.take).toMatchObject({ state: 'partial', partial_reason: INTERRUPTED_REASON });
+    expect(recovered.take!.duration_seconds).toBeGreaterThan(0);
+    expect(recovered.note).toBeNull();
+    // The pieces are untouched, and the repaired copy beside them reads back.
+    expect((await second.takes.read(id)).size).toBe(saved.size);
+    const repaired = await second.takes.readRepaired(id);
+    expect((await measureWebmLength(repaired!)).ok).toBe(true);
+    expect(await second.takes.list(TAKE_SCOPE)).toHaveLength(1);
+    await settled(second, 1);
+  });
+
+  it('a recovered take whose length still cannot be read is kept, partial, with the reason', async () => {
+    const world = new World();
+    const first = await openTab(world, { tab: 'A' });
+    await first.engine.start(request());
+    // Nothing but the start of a header: there is no whole frame in this at all,
+    // so nothing can be trimmed and the take keeps the pieces it has.
+    first.recorder.emit(new Blob([Uint8Array.from([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])]));
     await until(() => (first.engine.getSnapshot().take?.piecesSaved ?? 0) === 1);
     world.locks.closeTab('A');
 
@@ -927,6 +955,7 @@ describe('across tabs', () => {
     const [recovered] = second.engine.getSnapshot().recovered;
     expect(recovered.take).toMatchObject({ state: 'partial', partial_reason: INTERRUPTED_REASON, duration_seconds: null });
     expect(recovered.note).not.toBeNull();
+    expect(await second.takes.readRepaired(recovered.take!.id)).toBeNull();
     expect(await second.takes.list(TAKE_SCOPE)).toHaveLength(1);
     await settled(second, 1);
   });

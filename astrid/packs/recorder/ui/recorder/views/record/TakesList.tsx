@@ -15,13 +15,13 @@ import { documentIdFor, type AstridHost } from '../../addToAstrid';
 import type { LocalTake, TakeScope } from '../../localTakes';
 import type { Script } from '../../script';
 import type { RecorderServices } from '../../services';
-import { playable } from '../../playable';
 import { AddToAstrid } from '../add/AddToAstrid';
 import { useAdder } from '../add/useAdder';
 import { useAstridTakes } from '../add/useAstridTakes';
 import { AstridTakeRow } from '../timeline/AstridTakeRow';
+import { downloadTake } from './downloadsCopy';
 import { TakePlayer } from './TakePlayer';
-import { coverage, fileName, length, when } from './run';
+import { coverage, length, when } from './run';
 
 const BUTTON =
   'rounded-sm border border-border px-2 py-1 text-xs text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
@@ -70,11 +70,10 @@ export function TakesList({ services, host, scope, scriptId, script, titles, ref
   }, [takes, personId, workspaceId, projectId, refresh, version, changes]);
   const inAstrid = useAstridTakes(adder, host, projectId, scriptId, changes, refresh);
 
+  // The same file a take that has just finished is copied as: one function, one name.
   async function download(take: LocalTake): Promise<void> {
     try {
-      const blob = await playable(takes, take);
-      const title = titles.get(take.scriptId) ?? 'take';
-      files.download(blob, fileName(take, title, blob.type || take.mime));
+      await downloadTake({ takes, files }, take, titles.get(take.scriptId) ?? 'take');
     } catch (error) {
       setProblem(`That take could not be downloaded: ${error instanceof Error ? error.message : String(error)}`);
     }
