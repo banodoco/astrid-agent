@@ -60,6 +60,8 @@ from astrid.packs.cloud_tools import deployment_registry, reference_pricing
 from astrid.packs.cloud_tools.transfer import TransferError, safe_join
 from astrid.packs.cloud_tools.transport import (
     SKILL,
+    TOKEN_ID_ENV,
+    TOKEN_SECRET_ENV,
     CallRequest,
     CallResult,
     CallState,
@@ -292,35 +294,55 @@ class _Owner:
     """The admitted host binding for this pack (see ``binding``).
 
     The provider account is the Modal token the binding's scoped credential
-    source resolves. The token secret itself never leaves this object.
+    source resolves. The pair is resolved once, as a pair, and the token secret
+    itself never leaves this object: a source that names only one half is
+    refused rather than completed from another, because half a pair from here
+    and half from there silently targets an account neither source names.
     """
 
     def __init__(self, credentials):
         self._credentials = credentials
+        self._pair: tuple[str, str] | None = None
         # Paid call approvals name the provider binding by the one digest `transport` owns.
-        self.provider_account_ref = provider_account_ref(self._token("MODAL_TOKEN_ID"))
+        self.provider_account_ref = provider_account_ref(self._token(TOKEN_ID_ENV))
         self.closed = False
         self._transport = None  # the one client of the attempt using this binding
 
     def _token(self, name: str) -> str:
-        value = self._credentials(name)
-        if not isinstance(value, str) or not value.strip():
+        token_id, token_secret = self._pair_values()
+        return token_id if name == TOKEN_ID_ENV else token_secret
+
+    def _pair_values(self) -> tuple[str, str]:
+        """The one resolved pair, so both halves always come from the same resolution."""
+        if self._pair is None:
+            self._pair = self._resolve_pair()
+        return self._pair
+
+    def _resolve_pair(self) -> tuple[str, str]:
+        values = {name: self._credential(name) for name in (TOKEN_ID_ENV, TOKEN_SECRET_ENV)}
+        missing = [name for name in (TOKEN_ID_ENV, TOKEN_SECRET_ENV) if not values[name]]
+        if missing:
             raise ValueError(
-                f"missing {name} credential; set it in the shared astrid.env or the "
-                f"environment first, see {SKILL}")
-        return value.strip()
+                f"missing {' and '.join(missing)} credential; a Modal token is one pair and the two "
+                f"halves are never taken from different sources. set both in the shared astrid.env "
+                f"or the environment first, see {SKILL}")
+        return values[TOKEN_ID_ENV], values[TOKEN_SECRET_ENV]
+
+    def _credential(self, name: str) -> str:
+        value = self._credentials(name)
+        return value.strip() if isinstance(value, str) else ""
 
     def get(self, *, kind, engine, preferences, job):
         if kind != "modal":
             raise ValueError(f"owner is bound to modal, not {kind}")
-        self._token("MODAL_TOKEN_SECRET")
+        self._token(TOKEN_SECRET_ENV)
         return self
 
     def transport(self) -> ModalTransport:
         """The one transport of the attempt in use; opened on first use, closed by ``release``."""
         if self._transport is None:
-            self._transport = ModalTransport(DEPLOYMENT, token_id=self._token("MODAL_TOKEN_ID"),
-                                            token_secret=self._token("MODAL_TOKEN_SECRET"))
+            token_id, token_secret = self._pair_values()
+            self._transport = ModalTransport(DEPLOYMENT, token_id=token_id, token_secret=token_secret)
         return self._transport
 
     def release(self) -> None:

@@ -23,7 +23,7 @@ from astrid.core._shared.result_manifest import build_manifest, write_manifest
 from astrid.core.execution.machine_attempts import _verified_files
 from astrid.core.execution.machine_run import MachineJob, MachineRunError
 from astrid.core.generation.placement import price_card_ceiling
-from astrid.packs.cloud_tools import modal_worker, reference_pricing
+from astrid.packs.cloud_tools import bake, modal_worker, pinning, reference_pricing
 from astrid.core.generation import baked_object_info
 from astrid.core.generation.baked_object_info import (
     BakedManifestError,
@@ -265,10 +265,12 @@ def test_check_report_reads_the_shipped_graph_without_starting_comfyui(setup, tm
     report = modal_worker.check_report(payload, object_info=OBJECT_INFO, models_root=tmp_path / "models")
     assert report["checked"] is True and "missing.safetensors" in report["problems"][0]
     assert modal_worker.envelope_graphs(modal_worker.ship_job(plain, tmp_path / "staging-plain")) == {}
+    # No ``baked_dir`` was named, so there is no image manifest to seal and the report says so
+    # rather than substituting the app, the function or the host's own files for the image's.
     assert modal_worker.check_report(modal_worker.ship_job(plain, tmp_path / "staging-plain"),
                                      object_info=OBJECT_INFO) == {
         "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
-        "object_info_sha256": object_info_sha256(OBJECT_INFO)}
+        "object_info_sha256": object_info_sha256(OBJECT_INFO), "baked_manifest_sha256": None}
 
 
 def test_a_graph_input_present_but_undecodable_is_refused_not_skipped(setup, tmp_path):  # noqa: F811
@@ -309,13 +311,27 @@ def test_a_failed_cpu_check_is_reported_not_spawned(setup, stub):  # noqa: F811 
 
 
 def _baked_dir(path: Path, object_info: dict) -> Path:
-    """A ``/astrid-baked`` directory as the image build leaves it: projected and sealed."""
+    """A ``/astrid-baked`` directory as the image build leaves it: projected, sealed and prepared.
+
+    Two manifests live there and they seal different things: ``baked-manifest.json`` records the
+    projection (its digest is the ``object_info_sha256`` a check report carries), and
+    ``baked-engine.json`` records the prepared engine itself (its digest is the
+    ``baked_manifest_sha256`` a deployment pin records).
+    """
     path.mkdir(parents=True, exist_ok=True)
     sealed, provenance = normalize_object_info(object_info)
     (path / OBJECT_INFO_NAME).write_bytes(canonical_bytes(sealed) + b"\n")
     write_baked_manifest(path / MANIFEST_NAME, object_info_sha256=object_info_sha256(sealed),
                          provenance=provenance, required_nodes=sorted(sealed))
+    (path / PurePosixPath(modal_worker.BAKED_MANIFEST_PATH).name).write_bytes(
+        canonical_bytes({"schema": "astrid.baked-engine/v1", "comfy_root": "/comfy"}) + b"\n")
     return path
+
+
+def _engine_seal(baked: Path) -> str:
+    """The digest of the image's own prepared-engine manifest, as the pin records it."""
+    return "sha256:" + hashlib.sha256(
+        (baked / PurePosixPath(modal_worker.BAKED_MANIFEST_PATH).name).read_bytes()).hexdigest()
 
 
 def _check_payload(setup, tmp_path, graph):
@@ -336,9 +352,11 @@ def test_check_report_reads_the_sealed_projection_and_never_boots_comfyui(setup,
     seal = read_baked_manifest(baked / MANIFEST_NAME)["object_info_sha256"]
     report = modal_worker.check_report(payload, baked_dir=baked,
                                        inventory={"checkpoints/model-a.safetensors"})
-    # The report carries the deployment's own seal, read from the image manifest it was built with.
+    # The report carries the deployment's own seals, read from the image manifest it was built with.
     assert report == {"schema": modal_worker.CHECK_SCHEMA, "checked": True, "problems": [], "refusals": [],
-                      "object_info_sha256": seal}
+                      "object_info_sha256": seal, "baked_manifest_sha256": _engine_seal(baked)}
+    assert modal_worker.report_seals(report) == {"object_info_sha256": seal,
+                                                 "baked_manifest_sha256": _engine_seal(baked)}
     assert modal_worker.report_seal(report) == seal
     missing = modal_worker.check_report(payload, baked_dir=baked, inventory=set())
     assert any("checkpoints/model-a.safetensors" in problem for problem in missing["problems"])
@@ -352,14 +370,22 @@ def test_every_check_report_carries_the_deployment_seal_from_its_own_image_manif
     seal = read_baked_manifest(baked / MANIFEST_NAME)["object_info_sha256"]
     # A job that ships no graph reports the deployment's seal just the same: the host binds an H3
     # build commitment to it even when there is no graph to check.
+    manifest_seal = _engine_seal(baked)
+    assert modal_worker.baked_manifest_seal(baked_dir=baked) == manifest_seal
+    assert manifest_seal != seal  # one seals the prepared engine, the other the projection
     assert modal_worker.check_report(plain, baked_dir=baked) == {
         "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
-        "object_info_sha256": seal}
+        "object_info_sha256": seal, "baked_manifest_sha256": manifest_seal}
+    # Both seals an operator records in a pin are read back from the report, never derived here.
+    assert modal_worker.report_seals(modal_worker.check_report(plain, baked_dir=baked)) == {
+        "object_info_sha256": seal, "baked_manifest_sha256": manifest_seal}
     assert modal_worker.sealed_projection(baked_dir=baked) == seal == object_info_sha256(OBJECT_INFO)
-    # The offline proof's injected projection stands in for the image's; its digest is the seal.
+    # The offline proof's injected projection stands in for the image's; its digest is the seal, and
+    # an image that is not on this disk reports no manifest digest rather than a manufactured one.
     assert modal_worker.check_report(plain, object_info=OBJECT_INFO) == {
         "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
-        "object_info_sha256": object_info_sha256(OBJECT_INFO)}
+        "object_info_sha256": object_info_sha256(OBJECT_INFO), "baked_manifest_sha256": None}
+    assert modal_worker.baked_manifest_seal(baked_dir=tmp_path / "absent") is None
     # Only a seal of the agreed shape is read back; a missing or malformed one is "none".
     assert modal_worker.report_seal({"object_info_sha256": seal}) == seal
     assert modal_worker.report_seal(graph_report()) is None
@@ -584,6 +610,31 @@ def test_the_image_is_the_recipe_the_pods_build():
                          f" && git -C /comfy/custom_nodes/{node['name']} checkout {node['revision']}"
                          for node in recipe["custom_nodes"]])
     assert sum("requirements.txt" in command for command in commands) == 1 + len(recipe["custom_nodes"])
+    # #6120: the projection is the recipe's own data — the lock's ``name==version`` lines, and the
+    # versions its final wheels pin (whose lock entry is a URL, not a ``==`` pin) — and every
+    # install in the image is constrained to it.
+    lock = (REPO_ROOT / "astrid/packs/runpod/requirements.linux-cu130.lock").read_text(encoding="utf-8")
+    pinned = dict(re.findall(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s\\]+)", lock, re.MULTILINE))
+    wheels = {wheel["name"]: wheel["version"] for wheel in json.loads(
+        (REPO_ROOT / "astrid/packs/runpod/recipe.linux-cu130.json").read_text(encoding="utf-8")
+    )["environments"][0]["final_wheels"]}
+    assert recipe["protected_packages"] == [f"{name}=={wheels.get(name) or pinned[name]}" for name in (
+        "comfy-aimdo", "comfy-kitchen", "numpy", "protobuf", "torch", "torchaudio",
+        "torchvision", "transformers")]
+    assert set(recipe["protected_packages"]) >= {"numpy==2.5.4", "protobuf==3.19.6",
+                                                 "transformers==5.22.1", "torch==2.10.0+cu130"}
+    assert all(f"-c {modal_worker.CONSTRAINTS_PATH}" in command
+               for command in commands if "pip install" in command)
+    # #6120 (M-3): the recipe's four patches travel with the image, in the recipe's own order.
+    assert [[patch["source"], patch["path"]] for patch in recipe["source_patches"]] == [
+        ["comfyui-qwentts", "qwen_tts/core/models/modeling_qwen3_tts.py"],
+        ["comfyui-qwentts", "qwen_tts/core/tokenizer_12hz/modeling_qwen3_tts_tokenizer_v2.py"],
+        ["comfyui-qwentts", "qwen_tts/core/models/configuration_qwen3_tts.py"],
+        ["comfyui-whisper", "apply_whisper.py"]]
+    assert all(set(patch) == {"source", "path", "sha256_before", "sha256_after", "replacement"}
+               for patch in recipe["source_patches"])
+    assert recipe["source_roots"]["comfyui-whisper"] == "/comfy/custom_nodes/ComfyUI-Whisper"
+    assert recipe["source_roots"]["comfyui"] == "/comfy"
 
 
 def test_the_vibecomfy_checkout_is_the_pr_240_head_the_plan_names():
@@ -620,6 +671,153 @@ def test_the_build_seals_the_baked_engine_the_run_reads_back():
     assert modal_worker.CHECK_STARTUP_TIMEOUT_S == modal_worker.STARTUP_TIMEOUT_S == 180
     assert modal_worker.CHECK_BOUND_SECONDS == modal_worker.CHECK_STARTUP_TIMEOUT_S + modal_worker.CHECK_TIMEOUT_S
     assert modal_worker.CHECK_DEADLINE_SECONDS == 420 > modal_worker.CHECK_BOUND_SECONDS
+
+
+def _rendered_run_commands() -> list[list[str]]:
+    """The ``RUN`` batches ``worker_image`` renders, host-side, without building anything."""
+    recorded: list[list[str]] = []
+
+    def record(self, *commands, **kwargs):
+        recorded.append(list(commands))
+        return self
+
+    original, modal.Image.run_commands = modal.Image.run_commands, record
+    try:
+        modal_worker.worker_image()
+    finally:
+        modal.Image.run_commands = original
+    return recorded
+
+
+def test_the_bake_step_names_a_container_interpreter_and_never_the_hosts(monkeypatch):
+    """M2: the build step is a Dockerfile ``RUN``, where ``sys.executable`` is the host's path."""
+    monkeypatch.setattr(modal_worker.sys, "executable", "/Users/operator/.venv/bin/python")
+    recorded = _rendered_run_commands()
+
+    assert modal_worker.bake_command() == "python -m astrid.packs.cloud_tools.bake"
+    assert [command for command in recorded[2] if "astrid.packs.cloud_tools.bake" in command] == [
+        "python -m astrid.packs.cloud_tools.bake"]
+    assert not any("/Users/operator/.venv/bin/python" in command
+                   for batch in recorded for command in batch)
+    # The contrast is deliberate: this script runs *inside* the container, where ``sys.executable``
+    # is that container's own interpreter, so it is quoted as data rather than resolved on the host.
+    assert "argv=[sys.executable, 'main.py'" in shlex.split(
+        modal_worker.baked_manifest_command(modal_worker.image_recipe()))[-1]
+
+
+def test_the_worker_image_installs_patches_verifies_then_seals_and_bakes():
+    """The image's order: resolve the pins, install, patch the engine, verify it, then seal and bake."""
+    recipe = modal_worker.image_recipe()
+    recorded = _rendered_run_commands()
+
+    assert recorded == [
+        [modal_worker.constraints_command(recipe), *modal_worker.engine_commands(recipe),
+         *modal_worker.astrid_commands()],
+        [modal_worker.source_patch_command(recipe), modal_worker.verify_pins_command(recipe)],
+        [modal_worker.baked_manifest_command(recipe), modal_worker.bake_command()],
+        [modal_worker.deployment_manifest_command(recipe, None)]]
+    assert all("\n" not in command for batch in recorded for command in batch)
+
+
+def test_the_image_applies_the_recipes_patches_by_digest_in_the_recipes_order(tmp_path):
+    """M4/#6120 M-3: the recipe's patches reach the container, in order, and drift fails closed."""
+    recipe = modal_worker.image_recipe()
+    roots = {name: str(tmp_path / name) for name in recipe["source_roots"]}
+    # Stand in for the pinned revision: the applier judges a file by its two digests alone.
+    patches = []
+    for patch in recipe["source_patches"]:
+        target = Path(roots[patch["source"]], patch["path"])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(f"the pinned revision of {patch['path']}\n".encode("utf-8"))
+        patches.append({**patch,
+                        "sha256_before": hashlib.sha256(target.read_bytes()).hexdigest()})
+
+    assert pinning.apply_source_patches(patches, roots) == [
+        f"{patch['source']}:{patch['path']}" for patch in patches]
+    for patch in patches:
+        written = Path(roots[patch["source"]], patch["path"]).read_bytes()
+        assert written == (REPO_ROOT / "astrid" / patch["replacement"]).read_bytes()
+        assert hashlib.sha256(written).hexdigest() == patch["sha256_after"]
+    # A file holding neither its pre- nor its post-patch bytes is a build failure, not a warning.
+    drifted = Path(roots[patches[0]["source"]], patches[0]["path"])
+    drifted.write_bytes(b"a revision this patch was not written for\n")
+    with pytest.raises(pinning.PinRefusal, match="did not check out the revision"):
+        pinning.apply_source_patches(patches, roots)
+    drifted.unlink()
+    with pytest.raises(pinning.PinRefusal, match="holds nothing"):
+        pinning.apply_source_patches(patches, roots)
+    # A replacement whose packaged bytes are not the ones the recipe seals is refused, unwritten: the
+    # tree is left exactly as the previous run left it.
+    with pytest.raises(pinning.PinRefusal, match="not its pinned sha256_after"):
+        pinning.apply_source_patches([{**patches[1], "sha256_after": "0" * 64}], roots)
+    assert (Path(roots[patches[1]["source"]], patches[1]["path"]).read_bytes()
+            == (REPO_ROOT / "astrid" / patches[1]["replacement"]).read_bytes())
+    # A patch naming a source this image does not install never reaches a deploy at all.
+    with pytest.raises(modal_worker.WorkerRefusal, match="which the image does not install"):
+        modal_worker._source_patch(
+            SimpleNamespace(source="comfyui-somewhere-else", path="x.py", sha256_before="a" * 64,
+                            sha256_after="b" * 64, replacement="packs/runpod/patches/x.txt"),
+            recipe["source_roots"])
+
+
+def test_the_image_writes_the_locks_constraints_and_verifies_them_before_the_seal(tmp_path):
+    """M4: the constraints file is the lock's pins, and the container-side gate refuses any other."""
+    recipe = modal_worker.image_recipe()
+    constraints = tmp_path / "astrid-constraints.txt"
+    command = modal_worker.constraints_command(recipe).replace(modal_worker.CONSTRAINTS_PATH,
+                                                               str(constraints))
+    subprocess.run(shlex.split(command), check=True)
+
+    assert constraints.read_text(encoding="utf-8").split() == recipe["protected_packages"]
+    # The gate reads the versions this interpreter really holds, so it is exercised for real here.
+    assert pinning.verify_versions([f"pytest=={pytest.__version__}"]) == {"pytest": pytest.__version__}
+    with pytest.raises(pinning.PinRefusal, match="not the recipe's pinned"):
+        pinning.verify_versions(["pytest==0.0.1"])
+    with pytest.raises(pinning.PinRefusal, match="holds no astrid-no-such-distribution"):
+        pinning.verify_versions(["astrid-no-such-distribution==1.0.0"])
+    # The rendered steps are one line each, and they run exactly the gate and the writes exercised
+    # above: the recipe's rows travel to the container as literal data.
+    verify = modal_worker.verify_pins_command(recipe)
+    assert all(pin in verify for pin in recipe["protected_packages"])
+    assert len(shlex.split(verify)) == 3 and shlex.split(verify)[:2] == ["python", "-c"]
+    patches = shlex.split(modal_worker.source_patch_command(recipe))[2]
+    assert json.dumps(list(recipe["source_patches"]), sort_keys=True) in patches
+    assert json.dumps(dict(recipe["source_roots"]), sort_keys=True) in patches
+
+
+def test_the_bake_boots_the_engine_at_a_scratch_models_root_and_leaves_the_mount_empty(monkeypatch,
+                                                                                      tmp_path):
+    """M3: the mount is not the collision — but nothing of the build's may ever be left under it."""
+    models, scratch, baked = tmp_path / "models", tmp_path / "bake-models", tmp_path / "astrid-baked"
+    # What ComfyUI (or a custom node's folder registration) creates the first time it boots.
+    for name in ("checkpoints", "clip", "vae", "hunyuan_foley", ".cache"):
+        (models / name).mkdir(parents=True, exist_ok=True)
+    (models / ".lock").write_text("residue", encoding="utf-8")
+    asked: list = []
+
+    def capture(**kwargs):
+        asked.append(kwargs["models_root"])
+        (scratch / "hunyuan_foley").mkdir(parents=True, exist_ok=True)
+        return OBJECT_INFO
+
+    monkeypatch.setattr(bake, "MODELS_MOUNT", str(models))
+    monkeypatch.setattr(bake, "capture_object_info", capture)
+
+    assert bake.main(destination=baked, models_root=scratch) == 0
+    # The engine is booted at the build's own scratch root, never at the mount the Volume covers...
+    assert asked == [str(scratch)]
+    # ...the mount point is left exactly as the runtime finds it, and the scratch root goes too.
+    assert sorted(models.iterdir()) == []
+    assert (baked / OBJECT_INFO_NAME).is_file() and (baked / MANIFEST_NAME).is_file()
+    assert not scratch.exists()
+    assert models.is_dir()  # the mount point itself is the runtime's; the build never removes it
+
+    # A build that does manage to write under the mount point is refused rather than sealed over.
+    (models / "loras").mkdir()
+    with pytest.raises(RuntimeError, match="left loras inside"):
+        bake.assert_empty_mountpoint(models)
+    assert bake.empty_mountpoint(models) == ["loras"]
+    assert bake.assert_empty_mountpoint(models) == models
 
 
 def test_the_worker_bundle_is_staged_from_the_admitted_files_only(tmp_path):

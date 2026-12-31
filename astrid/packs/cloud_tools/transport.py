@@ -45,10 +45,16 @@ over the pinned Modal SDK (Plan 133).
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import tomllib
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Mapping, Protocol, runtime_checkable
+
+from astrid.core.contracts.errors import AstridError
+from astrid.core.util.secrets import load_local_api_key_with_source
 
 
 class CallState(StrEnum):
@@ -208,13 +214,166 @@ def provider_account_ref(token_id: str) -> str:
     return hashlib.sha256(b"modal\x00" + token_id.strip().encode("utf-8")).hexdigest()
 
 
+#: The release the SDK is pinned to. This is the one line every SDK-missing refusal hands the
+#: caller, so a machine without the ``dev`` extra is told exactly what to run rather than what to
+#: read. It mirrors ``pyproject.toml``'s ``dev`` extra, which a test keeps equal to it.
+MODAL_REQUIREMENT = "modal[api-proxy-support]==1.7.0"
+#: The two variables one Modal token pair is read from, in the shared file and the environment.
+TOKEN_ID_ENV = "MODAL_TOKEN_ID"
+TOKEN_SECRET_ENV = "MODAL_TOKEN_SECRET"
+#: The variable that names which ``.modal.toml`` profile to read, as Modal's own CLI reads it.
+MODAL_PROFILE_ENV = "MODAL_PROFILE"
+#: The variable that points at the Modal config file itself, as Modal's own CLI reads it.
+MODAL_CONFIG_ENV = "MODAL_CONFIG_PATH"
+#: Modal's own fallback profile name when a config file marks no profile active.
+DEFAULT_PROFILE = "default"
+#: The two spellings one ``.modal.toml`` profile section may hold its pair under: Modal's own
+#: (``token_id``/``token_secret``, what its CLI and ``modal token set`` write) and the short forms.
+_PROFILE_KEYS = (("token_id", "id"), ("token_secret", "secret"))
+
+
+def install_hint() -> str:
+    """The one actionable line an interpreter without the pinned SDK is told to run."""
+    return f"pip install '{MODAL_REQUIREMENT}' (see {SKILL})"
+
+
+def modal_config_path(environ: Mapping[str, str] | None = None) -> Path:
+    """The Modal configuration file to read, as Modal's own CLI resolves it."""
+    env = os.environ if environ is None else environ
+    override = env.get(MODAL_CONFIG_ENV, "").strip()
+    return Path(override).expanduser() if override else Path.home() / ".modal.toml"
+
+
+class CredentialRefusal(TransportError):
+    """The Modal token pair cannot be resolved, and the reason is the caller's to fix.
+
+    ``code`` is the stable name the operator CLI reports it under. No refusal ever carries a
+    credential value: a token id or secret is only ever handed to an SDK client.
+    """
+
+    def __init__(self, message: str, *, code: str = "credentials_missing") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def resolve_credentials(environ: Mapping[str, str] | None = None) -> tuple[str, str]:
+    """The one Modal token pair this pack uses: ``astrid.env``, the environment, then a profile.
+
+    Precedence is the shared file first, then the process environment, exactly as every other
+    Astrid credential resolves (``secrets.load_local_api_key_with_source``); a machine with only a
+    Modal configuration file is served by its own explicitly selected profile.
+
+    A token is one pair and the two halves are never mixed: a source that names only one half is
+    refused rather than completed from another, because half a pair from here and half from there
+    silently targets an account neither source names. Nothing here logs, echoes or returns a value
+    to any caller but the SDK client.
+    """
+    env = os.environ if environ is None else environ
+    values = {name: _shared_value(name, env) for name in (TOKEN_ID_ENV, TOKEN_SECRET_ENV)}
+    names = [name for name in (TOKEN_ID_ENV, TOKEN_SECRET_ENV) if values[name]]
+    if len(names) == 2:
+        return values[TOKEN_ID_ENV], values[TOKEN_SECRET_ENV]
+    if names:
+        missing = TOKEN_SECRET_ENV if names[0] == TOKEN_ID_ENV else TOKEN_ID_ENV
+        raise CredentialRefusal(
+            f"only {names[0]} is set; a Modal token is one pair, and {missing} is never taken from "
+            f"another source than {names[0]}. Set both in the shared astrid.env or the environment, "
+            f"or name a complete profile with {MODAL_PROFILE_ENV}", code="credentials_partial")
+    return _profile_pair(env)
+
+
+def profile_name(environ: Mapping[str, str] | None = None) -> str | None:
+    """The ``.modal.toml`` profile this machine would read, or ``None`` when it has no such file."""
+    env = os.environ if environ is None else environ
+    path = modal_config_path(env)
+    if not path.is_file():
+        return None
+    named = env.get(MODAL_PROFILE_ENV, "").strip()
+    sections = _profile_sections(path)
+    if named:
+        return named if named in sections else None
+    return _active_profile(sections)
+
+
+def _shared_value(name: str, environ: Mapping[str, str]) -> str:
+    """One credential from the shared ``astrid.env``, then the process environment."""
+    try:
+        value, _source = load_local_api_key_with_source(name, environ=environ)
+    except AstridError:
+        return ""
+    return value.strip()
+
+
+def _profile_sections(path: Path) -> dict[str, Any]:
+    try:
+        sections = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CredentialRefusal(
+            f"the Modal configuration {path} is unreadable: {exc}", code="credentials_config") from exc
+    return sections if isinstance(sections, dict) else {}
+
+
+def _active_profile(sections: Mapping[str, Any]) -> str | None:
+    """Modal's own resolution: the section marked active, else ``default``, else a lone section."""
+    for name, values in sections.items():
+        if isinstance(values, Mapping) and values.get("active", False) is True:
+            return name
+    if DEFAULT_PROFILE in sections:
+        return DEFAULT_PROFILE
+    return next(iter(sections)) if len(sections) == 1 else None
+
+
+def _profile_pair(environ: Mapping[str, str]) -> tuple[str, str]:
+    """The pair one ``.modal.toml`` profile holds, or a refusal naming what to configure instead."""
+    path = modal_config_path(environ)
+    hint = (f"set {TOKEN_ID_ENV} and {TOKEN_SECRET_ENV} in the shared astrid.env or the environment, "
+            f"or name a complete profile in {path} with {MODAL_PROFILE_ENV}")
+    if not path.is_file():
+        raise CredentialRefusal(f"no Modal credential is configured: {hint}")
+    sections = _profile_sections(path)
+    profile = environ.get(MODAL_PROFILE_ENV, "").strip() or _active_profile(sections)
+    if profile is None:
+        raise CredentialRefusal(
+            f"{path} marks no active profile: {hint}", code="credentials_config")
+    section = sections.get(profile)
+    if not isinstance(section, Mapping):
+        raise CredentialRefusal(
+            f"no profile {profile!r} in {path}: {hint}", code="credentials_config")
+    pair = tuple(str(_section_value(section, keys)).strip() for keys in _PROFILE_KEYS)
+    if not all(pair):
+        raise CredentialRefusal(
+            f"the Modal profile {profile!r} in {path} does not hold a complete token pair: {hint}",
+            code="credentials_config")
+    return pair  # type: ignore[return-value]
+
+
+def _section_value(section: Mapping[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        value = section.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def credential_report(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """What can be said about the token pair without ever stating a value.
+
+    ``provider_account_ref`` is the digest a paid call approval names, so it is safe to report; the
+    token id and the token secret are not, and only their presence is ever stated.
+    """
+    try:
+        pair = resolve_credentials(environ)
+    except CredentialRefusal:
+        return {"token_id": "missing", "token_secret": "missing", "provider_account_ref": None}
+    return {"token_id": "present", "token_secret": "present",
+            "provider_account_ref": provider_account_ref(pair[0])}
+
+
 class SdkUnavailableError(TransportError):
     """The pinned Modal SDK is not importable in this interpreter."""
 
     def __init__(self) -> None:
-        super().__init__(
-            "the Modal SDK is not installed; install the pinned `modal` release "
-            f"named in pyproject.toml (see {SKILL})")
+        super().__init__(f"the Modal SDK is not installed; run {install_hint()}")
 
 
 class DeploymentRefused(TransportError):

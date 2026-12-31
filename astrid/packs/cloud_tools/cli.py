@@ -2,19 +2,25 @@
 
 Five subcommands, each reached as ``astrid cloud_tools <command>``:
 
-``status``       read the deployed worker through the public Modal SDK only, and report the
-                 resolved deployment pin beside the machine's ``deployment_pricing()`` reference;
-``pin``          record one approved deployment build (image, seals and price card) offline, under
-                 ``resolve_runtime_data_root()/deployments`` only; ``deploy`` never auto-pins;
-``emit-overlay`` compile a resolved requirements plan into an overlay document, offline;
-``deploy``       print (``--dry-run``) or run the one ``modal deploy`` command for this pack;
-``sync-models``  print (``--dry-run``) or invoke the CPU-only model sync, and report its digests.
+    ``status``       read the deployed worker through the public Modal SDK only, and report the
+                     resolved deployment pin beside the machine's ``deployment_pricing()``
+                     reference; ``--seals`` adds the two build seals the deployed image reports
+                     about itself (one CPU-only call, no GPU);
+    ``pin``          record one approved deployment build (image, seals and price card) offline,
+                     under ``resolve_runtime_data_root()/deployments`` only; ``deploy`` never
+                     auto-pins;
+    ``emit-overlay`` compile a resolved requirements plan into an overlay document, offline;
+    ``deploy``       print (``--dry-run``) or run the one ``modal deploy`` command for this pack,
+                     then report the deployed image, its build identity and its own two seals;
+    ``sync-models``  print (``--dry-run``) or invoke the CPU-only model sync, and report its digests.
 
 Every subcommand is offline or read-only unless it is asked to act, ``--json`` prints one stable
 envelope on stdout with diagnostics on stderr, and no output ever carries a credential: the token
-id and secret are read only to build the SDK client, and only their presence is ever reported. No
-subcommand issues, reads or widens a paid call approval — approving a paid call stays the host's job
-(Plan 133 custody separation), which is why there is no ``approve-paid-call`` here.
+pair is resolved by the pack's one resolver (shared ``astrid.env``, the process environment, then a
+Modal profile), handed privately to the SDK client and to the ``modal deploy`` subprocess, and only
+its presence and the account digest it binds are ever reported. No subcommand issues, reads or widens
+a paid call approval — approving a paid call stays the host's job (Plan 133 custody separation),
+which is why there is no ``approve-paid-call`` here.
 """
 
 from __future__ import annotations
@@ -31,10 +37,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from astrid.core.contracts.errors import AstridError
 from astrid.core.generation.placement import PRICE_CARD_FIELDS, compare_pricing
-from astrid.core.util.secrets import load_local_api_key_with_source
-from astrid.packs.cloud_tools import deployment_registry, reference_pricing
+from astrid.packs.cloud_tools import deployment_registry, reference_pricing, transport
 from astrid.packs.cloud_tools.overlay import (
     OverlayRefusal,
     load_overlay,
@@ -42,7 +46,7 @@ from astrid.packs.cloud_tools.overlay import (
     overlay_from_requirements_plan,
     overlay_full_digest,
 )
-from astrid.packs.cloud_tools.transport import SKILL, provider_account_ref
+from astrid.packs.cloud_tools.transport import SKILL, install_hint
 
 #: The pinned worker module imports the pinned Modal SDK at module scope, so a machine without the
 #: ``dev`` extra cannot import it. The CLI must still parse its arguments and refuse in words, so
@@ -94,8 +98,13 @@ MACHINE = Path(__file__).resolve().parent / "extensions" / "generation.machine" 
 FUNCTIONS = (JOB_FUNCTION, CHECK_FUNCTION, SYNC_FUNCTION)
 #: A volume listing is a diagnostic, not an inventory: it is capped and never fails the command.
 VOLUME_ENTRY_LIMIT = 50
-TOKEN_ID_ENV = "MODAL_TOKEN_ID"
-TOKEN_SECRET_ENV = "MODAL_TOKEN_SECRET"
+#: The refusal codes a read-only ``status`` still answers in full: it reports the resolved pin and
+#: its price from the pack's own source, so neither a missing SDK nor a missing token pair hides the
+#: one question the cold-start path asks first ("is this pin priced?").
+OFFLINE_STATUS_CODES = frozenset({"sdk_unavailable", "credentials_missing", "credentials_partial",
+                                  "credentials_config"})
+TOKEN_ID_ENV = transport.TOKEN_ID_ENV
+TOKEN_SECRET_ENV = transport.TOKEN_SECRET_ENV
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -167,44 +176,32 @@ def _overlay_summary(overlay: Mapping[str, Any] | None) -> dict[str, Any] | None
 
 
 def _modal():
-    """The pinned Modal SDK, refused in the pack's own words when it is not installed."""
+    """The pinned Modal SDK, refused in the pack's own words, with the one line that installs it."""
     try:
         import modal
         import modal.exception
     except ImportError as exc:  # pragma: no cover - depends on the interpreter
         raise CliRefusal(
-            "the Modal SDK is not installed; install the pinned `modal` release named in "
-            f"pyproject.toml (see {SKILL})", code="sdk_unavailable") from exc
+            f"the Modal SDK is not installed; run {install_hint()}", code="sdk_unavailable") from exc
     return modal
 
 
-def _credential(name: str) -> str:
-    """One Modal token from the shared ``astrid.env``, then the process environment.
+def _credentials() -> tuple[str, str]:
+    """The one Modal token pair every command uses, resolved by the pack's shared resolver.
 
-    This is the same precedence the machine transport resolves through
-    (``secrets.load_local_api_key_with_source``); the value is only ever handed to the SDK
-    client, so it is never echoed anywhere.
+    The resolver reads the shared ``astrid.env``, then the process environment, then an explicitly
+    selected ``.modal.toml`` profile, and never mixes the two halves of a pair. The value is only
+    ever handed to an SDK client or a deploy subprocess, so it is never echoed anywhere.
     """
     try:
-        value, _source = load_local_api_key_with_source(name)
-    except AstridError:
-        return ""
-    return value.strip()
+        return transport.resolve_credentials()
+    except transport.CredentialRefusal as exc:
+        raise CliRefusal(f"{exc} (see {SKILL})", code=exc.code) from exc
 
 
-def _credentials() -> tuple[str, str]:
-    """The Modal token pair, read only to open the SDK client and never echoed anywhere."""
-    values = tuple(_credential(name) for name in (TOKEN_ID_ENV, TOKEN_SECRET_ENV))
-    if not all(values):
-        raise CliRefusal(
-            f"set {TOKEN_ID_ENV} and {TOKEN_SECRET_ENV} in the shared astrid.env or the environment"
-            f" first, see {SKILL}", code="credentials_missing")
-    return values  # type: ignore[return-value]
-
-
-def _client(modal: Any):
-    """One SDK client for this command, resolved the same way the machine transport resolves it."""
-    token_id, token_secret = _credentials()
+def _client(modal: Any, credentials: tuple[str, str] | None = None):
+    """One SDK client for this command, on the pair this command resolved or the shared one."""
+    token_id, token_secret = credentials if credentials is not None else _credentials()
     return modal.Client.from_credentials(token_id, token_secret)
 
 
@@ -214,12 +211,7 @@ def _provider_binding() -> dict[str, Any]:
     ``provider_account_ref`` is the digest an approval names, so it is safe to report; the token id
     and the token secret are not, and only their presence is ever stated.
     """
-    token_id = _credential(TOKEN_ID_ENV)
-    return {
-        "token_id": "present" if token_id else "missing",
-        "token_secret": "present" if _credential(TOKEN_SECRET_ENV) else "missing",
-        "provider_account_ref": provider_account_ref(token_id) if token_id else None,
-    }
+    return transport.credential_report()
 
 
 @lru_cache(maxsize=1)
@@ -367,13 +359,14 @@ def _status(args: argparse.Namespace) -> int:
     if pin["profile"] is not None and not pin["pinned"]:
         return _fail("status", "invalid_profile", pin["reason"], as_json=args.json,
                      exit_code=EXIT_FAILED, pricing=pin["reference"], pin=pin)
-    modal = _modal()
     try:
+        modal = _modal()
         client = _client(modal)
     except CliRefusal as exc:
-        if exc.code != "credentials_missing":
+        if exc.code not in OFFLINE_STATUS_CODES:
             raise
-        # Keep the same offline pin report even when no credentials are configured.
+        # The same offline pin report either way: a machine with no SDK or no token pair still
+        # answers whether this deployment is priced, and what to run to reach the rest.
         return _fail("status", exc.code, str(exc), as_json=args.json,
                      exit_code=EXIT_FAILED, pricing=pin["reference"], pin=pin)
     functions: dict[str, Any] = {}
@@ -398,6 +391,8 @@ def _status(args: argparse.Namespace) -> int:
                "functions": functions, "volume": _volume_report(modal, client, environment),
                "credentials": _provider_binding(), "pricing": pin["reference"],
                "pin": pin, "notes": notes}
+    if args.seals:
+        payload["seals"] = _seals_or_reason(app, environment, client)
     return _succeed(payload, as_json=args.json, human=_status_human(payload))
 
 
@@ -418,7 +413,29 @@ def _status_human(payload: Mapping[str, Any]) -> str:
         f"  token id {payload['credentials']['token_id']},"
         f" token secret {payload['credentials']['token_secret']}",
     ]
+    if "seals" in payload:
+        lines.append(f"  {_seals_human(payload['seals'])}")
     return "\n".join(lines + [f"  note: {note}" for note in payload["notes"]])
+
+
+def _seals_human(seals: Mapping[str, Any]) -> str:
+    """One line: the two seals the deployed image reported about itself, or why it reported none."""
+    if "unavailable" in seals:
+        return f"seals: unread ({seals['unavailable']})"
+    return (f"seals: manifest {seals['baked_manifest_sha256']}"
+            f" object_info {seals['object_info_sha256']}")
+
+
+def _seals_or_reason(app: str, environment: str, client: Any) -> dict[str, Any]:
+    """The deployed image's own seals, or the reason it did not report them.
+
+    Reading them is a receipt, not a prerequisite: a deployment that cannot answer is reported as
+    unread, never as a seal this host made up.
+    """
+    try:
+        return deployed_seals(app, environment, client=client)
+    except Exception as exc:  # noqa: BLE001 - an unread receipt never fails the command that asked
+        return {"unavailable": f"{type(exc).__name__}: {exc}"}
 
 
 def _pricing_human(pricing: Mapping[str, Any]) -> str:
@@ -518,22 +535,55 @@ def deploy_argv(worker: Path, environment: str) -> list[str]:
     return ["modal", "deploy", "-e", environment, str(worker)]
 
 
-def deploy_environment(source: str | None) -> dict[str, str]:
-    """This process's environment with the overlay variable set, or cleared when none was named."""
+def deploy_environment(source: str | None,
+                       credentials: tuple[str, str] | None = None) -> dict[str, str]:
+    """This process's environment, with the overlay variable set and the resolved token pair.
+
+    ``modal deploy`` is its own process with its own credential lookup, so the pair this command
+    resolved travels with it explicitly: the deploy and the inspection that follows it then target
+    the same Modal account, instead of the deploy succeeding somewhere else and the inspection
+    failing afterwards. The pair only ever enters this mapping; nothing prints it.
+    """
     environment = dict(os.environ)
     environment.pop(OVERLAY_ENV, None)
     if source is not None:
         environment[OVERLAY_ENV] = source
+    if credentials is not None:
+        environment[TOKEN_ID_ENV], environment[TOKEN_SECRET_ENV] = credentials
     return environment
 
 
 def run_deploy(command: Sequence[str], environment: Mapping[str, str]) -> int:
     """Run one ``modal deploy`` command and return its status.
 
-    The overlay travels as ``ASTRID_MODAL_OVERLAY``, which the worker's image reads at build time;
-    nothing else about the environment is changed.
+    The overlay travels as ``ASTRID_MODAL_OVERLAY``, which the worker's image reads at build time,
+    and the token pair this command resolved travels beside it.
     """
     return subprocess.run(list(command), env=dict(environment), stdout=sys.stderr, check=False).returncode
+
+
+def deployed_seals(app: str, environment: str, *, client: Any = None) -> dict[str, Any]:
+    """Read the two build seals back from the deployed image, through its own CPU-only preflight.
+
+    The seals live in the deployed image — the digest of its baked engine manifest and of the
+    projection it sealed — so the image is asked about itself, with an empty job that names no graph
+    and holds no GPU. Nothing is derived here: a pin records what the image reported, and a function
+    or app id is never taken for an image id.
+    """
+    modal = _modal()
+    report = modal.Function.from_name(
+        app, CHECK_FUNCTION, environment_name=environment,
+        client=client if client is not None else _client(modal)).remote(b"{}")
+    worker = modal_worker
+    if worker is None:  # pragma: no cover - the SDK imported, so the worker module imports with it
+        raise CliRefusal(f"the Modal SDK is not installed; run {install_hint()}", code="sdk_unavailable")
+    decoded = report.decode("utf-8") if isinstance(report, bytes) else report
+    try:
+        document = json.loads(decoded)
+    except (TypeError, ValueError) as exc:
+        raise CliRefusal(f"the deployment's check report is not JSON: {exc}",
+                         code="invalid_report") from exc
+    return worker.report_seals(document)
 
 
 def _deploy(args: argparse.Namespace) -> int:
@@ -545,7 +595,7 @@ def _deploy(args: argparse.Namespace) -> int:
                "image_id": None, "overlay_name": overlay["name"] if overlay else None,
                "code_digest": overlay_code_digest(overlay) if overlay else None,
                "full_digest": overlay_full_digest(overlay) if overlay else None,
-               "autoscaler": None}
+               "build_identity": _build_identity(overlay), "seals": None, "autoscaler": None}
     if args.dry_run:
         payload |= {"dry_run": True, "argv": command,
                     "env": {OVERLAY_ENV: args.overlay} if args.overlay is not None else {}}
@@ -555,25 +605,49 @@ def _deploy(args: argparse.Namespace) -> int:
         if overlay is not None:
             lines.append(f"overlay {overlay['name']} code_digest {payload['code_digest']}"
                          f" full_digest {payload['full_digest']}")
+        if payload["build_identity"] is not None:
+            lines.append(f"build identity {json.dumps(payload['build_identity'], sort_keys=True)}")
         lines.append("dry run: nothing was deployed")
         return _succeed(payload, as_json=args.json, human="\n".join(lines))
-    status = run_deploy(command, deploy_environment(args.overlay))
+    # The SDK and the token pair are resolved before the deploy runs at all: the deploy subprocess
+    # and the inspection below then use the same account, and a machine missing either is told
+    # before anything is built, uploaded or spent.
+    modal = _modal()
+    credentials = _credentials()
+    status = run_deploy(command, deploy_environment(args.overlay, credentials))
     if status != 0:
         return _fail("deploy", "deploy_failed",
                      f"{shlex.join(command)} exited {status}; nothing was inspected",
                      as_json=args.json, exit_code=EXIT_FAILED)
-    modal = _modal()
-    client = _client(modal)
+    client = _client(modal, credentials)
     report = _function_report(modal, client, DEFAULT_APP, environment_name, JOB_FUNCTION)
     if report is None:
         return _fail("deploy", "not_deployed",
                      f"the deploy reported success but {DEFAULT_APP}/{environment_name} holds no"
                      f" {JOB_FUNCTION}", as_json=args.json, exit_code=EXIT_FAILED)
     payload["image_id"] = report["image_id"]
+    payload["credentials"] = _provider_binding()
+    payload["seals"] = _seals_or_reason(DEFAULT_APP, environment_name, client)
     payload["autoscaler"] = _autoscaler_report(modal, client, DEFAULT_APP, environment_name,
                                                JOB_FUNCTION)
-    return _succeed(payload, as_json=args.json,
-                    human=f"deployed {DEFAULT_APP}/{environment_name} image {report['image_id']}")
+    human = f"deployed {DEFAULT_APP}/{environment_name} image {report['image_id']}"
+    if "unavailable" not in payload["seals"]:
+        human += f"\n  {_seals_human(payload['seals'])}"
+    return _succeed(payload, as_json=args.json, human=human)
+
+
+def _build_identity(overlay: Mapping[str, Any] | None) -> dict[str, str] | None:
+    """The build identity this deploy seals, read from the worker module that renders the image.
+
+    ``base_engine_revision`` and ``overlay_code_digest`` are what a pin is filed under, and a base
+    deploy has one too (its ``overlay_code_digest`` is the identity of the recipe's own nodes). An
+    interpreter without the SDK can still print the command, so an unimportable worker module is
+    reported as no identity rather than a made-up one.
+    """
+    if modal_worker is None:
+        return None
+    recipe = modal_worker.image_recipe()
+    return modal_worker.image_build_identity(recipe, overlay)
 
 
 # -- pin -------------------------------------------------------------------------------------------
@@ -718,6 +792,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Report this allowlisted profile's resolved pin beside the pricing reference.")
     status.add_argument("--quote-pin", metavar="SHA256",
                         help="Review only the quoted --profile and prices offline. Refuse any change.")
+    status.add_argument("--seals", action="store_true",
+                        help="Also read the deployed image's own two build seals (one CPU-only call).")
     _add_json(status)
     status.set_defaults(handler=_status)
 

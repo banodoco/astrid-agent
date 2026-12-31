@@ -36,7 +36,6 @@ import functools
 import hashlib
 import json
 import os
-import re
 import shlex
 import shutil
 import stat
@@ -57,6 +56,12 @@ from astrid.core.foundation.paths import PACKAGE_ROOT
 from astrid.core.generation.engine_preparation import BAKED, BAKED_MANIFEST_ENV, PREPARATION_ENV
 from astrid.core.generation.engine_recipe import load_recipe
 from astrid.core.generation.progress import PROGRESS_PATH_ENV
+from astrid.packs.cloud_tools.pinning import (
+    CONSTRAINTS_PATH,
+    lock_pins,
+    protected_pins,
+    requirements_filter_command,
+)
 from astrid.packs.cloud_tools.transfer import DEFAULT_LIMITS, LimitError, safe_join
 from astrid.packs.cloud_tools.worker import build_worker_bundle, load_worker_manifest
 from astrid.packs.runpod.machine import SELECTION_NAME, build_selection, selection_env
@@ -127,8 +132,15 @@ REPO_INPUTS = (PROJECT_METADATA, "runtime.lock.json")
 
 
 def bake_command() -> str:
-    """The image-build step that writes ``/astrid-baked`` inside the built image."""
-    return f"{sys.executable} -m astrid.packs.cloud_tools.bake"
+    """The image-build step that writes ``/astrid-baked`` inside the built image.
+
+    The interpreter is named literally, never as ``sys.executable``: this string is a Dockerfile
+    ``RUN`` inside a Linux build layer, while ``sys.executable`` is the *host's* interpreter (on
+    macOS, a virtualenv path that does not exist in the image). Every other use of
+    ``sys.executable`` in this module is evaluated inside the container, where it is the right
+    answer; this one is evaluated on the host that renders the build.
+    """
+    return "python -m astrid.packs.cloud_tools.bake"
 
 #: The one platform this pack builds and runs: ``recipe.linux-cu130.json`` owns the engine image.
 PLATFORM = "linux-x86_64-cu130"
@@ -171,7 +183,6 @@ START_TRANSPORT_FLAGS = ("--listen", "--host", "--port", "--models-directory")
 CHECK_STARTUP_TIMEOUT_S = STARTUP_TIMEOUT_S
 CHECK_BOUND_SECONDS = CHECK_STARTUP_TIMEOUT_S + CHECK_TIMEOUT_S
 CHECK_DEADLINE_SECONDS = CHECK_BOUND_SECONDS + 60
-_PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s\\]+)", re.MULTILINE)
 
 
 class WorkerRefusal(ValueError):
@@ -238,11 +249,26 @@ def _torch_recipe(environment: Any) -> dict[str, Any]:
 
 def _comfy_packages(lock: str) -> list[str]:
     """The ComfyUI packages the engine's nodes import, at the versions its packaged lock pins."""
-    pins = dict(_PIN.findall(lock))
+    pins = lock_pins(lock)
     missing = [name for name in COMFY_PACKAGES if name not in pins]
     if missing:
         raise WorkerRefusal("the recipe's packaged lock does not pin " + ", ".join(missing))
     return [f"{name}=={pins[name]}" for name in COMFY_PACKAGES]
+
+
+def _source_patch(patch: Any, roots: Mapping[str, str]) -> dict[str, str]:
+    """One recipe ``source_patches`` entry, as the image applies it, and nothing invented.
+
+    The five fields are the recipe's own; ``replacement`` stays the package-relative path the
+    recipe declares, because the image reads it from the mounted package exactly as the pod-side
+    applier does. A patch naming a source this image does not install is refused here, on the host
+    that renders the build, rather than inside a paid deploy.
+    """
+    if patch.source not in roots:
+        raise WorkerRefusal(
+            f"the {PLATFORM} recipe patches {patch.source!r}, which the image does not install")
+    return {"source": patch.source, "path": patch.path, "sha256_before": patch.sha256_before,
+            "sha256_after": patch.sha256_after, "replacement": patch.replacement}
 
 
 def _start_flags(start: Any) -> list[str]:
@@ -281,35 +307,85 @@ def image_recipe() -> dict[str, Any]:
     nodes = [source for source in recipe.sources
              if PurePosixPath(source.relative_path).parent.name == "custom_nodes"]
     lock = (PACKAGE_ROOT / environment.requirements.packaged_lock.path).read_text(encoding="utf-8")
+    wheels = {wheel.name: wheel.version for wheel in environment.final_wheels}
+    # Where each patched source lives in this image: ComfyUI at its own root, every custom node in
+    # the directory its pin names, exactly where ``engine_commands`` clones them.
+    roots = {engine.name: COMFY_ROOT}
+    roots.update({source.name: f"{COMFY_ROOT}/custom_nodes/{PurePosixPath(source.relative_path).name}"
+                  for source in nodes})
     return {
         "base_python": ".".join(environment.python_version.split(".")[:2]),
         "apt": list(APT_PACKAGES),
         "torch": _torch_recipe(environment),
         "comfy_packages": _comfy_packages(lock),
+        # The recipe's own lock, as the packages no install in this image may replace or move.
+        "protected_packages": protected_pins(lock, wheels),
         "comfyui": {"repository": engine.pin.repository, "revision": engine.pin.revision},
         "custom_nodes": [{"name": PurePosixPath(source.relative_path).name,
                           "repository": source.pin.repository, "revision": source.pin.revision}
                          for source in nodes],
         "start_flags": _start_flags(recipe.start),
+        "source_roots": roots,
+        "source_patches": [_source_patch(patch, roots) for patch in recipe.source_patches],
     }
 
 
 def engine_commands(recipe: Mapping[str, Any]) -> list[str]:
-    """The shell steps that build the pinned engine: ComfyUI and its custom nodes."""
+    """The shell steps that build the pinned engine: ComfyUI and its custom nodes.
+
+    Every ``pip install`` is constrained to the recipe's own lock (``constraints_command`` writes
+    it first). A node's ``requirements.txt`` is a request, not a decision: the engine image holds
+    the lock's ``numpy``, ``protobuf``, ``transformers``, ComfyUI and torch versions, and a node
+    that lists one of them — or whose transitive dependency wants another — must not move it.
+    """
     comfy = recipe["comfyui"]
     commands = [
         f"git clone {comfy['repository']} {COMFY_ROOT} && git -C {COMFY_ROOT} checkout {comfy['revision']}",
-        f"pip install -r {COMFY_ROOT}/requirements.txt",
+        f"pip install -c {CONSTRAINTS_PATH} -r {COMFY_ROOT}/requirements.txt",
     ]
     for node in recipe["custom_nodes"]:
         target = f"{COMFY_ROOT}/custom_nodes/{node['name']}"
         commands.append(f"git clone {node['repository']} {target} && git -C {target} checkout {node['revision']}")
-        commands.append(
-            f"if [ -f {target}/requirements.txt ]; then "
-            f"grep -viE '^[[:space:]]*uuid([[:space:]]|$|[=<>!~])' {target}/requirements.txt > /tmp/node-reqs.txt || true; "
-            f"if [ -s /tmp/node-reqs.txt ]; then pip install -r /tmp/node-reqs.txt; fi; fi"
-        )
+        commands.append(requirements_filter_command(target, destination="/tmp/node-reqs.txt"))
     return commands
+
+
+def constraints_command(recipe: Mapping[str, Any]) -> str:
+    """The one build step that writes the recipe lock's pins as the image's pip constraints.
+
+    It runs before the first install, so the engine, its nodes, the Agent and any overlay are all
+    resolved against the versions ``recipe.linux-cu130.json`` actually ships.
+    """
+    script = ("from astrid.packs.cloud_tools.pinning import write_constraints; "
+              f"write_constraints({CONSTRAINTS_PATH!r}, {list(recipe['protected_packages'])!r})")
+    return f"python -c {shlex.quote(script)}"
+
+
+def source_patch_command(recipe: Mapping[str, Any]) -> str:
+    """The one build step that applies the recipe's declared source patches, in the recipe's order.
+
+    It runs after the engine's sources and packages are installed and before anything is sealed or
+    baked, so the baked engine is the patched one. A target that does not hold its pinned pre-patch
+    digest fails the build: a patch written for another revision must never leave an engine that
+    merely looks patched.
+    """
+    patches = json.dumps(list(recipe["source_patches"]), sort_keys=True)
+    roots = json.dumps(dict(recipe["source_roots"]), sort_keys=True)
+    script = ("from astrid.packs.cloud_tools.pinning import apply_source_patches; "
+              f"apply_source_patches({patches}, {roots})")
+    return f"python -c {shlex.quote(script)}"
+
+
+def verify_pins_command(recipe: Mapping[str, Any]) -> str:
+    """The one build step that refuses an image whose engine is not its recipe lock's versions.
+
+    It runs after every install the image makes — the engine's, its nodes', the Agent's and any
+    overlay's — and before the image is sealed, so a layer that moved a pinned package is a failed
+    build rather than a deployment nobody can reason about.
+    """
+    script = ("from astrid.packs.cloud_tools.pinning import verify_versions; "
+              f"verify_versions({list(recipe['protected_packages'])!r})")
+    return f"python -c {shlex.quote(script)}"
 
 
 def astrid_commands() -> list[str]:
@@ -411,6 +487,11 @@ def worker_image(recipe: Mapping[str, Any] | None = None,
     image holds everything a run imports. An ``overlay`` layers its own custom nodes *after* the
     recipe's engine and pip layers and before the Agent's sources are copied in, so naming an
     overlay never rebuilds — or re-resolves — the engine ``recipe.linux-cu130.json`` owns.
+
+    Three steps run after every install and before the seal: the recipe's declared source patches
+    are applied in its own order, the recipe lock's versions are verified, and the bake captures the
+    patched engine. A build whose engine is not the recipe's fails there, closed, rather than
+    deploying an environment nobody can reason about.
     """
     from importlib.metadata import requires
 
@@ -427,7 +508,9 @@ def worker_image(recipe: Mapping[str, Any] | None = None,
         .apt_install(*recipe["apt"])
         .pip_install(f"torch=={torch['version']}", *torch["packages"], index_url=torch["index_url"])
         .pip_install(*recipe["comfy_packages"])
-        .run_commands(*engine_commands(recipe), *astrid_commands())
+        # The recipe's own lock is written as constraints before the first install, so nothing the
+        # engine, its nodes or the Agent installs can move a package the recipe pins.
+        .run_commands(constraints_command(recipe), *engine_commands(recipe), *astrid_commands())
         .pip_install(*dependencies)
     )
     if overlay is not None:
@@ -438,6 +521,10 @@ def worker_image(recipe: Mapping[str, Any] | None = None,
         image.add_local_python_source("astrid", ignore=[], copy=True)
         .add_local_file(str(checkout / "pyproject.toml"), f"{AGENT_MOUNT}/pyproject.toml", copy=True)
         .add_local_file(str(checkout / "runtime.lock.json"), f"{AGENT_MOUNT}/runtime.lock.json", copy=True)
+        # The recipe's patches are applied, and the lock's versions verified, once every install
+        # above has run and before anything is sealed or baked: the engine the image bakes is the
+        # patched one, and a layer that moved a pinned package fails the build here.
+        .run_commands(source_patch_command(recipe), verify_pins_command(recipe))
         .run_commands(baked_manifest_command(recipe), bake_command())
     )
     if overlay is not None:
@@ -780,10 +867,9 @@ def attest_deployment(job: Mapping[str, Any], *, baked_dir: str | Path = BAKED_D
         raise WorkerRefusal("the job's pinned deployment names no build identity; refusing")
     # (1) The engine manifest this image holds is the one the pin approved.
     manifest_path = Path(baked_dir) / PurePosixPath(BAKED_MANIFEST_PATH).name
-    try:
-        observed = "sha256:" + _sha256(manifest_path)
-    except OSError as exc:
-        raise WorkerRefusal(f"the image holds no baked engine manifest at {manifest_path}") from exc
+    observed = baked_manifest_seal(baked_dir=baked_dir)
+    if observed is None:
+        raise WorkerRefusal(f"the image holds no baked engine manifest at {manifest_path}")
     if observed != pin.get("baked_manifest_sha256"):
         raise WorkerRefusal(
             f"the running image's baked engine manifest is {observed}, not the approved "
@@ -1000,6 +1086,32 @@ def import_refusals(graph: Any, sealed: Mapping[str, Any]) -> list[dict[str, Any
     return refusals
 
 
+def baked_manifest_seal(*, baked_dir: str | Path = BAKED_DIR) -> str | None:
+    """The digest of the image's own baked engine manifest, or ``None`` when it holds none.
+
+    This is the seal a worker attests before any GPU work and the one a deployment pin records: the
+    image's own bytes, read back from ``/astrid-baked``. It is never derived from a host file and
+    never substituted with an app or function id.
+    """
+    path = Path(baked_dir) / PurePosixPath(BAKED_MANIFEST_PATH).name
+    try:
+        payload = path.read_bytes()
+    except OSError:
+        return None
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+def report_seals(report: Any) -> dict[str, str | None]:
+    """The two authentic seals a check report carries, ``None`` for each it does not state.
+
+    A caller reads a deployment's build receipts from here rather than deriving them: the report is
+    the deployed image's own answer about itself, and only a well-formed seal is read back.
+    """
+    manifest = report.get("baked_manifest_sha256") if isinstance(report, Mapping) else None
+    return {"baked_manifest_sha256": manifest if is_seal(manifest) else None,
+            "object_info_sha256": report_seal(report)}
+
+
 def sealed_projection(*, baked_dir: str | Path | None = None,
                       object_info: Mapping[str, Any] | None = None) -> str:
     """The deployment's own sealed projection digest: what its image manifest sealed at build.
@@ -1045,14 +1157,17 @@ def check_report(payload: bytes, *, baked_dir: str | Path = BAKED_DIR,
     its own image manifest: it is what the host binds an H3 build commitment to.
     """
     seal = sealed_projection(baked_dir=baked_dir, object_info=object_info)
+    # Both seals travel with every report: the projection the H3 build commitment binds to, and the
+    # digest of the image's own manifest, which is what an operator records in a deployment pin.
+    manifest_seal = baked_manifest_seal(baked_dir=baked_dir)
     try:
         graphs = envelope_graphs(payload)
     except GraphDecodeError as exc:
         return {"schema": CHECK_SCHEMA, "checked": True, "problems": [str(exc)], "refusals": [],
-                "object_info_sha256": seal}
+                "object_info_sha256": seal, "baked_manifest_sha256": manifest_seal}
     if not graphs:
         return {"schema": CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
-                "object_info_sha256": seal}
+                "object_info_sha256": seal, "baked_manifest_sha256": manifest_seal}
     sealed = object_info if object_info is not None else read_sealed_object_info(baked_dir)[1]
     files = set(inventory) if inventory is not None else list_models(Path(models_root or MODELS_MOUNT))
     problems, refusals = [], []
@@ -1062,7 +1177,7 @@ def check_report(payload: bytes, *, baked_dir: str | Path = BAKED_DIR,
         problems.extend(f"{name}: {problem}" for problem in graph_problems(graph, sealed, files))
         refusals.extend(import_refusals(graph, sealed))
     return {"schema": CHECK_SCHEMA, "checked": True, "problems": problems, "refusals": refusals,
-            "object_info_sha256": seal}
+            "object_info_sha256": seal, "baked_manifest_sha256": manifest_seal}
 
 
 def check_job(payload: bytes) -> bytes:

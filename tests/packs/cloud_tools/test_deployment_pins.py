@@ -618,11 +618,15 @@ def test_deploy_never_auto_pins(tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["dry_run"] is True
     assert not (tmp_path / "deployments").exists()
 
+    monkeypatch.setenv("MODAL_TOKEN_ID", "tok-id")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "tok-secret")
     monkeypatch.setattr(cli, "run_deploy", lambda command, environment: 0)
     monkeypatch.setattr(cli, "_modal", lambda: object())
-    monkeypatch.setattr(cli, "_client", lambda modal: object())
+    monkeypatch.setattr(cli, "_client", lambda modal, credentials=None: object())
     monkeypatch.setattr(cli, "_function_report", lambda *a, **k: {"image_id": "im-deployed"})
     monkeypatch.setattr(cli, "_autoscaler_report", lambda *a, **k: {})
+    monkeypatch.setattr(cli, "deployed_seals", lambda app, environment, *, client=None: {
+        "baked_manifest_sha256": "sha256:" + "a" * 64, "object_info_sha256": "sha256:" + "b" * 64})
     assert cli.main(["deploy", "--json"]) == cli.EXIT_OK
     assert json.loads(capsys.readouterr().out)["image_id"] == "im-deployed"
     assert not (tmp_path / "deployments").exists()
