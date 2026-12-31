@@ -105,6 +105,51 @@ def test_setsid_escapee_is_reported_unresolved_and_not_signalled():
         os.kill(escapee, 9)
 
 
+def test_setsid_escapee_stays_unresolved_across_consecutive_stops(tmp_path):
+    """A member a sample proved is kept on its owner across stops until a sample settles it.
+
+    The first stop reaps the leader and reports the escapee. The next stop finds nothing
+    in the group or under the reaped leader, and must still not clear the scope while
+    the escapee lives; once the escapee is gone a later stop settles and clears it.
+    """
+    journal = tmp_path / "scopes.json"
+    task_scope.set_orphan_journal(journal)
+    process, escapee = launch(ESCAPEE)
+    try:
+        first = task_scope.stop(process, 0.3, 0.3)
+        assert first.status == "unresolved" and [s.pid for s in first.survivors] == [escapee]
+        assert process.returncode is not None  # the unresolved stop still reaped the leader
+        second = task_scope.stop(process, 0.3, 0.3)
+        assert alive(escapee)
+        assert second.status == "unresolved" and [s.pid for s in second.survivors] == [escapee]
+        assert json.loads(journal.read_text())  # a live proved member keeps the scope journalled
+        os.kill(escapee, 9)
+        deadline = time.monotonic() + 5
+        while alive(escapee) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not alive(escapee)
+        assert task_scope.stop(process, 0.3, 0.3).status == "settled"
+        assert json.loads(journal.read_text()) == []
+    finally:
+        task_scope.set_orphan_journal(None)
+        if alive(escapee):
+            os.kill(escapee, 9)
+
+
+def test_stop_never_settles_while_the_leader_is_still_live(monkeypatch):
+    """Denied signalling and expired waits leave the leader alive: an unresolved scope, never settled."""
+    process = spawn([PY, "-c", "import time;time.sleep(60)"])
+    try:
+        monkeypatch.setattr(task_scope.platform, "signal_tree", lambda _process, _sig: None)
+        report = task_scope.stop(process, 0.0, 0.0)
+        assert process.returncode is None and alive(process.pid)
+        assert report.status == "unresolved"
+        assert [s.pid for s in report.survivors] == [process.pid]
+    finally:
+        process.kill()
+        process.wait()
+
+
 # --- crash-orphan journal ---------------------------------------------------
 
 def _gone(pid: int) -> bool:
@@ -597,6 +642,7 @@ REAPED = ("the journalled leader is reaped: no unreaped incarnation holds the gr
           "which may name another session")
 UNPROVEN_MEMBER = "a member is not proved to be the journalled leader's"
 WRAPPED = "the pid counter wrapped since the leader"
+WRAPPED_LIVE_ROW = f"{WRAPPED} (or a lower pid has an unreadable start)"
 
 
 @pytest.mark.parametrize("continuity", ["reaped", "unreaped-zombie"])
@@ -690,9 +736,12 @@ def test_reaped_leader_walk_refuses_on_pid_wrap_evidence(linux, monkeypatch, wit
     if kind != "live":  # a live row is wrap evidence by itself, even without its topology row
         census.topology[pid] = _row(pid, 1, pid, pid, ticks, "exited" if kind == "zombie" else "live")
     # Started after the leader with a lower pid: the pid counter wrapped since the leader.
-    assert helpers._linux_leaderless_walk_refusal(census, TARGET, _birth(1000), {930: census[930]}).startswith(WRAPPED)
-    with pytest.raises(OSError, match=WRAPPED):
+    # A live row is refused by its own start; a classified or zombie row by its topology row.
+    wrapped = WRAPPED_LIVE_ROW if kind == "live" else WRAPPED
+    assert helpers._linux_leaderless_walk_refusal(census, TARGET, _birth(1000), {930: census[930]}) == wrapped
+    with pytest.raises(OSError) as raised:
         helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000))
+    assert str(raised.value) == f"process group leader is absent or changed: {wrapped}; nothing was signalled"
     assert sent == []
 
 

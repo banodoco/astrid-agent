@@ -418,7 +418,10 @@ def _stop(process: subprocess.Popen, grace: float, kill_wait: float) -> ScopeRep
             return ScopeReport("unresolved", pgid, detail=str(exc))
     notes: list[str] = []
     anchor_birth = getattr(process, "_astrid_scope_birth", None)
-    members: dict[int, str] = {}  # every member a sample proved, kept across retries
+    # Every member a sample proved, kept on the owner across retries and later stops until a
+    # sample positively settles it: a later stop must not clear a member that no longer has a
+    # row in the group or under the leader.
+    members: dict[int, str] = getattr(process, "_astrid_scope_members", {})
     try:
         _scope_sample(pgid, pgid, anchor_birth, members)  # evidence for naming survivors
     except Exception as exc:
@@ -445,6 +448,7 @@ def _stop(process: subprocess.Popen, grace: float, kill_wait: float) -> ScopeRep
             else:
                 break
         time.sleep(0.02)
+    setattr(process, "_astrid_scope_members", alive)  # what a later stop must still account for
     # Reap the leader last (a caller may already have reaped it).
     try:
         wait(process, timeout=kill_wait)
@@ -457,7 +461,9 @@ def _stop(process: subprocess.Popen, grace: float, kill_wait: float) -> ScopeRep
         except PermissionError as exc:
             notes.append(f"final killpg({int(platform.KILL)}): {exc}{_signal_denied_cause()}")
     detail = "; ".join(n for n in (*notes, problem) if n)
-    if alive or problem:
-        return ScopeReport("unresolved", pgid,
-                           tuple(Survivor(pid, _command_of(pid)) for pid in alive), detail)
+    survivors = [Survivor(pid, _command_of(pid)) for pid in alive]
+    if not platform.tree_exited(process):
+        survivors.append(Survivor(pgid, _command_of(pgid)))  # the leader itself survived KILL and the waits
+    if survivors or problem:
+        return ScopeReport("unresolved", pgid, tuple(survivors), detail)
     return ScopeReport("settled", pgid)
