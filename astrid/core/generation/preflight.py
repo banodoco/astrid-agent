@@ -669,10 +669,11 @@ def ladder_summary(ladder, *, url=None, installation=None):
 
 
 def _separate_copy():
-    # Release 18 has no qualified managed installer. A selected compute
-    # witness is not installer availability; never construct install argv.
+    # This route has no managed installer: a selected compute witness is not
+    # installer availability, so never construct install argv. The limitation
+    # is the route, not the release the person happens to be running.
     return {"kind": "separate_copy", "owner": "plan-94", "available": False,
-            "step": "Managed ComfyUI install is not available in Release 18. "
+            "step": "Astrid has no managed ComfyUI install for this route. "
                     "For a separate copy, manually install and start your own ComfyUI."}
 
 
