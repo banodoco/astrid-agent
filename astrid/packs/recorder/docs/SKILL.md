@@ -11,6 +11,8 @@ The Recorder is a panel in the video editor with four views of one document: **S
 
 **Where takes live.** A take is recorded into the person's browser and stays on their device until they press **Add to Astrid** in Record. Nothing is sent before that, and you cannot add one, start one or press it for them. A take that is only on their device is invisible to you: you cannot list, play, count or place it, so never say a take exists, was kept or is on the timeline unless you have read its document. If they say they recorded one, ask them to add it to Astrid.
 
+The browser's copy is the only copy the Recorder keeps, and the browser may clear it when the computer runs low on space. So a take that finishes is also saved as a file in the person's **Downloads** folder, unless they have turned that off in Record's setup (it is on to begin with). That file is the same one the **Download** button beside a take saves. You cannot read or list that folder, and you cannot tell whether a copy was written: never say a file is there, and never tell the person their take is safe in Downloads.
+
 Adding stores the recording in the project's gallery and writes one `recorder.take` document for it, then clears the copy on the device. Once it is in Astrid you can read it, and the person sees it under Takes as **In Astrid**:
 
 ```bash

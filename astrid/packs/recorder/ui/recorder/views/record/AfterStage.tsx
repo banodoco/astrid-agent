@@ -9,6 +9,11 @@
  * Add to Astrid is the one way the take leaves this device. Once it is in Astrid and the copy here is
  * cleared, the player goes with it and the take is found under Takes, in Astrid.
  *
+ * A take that has just been saved is also copied to Downloads, when the person
+ * has left that on, and the line under the player says what became of the copy.
+ * The copy is not what keeps the take: the take is saved here first, and the copy
+ * is asked for afterwards.
+ *
  * Recording a pickup never marks it recorded: the person listens, and then each
  * pickup the take read offers "Mark recorded", which is the pack's own edit like
  * any other and can be undone from Pickups.
@@ -20,6 +25,8 @@ import { openPickups } from '../../pickups';
 import type { RecorderSession } from '../../session';
 import { AddToAstrid } from '../add/AddToAstrid';
 import { useAdder } from '../add/useAdder';
+import { CopyNotice } from './CopyNotice';
+import { scriptTitleFor } from './downloadsCopy';
 import { TakePlayer } from './TakePlayer';
 import { length } from './run';
 import type { RecorderState } from './useRecorder';
@@ -100,6 +107,11 @@ export function AfterStage({
 
       {take === null || gone ? null : (
         <TakePlayer take={take} takes={services.takes} files={services.files} script={session.script} />
+      )}
+
+      {/* A take that was kept is copied whatever is done with it next, so this is here and not beside the player. */}
+      {take === null ? null : (
+        <CopyNotice recorder={recorder} take={take} scriptTitle={scriptTitleFor(session.summaries, take.scriptId)} />
       )}
 
       {offered.length === 0 ? null : (
