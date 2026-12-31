@@ -73,8 +73,14 @@ def custom_nodes(tmp_path_factory):
 
 
 @pytest.fixture(scope='module')
-def nodes(custom_nodes):
-    return support.classes(support.load_motion(custom_nodes))
+def motion(custom_nodes):
+    """The pinned ``motion.py`` module the ``nodes`` classes are defined in, loaded once so a trap on it bites."""
+    return support.load_motion(custom_nodes)
+
+
+@pytest.fixture(scope='module')
+def nodes(motion):
+    return support.classes(motion)
 
 
 @pytest.fixture(scope='module')
@@ -160,8 +166,9 @@ def test_each_step_declares_the_socket_the_proof_runs_it_through():
         assert fields['media'] == {'wire_type': wire, 'at': at, 'time_map': time_map, 'exactness': exactness}, owner
 
 
-def test_profiles_come_from_the_pinned_data_point_and_nothing_else(nodes, runners, custom_nodes, monkeypatch, tmp_path):
-    motion = support.load_motion(custom_nodes)
+def test_profiles_come_from_the_pinned_data_point_and_nothing_else(nodes, motion, runners, custom_nodes, monkeypatch, tmp_path):
+    # the trap below rebinds the name a step resolves, so it must sit on the module the ``nodes`` classes live in
+    assert motion.__dict__ is nodes['jerk_oracle'].read.__globals__
     profiles = support.load_module('mainodes_pinned_profiles', custom_nodes / 'ComfyUI-MAINodes/model_profiles.py')
     point = json.loads((PACK / 'data/model_profile.json').read_text())
     digest = hashlib.sha256((PACK / 'data/model_profile.json').read_bytes()).hexdigest()
@@ -170,13 +177,15 @@ def test_profiles_come_from_the_pinned_data_point_and_nothing_else(nodes, runner
     pinned = profiles.normalize('minimax-h3', profiles.PRESETS['minimax-h3'])
     assert profiles.normalize('minimax-h3', point['minimax-h3']) == pinned
     assert runners.profile() == point['minimax-h3'] and (pinned['fps'], pinned['legal']) == (24.0, (17, 5))
+    latent = _latent()
+    clean = runners.jerk_oracle({'samples': latent}, WORLD, node=nodes['jerk_oracle'])
     # a registry named by the environment, a user registry and a sidecar are never read by a step
     hostile = tmp_path / 'registry.json'
     hostile.write_text(json.dumps({'minimax-h3': {'block': 8, 'hold_scale': 4, 'legal': [8, 1], 'fps': 48}}))
     monkeypatch.setenv('MAINODES_MODELS_JSON', str(hostile))
     monkeypatch.setattr(motion, '_load_profiles', lambda: (_ for _ in ()).throw(AssertionError('profiles read')))
-    latent = _latent()
     plan = runners.jerk_oracle({'samples': latent}, WORLD, node=nodes['jerk_oracle'])
+    assert plan == clean, 'the environment registry must not change the hold map'
     held, used, length = runners.time_smear(_world_images(), plan, node=nodes['time_smear'])
     assert length == 260 == sum(used['holds']) and used['world_len'] == WORLD
     assert not list(tmp_path.glob('*.holdmap*')) and not list(tmp_path.glob('x0_step*'))
