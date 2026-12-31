@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
@@ -801,16 +802,19 @@ def test_the_image_writes_the_locks_constraints_and_verifies_them_before_the_sea
     assert json.dumps(dict(recipe["source_roots"]), sort_keys=True) in patches
 
 
-def test_the_bake_boots_the_engine_at_a_scratch_models_root_and_never_clears_the_mount(monkeypatch,
-                                                                                       tmp_path):
-    """M3: the engine is booted at the build's own scratch root, and ``/models`` is only ever read."""
+def test_the_bake_boots_the_engine_at_the_scratch_root_the_caller_named_and_keeps_it(monkeypatch,
+                                                                                      tmp_path):
+    """M3: the engine is booted at the scratch root it was given, and ``/models`` is only ever read."""
     models, scratch, baked = tmp_path / "models", tmp_path / "bake-models", tmp_path / "astrid-baked"
     models.mkdir()
+    keeper = scratch / "hunyuan_foley" / "hunyuan_foley.safetensors"
+    keeper.parent.mkdir(parents=True)
+    keeper.write_bytes(b"a checkpoint the caller left in its own scratch root")
     asked: list = []
 
     def capture(**kwargs):
         asked.append(kwargs["models_root"])
-        (scratch / "hunyuan_foley").mkdir(parents=True, exist_ok=True)
+        (scratch / "diffusion_models").mkdir(parents=True, exist_ok=True)
         return OBJECT_INFO
 
     monkeypatch.setattr(bake, "MODELS_MOUNT", str(models))
@@ -819,11 +823,14 @@ def test_the_bake_boots_the_engine_at_a_scratch_models_root_and_never_clears_the
     assert bake.main(destination=baked, models_root=scratch) == 0
     # The engine is booted at the build's own scratch root, never at the mount the Volume covers...
     assert asked == [str(scratch)]
-    # ...the mount point is left exactly as the runtime finds it, and the scratch root goes too.
+    # ...the mount point is left exactly as the runtime finds it...
     assert sorted(models.iterdir()) == []
     assert (baked / OBJECT_INFO_NAME).is_file() and (baked / MANIFEST_NAME).is_file()
-    assert not scratch.exists()
     assert models.is_dir()  # the mount point itself is the runtime's; the build never removes it
+    # ...and a directory the build did not create is still there, file for file: it is not the
+    # build's to remove, however much engine scratch is under it.
+    assert keeper.read_bytes() == b"a checkpoint the caller left in its own scratch root"
+    assert sorted(entry.name for entry in scratch.iterdir()) == ["diffusion_models", "hunyuan_foley"]
 
     # A model an operator put under the mount point is not the build's to delete: the bake refuses,
     # and the model is still there, byte for byte, when it has.
@@ -840,6 +847,95 @@ def test_the_bake_boots_the_engine_at_a_scratch_models_root_and_never_clears_the
     # The mount point is not a scratch root either: a bake pointed at it refuses before it starts.
     with pytest.raises(RuntimeError, match="is mounted over"):
         bake.scratch_models_root(models)
+
+
+def test_a_bake_with_no_scratch_root_named_removes_only_the_directory_it_made_itself(
+        monkeypatch, tmp_path):
+    """A pre-existing scratch directory — the legacy fixed path included — is never the build's."""
+    models, baked = tmp_path / "models", tmp_path / "astrid-baked"
+    models.mkdir()
+    scratch_home = tmp_path / "temp"
+    legacy = scratch_home / "astrid-bake-models"
+    legacy_keeper = legacy / "hunyuan_foley" / "hunyuan_foley.safetensors"
+    legacy_keeper.parent.mkdir(parents=True)
+    legacy_keeper.write_bytes(b"a model a previous build left behind")
+    neighbour = scratch_home / "astrid-bake-models-notes.txt"
+    neighbour.write_bytes(b"an operator note beside it")
+    asked: list = []
+
+    def capture(**kwargs):
+        root = Path(kwargs["models_root"])
+        asked.append(root)
+        # The engine creates its model folders the first time it boots, wherever it points.
+        (root / "hunyuan_foley").mkdir(parents=True, exist_ok=True)
+        return OBJECT_INFO
+
+    monkeypatch.setattr(bake, "MODELS_MOUNT", str(models))
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch_home))
+    monkeypatch.setattr(bake, "capture_object_info", capture)
+
+    assert bake.main(destination=baked) == 0
+    assert bake.main(destination=baked) == 0
+    # Every invocation boots at a scratch directory of its own making, named for the build...
+    assert len(asked) == 2 and len(set(asked)) == 2
+    assert all(root.name.startswith(bake.SCRATCH_MODELS_PREFIX) for root in asked)
+    assert all(root.parent == scratch_home for root in asked)
+    # ...and removes exactly that directory, once it is done with it.
+    assert [root.exists() for root in asked] == [False, False]
+    # The directory the build used to hard-code, and everything beside it, is not the build's.
+    assert legacy_keeper.read_bytes() == b"a model a previous build left behind"
+    assert neighbour.read_bytes() == b"an operator note beside it"
+    assert sorted(entry.name for entry in scratch_home.iterdir()) == [
+        "astrid-bake-models", "astrid-bake-models-notes.txt"]
+    assert sorted(models.iterdir()) == []
+
+
+def test_a_populated_mount_point_refuses_before_the_engine_is_booted_and_keeps_it(monkeypatch,
+                                                                                  tmp_path):
+    """The mount is proved empty first: the refusal costs no boot and changes no entry."""
+    models, baked = tmp_path / "models", tmp_path / "astrid-baked"
+    model = models / "hunyuan_foley" / "hunyuan_foley.safetensors"
+    model.parent.mkdir(parents=True)
+    model.write_bytes(b"a real model nobody asked the build to touch")
+    boots: list = []
+
+    def capture(**kwargs):
+        boots.append(kwargs)
+        return OBJECT_INFO
+
+    monkeypatch.setattr(bake, "MODELS_MOUNT", str(models))
+    monkeypatch.setattr(bake, "capture_object_info", capture)
+
+    with pytest.raises(RuntimeError, match="found hunyuan_foley inside"):
+        bake.main(destination=baked)
+
+    assert boots == []  # nothing was booted: the mount was checked before the capture began
+    assert model.read_bytes() == b"a real model nobody asked the build to touch"
+    assert sorted(entry.name for entry in models.iterdir()) == ["hunyuan_foley"]
+    assert not (baked / OBJECT_INFO_NAME).exists() and not (baked / MANIFEST_NAME).exists()
+
+
+def test_a_mount_point_written_during_the_capture_refuses_and_keeps_what_it_found(monkeypatch,
+                                                                                  tmp_path):
+    """The mount is checked again after the capture, and nothing found there is deleted."""
+    models, baked = tmp_path / "models", tmp_path / "astrid-baked"
+    models.mkdir()
+    intruder = models / "hunyuan_foley" / "hunyuan_foley.safetensors"
+
+    def capture(**kwargs):
+        # A custom node or the engine itself creating a folder under the mount the Volume covers.
+        intruder.parent.mkdir(parents=True, exist_ok=True)
+        intruder.write_bytes(b"written while the engine was up")
+        return OBJECT_INFO
+
+    monkeypatch.setattr(bake, "MODELS_MOUNT", str(models))
+    monkeypatch.setattr(bake, "capture_object_info", capture)
+
+    with pytest.raises(RuntimeError, match="found hunyuan_foley inside"):
+        bake.main(destination=baked)
+
+    assert intruder.read_bytes() == b"written while the engine was up"
+    assert sorted(entry.name for entry in models.iterdir()) == ["hunyuan_foley"]
 
 
 def test_the_worker_bundle_is_staged_from_the_admitted_files_only(tmp_path):

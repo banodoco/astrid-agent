@@ -318,18 +318,15 @@ def _bounded_commit_summary(shown, parsed):
 def _bounded_receipt(receipt, result):
     """The same authenticated receipt with the copy of the result bounded.
 
-    The receipt keeps its identity fields verbatim — they are short by
-    construction — and loses only what an oversized or unrepeatable result
-    would carry: the result itself, and any event list too long to print.
+    The receipt keeps every field exactly as Runtime sealed it — its identity,
+    and its event ids — and loses only the copy of the result, which is what
+    made the envelope too large to print. Nothing here invents, clips or counts
+    an event id: a receipt whose own event ids cannot fit the canonical output
+    cap is left out whole by :func:`_minimal_acceptance` instead.
     """
     from dataclasses import replace
 
-    clip = _BoundedJson()
-    events = list(receipt.event_ids)
-    kept = tuple(clip.text(event_id) for event_id in events[:_BOUNDED_LIST_LIMIT])
-    if len(kept) < len(events):
-        kept += (f"(+{len(events) - len(kept)} more)",)
-    return replace(receipt, result=result, event_ids=kept)
+    return replace(receipt, result=result)
 
 
 def _bounded_preview(shown, parsed):
@@ -402,7 +399,7 @@ def _minimal_preview(shown):
 
 
 def _minimal_acceptance(shown, parsed, identity, *, sealed=True):
-    """The smallest honest acceptance: the accepted identity, and its receipt if it fits."""
+    """The smallest honest acceptance: the accepted identity, and its receipt if it fits whole."""
     import shlex
     from dataclasses import replace
 
@@ -428,6 +425,10 @@ def _minimal_acceptance(shown, parsed, identity, *, sealed=True):
     receipt = None
     if sealed and isinstance(shown.receipt, CommandReceipt):
         receipt = _bounded_receipt(shown.receipt, summary)
+    if receipt is None and isinstance(shown.receipt, CommandReceipt):
+        # A receipt that arrived but cannot be printed whole is dropped entirely and the summary
+        # says so: printing part of it would mean inventing or losing an event id.
+        summary = {**summary, "receipt_omitted_due_to_size": True}
     return DomainResult.success(summary, receipt=receipt, idempotency_key=shown.idempotency_key)
 
 

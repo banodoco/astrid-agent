@@ -211,6 +211,66 @@ def test_oversized_accepted_summary_bounds_a_richly_populated_numeric_undo(capsy
     assert envelope["receipt"]["result"] == data
 
 
+def test_a_bounded_receipt_keeps_every_event_id_exactly_as_runtime_sealed_it(capsys):
+    """A receipt short enough to print keeps all seventy of its event ids, verbatim.
+
+    The bounded stand-in may drop the copy of the result, which is what made the
+    envelope too large. It may not touch the event ids: they are the receipt's own
+    evidence, and a summary that printed ``event-000``..``event-063`` plus a
+    ``(+6 more)`` entry would be reporting ids that Runtime never sealed.
+    """
+    events = [f"event-{index:03d}" for index in range(70)]
+    raw = _raw(_oversized_data())
+    raw["receipt"]["event_ids"] = events
+    shown = _commit_envelope(raw, "key-1")
+    with pytest.raises(CanonicalizationError):
+        render_envelope_json(shown)
+
+    assert _print_commit_result(shown, PARSED) == 0
+
+    text = capsys.readouterr().out
+    assert len(text.encode("utf-8")) < MAX_CANONICAL_OUTPUT_BYTES
+    envelope = json.loads(text)
+    assert envelope["ok"] is True and envelope["error"] is None
+    assert envelope["receipt"]["event_ids"] == events
+    assert len(envelope["receipt"]["event_ids"]) == 70
+    assert not [event for event in envelope["receipt"]["event_ids"] if "more)" in event]
+    assert envelope["receipt"]["receipt_id"] == "txn-1"
+    assert envelope["receipt"]["result"] == envelope["data"]
+
+
+def test_a_receipt_whose_event_ids_exceed_the_cap_is_omitted_never_truncated(capsys):
+    """Event ids too long to print whole lose the receipt, never an id.
+
+    Printing part of the list — or a ``(+N more)`` placeholder — would put ids in
+    the operator's hands that no receipt ever carried. The identity is what the
+    operator needs, and it is preserved exactly; the receipt itself is dropped,
+    and the data says why.
+    """
+    events = [f"event-{index:03d}-" + "e" * 65_500 for index in range(70)]
+    raw = _raw(_oversized_data())
+    raw["receipt"]["event_ids"] = events
+    shown = _commit_envelope(raw, "key-1")
+    with pytest.raises(CanonicalizationError):
+        render_envelope_json(shown)
+
+    assert _print_commit_result(shown, PARSED) == 0
+
+    text = capsys.readouterr().out
+    assert len(text.encode("utf-8")) < MAX_CANONICAL_OUTPUT_BYTES
+    envelope = json.loads(text)
+    assert envelope["ok"] is True and envelope["error"] is None
+    assert envelope["receipt"] is None
+    data = envelope["data"]
+    assert data["receipt_omitted_due_to_size"] is True
+    assert data["revision"] == data["accepted_revision_id"] == "rev-1"
+    assert data["publication"] == data["accepted_publication_id"] == "txn-1"
+    assert data["truncation_reason"] == "canonical_json_output_limit"
+    # Not one id survived, whole or clipped, and none was invented in their place.
+    assert "event-" not in text
+    assert "more)" not in text
+
+
 def test_bounded_summary_stays_below_the_cap_for_any_pathological_result(capsys):
     """Every text, list and mapping a summary keeps is bounded, whatever the result holds."""
     data = _oversized_data(label="L" * 6_000_000, summary="S" * 6_000_000,
