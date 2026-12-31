@@ -685,6 +685,27 @@ def _admit_generation_placement(selector, *, dry_run, client=None, project_root=
     return admitted
 
 
+def sealed_worker_pack_registry(admitted):
+    """The pack registry a sealed single-call worker can admit, or ``None`` for any other target.
+
+    A ``per_call`` machine runs exactly one operator-pinned image, so its Astrid pack inventory
+    is the built-in tree that image baked. Preparation must admit contributions from that same
+    inventory: the build commitment names every admitted provider, and a worker that never saw
+    the host's personal collection, managed sources, project root or ``ASTRID_PACKS_PATH``
+    roots cannot recompute a commitment that counted them — the paid call then dies inside the
+    container on a commitment mismatch after attestation. A lease-backed (``retained``) or
+    local target keeps the host's own inventory, which is what its machine really runs.
+    """
+    if admitted is None or admitted.contribution is None:
+        return None
+    identity = admitted.identity
+    if not isinstance(identity, Mapping) or identity.get('lifecycle') != 'per_call':
+        return None
+    from astrid.core.extensions.registry import built_in_pack_registry
+
+    return built_in_pack_registry()
+
+
 def _machine_policy(admitted, *, engine, consent, preview=False):
     from astrid.packs.generation.extensions.points.machine_protocol import (
         DEFAULT_MAX_LIFETIME_S,
@@ -2458,6 +2479,9 @@ class GenerationFacade:
         placement = admitted.placement
         is_managed_target = placement.kind == 'local'
         is_remote_target = admitted.contribution is not None
+        # A sealed single-call worker runs one pinned image; prepare against the inventory that
+        # image can admit, never the host's ambient packs (see ``sealed_worker_pack_registry``).
+        worker_pack_registry = sealed_worker_pack_registry(admitted)
         if is_remote_target and not dry_run and _preview is None:
             raise GenerationInputError("remote generation requires an admitted preview")
         if admitted.runpod and not dry_run:
@@ -2587,7 +2611,8 @@ class GenerationFacade:
                             import tempfile
 
                             _job_dirs.append(trusted_temp_path(Path(tempfile.mkdtemp(prefix='astrid-job-'))))
-                            candidate = workflow_entries.attach_hooks(candidate, candidate_inputs, _job_dirs[-1])
+                            candidate = workflow_entries.attach_hooks(candidate, candidate_inputs, _job_dirs[-1],
+                                                                    registry=worker_pack_registry)
                         if _preview is not None:
                             remote_engine = _preview["target"]["engine"]
                         elif requested_engine is not None:
@@ -2680,7 +2705,7 @@ class GenerationFacade:
                                 build_options['publish_source'] = publish_source
                             built = timed_call('workflow build', workflow_entries.build_entry,
                                 candidate, build_inputs, job_dir, check_runtime=not dry_run and not is_remote_target,
-                                **build_options)
+                                registry=worker_pack_registry, **build_options)
                             transport = build_transport(built)
                             require_asset_placement(placement.kind, (transport.lineage or {}).values())
                             if transport.build_commitment is not None:
