@@ -382,6 +382,18 @@ def _darwin_custody_channel() -> socket.socket:
     return channel
 
 
+# A frame still waiting for its newline. Never None: `null` is a complete (invalid) frame.
+_INCOMPLETE: Any = object()
+
+
+def _report_custody(message: str, *args: Any, exc_info: bool = False) -> None:
+    """Log a custody diagnostic; a failing log sink must never stop a rejection or cleanup."""
+    try:
+        logging.getLogger(__name__).warning(message, *args, exc_info=exc_info)
+    except Exception:
+        pass
+
+
 class _CustodyRefusal(PackHostBootstrapError):
     """A custody refusal carrying a fixed reason code for diagnostics."""
 
@@ -429,24 +441,30 @@ class _DarwinCustodyPeer:
         Peer bytes, paths and exception text never reach the log. The Runtime
         folds this process's stderr into its pack-host service log.
         """
-        logging.getLogger(__name__).warning(
-            "Darwin custody refused: side=agent reason=%s phase=%s buffered=%d",
-            reason, self.phase, len(self.pending))
+        _report_custody("Darwin custody refused: side=agent reason=%s phase=%s buffered=%d",
+                        reason, self.phase, len(self.pending))
         return _CustodyRefusal(message, reason=reason)
 
-    def _frame(self) -> Any | None:
-        """Consume exactly one complete frame, or None while one is partial."""
+    def _frame(self) -> Any:
+        """Consume exactly one complete frame, or ``_INCOMPLETE`` while one is partial.
+
+        Every protocol frame is a JSON array, so any other complete frame (``null``
+        included) is refused at once and can never be skipped to reach a later one.
+        """
         end = self.pending.find(b"\n")
         if (len(self.pending) if end < 0 else end) > _CUSTODY_MAX_FRAME_BYTES:
             raise self._refuse("oversize", "Runtime custody frame is oversized")
         if end < 0:
-            return None
+            return _INCOMPLETE
         line = bytes(self.pending[:end])
         del self.pending[:end + 1]
         try:
-            return json.loads(line)
+            frame = json.loads(line)
         except ValueError as exc:
             raise self._refuse("malformed_json", "Runtime custody exchange is not JSON") from exc
+        if not isinstance(frame, list):
+            raise self._refuse("invalid_frame", "Runtime custody frame is not a message")
+        return frame
 
     def receive(self, *, deadline: float | None = None) -> Any:
         """Read one framed message, serialized against every other exchange.
@@ -460,7 +478,7 @@ class _DarwinCustodyPeer:
         """
         while True:
             with self._lock:
-                if (message := self._frame()) is not None:
+                if (message := self._frame()) is not _INCOMPLETE:
                     return message
                 if deadline is not None and time.monotonic() >= deadline:
                     raise self._refuse("timeout", "Runtime custody acknowledgement timed out")
@@ -642,9 +660,8 @@ def spawn_foreground_scope(launch, argv, **kwargs):
                 setattr(process, "_astrid_darwin_peer", peer)
                 os.write(writer, b"G")
             except Exception as exc:
-                logging.getLogger(__name__).exception(
-                    "Darwin task scope gate refused for pid %s (reason=%s)", process.pid,
-                    exc.reason if isinstance(exc, _CustodyRefusal) else type(exc).__name__)
+                _report_custody("Darwin task scope gate refused for pid %s (reason=%s)", process.pid,
+                                exc.reason if isinstance(exc, _CustodyRefusal) else type(exc).__name__, exc_info=True)
             return process
         finally:
             os.close(writer)
@@ -687,9 +704,8 @@ def track_owned_helper(process: subprocess.Popen, tracked: set[subprocess.Popen]
     try:
         admit_darwin_custody_helper(process)
     except Exception as exc:
-        logging.getLogger(__name__).exception(
-            "Darwin custody admission refused for pid %s (reason=%s)", process.pid,
-            exc.reason if isinstance(exc, _CustodyRefusal) else type(exc).__name__)
+        _report_custody("Darwin custody admission refused for pid %s (reason=%s)", process.pid,
+                        exc.reason if isinstance(exc, _CustodyRefusal) else type(exc).__name__, exc_info=True)
     finally:
         with lock:
             tracked.add(process)
@@ -734,9 +750,8 @@ def _serve_darwin_custody(peer: _DarwinCustodyPeer) -> None:
     except (OSError, PackHostBootstrapError) as exc:
         # Refusals were reported where they arose; name any other cause here.
         if not isinstance(exc, _CustodyRefusal):
-            logging.getLogger(__name__).warning(
-                "Darwin custody refused: side=agent reason=%s phase=%s",
-                "io_error" if isinstance(exc, OSError) else "bootstrap", peer.phase)
+            _report_custody("Darwin custody refused: side=agent reason=%s phase=%s",
+                            "io_error" if isinstance(exc, OSError) else "bootstrap", peer.phase)
         traceback.print_exc()
     except BaseException:
         logging.getLogger(__name__).exception("Unexpected Darwin custody failure")

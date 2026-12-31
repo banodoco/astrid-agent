@@ -1164,7 +1164,7 @@ def test_foreign_or_misshapen_ack_never_settles_an_admission(wire, ack):
     peer, server = wire
     peer.phase = "running"
     server.sendall(json.dumps(ack).encode() + b"\n")
-    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="refused the custody admit"):
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="refused the custody admit|is not a message"):
         peer._await_ack("admit")
     assert not peer.admissions
 
@@ -1233,3 +1233,94 @@ def test_track_owned_helper_names_the_refusal_reason_and_still_tracks(monkeypatc
     assert process in tracked
     message = next(r.getMessage() for r in caplog.records if "admission refused" in r.getMessage())
     assert message.endswith("(reason=wrong_ack)") and "secret detail" not in message
+
+
+@pytest.mark.parametrize("junk", [b"null", b"0", b'"text"', b"{}", b"true"])
+def test_a_complete_non_message_frame_is_refused_not_skipped_to_a_valid_ack(wire, junk):
+    peer, server = wire
+    peer.phase = "running"
+    ack = json.dumps(["ack", ATTEMPT, "admit"]).encode()
+    server.sendall(junk + b"\n" + ack + b"\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer._await_ack("admit")
+    assert caught.value.reason == "invalid_frame"
+    # The exchange ended; the valid ACK behind the invalid frame settled nothing.
+    assert peer.phase == "failed" and not peer.admissions
+    assert peer.receive(deadline=_soon()) == json.loads(ack)
+    _nothing_sent(server)
+
+
+def test_admission_is_not_settled_by_a_valid_ack_behind_a_null_frame(wire):
+    peer, server = wire
+    peer.phase = "running"
+    server.sendall(b"null\n" + json.dumps(["ack", ATTEMPT, "admit"]).encode() + b"\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer.admit(4242, os.getpid(), 17, 0, process=SimpleNamespace(pid=4242, returncode=None))
+    assert caught.value.reason == "invalid_frame"
+    assert not peer.admissions and not peer._children and peer.phase == "failed"
+
+
+def test_serve_refuses_a_null_frame_before_a_valid_freeze(wire):
+    peer, server = wire
+    peer.phase = "running"
+    server.sendall(b"null\n" + json.dumps(["freeze", ATTEMPT, NONCE, peer.digest]).encode() + b"\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer.serve()
+    assert caught.value.reason == "invalid_frame"
+    assert peer.phase == "running" and peer.nonce is None
+    _nothing_sent(server)
+
+
+class _ExplodingHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        raise RuntimeError("sink exploded")
+
+
+@pytest.fixture
+def failing_log_sink():
+    logger = logging.getLogger(host_bootstrap.__name__)
+    handler = _ExplodingHandler(level=logging.DEBUG)
+    logger.addHandler(handler)
+    previous, logger.level = logger.level, logging.DEBUG
+    yield
+    logger.removeHandler(handler)
+    logger.level = previous
+
+
+def test_a_failing_log_sink_cannot_prevent_a_refusal(wire, failing_log_sink):
+    peer, server = wire
+    server.sendall(b"null\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer.receive(deadline=_soon())
+    assert caught.value.reason == "invalid_frame"
+    server.sendall(json.dumps(["ack", ATTEMPT, "bind"]).encode() + b"\n")
+    peer.phase = "running"
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as late:
+        peer._await_ack("admit")
+    assert late.value.reason == "wrong_ack" and peer.phase == "failed"
+    _nothing_sent(server)
+
+
+def test_a_failing_log_sink_still_tracks_the_helper_and_ends_the_serve_thread(monkeypatch, failing_log_sink):
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait(timeout=10)
+
+    def refuse(_process):
+        raise host_bootstrap._CustodyRefusal("refused", reason="wrong_ack")
+
+    monkeypatch.setattr(host_bootstrap, "admit_darwin_custody_helper", refuse)
+    tracked: set = set()
+    host_bootstrap.track_owned_helper(process, tracked, threading.Lock())
+    assert process in tracked
+
+    exits: list[int] = []
+    monkeypatch.setattr(host_bootstrap.os, "_exit", exits.append)
+
+    class _Peer:
+        phase = "running"
+
+        def serve(self) -> int:
+            raise BrokenPipeError("gone")
+
+    host_bootstrap._serve_darwin_custody(_Peer())
+    assert exits == [1]
