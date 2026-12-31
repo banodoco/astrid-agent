@@ -455,9 +455,17 @@ def test_stage_profile_points_to_candidate_service_declaration(tmp_path, monkeyp
     def installed_root(python, _env):
         root = next(product_root.iterdir()) / 'py' / 'Lib' / 'site-packages'
         root.mkdir(parents=True, exist_ok=True)
-        schema = root / 'astrid/core/timeline/schema/timeline-config.schema.json'
-        schema.parent.mkdir(parents=True, exist_ok=True)
-        schema.write_bytes((Path(__file__).parents[1] / 'astrid/core/timeline/schema/timeline-config.schema.json').read_bytes())
+        from astrid.core.rendering import _local_schema
+
+        checkout = Path(__file__).parents[1]
+        # The wheel carries the schema, its reader modules and the Runtime lock under astrid/resources.
+        for relative in (_local_schema.SCHEMA_RELATIVE_PATH, *_local_schema.READER_INPUTS):
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((checkout / relative).read_bytes())
+        lock = root / 'astrid/resources/runtime.lock.json'
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_bytes((checkout / 'runtime.lock.json').read_bytes())
         return root
 
     monkeypatch.setattr(backend, '_installed_product_root', installed_root)
