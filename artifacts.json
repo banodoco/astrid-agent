@@ -72,7 +72,7 @@
     "astrid/packs/rendering/ui/transcript/TranscriptPanel.tsx": "sha256:2f315298851f579bce16c9a72253d1df37c0f772e05833d5f151f6d5c034dea4",
     "astrid/packs/rendering/ui/transcript/extension.tsx": "sha256:870ef0dadec02b41246161fdd74653756a26fc5d53c4458d7221af67202bee1e",
     "astrid/packs/rendering/ui/video-editor/entry.json": "sha256:ae53de8e3eb3b8fe6157a18f7bdaabda7d0f6886a120f45482e05c982a6523b0",
-    "astrid/packs/threejs_worlds/pack.yaml": "sha256:90ac348191a0d0734a4417550dc363bfb2481c46eefaaafcc10dc4d1338693ec",
+    "astrid/packs/threejs_worlds/pack.yaml": "sha256:b3fcf1ac3ddc34fcdb2dfa7ea76d35d324fd2ad66883b5b24752ce083d2676cd",
     "astrid/packs/threejs_worlds/ui/threejs-live-editor/SceneSurface.tsx": "sha256:92a4d6d12f9c5793f343207775c48517a2e63b7b89595b07409127fbd30705d2",
     "astrid/packs/threejs_worlds/ui/threejs-live-editor/authoring.ts": "sha256:48e1603ce9a3b0ebebe8ef554d37834dc2e2f1b1dcb8b5d8a6b6f329d5d37264",
     "astrid/packs/threejs_worlds/ui/threejs-live-editor/diagnostics.ts": "sha256:012c8d739dfddf33742e0479a19a59d0a1f1b7e618e1e3948a049b962080a022",
@@ -116,5 +116,5 @@
     "schemas/public-boundary/fixtures/redaction.json": "sha256:d827821a8b1c1bd9b50fa695550deeb770175e283b9949635d1c85ee03bece46"
   },
   "producer": "astrid-agent",
-  "version": "sha256:5171eae270e8db8c74e67b87a77fcb00f425d10fa25ea68888da793fe2c0895c"
+  "version": "sha256:e5007c3b6f687b96271c4a8bf5341d822cb573e6df8bdedbf634767da65e5627"
 }
