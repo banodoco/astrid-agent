@@ -149,15 +149,19 @@ class ThreeJsRunner(ClipRunner):
         from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
 
         # Withdrawn capture is refused here too, before any cache identity or capture.
+        owners = []
         for clip in window.window.clips:
             window.lookup.world_claim(clip)
+            owners.append(window.lookup.world_owner(clip))
 
         def capture(workspace: Path) -> Path:
             backend = window.render_window or threejs.render_window
             return backend(window.request, window.sub_timeline, workspace=workspace, config=window.config)
 
         return nullcontext(
-            _CapturedWindow(_cache_identity(window, self.id, threejs.renderer_digest), capture)
+            _CapturedWindow(
+                _cache_identity(window, self.id, lambda: threejs.cache_identity(owners[0])), capture,
+            )
         )
 
 

@@ -505,16 +505,21 @@ class _ElementLookup:
         self.renderers = ClipRendererRegistry()
         self._worlds: tuple[WorldsOwner | None] | None = None
 
-    def world_claim(self, clip: Mapping[str, Any]) -> ClipRendererClaim:
-        """The live-scene capture claim, bound only while its declaring pack is admitted and enabled.
+    def world_owner(self, clip: Mapping[str, Any]) -> WorldsOwner:
+        """The admitted, enabled pack that captures worlds; resolved once per lookup.
 
-        Resolved when the first world clip asks, once per lookup; a plain 2D film
-        never reads pack inventory. A missing owner refuses with restore guidance.
+        A plain 2D film never reads pack inventory. A missing owner refuses with
+        restore guidance.
         """
         if self._worlds is None:
             self._worlds = (worlds_owner(),)
         owner = require_worlds([clip], owner=self._worlds[0])
         assert owner is not None
+        return owner
+
+    def world_claim(self, clip: Mapping[str, Any]) -> ClipRendererClaim:
+        """The live-scene capture claim, bound only while its declaring pack is admitted and enabled."""
+        owner = self.world_owner(clip)
         try:
             return self.renderers.resolve(owner.runner)
         except RendererRegistryError:

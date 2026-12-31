@@ -14,7 +14,7 @@ from typing import Any
 
 from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
 from astrid.core.rendering.registry import ClipRendererClaim
-from astrid.core.rendering.worlds import LIVE_SCENE_CLIP_TYPE
+from astrid.core.rendering.worlds import BUNDLE_SURFACE_SOURCE, LIVE_SCENE_CLIP_TYPE, WorldsOwner
 from astrid.packs.rendering.shared.live_scenes.package import validate_package
 
 CLIP_TYPE = LIVE_SCENE_CLIP_TYPE
@@ -31,16 +31,46 @@ def source_digest(clip: Mapping[str, Any]) -> str:
 
 
 def renderer_digest() -> str:
-    """Bind capture, composition and imported world runtime source to the cache."""
+    """Bind capture, composition and the world surface the bundle imports to the cache."""
     from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
     from astrid.packs.rendering.rendering.renderers.threejs import run
 
+    project = run.resolve_remotion_project_dir()
     identity = [
         run.BACKEND_VERSION,
         run.THREE_VERSION,
-        elements.renderer_digest(run.resolve_remotion_project_dir(), run.THREE_COMPOSITION_ID),
+        elements.renderer_digest(project, run.THREE_COMPOSITION_ID),
         elements.element_source_digest(Path(run.__file__).parent),
+        surface_source_digest(project),
     ]
+    return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+
+
+def surface_source_digest(project_dir: Path) -> str:
+    """Bytes of the world surface and runtime the capture bundle imports.
+
+    The bundle resolves them beside the Remotion project, not from the checkout
+    that executes this code, so a different project or an updated surface there
+    must never reuse frames drawn from the old one.
+    """
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
+
+    source = Path(project_dir).resolve().parent / BUNDLE_SURFACE_SOURCE
+    return elements._tree_digest(source) if source.is_dir() else "missing"
+
+
+def producer_digest(owner: WorldsOwner) -> str:
+    """Identity of the admitted pack that declared this capture: its id, runner and surface source."""
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
+
+    surface_root = owner.root / Path(owner.surface).parent
+    identity = [owner.pack_id, owner.runner, owner.surface, elements._tree_digest(surface_root)]
+    return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+
+
+def cache_identity(owner: WorldsOwner) -> str:
+    """The capture's renderer contribution to a window's cache key."""
+    identity = [renderer_digest(), producer_digest(owner)]
     return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
 

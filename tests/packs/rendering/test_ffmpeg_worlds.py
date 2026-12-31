@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +12,7 @@ import pytest
 
 from astrid.core.execution.host_render_support import _remotion_selected, _route_omitted_selector
 from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
+from astrid.core.rendering.worlds import BUNDLE_SURFACE_SOURCE
 from astrid.core.rendering.routing import choose_renderer, remotion_requirements
 from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
 from astrid.packs.rendering.rendering.renderers.ffmpeg import run as ffmpeg
@@ -261,6 +263,88 @@ def test_world_capture_digest_covers_composition_and_threejs_tree(tmp_path, monk
     composition.write_text("first composition")
     capture.write_text("second capture")
     assert worlds.renderer_digest() != initial
+
+
+def _surface_tree(root: Path, relative: str, *, surface="surface one", runtime="runtime one") -> Path:
+    source = root / relative
+    source.mkdir(parents=True, exist_ok=True)
+    (source / "SceneSurface.tsx").write_text(surface)
+    (source / "runtime.ts").write_text(runtime)
+    return source
+
+
+def test_world_frames_follow_selected_surface_runtime_and_admitted_producer(tmp_path, monkeypatch):
+    from astrid.core.rendering import worlds as ownership
+
+    timeline = _timeline()
+    calls = []
+    projects = {name: tmp_path / name / "remotion" for name in ("a", "b")}
+    for name, project in projects.items():
+        (project / "src").mkdir(parents=True)
+        _surface_tree(project.parent, BUNDLE_SURFACE_SOURCE)
+    selected = ["a"]
+    producer = tmp_path / "producer"
+    producer_surface = _surface_tree(producer, "ui/threejs-live-editor", surface="owner surface")
+    owners = [ownership.WorldsOwner("threejs_worlds", producer, "threejs",
+                                    "ui/threejs-live-editor/SceneSurface.tsx")]
+    monkeypatch.setattr(elements, "cache_root", lambda: tmp_path / "cache")
+    monkeypatch.setattr(elements, "worlds_owner", lambda: owners[0])
+    monkeypatch.setattr(threejs, "resolve_remotion_project_dir", lambda: projects[selected[0]])
+
+    def capture(request, sub, *, workspace, config):
+        calls.append(sub)
+        workspace.mkdir(parents=True, exist_ok=True)
+        output = workspace / "window.mov"
+        output.write_bytes(b"world")
+        return output
+
+    monkeypatch.setattr(worlds, "render_window", capture)
+
+    def resolve():
+        request = _request(tmp_path, timeline)
+        return elements.resolve_element_clips(request, workspace=tmp_path / "work", timeline_data=timeline,
+                                              assets={"assets": {}}, config={})[-1][0]
+
+    first = resolve()
+    assert not first["cache_hit"]
+    warm = resolve()
+    assert warm["cache_hit"] and warm["cache_key"] == first["cache_key"] and len(calls) == 1
+
+    def changed(edit):
+        edit()
+        row = resolve()
+        assert not row["cache_hit"] and row["cache_key"] != first["cache_key"], "changed input reused a frame"
+        return row
+
+    def restore(path, text):
+        path.write_text(text)
+        row = resolve()
+        assert row["cache_hit"] and row["cache_key"] == first["cache_key"]
+
+    imported = projects["a"].parent / BUNDLE_SURFACE_SOURCE
+    changed(lambda: (imported / "runtime.ts").write_text("runtime two"))
+    restore(imported / "runtime.ts", "runtime one")
+    changed(lambda: (imported / "SceneSurface.tsx").write_text("surface two"))
+    restore(imported / "SceneSurface.tsx", "surface one")
+    changed(lambda: (producer_surface / "runtime.ts").write_text("runtime two"))
+    restore(producer_surface / "runtime.ts", "runtime one")
+    # A second root with identical bytes shares frames; different bytes do not.
+    selected[0] = "b"
+    row = resolve()
+    assert row["cache_hit"] and row["cache_key"] == first["cache_key"]
+    (projects["b"].parent / BUNDLE_SURFACE_SOURCE / "runtime.ts").write_text("other")
+    assert resolve()["cache_key"] != first["cache_key"]
+    selected[0] = "a"
+    assert resolve()["cache_hit"]
+    captured = len(calls)
+    # The imported surface vanishing from the project changes the frame identity too.
+    changed(lambda: shutil.rmtree(imported))
+    assert len(calls) == captured + 1
+    # Without an admitted producer nothing is looked up or captured.
+    owners[0] = None
+    with pytest.raises(ValueError, match=r"no capture owner.*Restore"):
+        resolve()
+    assert len(calls) == captured + 1
 
 
 def test_python_only_film_renders_without_remotion(tmp_path, monkeypatch, pack):
