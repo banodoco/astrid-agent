@@ -498,7 +498,7 @@ describe('lens view', () => {
       const s = await openScene();
       click(lensButton());
       await settle();
-      click(find(SETUP).querySelector('input[aria-label="Voice only"]')!);
+      click(find(SETUP).querySelector<HTMLElement>('input[aria-label="Voice only"]')!);
       await settle();
       click(byText('button', 'Turn on microphone'));
       await waitFor(() => phase(s) === 'preview', 'the microphone');

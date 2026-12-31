@@ -223,7 +223,7 @@ export function LensStage({
   readonly cardKey: string;
   readonly label: string;
   readonly testId: string;
-  readonly areaRef: RefObject<HTMLDivElement | null>;
+  readonly areaRef: RefObject<HTMLDivElement>;
   readonly onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   /** Status and buttons for the bottom bar, ahead of the picture's own. */
   readonly bar: ReactNode | null;
