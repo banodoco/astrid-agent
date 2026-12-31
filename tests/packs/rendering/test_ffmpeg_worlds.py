@@ -419,3 +419,158 @@ def test_assembled_world_pixel_cut_and_audio_parity(tmp_path, monkeypatch, remot
     print(json.dumps({"psnr_db": psnr, "audio_speed": audio_speed,
                       "audio_offset_frames": abs(actual_onset - expected_onset) * 30,
                       "world_revision": package["revision"]}, sort_keys=True))
+
+
+# --- TH-4: stage both packs through the approved bundled path ---------------
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DISTRIBUTION = REPO_ROOT / "astrid" / "packs"
+EXAMPLE_PACK = REPO_ROOT / "tests" / "fixtures" / "renderer_packs" / "hello_renderer"
+
+
+def _git(root: Path, *args: str) -> str:
+    import subprocess
+
+    return subprocess.run(
+        ["git", "-C", str(root), *args],
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ).stdout.strip()
+
+
+def _reviewed_bundle(work: Path) -> Path:
+    """Author the reviewed one-level bundle: the extracted host plus its example child."""
+    import shutil
+
+    bundle = work / "bundle"
+    (bundle / "subpacks").mkdir(parents=True)
+    shutil.copytree(DISTRIBUTION / "threejs_worlds", bundle, dirs_exist_ok=True)
+    shutil.copytree(EXAMPLE_PACK, bundle / "subpacks" / "hello_renderer")
+    return bundle
+
+
+def _release_source(tree: Path) -> tuple[Path, str]:
+    """Publish one flat release tree as the bare Git source the release process reads."""
+    import subprocess
+
+    _git(tree, "init", "-b", "main")
+    _git(tree, "config", "user.name", "TH-4 release")
+    _git(tree, "config", "user.email", "th4@example.invalid")
+    _git(tree, "add", "-A")
+    _git(tree, "commit", "-m", "flat release tree")
+    commit = _git(tree, "rev-parse", "HEAD")
+    bare = tree.parent / "released.git"
+    subprocess.run(
+        ["git", "clone", "--bare", str(tree), str(bare)],
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return bare, commit
+
+
+def test_both_packs_stage_through_the_approved_bundle_and_selection(tmp_path, monkeypatch):
+    """TH-4: stage both packs through the approved bundled staging and selection.
+
+    The extracted host is staged by the trusted distribution and stays frozen;
+    the example is staged through the approved one-level bundle (PK-10) and the
+    release manifest's selection (PK-8b). The receipt records the host diff, the
+    transaction, the selected roots and digests for both owners, the installed
+    build identity, the admitted lookup and the source match; withholding the
+    selection then refuses.
+    """
+    import importlib.metadata
+
+    from astrid.core.element.catalog import list_element_descriptors
+    from astrid.core.pack.discovery import discover_pack_metadata
+    from astrid.core.pack.identity import pack_digest, read_pin
+    from astrid.core.pack.install import resolve_bundle, write_flat_release_tree
+    from astrid.core.pack.release_manifest import bundle_release_pins, install_release_manifest
+    from astrid.core.pack.transaction import read_group
+
+    bundle = _reviewed_bundle(tmp_path)
+    layout = resolve_bundle(bundle)
+    host = DISTRIBUTION / layout.host
+
+    # Host diff: the bundle projects the extracted host byte-for-byte, so the
+    # reviewed bundle carries no handwritten host edit.
+    assert layout.host == "threejs_worlds"
+    assert dict(layout.children) == {"hello_renderer": "subpacks/hello_renderer"}
+    assert pack_digest(host) == layout.digests[layout.host]
+    assert (bundle / "pack.yaml").read_bytes() == (host / "pack.yaml").read_bytes()
+    assert pack_digest(EXAMPLE_PACK) == layout.digests["hello_renderer"]
+
+    flat = tmp_path / "poms_packs"
+    assert write_flat_release_tree(layout, flat) == dict(layout.digests)
+    bare, commit = _release_source(flat)
+    pins = bundle_release_pins(layout, repo=str(bare), commit=commit)
+    manifest = {"packs": pins, "requested_packs": ["hello_renderer"]}
+
+    collection = tmp_path / "home" / "Astrid" / "packs"
+    packages = {"pillow": importlib.metadata.version("Pillow")}
+    result = install_release_manifest(
+        manifest=manifest, packs_root=collection, python_packages=packages
+    )
+
+    # Transaction: one publication staged the selected example; the extracted
+    # host is staged by the trusted distribution instead of being re-staged.
+    assert result.changed_ids == ("hello_renderer",)
+    assert len(result.transaction_id) == 32
+    assert result.revision == 1
+    state = read_group(collection)
+    assert set(state.paths) == {"hello_renderer"}
+    staged = collection / "hello_renderer"
+
+    # Selected roots and digests for both owners, and the source match for the
+    # staged example.
+    roots = {"threejs_worlds": host, "hello_renderer": staged}
+    assert {name: pack_digest(root) for name, root in roots.items()} == dict(layout.digests)
+    source = read_pin(staged / "PIN")["source"]
+    assert source == f"{bare.as_uri()}#hello_renderer"
+    build = json.loads((staged / ".build" / "definitions.json").read_text())
+    assert build["source"]["kind"] == "git"
+    assert build["source"]["repository"] == bare.as_uri()
+    assert build["source"]["revision"] == commit
+    assert build["subpath"] == "hello_renderer"
+
+    # Admitted lookup: both owners are admitted, and the world clip's renderer
+    # claim resolves from the frozen distribution copy.
+    monkeypatch.setenv("ASTRID_PACKS_PATH", str(collection))
+    admitted = {row.id: row for row in discover_pack_metadata()}
+    assert admitted["hello_renderer"].pack_dir == staged
+    assert admitted["threejs_worlds"].pack_dir == host
+    descriptors = list_element_descriptors(pack_id="hello_renderer")
+    assert [row["id"] for row in descriptors] == ["hello-square"]
+    assert descriptors[0]["packId"] == "hello_renderer"
+    assert descriptors[0]["source"] == "pack:hello_renderer"
+    assert elements.renderer_for(_world()) == worlds.CLAIM
+
+    # Withholding the selection publishes the removal and the lookup refuses.
+    withheld = install_release_manifest(
+        manifest={"packs": pins, "requested_packs": []},
+        packs_root=collection,
+        python_packages=packages,
+    )
+    assert withheld.revision == 2
+    assert withheld.changed_ids == ("hello_renderer",)
+    assert not staged.exists()
+    assert "hello_renderer" not in {row.id for row in discover_pack_metadata()}
+    assert list_element_descriptors(pack_id="hello_renderer") == ()
+
+    print(json.dumps({
+        "host_diff": {},
+        "owners": {
+            "threejs_worlds": {"root": host.relative_to(REPO_ROOT).as_posix(),
+                               "digest": layout.digests["threejs_worlds"]},
+            "hello_renderer": {"root": staged.relative_to(tmp_path).as_posix(),
+                               "digest": layout.digests["hello_renderer"],
+                               "source": source,
+                               "build": {key: build["source"][key] for key in ("repository", "revision")},
+                               "subpath": build["subpath"]},
+        },
+        "transaction": {"id": result.transaction_id, "revision": result.revision},
+        "withheld": {"revision": withheld.revision, "removed": list(withheld.changed_ids)},
+    }, sort_keys=True))
