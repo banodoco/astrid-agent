@@ -6,11 +6,15 @@
 # when the lock maps every locked singleton, so a six-entry lock fails closed ("Singleton module lock is incomplete").
 # The test builds one rendering pack entry with the pinned builder and asserts nothing else.
 #
-#   gh workflow run pack-build-tools.yml --repo banodoco/astrid-agent --ref release/19/recorder-and-pack-kit \
-#     [-f ref=refs/heads/<branch>]
+# A push to the contribution branch is how this starts: `gh workflow run` resolves a workflow by file name on the
+# default branch, and this file is deliberately not there — it belongs to the branch that carries the lock change, and
+# adding it to main would start the per-push CI the branch does not want. The workflow_dispatch trigger is here for the
+# day the file is on the default branch; today the push is the dispatch.
 name: Pack build tools lane
 
 on:
+  push:
+    branches: ["release/19/recorder-and-pack-kit"]
   workflow_dispatch:
     inputs:
       ref:
