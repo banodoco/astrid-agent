@@ -22,6 +22,36 @@ def prepared_records(plan, *, undo_of, restored_from):
     return records
 
 
+def private_capture_is_unnecessary(prepared, base, replay_bindings):
+    """Whether Runtime accepts and replays this exact batch without the capture.
+
+    Runtime demands the proof (``timeline_commit_auth.sequential_proof_required``)
+    only for an input binding whose *physical* image is a shot or internal revision
+    outside the evaluated head. The physical image decides, never the logical
+    address: a ``timeline`` scope or an occurrence row bound to the parent image is
+    a parent dependency. The gate stays wider than Runtime's demand and keeps the
+    proof for a moved head, a replay binding, an inverse or restore, a staged
+    materialization, and any shot or internal image in any command and phase. A
+    binding without a physical image names a logical shot, so it keeps it too.
+
+    Without the capture Runtime projects each step's output from the recorded
+    effects alone. A step before the last that leaves the parent untouched records
+    no output pin, so only the capture can authenticate that boundary.
+    """
+    records = prepared['records']
+    if (replay_bindings or prepared['expected_head'] != base or records.get('undo_of')
+            or records.get('undo_steps') or records.get('restored_from') is not None):
+        return False
+    pinned_steps = set()
+    for record in records['commands']:
+        for binding in record['bindings']:
+            if binding['key'] == 'commit.materialization' or binding.get('physical_ref') != 'parent':
+                return False
+            if binding['key'] == 'commit.effect' and binding['boundary']['side'] == 'after':
+                pinned_steps.add(binding['step_id'])
+    return all(step['id'] in pinned_steps for step in records['steps'][:-1])
+
+
 def capture_sequential_execution(port, context, original, plan, replay_bindings, prepared):
     """Carry generated original/landing execution to the request-scoped port."""
     from ._command_state import CommandError
@@ -45,6 +75,8 @@ def capture_sequential_execution(port, context, original, plan, replay_bindings,
         if required:
             raise CommandError('Runtime port cannot authenticate original sequential execution',
                                kind='sequential_proof_unavailable')
+        return
+    if private_capture_is_unnecessary(prepared, base, replay_bindings):
         return
 
     def source(value):

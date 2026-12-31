@@ -131,6 +131,7 @@ def test_mounted_source_enters_only_its_consuming_output(mounted_pack, monkeypat
     from runtime_protocol.timeline_commit_port import RequestCommitPort
 
     from astrid.core.element import project_packs
+    from astrid.sdk.timeline import _commit_preview
     from astrid.sdk.timeline._command_state import State
     from astrid.sdk.timeline.commit import _digest, create_runtime_commit_service
 
@@ -173,6 +174,9 @@ def test_mounted_source_enters_only_its_consuming_output(mounted_pack, monkeypat
         return deliver(port, packet)
 
     with monkeypatch.context() as injected:
+        # Runtime needs no capture for this same-head parent batch, but still
+        # authenticates every boundary of one that is carried.
+        injected.setattr(_commit_preview, 'private_capture_is_unnecessary', lambda *args: False)
         injected.setattr(RequestCommitPort, 'capture_sequential_execution', receive)
         if damage is not None:
             with pytest.raises(RuntimeErrorBase):
