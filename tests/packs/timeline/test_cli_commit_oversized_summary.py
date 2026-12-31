@@ -133,6 +133,84 @@ def test_oversized_refusal_keeps_its_own_outcome(capsys):
     assert "durable" not in json.dumps(envelope)
 
 
+def test_oversized_refusal_bounds_a_near_cap_mapping_key_and_message(capsys):
+    """A key too long to write out cannot push a bounded refusal past the cap."""
+    details = {"k" * (MAX_CANONICAL_OUTPUT_BYTES - 512): "v"}
+    error = ErrorObject("validation_error", "the field is wrong. " * 100_000, details)
+    shown = DomainResult.failure(error, idempotency_key="key-1")
+    with pytest.raises(CanonicalizationError):
+        render_envelope_json(shown)
+
+    assert _print_commit_result(shown, PARSED) == 1
+
+    text = capsys.readouterr().out
+    assert 0 < len(text.encode("utf-8")) < MAX_CANONICAL_OUTPUT_BYTES
+    envelope = json.loads(text)
+    assert envelope["ok"] is False and envelope["data"] is None
+    assert envelope["error"]["code"] == "validation_error"
+    assert envelope["error"]["message"].startswith("the field is wrong.")
+    assert len(envelope["error"]["message"]) <= 4096
+    assert all(len(key) <= 4096 for key in envelope["error"]["details"])
+    assert "v" in envelope["error"]["details"].values()
+
+
+def test_oversized_refusal_bounds_a_richly_populated_numeric_container(capsys):
+    """Numbers are charged like texts, so a refusal full of wide integers still prints.
+
+    This is a guard rather than a red case: ``ErrorObject`` itself refuses details
+    whose canonical form exceeds the cap, so a refusal can only reach the encoder
+    through its key and message overhead — proven by the key case above — while the
+    numbers it may carry are bounded here and by ``_renders_within_cap``.
+    """
+    wide = 10 ** 4_000
+    details = {f"n{index}": [wide] * 8 for index in range(48)}
+    error = ErrorObject("conflict", "these numbers belong to another timeline. " * 20_000, details)
+    shown = DomainResult.failure(error, idempotency_key="key-1")
+
+    assert _print_commit_result(shown, PARSED) == 1
+
+    text = capsys.readouterr().out
+    assert 0 < len(text.encode("utf-8")) < MAX_CANONICAL_OUTPUT_BYTES
+    envelope = json.loads(text)
+    assert envelope["ok"] is False and envelope["data"] is None
+    assert envelope["error"]["code"] == "conflict"
+    assert "these numbers belong to another timeline." in envelope["error"]["message"]
+    assert envelope["error"]["details"]["n0"][0] == wide
+    assert len(envelope["error"]["details"]["n0"]) == 8
+    assert "durable" not in json.dumps(envelope)
+
+
+def test_oversized_accepted_summary_bounds_a_richly_populated_numeric_undo(capsys):
+    """Numbers, keys and container structure are charged too, not only texts.
+
+    The accepted summary is the one bounded stand-in that copies a container it
+    cannot predict — ``undo`` — so a grid of wide integers there has to be
+    bounded by the same budget that bounds a long label.
+    """
+    wide = 10 ** 4_000
+    grid = {f"row{index}": [wide] * 64 for index in range(64)}
+    shown = _commit_envelope(_raw(_oversized_data(undo={"publications": grid, "steps": grid})), "key-1")
+    with pytest.raises(CanonicalizationError):
+        render_envelope_json(shown)
+
+    assert _print_commit_result(shown, PARSED) == 0
+
+    text = capsys.readouterr().out
+    assert 0 < len(text.encode("utf-8")) < MAX_CANONICAL_OUTPUT_BYTES
+    envelope = json.loads(text)
+    assert envelope["ok"] is True and envelope["error"] is None
+    data = envelope["data"]
+    assert data["revision"] == "rev-1" and data["publication"] == "txn-1"
+    assert data["history_command"].endswith("--json")
+    # The budget runs out inside the first row: what it kept is exact, what it
+    # dropped is counted in place.
+    publications = data["undo"]["publications"]
+    assert set(publications) == {"row0", "..."}
+    assert publications["row0"][0] == wide
+    assert publications["row0"][-1].endswith("more)")
+    assert envelope["receipt"]["result"] == data
+
+
 def test_bounded_summary_stays_below_the_cap_for_any_pathological_result(capsys):
     """Every text, list and mapping a summary keeps is bounded, whatever the result holds."""
     data = _oversized_data(label="L" * 6_000_000, summary="S" * 6_000_000,

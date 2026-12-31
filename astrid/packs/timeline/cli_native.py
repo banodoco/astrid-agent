@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 import sys
 from collections.abc import Mapping
@@ -146,12 +147,18 @@ class _BoundedJson:
     """Clip one Runtime value into a fixed character budget, marking every cut.
 
     A bounded rendering has to be smaller than the canonical output cap by
-    construction, whatever the result holds: a long label, a long summary, an
-    identity list, or nested refusal details.
+    construction, whatever the result holds: a long label, a long summary, a
+    key or a number too wide to write out, a richly populated container, or
+    nested refusal details. Every character the JSON encoder will write is
+    charged, and ``_bounded_result`` still refuses to return anything the
+    encoder itself reckons over the cap.
     """
 
     def __init__(self, characters: int = _BOUNDED_TOTAL_CHARS):
         self.remaining = characters
+
+    def charge(self, characters: int) -> None:
+        self.remaining -= characters
 
     def value(self, value):
         if isinstance(value, str):
@@ -160,40 +167,70 @@ class _BoundedJson:
             return self.mapping(value)
         if isinstance(value, (list, tuple)):
             return self.sequence(value)
-        if value is None or isinstance(value, (bool, int, float)):
-            return value
-        return self.text(str(value))
+        return self.scalar(value)
 
     def text(self, value: str) -> str:
         keep = max(min(self.remaining, _BOUNDED_TEXT_LIMIT), 0)
-        self.remaining -= min(len(value), keep)
         if len(value) <= keep:
+            self.charge(len(value))
             return value
         marker = f"...(+{len(value) - keep} chars)"
-        if keep <= len(marker):
-            return marker
-        return value[:keep - len(marker)] + marker
+        bounded = marker if keep <= len(marker) else value[:keep - len(marker)] + marker
+        self.charge(len(bounded))
+        return bounded
+
+    def scalar(self, value):
+        """One JSON scalar, charged for its whole width or replaced by a marker."""
+        if value is None or isinstance(value, bool):
+            self.charge(5)
+            return value
+        if isinstance(value, float) and not math.isfinite(value):
+            return self.text(f"{value} (not a finite number)")
+        try:
+            rendered = json.dumps(value)
+        except (TypeError, ValueError):
+            return self.marker(value)
+        if len(rendered) > _BOUNDED_TEXT_LIMIT:
+            return self.marker(value)
+        self.charge(len(rendered))
+        return value
+
+    def marker(self, value):
+        """A short stand-in for a number too wide to write out, or no number at all."""
+        rendered = (f"(+{value.bit_length()} bit integer)" if isinstance(value, int)
+                    else f"({type(value).__name__} omitted)")
+        self.charge(len(rendered))
+        return rendered
 
     def mapping(self, value: Mapping) -> dict:
         items = list(value.items())
+        self.charge(2)
         bounded: dict = {}
         for key, item in items[:_BOUNDED_MAP_LIMIT]:
             if self.remaining <= 0:
                 break
-            bounded[str(key)] = self.value(item)
+            self.charge(4)
+            # The key is written before its value is charged, so a value that
+            # spends the whole budget can never reduce its own key to a marker.
+            name = self.text(str(key))
+            bounded[name] = self.value(item)
         if len(bounded) < len(items):
             bounded["..."] = f"(+{len(items) - len(bounded)} members)"
+            self.charge(32)
         return bounded
 
     def sequence(self, value) -> list:
         items = list(value)
+        self.charge(2)
         bounded: list = []
         for item in items[:_BOUNDED_LIST_LIMIT]:
             if self.remaining <= 0:
                 break
+            self.charge(1)
             bounded.append(self.value(item))
         if len(bounded) < len(items):
             bounded.append(f"(+{len(items) - len(bounded)} more)")
+            self.charge(32)
         return bounded
 
 
@@ -262,21 +299,37 @@ def _bounded_commit_summary(shown, parsed):
         "step_count": len(data.get("steps") or []),
         "affected_ids": affected[:_BOUNDED_SUMMARY_ID_LIMIT],
         "affected_ids_truncated": len(affected) > _BOUNDED_SUMMARY_ID_LIMIT,
-        "undo": data.get("undo"),
-        "summary": data.get("summary"),
-        "replayed": data.get("replayed"),
-        "confirmed": data.get("confirmed"),
         "show_command": data.get("show_command"),
         "history_command": shlex.join([
             "astrid", "timelines", "history", parsed.ref, "--project", parsed.project, "--json",
         ]),
+        "replayed": data.get("replayed"),
+        "confirmed": data.get("confirmed"),
+        "summary": data.get("summary"),
+        # Last, so that a payload nobody predicted is what a spent budget clips.
+        "undo": data.get("undo"),
     })
     receipt = shown.receipt
     if isinstance(receipt, CommandReceipt):
-        # The receipt keeps its authenticated identity and loses only the copy
-        # of the oversized result, so ``receipt.result == data`` still holds.
-        receipt = replace(receipt, result=summary)
+        receipt = _bounded_receipt(receipt, summary)
     return DomainResult.success(summary, receipt=receipt, idempotency_key=shown.idempotency_key)
+
+
+def _bounded_receipt(receipt, result):
+    """The same authenticated receipt with the copy of the result bounded.
+
+    The receipt keeps its identity fields verbatim — they are short by
+    construction — and loses only what an oversized or unrepeatable result
+    would carry: the result itself, and any event list too long to print.
+    """
+    from dataclasses import replace
+
+    clip = _BoundedJson()
+    events = list(receipt.event_ids)
+    kept = tuple(clip.text(event_id) for event_id in events[:_BOUNDED_LIST_LIMIT])
+    if len(kept) < len(events):
+        kept += (f"(+{len(events) - len(kept)} more)",)
+    return replace(receipt, result=result, event_ids=kept)
 
 
 def _bounded_preview(shown, parsed):
@@ -315,19 +368,102 @@ def _bounded_refusal(shown):
     details = dict(details) if isinstance(details, Mapping) else {}
     details["notice"] = _BOUNDED_REFUSAL_NOTE
     return DomainResult.failure(
-        ErrorObject(getattr(error, "code", None) or "timeline_commit_error",
-                    clip.text(str(getattr(error, "message", "") or "")), clip.value(details)),
+        ErrorObject(_error_code(error), clip.text(_error_message(error)), clip.value(details)),
         idempotency_key=shown.idempotency_key or "",
     )
 
 
+def _error_code(error):
+    return getattr(error, "code", None) or "timeline_commit_error"
+
+
+def _error_message(error):
+    return str(getattr(error, "message", "") or "") or "the command was refused"
+
+
+def _minimal_refusal(shown):
+    """The smallest honest refusal: the same code and a short message, no details."""
+    from astrid.sdk.contracts import DomainResult, ErrorObject
+
+    error = shown.error
+    message = _BoundedJson(512).text(_error_message(error))
+    return DomainResult.failure(ErrorObject(_error_code(error), message, {"notice": _BOUNDED_REFUSAL_NOTE}),
+                                idempotency_key=shown.idempotency_key or "")
+
+
+def _minimal_preview(shown):
+    """The smallest honest preview: no receipt, no publication, no revision."""
+    from astrid.sdk.contracts import DomainResult
+
+    return DomainResult.success({"status": "preview", "dry_run": True, "preview_truncated": True,
+                                 "truncation_reason": "canonical_json_output_limit",
+                                 "notice": _BOUNDED_PREVIEW_NOTE},
+                                idempotency_key=shown.idempotency_key)
+
+
+def _minimal_acceptance(shown, parsed, identity, *, sealed=True):
+    """The smallest honest acceptance: the accepted identity, and its receipt if it fits."""
+    import shlex
+    from dataclasses import replace
+
+    from astrid.core.receipts.contract import CommandReceipt
+    from astrid.sdk.contracts import DomainResult
+
+    revision, publication = identity
+    data = shown.data if isinstance(shown.data, Mapping) else {}
+    summary = {
+        "status": data.get("status"),
+        "summary_truncated": True,
+        "truncation_reason": "canonical_json_output_limit",
+        "notice": _BOUNDED_ACCEPTED_NOTE,
+        "revision": revision,
+        "publication": publication,
+        "accepted_revision_id": revision,
+        "accepted_publication_id": publication,
+        "idempotency_key": shown.idempotency_key,
+        "history_command": shlex.join([
+            "astrid", "timelines", "history", parsed.ref, "--project", parsed.project, "--json",
+        ]),
+    }
+    receipt = None
+    if sealed and isinstance(shown.receipt, CommandReceipt):
+        receipt = _bounded_receipt(shown.receipt, summary)
+    return DomainResult.success(summary, receipt=receipt, idempotency_key=shown.idempotency_key)
+
+
+def _renders_within_cap(result) -> bool:
+    """Whether one envelope still serializes under the canonical output cap."""
+    from astrid.core.cli.domain_output import render_envelope_json
+    from astrid.core.receipts.contract import CanonicalizationError
+
+    try:
+        render_envelope_json(result)
+    except (CanonicalizationError, TypeError, ValueError):
+        return False
+    return True
+
+
 def _bounded_result(shown, parsed):
-    """The bounded stand-in for one result, faithful to what actually happened."""
+    """The bounded stand-in for one result, faithful to what happened and provably small.
+
+    The faithful stand-in is tried first and the encoder has the last word: a
+    result that cannot be bounded by shape falls back to a fixed, minimal
+    envelope that keeps the same outcome — the same refusal code, the same
+    preview, or the same accepted identity.
+    """
+    identity = _accepted_identity(shown, parsed)
     if shown.ok is not True:
-        return _bounded_refusal(shown)
-    if _accepted_identity(shown, parsed) is None:
-        return _bounded_preview(shown, parsed)
-    return _bounded_commit_summary(shown, parsed)
+        candidates = [_bounded_refusal(shown), _minimal_refusal(shown)]
+    elif identity is None:
+        candidates = [_bounded_preview(shown, parsed), _minimal_preview(shown)]
+    else:
+        candidates = [_bounded_commit_summary(shown, parsed),
+                      _minimal_acceptance(shown, parsed, identity),
+                      _minimal_acceptance(shown, parsed, identity, sealed=False)]
+    for candidate in candidates:
+        if _renders_within_cap(candidate):
+            return candidate
+    return candidates[-1]
 
 
 def _print_commit_result(shown, parsed) -> int:
