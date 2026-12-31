@@ -40,6 +40,7 @@ from astrid.core.generation.baked_object_info import (
 )
 from astrid.core.generation.vibecomfy_dependency import VIBECOMFY_ENGINE_REVISION
 from astrid.packs.cloud_tools.transfer import DEFAULT_LIMITS, LimitError
+from astrid.packs.cloud_tools.transport import CallResult
 from astrid.packs.cloud_tools.worker import load_worker_manifest, verify_worker_bundle
 from tests.packs.cloud_tools.test_submit import (  # noqa: E402
     PAID_BOUNDARY,
@@ -583,8 +584,9 @@ def test_the_model_sync_is_cpu_only_and_shares_the_pinned_image_and_volume(monke
     assert sync["image"] is recorded["run_job"][0]["image"]
     assert sync["volumes"] == {"/models": module.weights}
     assert modal_worker.SYNC_FUNCTION == "sync_models"
-    # Modal addresses a function by its name, so the deployed entrypoint keeps the module's own.
-    assert recorded["run_job"][1] is module.run_job_entrypoint is not module.run_job
+    # Modal addresses a function by its name, so the deployed entrypoint *is* the module's own:
+    # a refusal wrapper published under an alias would be resolved away inside the container.
+    assert recorded["run_job"][1] is module.run_job_entrypoint is module.run_job
     assert recorded["run_job"][1].__name__ == modal_worker.JOB_FUNCTION == "run_job"
 
 
@@ -1220,6 +1222,168 @@ def test_a_refused_cpu_check_is_a_machine_error_before_any_gpu_call(setup, stub)
     with pytest.raises(MachineRunError, match="the check cannot start ComfyUI"):
         s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     assert "fu-check" in stub.maps and "fu-job" not in stub.maps
+
+
+# -- the device the container was really given, and the boundary a refusal crosses ------------------
+
+DRIVER_SAYS_L40S = "NVIDIA L40S\n"
+UUID_IN_THE_ENVIRONMENT = "GPU-0f3d9c1e-6f5a-4c1d-9b7e-2f1c8a4b6d10"
+
+
+def _probe_processes(monkeypatch, *, driver, engine=None):
+    """The container's own two processes, as the worker really runs them: the driver, then engine.
+
+    Each answer is that process's stdout, the exception it raises, or a ``(returncode, stdout)``
+    pair; ``None`` means the binary is not in the image at all.
+    """
+    seen = []
+
+    def run(argv, **options):
+        seen.append((list(argv), options))
+        answer = engine if argv[0] == modal_worker.ENGINE_PYTHON else driver
+        if isinstance(answer, BaseException):
+            raise answer
+        if isinstance(answer, tuple):
+            code, out = answer
+            return subprocess.CompletedProcess(argv, code, stdout=out, stderr="")
+        if answer is None:
+            raise FileNotFoundError(2, "No such file or directory", argv[0])
+        return subprocess.CompletedProcess(argv, 0, stdout=answer, stderr="")
+
+    monkeypatch.setattr(modal_worker.subprocess, "run", run)
+    return seen
+
+
+def _sealed_l40s_deployment(tmp_path) -> tuple[Path, dict]:
+    """One deployed image exactly as it seals itself, and the pin that approves precisely it."""
+    baked = _baked_dir(tmp_path / "astrid-baked", OBJECT_INFO)
+    identity = modal_worker.image_build_identity(modal_worker.image_recipe())
+    (baked / PurePosixPath(modal_worker.DEPLOYMENT_MANIFEST_PATH).name).write_text(
+        json.dumps({"schema": modal_worker.DEPLOYMENT_SCHEMA, "build_identity": identity}),
+        encoding="utf-8")
+    return baked, modal_worker.deployment_pin({
+        "image_id": "im-approved", "build_identity": identity,
+        "baked_manifest_sha256": _engine_seal(baked),
+        "object_info_sha256": read_baked_manifest(baked / MANIFEST_NAME)["object_info_sha256"]})
+
+
+def _pinned_job_payload(home: Path, pin: dict) -> bytes:
+    """One admitted job as the host ships it: an empty file set and the pin it is bound to."""
+    job = {"admission": {"file_sha256": {}}, modal_worker.DEPLOYMENT_PIN_KEY: pin}
+    return json.dumps({"schema": modal_worker.PAYLOAD_SCHEMA, "root": str(home),
+                       "worker_sha256": MachineJob.worker_digest(job), "job": job, "files": {}},
+                      sort_keys=True).encode("utf-8")
+
+
+def test_the_device_is_read_from_the_driver_even_when_the_scheduler_exposed_a_uuid(tmp_path, monkeypatch):
+    """#6726: an environment variable names a UUID or an index, never the card the pin prices."""
+    baked, pin = _sealed_l40s_deployment(tmp_path)
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", UUID_IN_THE_ENVIRONMENT)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    seen = _probe_processes(monkeypatch, driver=DRIVER_SAYS_L40S)
+
+    assert modal_worker.runtime_gpu_device() == "NVIDIA L40S"
+    attested = modal_worker.attest_deployment({modal_worker.DEPLOYMENT_PIN_KEY: pin}, baked_dir=baked)
+    assert attested == {"build_identity": pin["build_identity"], "gpu": "L40S",
+                        "object_info_sha256": pin["object_info_sha256"],
+                        "baked_manifest_sha256": pin["baked_manifest_sha256"]}
+    # The driver's own bounded answer is the whole detection — read once here and once inside the
+    # attestation — and the engine interpreter is never asked at all.
+    assert [(argv, options["timeout"]) for argv, options in seen] == [
+        (list(modal_worker.GPU_NAME_PROBE), 15)] * 2
+    assert modal_worker.GPU_NAME_PROBE == ("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
+    assert UUID_IN_THE_ENVIRONMENT not in json.dumps(attested)
+
+
+@pytest.mark.parametrize("driver", [
+    None,                                                # the image carries no driver at all
+    subprocess.TimeoutExpired("nvidia-smi", 15),         # a query that never answered
+    (1, "nvidia-smi: no devices were found\n"),          # a driver that failed
+    (0, ""),                                             # a driver that named nothing
+    (0, "NVIDIA L40S\nNVIDIA L40S\n"),                   # two devices: not one name, so not a pin's
+], ids=["missing", "hung", "failed", "silent", "ambiguous"])
+def test_a_driver_that_cannot_name_one_device_hands_over_to_the_engines_own_torch(driver, tmp_path,
+                                                                                  monkeypatch):
+    baked, pin = _sealed_l40s_deployment(tmp_path)
+    seen = _probe_processes(monkeypatch, driver=driver, engine=DRIVER_SAYS_L40S)
+
+    assert modal_worker.runtime_gpu_device() == "NVIDIA L40S"
+    assert modal_worker.attest_deployment({modal_worker.DEPLOYMENT_PIN_KEY: pin},
+                                         baked_dir=baked)["gpu"] == "L40S"
+    # Both probes, in order and each bounded: the read itself, then the attestation that gates the call.
+    assert [(argv, options["timeout"]) for argv, options in seen] == [
+        (list(modal_worker.GPU_NAME_PROBE), 15),
+        ([modal_worker.ENGINE_PYTHON, "-c", modal_worker.GPU_TORCH_PROBE], 30)] * 2
+
+
+def test_a_container_that_can_read_no_device_name_refuses_rather_than_naming_a_visibility_uuid(
+        tmp_path, monkeypatch):
+    """``None`` is a real value the pin must attest: no probe answered, so nothing may run."""
+    baked, pin = _sealed_l40s_deployment(tmp_path)
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", UUID_IN_THE_ENVIRONMENT)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    _probe_processes(monkeypatch, driver=(0, ""), engine=(1, "Traceback\nRuntimeError: no CUDA GPUs"))
+
+    assert modal_worker.runtime_gpu_device() is None
+    with pytest.raises(modal_worker.WorkerRefusal, match="was given no GPU, not the pinned L40S") as caught:
+        modal_worker.attest_deployment({modal_worker.DEPLOYMENT_PIN_KEY: pin}, baked_dir=baked)
+    assert UUID_IN_THE_ENVIRONMENT not in str(caught.value)
+
+
+def _refusal_that_crossed_the_rpc_boundary(tmp_path, monkeypatch) -> bytes:
+    """One placed call on the wrong card, read back from the name ``Modal`` resolves in the container."""
+    baked, pin = _sealed_l40s_deployment(tmp_path)
+    home = tmp_path / "job"
+    monkeypatch.setattr(modal_worker, "JOB_ROOT", str(home))
+    _probe_processes(monkeypatch, driver="NVIDIA H100\n")
+    # The worker's own attestation reads the image it is baked into; here that is this test's seal.
+    real_attest = modal_worker.attest_deployment
+    monkeypatch.setattr(modal_worker, "attest_deployment",
+                        lambda job, **kwargs: real_attest(job, **{"baked_dir": baked, **kwargs}))
+
+    def no_work(*args, **kwargs):  # pragma: no cover - the assertion is that it is never reached
+        raise AssertionError("no bundle staging or generation process may run on a refused call")
+
+    monkeypatch.setattr(modal_worker, "stage_worker_bundle", no_work)
+    monkeypatch.setattr(modal_worker.subprocess, "Popen", no_work)
+    entrypoint = getattr(modal_worker, modal_worker.JOB_FUNCTION)
+    assert entrypoint is modal_worker.run_job is modal_worker.run_job_entrypoint
+    envelope = entrypoint(_pinned_job_payload(home, pin))
+    assert isinstance(envelope, bytes)  # a refusal is bytes both sides parse, never a pickled class
+    assert not (home / modal_worker.BUNDLE_NAME).exists()
+    return envelope
+
+
+def test_the_deployed_name_is_the_boundary_so_a_refusal_crosses_as_the_workers_own_text(tmp_path,
+                                                                                        monkeypatch):
+    """Modal resolves ``run_job`` by module and name: the boundary must be that name itself."""
+    document = json.loads(_refusal_that_crossed_the_rpc_boundary(tmp_path, monkeypatch))
+    assert document["schema"] == modal_worker.REFUSAL_SCHEMA
+    assert document["code"] == "worker_refusal"
+    assert "was given H100, not the pinned L40S" in document["message"]
+    assert "refusing before any GPU work" in document["message"]
+
+
+def _machine_module():
+    """The shipped machine module, loaded by path the way the pack registry loads it."""
+    path = PACK / "extensions" / "generation.machine" / "machine.py"
+    spec = importlib.util.spec_from_file_location("astrid_modal_machine_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_a_refusal_that_reaches_the_machine_keeps_its_message_and_writes_no_outputs(tmp_path,
+                                                                                    monkeypatch):
+    """The host reads the worker's own words back and stages nothing from a refused call."""
+    envelope = _refusal_that_crossed_the_rpc_boundary(tmp_path, monkeypatch)
+    destination = tmp_path / "outputs"
+    destination.mkdir()
+    machine = _machine_module()
+    with pytest.raises(MachineRunError, match=re.escape("was given H100, not the pinned L40S")) as caught:
+        machine._publish(CallResult.of("fc-1", envelope), destination)
+    assert "deserializ" not in str(caught.value) and "pickle" not in str(caught.value)
+    assert list(destination.iterdir()) == []  # no output, and no manifest, was written
 
 
 # -- the image ships the package the container imports -----------------------------------------------

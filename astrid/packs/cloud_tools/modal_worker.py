@@ -897,8 +897,15 @@ def result_document(out: Path, *, process_id: int, returncode: int) -> dict[str,
             "process_id": process_id, "returncode": returncode}
 
 
+@_refusals
 def run_job(payload: bytes) -> bytes:
-    """One approved generation job as a single call."""
+    """One approved generation job as a single call.
+
+    The refusal boundary is this function itself, not an alias published beside it: Modal resolves
+    a deployed function by module and name, so the container imports ``run_job`` from this module
+    and nothing else. A wrapper registered under an alias would be resolved away inside the
+    container, and the refusal it is meant to carry would never cross.
+    """
     home = Path(JOB_ROOT)
     shutil.rmtree(home, ignore_errors=True)
     home.mkdir(parents=True)
@@ -930,6 +937,13 @@ def run_job(payload: bytes) -> bytes:
 _GPU_NAMES = ("L40S", "A100", "H100", "A10G", "A6000", "L40", "RTX 4090", "T4", "L4")
 #: The default for ``gpu_device``: detect the real device. ``None`` is a real value (no device).
 _DETECT_GPU = object()
+#: The driver's own name query: the device the container was really given, as CUDA sees it.
+GPU_NAME_PROBE = ("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
+#: The engine interpreter's query, the fallback when the driver carries no usable ``nvidia-smi``.
+GPU_TORCH_PROBE = "import torch; print(torch.cuda.get_device_name(0))"
+#: Each probe is bounded, so a hung one can never outlive the call it was meant to gate.
+GPU_NAME_PROBE_TIMEOUT_S = 15
+GPU_TORCH_PROBE_TIMEOUT_S = 30
 
 
 def _normalize_gpu(value: Any) -> str | None:
@@ -943,29 +957,42 @@ def _normalize_gpu(value: Any) -> str | None:
     return text
 
 
+def one_probe_line(output: Any) -> str | None:
+    """The single nonempty line of a probe's output, or ``None`` when it is empty or ambiguous."""
+    text = output.decode("utf-8", "replace") if isinstance(output, bytes) else str(output or "")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[0] if len(lines) == 1 else None
+
+
+def probe_gpu_name(argv: Iterable[str], timeout: float) -> str | None:
+    """One bounded probe's own answer, or ``None`` for every way a probe can fail to give one."""
+    try:
+        completed = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):  # no binary, a hang, a kill: none of these is a name
+        return None
+    if completed.returncode != 0:
+        return None
+    return one_probe_line(completed.stdout)
+
+
 def runtime_gpu_device() -> str | None:
     """The GPU device this container was really given, as the runtime reports it, or ``None``.
 
     The attestation compares this to the pin's ``build_identity.gpu``: a call placed on any other
-    device is priced by a card the pin does not carry and must not run. The CUDA runtime is asked
-    first (the driver's own answer); a container without it falls back to what the scheduler
-    exposed, which is still evidence the device is not the pinned one.
+    device is priced by a card the pin does not carry and must not run. The driver is asked first
+    (``nvidia-smi``), then the engine interpreter's torch, and each is bounded: a probe that
+    cannot answer promptly is a probe that failed, and ``None`` is a real value the pin must
+    attest, never a skipped check.
+
+    What the scheduler *exposed* is deliberately never read back. ``NVIDIA_VISIBLE_DEVICES`` and
+    ``CUDA_VISIBLE_DEVICES`` name a device by UUID or by index, and this value is compared to a
+    marketing name: an environment variable read as a name would let a container on the wrong card
+    attest the pin it was not placed on, which is the one failure this check exists to prevent.
     """
-    try:
-        import torch
-    except Exception:  # noqa: BLE001 - no torch: fall back to what the scheduler exposed
-        torch = None
-    if torch is not None:
-        try:
-            if torch.cuda.is_available():
-                return str(torch.cuda.get_device_name(0))
-        except Exception:  # noqa: BLE001 - an unusable runtime is no attestation; fall back
-            pass
-    for name in ("NVIDIA_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
-        value = os.environ.get(name, "").strip()
-        if value and value not in {"all", "void", "none"}:
-            return value.split(",")[0].strip()
-    return None
+    name = probe_gpu_name(GPU_NAME_PROBE, GPU_NAME_PROBE_TIMEOUT_S)
+    if name is not None:
+        return name
+    return probe_gpu_name([ENGINE_PYTHON, "-c", GPU_TORCH_PROBE], GPU_TORCH_PROBE_TIMEOUT_S)
 
 
 def read_deployment_manifest(baked_dir: str | Path = BAKED_DIR) -> dict[str, Any]:
@@ -1312,6 +1339,7 @@ def check_report(payload: bytes, *, baked_dir: str | Path = BAKED_DIR,
             "object_info_sha256": seal, "baked_manifest_sha256": manifest_seal}
 
 
+@_refusals
 def check_job(payload: bytes) -> bytes:
     """The CPU-only preflight: read the sealed projection and report its seal; never boot ComfyUI or reach a GPU."""
     return json.dumps(check_report(payload)).encode("utf-8")
@@ -1320,6 +1348,7 @@ def check_job(payload: bytes) -> bytes:
 # -- CPU-only model sync -------------------------------------------------------------------------
 
 
+@_refusals
 def sync_models(overlay_json: str) -> bytes:
     """The CPU-only sync of one overlay's models into the mounted models Volume.
 
@@ -1333,25 +1362,26 @@ def sync_models(overlay_json: str) -> bytes:
 
 
 #: The deployed entrypoints. See ``_refusals``: a refusal leaves the container as the versioned
-#: ``REFUSAL_SCHEMA`` JSON envelope, never as a class only this module could rebuild.
-run_job_entrypoint = _refusals(run_job)
-check_job_entrypoint = _refusals(check_job)
-sync_models_entrypoint = _refusals(sync_models)
+#: ``REFUSAL_SCHEMA`` JSON envelope, never as a class only this module could rebuild. Each is
+#: decorated where it is defined, so the name Modal resolves in this module is the boundary itself.
+run_job_entrypoint = run_job
+check_job_entrypoint = check_job
+sync_models_entrypoint = sync_models
 
 #: The check carries its own startup budget, so its whole call is bounded by ``CHECK_BOUND_SECONDS``.
 app.function(image=image, volumes={MODELS_MOUNT: weights}, cpu=2.0, memory=8192, timeout=CHECK_TIMEOUT_S,
              startup_timeout=CHECK_STARTUP_TIMEOUT_S, retries=RETRIES, min_containers=MIN_CONTAINERS,
-             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(check_job_entrypoint)
+             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(check_job)
 
 app.function(image=image, volumes={MODELS_MOUNT: weights}, gpu=GPU, cpu=CPU, memory=MEMORY_MIB,
              timeout=TIMEOUT_S, startup_timeout=STARTUP_TIMEOUT_S, retries=RETRIES,
              min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS,
-             scaledown_window=SCALEDOWN_WINDOW_S)(run_job_entrypoint)
+             scaledown_window=SCALEDOWN_WINDOW_S)(run_job)
 
 #: The model sync never needs a GPU: one container, two CPUs, and a call long enough for one file.
 app.function(image=image, volumes={MODELS_MOUNT: weights}, cpu=SYNC_CPU, memory=SYNC_MEMORY_MIB,
              timeout=SYNC_TIMEOUT_S, retries=RETRIES, min_containers=MIN_CONTAINERS,
-             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(sync_models_entrypoint)
+             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(sync_models)
 
 
 # -- host-side approval issuer --------------------------------------------------------------------

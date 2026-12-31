@@ -518,8 +518,11 @@ def test_run_job_attests_the_deployment_before_staging_the_bundle_or_any_gpu_wor
 
     monkeypatch.setattr(modal_worker, "stage_worker_bundle", no_work)
     monkeypatch.setattr(modal_worker.subprocess, "Popen", no_work)
-    with pytest.raises(modal_worker.WorkerRefusal, match="baked engine manifest"):
-        modal_worker.run_job(payload)
+    # The refusal crosses as the versioned envelope: ``run_job`` is the boundary Modal resolves.
+    assert json.loads(modal_worker.run_job(payload)) == {
+        "schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_refusal",
+        "message": (f"the running image's baked engine manifest is {image_b['baked_manifest_sha256']}, "
+                    f"not the approved {pin_a['baked_manifest_sha256']}; refusing before any GPU work")}
 
 
 def test_a_gpu_device_name_is_normalised_to_the_pin_and_none_is_a_real_value():
