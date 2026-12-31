@@ -194,13 +194,23 @@ LOOPBACK_HTTP_OPENINGS = {
         1,
         "8980ed1ad57bb43d4be5c71f1156e862f3a20303906770c31ff43904e9729881",
     ),
+    # ``Backend.verify`` is byte-identical to release/19/main: it still opens only
+    # its own discovery loopback door with environment proxies refused, behind its
+    # own expected-endpoint check. The seal moved because the same module's
+    # ``_stage_pack_toolchain`` gained the ``shared_modules_lock_sha256`` pack-build
+    # descriptor field (ASTRID_PACK_TOOLCHAIN, no HTTP involvement).
     ("astrid/installer/backend.py", "Backend.verify", "urllib.request.build_opener"): (
         1,
-        "fab47c650464818e8daddb5cdec8410dd2b88e4b66e3ceb8cf6fe192be036e7e",
+        "132c799ff4693eafa2976989e89dee0797f4e7fc755436085da408cff84e6e47",
     ),
+    # The caller-side validation is unchanged: scheme ``http``, loopback hostname
+    # only, no credentials/query/fragment, empty path, environment proxies refused
+    # and redirects refused. The seal moved with the module-level
+    # ``product_command`` helper that replaced the two inline subprocess argv
+    # builders, so the module no longer names ``astrid.core.gateway`` per call.
     ("astrid/mcp_server.py", "_comfy_workflow_import", "urllib.request.build_opener"): (
         1,
-        "26d004dde92d90dcfc6e4edf101905406502d630971998becee8282dfd4584ca",
+        "e68cc168e4389ca5446808ad7d47c2c6fea975a5c438dc3a694ba87d18686ab1",
     ),
     ("astrid/packs/runpod/pod_reset.py", "_post", "urllib.request.urlopen"): (
         1,
