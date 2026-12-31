@@ -278,11 +278,12 @@ def _connect_event_socket(url: str, *, timeout: float) -> Any:
 class ComfyEventStream:
     """One attempt's subscription to ComfyUI's event stream.
 
-    ``subscribe`` runs before the attempt submits its prompt: ComfyUI
-    broadcasts every event to every subscriber, so a subscription taken after
-    the prompt would miss the events that decide how it ended. Every read is
-    bounded by the caller's deadline, so an engine that stops answering is a
-    transport failure, never a hang.
+    ``subscribe`` runs before the attempt submits its prompt: ComfyUI routes a
+    prompt's events to the client id the prompt names, so a subscription taken
+    after the prompt — or one the submitted body never names — would miss the
+    events that decide how it ended. Every read is bounded by the caller's
+    deadline, so an engine that stops answering is a transport failure, never a
+    hang.
     """
 
     def __init__(self, url: str, *, client_id: str, transport: Any = None, on_event: Any = None) -> None:
