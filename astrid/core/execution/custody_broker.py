@@ -3879,7 +3879,6 @@ class ProcessCustody:
         from astrid.core.execution.process_group import (
             _census_evidence,
             _remember_linux_birth,
-            _tree_census_complete,
             _tree_members,
         )
         with self._lock:
