@@ -198,10 +198,12 @@ function nodes(b: Bytes, start: number, end: number, stopAtLevel1 = false): Node
   let p = start;
   while (p < end) {
     let il = 1;
+    if (!b[p]) throw new Error(`no element at byte ${p} of ${b.length}`);
     while (!(b[p] & (0x80 >> (il - 1)))) il++;
     const id = [...b.subarray(p, p + il)].reduce((v, x) => v * 256 + x, 0);
     if (stopAtLevel1 && LEVEL1.has(id)) break;
     let sl = 1;
+    if (!b[p + il]) throw new Error(`no element size at byte ${p + il} of ${b.length}`);
     while (!(b[p + il] & (0x80 >> (sl - 1)))) sl++;
     let value = b[p + il] & (0xff >> sl);
     let ones = value === 0xff >> sl;
@@ -265,7 +267,7 @@ function read(b: Bytes): Reading {
   }
   const seeksRight: boolean[] = [];
   for (const sh of kids.filter((k) => k.id === ID.seekHead)) {
-    for (const seek of nodes(b, sh.dataStart, sh.end)) {
+    for (const seek of nodes(b, sh.dataStart, sh.end).filter((n) => n.id !== 0xec)) { // a Void names nothing
       const parts = nodes(b, seek.dataStart, seek.end);
       const id = b.subarray(parts[0].dataStart, parts[0].end);
       const at = seg.dataStart + num(parts[1]);
