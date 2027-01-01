@@ -313,7 +313,13 @@ def _snapshot_generation_workflow(path: Path):
         if original.is_dir():
             original = original / 'workflow.py'
         with _TimedTemporaryDirectory() as scratch:
-            snapshot = Path(scratch) / original.name
+            # Keep the canonical group layout (ready_templates/<group>/<name>): the
+            # bundle's path-derived id is qualified by its group directory.
+            if original.parent.parent.name == 'ready_templates':
+                snapshot = Path(scratch) / 'ready_templates' / original.parent.name / original.name
+                snapshot.parent.mkdir(parents=True)
+            else:
+                snapshot = Path(scratch) / original.name
             try:
                 if original.suffix.lower() == '.py':
                     from vibecomfy.security.provenance import Provenance
