@@ -313,8 +313,14 @@ def _snapshot_generation_workflow(path: Path):
         if original.is_dir():
             original = original / 'workflow.py'
         with _TimedTemporaryDirectory() as scratch:
-            snapshot = Path(scratch) / original.name
+            # Keep the ``ready_templates/<group>/`` layout: a template's id is derived
+            # from that path, so a flat snapshot would be refused as a different bundle.
+            staged_dir = Path(scratch)
+            if original.parent.parent.name == 'ready_templates':
+                staged_dir = staged_dir / 'ready_templates' / original.parent.name
+            snapshot = staged_dir / original.name
             try:
+                staged_dir.mkdir(parents=True, exist_ok=True)
                 if original.suffix.lower() == '.py':
                     from vibecomfy.security.provenance import Provenance
                     from vibecomfy.workflow_bundle import _atomic_publish_pair, load_bundle
