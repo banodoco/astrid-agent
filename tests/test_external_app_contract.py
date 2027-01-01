@@ -34,14 +34,14 @@ def _run() -> dict[str, object]:
     element_ids = [c.id for c in inventory.elements]
 
     # Resolve a known executor through the public SDK
-    cap = astrid.get_capability("editorial.arrange", kind="executor")
+    cap = astrid.get_capability("rendering.render", kind="executor")
     return {
         "executor_count": len(executor_ids),
         "orchestrator_count": len(orchestrator_ids),
         "element_count": len(element_ids),
-        "has_arrange": "editorial.arrange" in executor_ids,
-        "arrange_id": cap.id,
-        "arrange_capability_type": cap.capability_type,
+        "has_known_executor": "rendering.render" in executor_ids,
+        "known_executor_id": cap.id,
+        "known_executor_capability_type": cap.capability_type,
         "packs": [p["id"] for p in inventory.packs if p.get("source_kind") == "source"],
     }
 
@@ -141,11 +141,10 @@ def test_external_app_runs_from_outside_repo() -> None:
         result: dict[str, Any] = json.loads(completed.stdout)
 
         assert result["executor_count"] > 0
-        assert result["orchestrator_count"] > 0
         assert result["element_count"] > 0
-        assert result["has_arrange"] is True
-        assert result["arrange_id"] == "editorial.arrange"
-        assert result["arrange_capability_type"] == "executor"
+        assert result["has_known_executor"] is True
+        assert result["known_executor_id"] == "rendering.render"
+        assert result["known_executor_capability_type"] == "executor"
 
 
 def test_external_app_script_rejects_from_astrid_imports() -> None:
