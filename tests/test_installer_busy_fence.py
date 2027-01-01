@@ -275,7 +275,8 @@ def test_cli_busy_preflight_precedes_marker_and_selection_writes(tmp_path, monke
     monkeypatch.setattr(cli, 'installer_lock_path', lambda *_: tmp_path / 'installer.lock')
     monkeypatch.setattr('runtime_protocol.platform.log_dir', lambda: tmp_path / 'logs')
     before = snapshot([backend.root / 'install.json', backend.service.selection, backend.root / 'current', realm / 'realm.sqlite3'])
-    assert cli.main(['--root', str(backend.root), '--update']) == 1
+    # A safe --update refusal is not-updated (exit 3, outcome.EXIT_CODES), not failed (exit 1).
+    assert cli.main(['--root', str(backend.root), '--update']) == 3
     assert 'Astrid is busy (1 tasks running). Try again when they finish.' in capsys.readouterr().out
     assert snapshot([Path(p) for p in before]) == before
     preflight.assert_called_once_with(data)

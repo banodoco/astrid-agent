@@ -419,7 +419,11 @@ def test_local_recovery_refuses_foreign_active_journal_before_backend_setup(tmp_
 
 
 def test_recovery_routing_refuses_local_journal_in_ordinary_paths(tmp_path):
-    pending = {"step": "stopping", "transaction_kind": "migration",
+    # Like every real journal it names the version it would restore; a journal with no readable
+    # old version is refused earlier as a legacy R0 journal (r0_stop.refuse_legacy_r0_recovery).
+    old = Version(tmp_path / "versions" / "old", tmp_path / "versions" / "old" / "py" / "bin" / "python",
+                  tmp_path / "versions" / "old" / "profile.json", {}, release=13)
+    pending = {"step": "stopping", "transaction_kind": "migration", "old": old.document(),
                "transaction_context": {"owner": "local-update"}}
     transaction = tmp_path / "update-transaction.json"
     write_json(transaction, pending)

@@ -191,6 +191,8 @@ _SOURCE_CHECKOUT_GUIDES = {
     "astrid/packs/_core/docs/pack-builder/SKILL.md",
     "astrid/packs/_core/docs/pack-testing/SKILL.md",
     "docs/setup/release-recipe.md",
+    # Its step 4 is "the source-checkout form of the installed run-astrid launcher".
+    "docs/setup/run-from-source.md",
 }
 
 

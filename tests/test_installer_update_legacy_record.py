@@ -68,7 +68,12 @@ def release_nine_record(tmp_path, state):
                   "kind": "systemd-user-transient", "name": UNIT, "unit": UNIT,
                   "user": str(os.getuid()), "operation_id": OPERATION, "program_root": str(root),
                   "log_path": str(log), "command": ["/opt/astrid/python", "-I", "-c", "pass"]}
-    record = {**base, "state": state, "message": "Update accepted.", "platform": descriptor}
+    # The claim evidence the accept path stores: this worker never took the update.
+    proof = {"format": "astrid-update-bootstrap-proof/v1", "operation_id": OPERATION,
+             "program_root": str(root), "data_root": str(data), "owner": LABEL,
+             "state": "never-entered", "claim_state": "unclaimed"}
+    record = {**base, "state": state, "message": "Update accepted.", "platform": descriptor,
+              "bootstrap_proof": proof}
     assert "home" not in record and "home" not in descriptor
     write_json(root / "install.json", {"owner": LABEL, "data_root": str(data), "update_job": record})
     return root, record

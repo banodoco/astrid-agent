@@ -18,6 +18,12 @@ class _Backend:
         self.disk_action = "legacy"
         self.loaded_action = "legacy"
 
+    def run(self, argv, **_kwargs):
+        # The installer reads each version's workspace schema through Backend.run
+        # (core.inspect_schema); both versions serve the current schema.
+        assert "inspect_canonical_schema" in argv[-3]
+        return '{"identity": {"version": 1}, "target": 1}'
+
     def has_workspace(self, _data):
         return True
 

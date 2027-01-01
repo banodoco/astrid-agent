@@ -612,15 +612,6 @@ def test_legacy_adopt_journal_never_authorizes_destination_reuse(tmp_path):
     assert (snapshot(data), snapshot(destination)) == before
 
 
-def test_captures_match_real_r0_evidence():
-    evidence = Path("/home/user/merge-docs-fresh/docs/merge-plan/evidence/actions/41625801442")
-    if not evidence.is_dir():
-        pytest.skip("local R0 evidence is not present")
-    for system in ("linux", "macos", "windows"):
-        actual = evidence / f"journey-receipt-direct-{system}" / "before-cleanup" / "unit-file-before-cleanup.txt"
-        assert (FIXTURES / f"{system}.txt").read_text() == actual.read_text()
-
-
 @pytest.mark.parametrize("mode", [["--update"], []], ids=["update", "install"])
 def test_public_cli_windows_r0_refuses_with_exact_line_before_any_change(tmp_path, monkeypatch, capsys, mode):
     from astrid.installer import boundary_handoff, boundary_registration

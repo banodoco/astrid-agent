@@ -314,6 +314,16 @@ def test_downstream_update_failure_runs_real_c1_rollback_and_keeps_old_selected(
     backend.backup = backup
     backend.upgrade = lambda *_: None
     backend.verify = verify
+    if failure_point == "backup":
+        # Backup runs only when the candidate changes the workspace schema
+        # (core.schema_unchanged skips backup and upgrade otherwise). Both versions here
+        # share one interpreter, so the schema read itself cannot differ.
+        monkeypatch.setattr(
+            core, "inspect_schema",
+            lambda _backend, version, _realm, require_current=False: {
+                "identity": {"version": 29 if version == old else 31}, "target": 31,
+            },
+        )
     events = []
     _real_c1_stop(data, boundary, events)
     _loaded, observations, bootouts, target, _crash = _launchd_harness(
