@@ -47,18 +47,22 @@ def element_pass_reasons(config: Mapping[str, Any]) -> list[str]:
 
 
 def choose_renderer(config: Mapping[str, Any], *, remotion_ok: bool) -> tuple[str, str | None]:
-    """Return ``(selector, reason)``; ``reason`` is why Remotion was chosen, else None.
+    """Return ``(selector, reason)``; the reason explains a fallback or Python refusal.
 
-    When FFmpeg refuses the timeline but this host cannot run Remotion, FFmpeg
-    is still returned so the backend fails with its own reasons (for element
-    clips, naming each clip that needs Remotion).
+    FFmpeg is still selected if it refuses a Python timeline: whole-film
+    Remotion cannot draw Python elements. The backend reports its own refusal.
     """
     from astrid.packs.rendering.rendering.renderers import clip_runner
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import structural_reasons
     from astrid.packs.rendering.rendering.renderers.remotion import run as remotion
 
-    reasons = element_pass_reasons(config)
     with _element_lookup(config) as lookup:
         claims = _clip_claims(config, lookup)
+        # Use the same resolved claims (including staged project definitions)
+        # for the structural overlap check and the fallback decision.
+        claims_by_id = {id(clip): claim for clip, claim in claims}
+        reasons = structural_reasons(config, allow_audio_reactive=False, allow_elements=True,
+                                     element_claim=lambda clip: claims_by_id[id(clip)])
         # Each bound runner states its own refusals, once per family and
         # without launching anything.
         runner_reasons: list[str] = []
@@ -72,6 +76,8 @@ def choose_renderer(config: Mapping[str, Any], *, remotion_ok: bool) -> tuple[st
             raise _unsupported(config, runner_reasons)
         if not reasons:
             return FFMPEG_RENDERER_ID, None
+        if any(claim.id == "python" for _, claim in claims):
+            return FFMPEG_RENDERER_ID, "; ".join(reasons)
         for clip, claim in claims:
             if clip_runner.WHOLE_FILM not in clip_runner.bind(claim).capabilities:
                 raise _unsupported(config, [*reasons,
@@ -124,13 +130,16 @@ def _clip_claims(config: Mapping[str, Any], lookup: Any) -> list[tuple[Any, Any]
     claims = []
     for clip in element_clips(config):
         try:
-            if clip.get("clipType") != CLIP_TYPE:
-                # renderer_for retains a legacy unresolved-type fallback; routing
-                # must verify the definition before claiming it can draw the film.
-                lookup.find(clip)
-            claims.append((clip, renderer_for(clip, lookup=lookup)))
-        except (ValueError, KeyError, RendererRegistryError) as exc:
-            raise _unsupported(config, [f"Clip {clip.get('id')!r}: {exc}"]) from exc
+            if clip.get("clipType") == CLIP_TYPE:
+                claim = renderer_for(clip, lookup=lookup)
+            else:
+                # Resolve once: renderer_for's legacy unresolved-type fallback
+                # must not turn a registry failure into a Remotion claim.
+                element, _label = lookup.find(clip)
+                claim = lookup.renderers.renderer_for(clip, element)
+            claims.append((clip, claim))
+        except (ValueError, KeyError, RendererRegistryError, OSError) as exc:
+            raise _unsupported(config, [f"Clip {clip.get('id')!r}: {type(exc).__name__}: {exc}"]) from exc
     return claims
 
 

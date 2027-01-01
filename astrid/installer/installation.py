@@ -1,14 +1,16 @@
 """One resolver of the Astrid installation on this computer, and where it lives.
 
-The installer, the update job and the run receipt ask this module, and only
-this module, which program root, data root and service label are active. A
-finished R0 to R1 storage handoff is normalised here once, so afterwards a
-handed-off install reads as an ordinary direct install whose data root is the
-R1 copy. The R0 copy is kept as provenance (``retained_r0_data_root``).
+The installer, the update job, the run receipt and the local App's launcher ask
+this module, and only this module, which program root, data root and service
+label are active. A finished R0 to R1 storage handoff is normalised here once,
+so afterwards a handed-off install reads as an ordinary direct install whose
+data root is the R1 copy. The R0 copy is kept as provenance
+(``retained_r0_data_root``). The launcher asks through ``main`` below.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -315,3 +317,88 @@ def retire_r0_leftover(service, root: Path, *, timeout: float = 90.0, poll: floa
             raise OtherRuntimeRunning("The earlier Astrid copy did not stop.")
         time.sleep(poll)
     return True
+
+
+# The local App's launcher asks the Agent where Astrid lives, through the
+# interpreter it runs the Runtime with: ``python -I -m astrid.installer.installation --json``.
+
+
+class BackendRefusal(ValueError):
+    """No installed backend was read for an interpreter; ``code`` names why.
+
+    ``source-checkout`` (exit 3) is the ordinary case of a Runtime run from source
+    checkouts. Any other code (exit 1) is an installation whose records are invalid.
+    """
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def owning_program_root(python: str) -> Path | None:
+    """The installed program root that owns ``python``, or None when no installation does.
+
+    An installed version keeps its interpreter below its program root
+    (``versions/<id>/py/bin/python``): the nearest ancestor holding both the
+    install marker and the current pointer. The path is walked as given, never
+    resolved, because the interpreter's own link target (the system Python)
+    names no installation.
+    """
+    directory = Path(os.path.abspath(python)).parent
+    for candidate in (directory, *directory.parents):
+        if (candidate / "install.json").exists() and (candidate / "current").exists():
+            return candidate
+    return None
+
+
+def backend_answer(python: str, *, home: Path | None = None, system: str | None = None) -> dict:
+    """The installed backend selected for the interpreter a launcher runs the Runtime with.
+
+    ``python`` is that interpreter as it was invoked. The launcher gets the same
+    ``Installation.resolve`` as the installer. The live Runtime is not probed:
+    a launcher asks before its Runtime may be up, and the answer is the
+    installation on disk.
+    """
+    root = owning_program_root(python)
+    try:
+        marker = read_json(root / "install.json") if root is not None else {}
+    except (OSError, ValueError) as exc:
+        raise BackendRefusal("invalid-backend", f"The installed backend's install record is invalid: {exc}") from exc
+    if marker.get("owner") != LABEL:
+        raise BackendRefusal("source-checkout",
+                             f"No installed backend owns {python}; this Astrid runs from source checkouts.")
+    state = Installation.resolve(home or Path.home(), system=system or sys.platform, root=root,
+                                 probe=lambda *_args: None)
+    version = state.selected_version
+    if version is None:
+        try:
+            current(root)  # resolve() reads an unselectable pointer as unselected; say which it is
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise BackendRefusal("invalid-backend", f"The installed backend's selection is invalid: {exc}") from exc
+        raise BackendRefusal("source-checkout", f"No backend is selected below {root}.")
+    if not version.python.is_relative_to(version.root):
+        raise BackendRefusal("invalid-backend", "The selected installed Python is invalid.")
+    return {"program_root": str(state.program_root), "version_root": str(version.root),
+            "python": str(version.python), "profile": str(version.profile), "release": version.release,
+            "owner": marker.get("owner"), "managed_by": marker.get("managed_by")}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Answer for this process's own interpreter, or refuse: exit 0, 3 (source checkouts) or 1 (invalid)."""
+    parser = argparse.ArgumentParser(prog="python -m astrid.installer.installation")
+    parser.add_argument("--json", action="store_true", required=True, help=argparse.SUPPRESS)
+    parser.parse_args(argv)
+    try:
+        print(json.dumps(backend_answer(sys.executable), separators=(",", ":")), flush=True)
+        return 0
+    except BackendRefusal as exc:
+        reply = {"error": str(exc), "step": "select-backend", "code": exc.code}
+        code = 3 if exc.code == "source-checkout" else 1
+    except Exception as exc:  # noqa: BLE001 - protocol boundary returns every failure as JSON
+        reply, code = {"error": str(exc), "step": "select-backend", "code": "invalid-backend"}, 1
+    print(json.dumps(reply, separators=(",", ":")), flush=True)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

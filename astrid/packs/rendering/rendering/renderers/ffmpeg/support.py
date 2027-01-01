@@ -643,7 +643,8 @@ def structural_reasons(
                             if claim.id != other_claim.id:
                                 reasons.append(
                                     f"Visual overlap on track {track_id!r}: clip {other.get('id')!r} "
-                                    f"({other_claim.id}) and {clip.get('id')!r} ({claim.id}) use different renderers"
+                                    f"({other_claim.id}) and {clip.get('id')!r} ({claim.id}) use different renderers; "
+                                    "move one clip to another track"
                                 )
                     except Exception as exc:  # noqa: BLE001 - support returns refusal evidence
                         reasons.append(f"Clip {clip.get('id')!r}: {exc}")
