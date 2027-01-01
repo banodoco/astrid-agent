@@ -35,7 +35,11 @@ from typing import Any
 from filelock import FileLock
 
 from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
-from astrid.core.rendering.registry import ClipRendererClaim, ClipRendererRegistry, RendererRegistryError
+from astrid.core.rendering.registry import (
+    ClipRendererClaim,
+    ClipRendererRegistry,
+    RendererRegistryError,
+)
 from astrid.core.rendering.worlds import (
     LIVE_SCENE_CLIP_TYPE,
     WorldsOwner,

@@ -20,7 +20,12 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from astrid.core.rendering.contracts import FFMPEG_RENDERER_ID, REMOTION_RENDERER_ID
-from astrid.core.rendering.worlds import LIVE_SCENE_CLIP_TYPE, WorldsUnavailable, require_worlds, worlds_owner
+from astrid.core.rendering.worlds import (
+    LIVE_SCENE_CLIP_TYPE,
+    WorldsUnavailable,
+    require_worlds,
+    worlds_owner,
+)
 
 
 def remotion_routing_reasons(config: Mapping[str, Any]) -> list[str]:
