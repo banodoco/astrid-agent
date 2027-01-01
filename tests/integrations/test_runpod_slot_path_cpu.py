@@ -10,6 +10,8 @@ menus from its install receipt, and returns the real output keys.
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 import json
 import os
 import re
@@ -83,6 +85,7 @@ PROMPTS = {("image", "t2i"): {"prompt": "A red cube on a white tabletop."},
            ("audio", "tts"): {"text": "Hello from the pod."},
            ("audio", "music"): {"prompt": "A short upbeat chiptune."},
            ("audio", "sfx"): {"prompt": "Footsteps on gravel."},
+           ("audio", "transcribe"): {},
            ("video", "i2v"): {"prompt": "A boat drifting on a calm lake."}}
 # The i2v default has no facade slot mapping; its workflow is the entry the engine-selection test resolves.
 _CAPABILITY_ENTRIES = {("video", "i2v"): ("ltx-2.3",)}
@@ -188,6 +191,33 @@ class SlotPod(MachineProviderHTTP):
                     engine_recipe.load_recipe(engine, "linux-x86_64-cu130").health.required_nodes}
         self.comfy = PodComfy(set(classes) | required, self._installed_files, extra=pin_object_info())
         self._outputs = {}
+        self._partial_uploads = {}
+
+    def handle(self, request):
+        """The pod agent's upload endpoint, with its size and digest verified incrementally.
+
+        The base fake re-hashes and re-copies the whole file on every 1 MiB chunk, which makes the
+        controller's source-tuple bootstrap upload (~170 MB) quadratic and longer than the test's own
+        deadline. The pod agent verifies the same size and sha256; it just does so as the chunks arrive.
+        """
+        path = request.url.path
+        if not path.startswith("/uploads/") or request.method != "PUT":
+            return super().handle(request)
+        meta = self.agent_jobs[path.rsplit("/", 1)[1]]
+        request.read()
+        self.events.append((request.method, request.url.host, path))
+        partial = self._partial_uploads.setdefault(path, (bytearray(), hashlib.sha256()))
+        data, digest = partial
+        assert int(request.url.params["offset"]) == len(data), "an upload chunk did not continue the file"
+        data += request.content
+        digest.update(request.content)
+        complete = len(data) == meta["size"] and digest.hexdigest() == meta["sha256"]
+        if complete:
+            self.files[meta["path"]] = bytes(data)
+            del self._partial_uploads[path]
+        encoded = json.dumps({"offset": len(data), "complete": complete}).encode()
+        return httpx.Response(200, stream=httpx.ByteStream(encoded), request=request,
+                              headers={"Content-Type": "application/json", "Content-Length": str(len(encoded))})
 
     def command(self, command):
         """The pod's D2 warm-attestation CLI, run for real on a directory standing for the pod's engine root.
@@ -515,6 +545,15 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
                     url = stack.enter_context(_attached_comfy(provider.comfy))
                     controls = dict(placement=url, client=client, project=project_id, wait=True)
                 else:
+                    # The owned peer's loader menus are filled in place the first time ComfyUI is asked, and a
+                    # menu emptied then (by an inventory naming no file of it) stays empty. Like the pod and the
+                    # attached ComfyUI, the peer must list what its engines' install receipts list from the start.
+                    from astrid.core.generation import entries
+                    from tests.integrations import _pinned_source
+                    receipts = [path for engine in dict.fromkeys(("comfyui", *entries.runpod_engines()))
+                                for path in receipt_files(provider._receipt_for(engine))]
+                    monkeypatch.setattr(_pinned_source, "owned_cpu_peer",
+                                        functools.partial(_pinned_source.owned_cpu_peer, extra_files=receipts))
                     managed_records = stack.enter_context(_managed_local_engine(provider, tmp_path, monkeypatch))
                     controls = dict(placement="managed", client=client, project=project_id, wait=True)
                 if trusted_inventory:
@@ -578,6 +617,15 @@ def test_default_slot_through_the_runpod_machine(slot, tmp_path, monkeypatch, re
             from PIL import Image
             Image.new("RGB", (64, 64), (200, 30, 30)).save(source)
             inputs["image"] = str(source)
+        if slot == ("audio", "transcribe"):
+            import wave
+            source = tmp / "source.wav"
+            with wave.open(str(source), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\0\0" * 16000)
+            inputs["audio_ref"] = str(source)
         if slot == ("audio", "sfx"):
             import subprocess
             video = tmp / "source.mp4"
@@ -602,6 +650,22 @@ def test_default_slot_through_the_runpod_machine(slot, tmp_path, monkeypatch, re
 H3_REQUEST = Path(__file__).resolve().parents[1] / "fixtures" / "h3_cpu" / "request.v2.json"
 
 
+def _h3_request(tmp_path, *, prompt_suffix="", asset_id=None):
+    """The shared request fixture as request v2 accepts it, and where it was written.
+
+    The fixture still carries the retired top-level ``continuation`` switch (other consumers delete it
+    themselves); request v2 now refuses it, so each consumer sends its own copy without it.
+    """
+    request = json.loads(H3_REQUEST.read_text())
+    del request["continuation"]
+    request["prompt"] += prompt_suffix
+    if asset_id is not None:
+        request["media"][0]["asset"]["id"] = asset_id
+    path = tmp_path / H3_REQUEST.name
+    path.write_text(json.dumps(request))
+    return request, path
+
+
 # Slow on purpose: measured about 327 s on hosted Lanes; the suite default is 120 s.
 @pytest.mark.timeout(600)
 def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, tuple_sources,
@@ -614,17 +678,13 @@ def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, t
                     "color=c=blue:s=1024x576:r=24", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
                     "-frames:v", "57", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
                     str(source)], check=True, timeout=120)
-    request = json.loads(H3_REQUEST.read_text())
-    request["media"][0]["asset"]["id"] = "source"
-    request["prompt"] += " reference https://example.com/a?q=1"
+    request, request_path = _h3_request(tmp_path, prompt_suffix=" reference https://example.com/a?q=1", asset_id="source")
     # The CPU install retains every product source pin and a full H3 declared
     # model inventory; only model bytes and the full inference environment are
     # omitted. Restore the canonical graph recipe for the controller build.
     monkeypatch.setattr(_engine_recipe, "load_recipe", _PRODUCT_LOAD_RECIPE)
     registry_cache = tmp_path / "vibecomfy-registry-cache"
     monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
-    request_path = tmp_path / "request.json"
-    request_path.write_text(json.dumps(request))
     assets = tmp_path / "assets.json"
     assets.write_text(json.dumps({"source": str(source)}))
     h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
@@ -864,8 +924,16 @@ def _capability_call(capability):
 # Slow on purpose: the video/h3 cells measured 267-304 s on hosted Lanes; the suite default is 120 s.
 @pytest.mark.timeout(600)
 def test_capability_reaches_generation_on_each_target(capability, target_kind, align_mode, tmp_path, monkeypatch,
-                                                      real_runtime, tuple_sources):
+                                                      real_runtime, tuple_sources, request):
     composed = set()
+    if capability[0] == "video" and target_kind == "runpod":
+        # H3 runs on the machine as a real uploaded job: the controller and the worker each hold a real CPU
+        # install, and the controller builds the canonical graph (as test_h3_av_through_the_runpod_machine).
+        request.getfixturevalue("pinned_h3_managed_install")
+        worker_install = request.getfixturevalue("pinned_worker_h3_managed_install")
+        monkeypatch.setattr(_engine_recipe, "load_recipe", _PRODUCT_LOAD_RECIPE)
+    else:
+        worker_install = None
     if capability == ("video", "h3"):
         # The job directory (and the candidate composed in it) is removed when the run ends; hash it first.
         import hashlib, shutil
@@ -883,17 +951,30 @@ def test_capability_reaches_generation_on_each_target(capability, target_kind, a
                         "color=c=blue:s=1024x576:r=24", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
                         "-frames:v", "57", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
                         str(source)], check=True, timeout=120)
-        request = json.loads(H3_REQUEST.read_text())
+        h3_request, request_path = _h3_request(tmp_path)
         assets = tmp_path / "assets.json"
-        assets.write_text(json.dumps({request["media"][0]["asset"]["id"]: str(source), "source": str(source)}))
+        assets.write_text(json.dumps({h3_request["media"][0]["asset"]["id"]: str(source), "source": str(source)}))
         h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
                                      / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
         registry_cache = tmp_path / "vibecomfy-registry-cache"
         monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
-        h3_classes |= _h3_built_classes(H3_REQUEST, json.loads(assets.read_text()), tmp_path, registry_cache)
+        h3_classes |= _h3_built_classes(request_path, json.loads(assets.read_text()), tmp_path, registry_cache)
         def call(facade, controls, tmp):
-            return facade.video(entry="h3", request=str(H3_REQUEST), asset_map=str(assets), **controls)
-        drive = dict(extra_classes=h3_classes, call=call, machine_identity=True, h3_output=True)
+            # The request's handle must name the actual bytes in this project.
+            digest = controls["client"].media.import_file(project=controls["project"], path=source).data["object_id"]
+            _, run_path = _h3_request(tmp, asset_id=digest)
+            run_assets = tmp / "run-assets.json"
+            run_assets.write_text(json.dumps({digest: str(source), "source": str(source)}))
+            return facade.video(entry="h3", request=str(run_path), asset_map=str(run_assets), **controls)
+        drive = dict(extra_classes=h3_classes, call=call, machine_identity=True, h3_output=True,
+                     execute_uploaded_job=target_kind == "runpod", pinned_install=worker_install)
+    elif capability == ("video", "i2v") and target_kind == "runpod":
+        # The kind's default resolves to h3, whose machine run returns its build commitment under the
+        # credential-verified machine identity and a graph of its own classes.
+        h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
+                                     / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
+        drive = dict(call=_capability_call(capability), extra_classes=h3_classes, machine_identity=True, h3_output=True,
+                     execute_uploaded_job=True, pinned_install=worker_install)
     else:
         drive = dict(call=_capability_call(capability))
     if align_mode == "trust":
@@ -927,7 +1008,7 @@ def test_capability_reaches_generation_on_each_target(capability, target_kind, a
         if capability == ("video", "h3") and target_kind != "runpod":
             # The composed candidate (vibecomfy.run's after_outputs) is what is delivered, not the raw generation.
             import hashlib
-            files = [f for f in (tmp_path / "delivered").rglob("*") if f.is_file() and f.suffix == ".mp4"]
+            files = [f for f in (tmp_path / "delivered").rglob("*") if f.is_file() and f.suffix == ".mkv"]
             assert len(files) == 1, files
             delivered_sha = hashlib.sha256(files[0].read_bytes()).hexdigest()
             raw = {hashlib.sha256(data).hexdigest() for data, _mime in provider.comfy.outputs.values()}
@@ -949,7 +1030,7 @@ def test_h3_facade_passes_its_after_outputs_job_and_the_hook_composes_the_candid
     turns the generated video into the composed and verified candidate (not the raw output)."""
     import hashlib
     import importlib
-    request = json.loads(H3_REQUEST.read_text())
+    request, request_path = _h3_request(tmp_path)
     source = _video_source_av(tmp_path / "source.mp4")
     assets = {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}
     assets_path = tmp_path / "assets.json"
@@ -958,7 +1039,7 @@ def test_h3_facade_passes_its_after_outputs_job_and_the_hook_composes_the_candid
                                  / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
     registry_cache = tmp_path / "vibecomfy-registry-cache"
     monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
-    h3_classes |= _h3_built_classes(H3_REQUEST, assets, tmp_path, registry_cache)
+    h3_classes |= _h3_built_classes(request_path, assets, tmp_path, registry_cache)
     captured = {}
 
     class Stop(Exception):
@@ -969,6 +1050,12 @@ def test_h3_facade_passes_its_after_outputs_job_and_the_hook_composes_the_candid
         captured.update(kwargs)
         spec = json.loads(kwargs["after_outputs_job"])
         assert Path(spec["job_dir"], "h3", "build-state.json").is_file()
+        # The host hands the hook the build it admitted; the stand-in admits the one this job directory holds.
+        from astrid.core.execution.build_commitment import retain_context
+        stages = importlib.import_module("_h3_av_pack.shared.stages")
+        proposal = stages.build_commitment_proposal(stages.load_build_state(Path(spec["job_dir"]) / "h3"))
+        spec["execution_context"] = retain_context({"build_commitment": proposal}, task_id="task-1",
+                                                   attempt_id="attempt-1").for_role("vibecomfy_run:0")
         run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
         generated = _video_source_av(tmp_path / "generated.mp4", seconds=4.5, size="1024x576")
         captured["generated"] = generated
@@ -979,15 +1066,25 @@ def test_h3_facade_passes_its_after_outputs_job_and_the_hook_composes_the_candid
     monkeypatch.setattr(GenerationFacade, "workflow", workflow)
 
     def call(facade, controls, tmp):
+        # The request's handle must name the actual bytes in this project.
+        digest = captured["digest"] = controls["client"].media.import_file(
+            project=controls["project"], path=source).data["object_id"]
+        _, run_path = _h3_request(tmp, asset_id=digest)
+        run_assets = tmp / "run-assets.json"
+        run_assets.write_text(json.dumps({digest: str(source), "source": str(source)}))
         try:
-            facade.video(entry="h3", request=str(H3_REQUEST), asset_map=str(assets_path), **controls)
+            facade.video(entry="h3", request=str(run_path), asset_map=str(run_assets), **controls)
         except Stop:
             return None
     with _drive(("video", "h3"), tmp_path, monkeypatch, real_runtime, tuple_sources, extra_classes=h3_classes,
                 call=call, machine_identity=True, target_kind="attached", h3_output=True):
         pass
     spec = json.loads(captured["after_outputs_job"])
-    assert spec["entry"] == "h3" and spec["files"]["asset_map"] == assets
+    # The facade resolves the request's handle to the project's own copy of the source.
+    asset_map = spec["files"]["asset_map"]
+    assert spec["entry"] == "h3" and set(asset_map) == {captured["digest"], "source"}
+    assert asset_map["source"] == str(source)
+    assert Path(asset_map[captured["digest"]]).read_bytes() == source.read_bytes()
     generated = captured["generated"]
     assert hashlib.sha256(captured["composed_bytes"]).hexdigest() != hashlib.sha256(generated.read_bytes()).hexdigest()
     assert captured["composed_bytes"]
