@@ -232,7 +232,14 @@ def _census_complete_for(snapshot, *, anchor_birth: Any, pid: int | None = None,
     * ``pid``: the row's pid differs from the target;
     * ``group``: the row is not the group's leader pid and its recorded group
       differs (0 means its group has no pid in this namespace, so it cannot be
-      the target group, which does);
+      the target group, which does), unless this census resolved the row's own
+      incarnation: a live row agreeing with the record and carrying a scoped
+      birth in this census's own boot and PID namespace. Such a row's group is
+      read from the row itself, so the classification that lists it here --
+      its inbound edge to an unattributable parent, on a host where that
+      parent's namespace is denied -- leaves no other member unproven, and the
+      row is a member the census did resolve. An unattributable member of the
+      group has its own row here and still refuses;
     * ``descendants_of``: walking recorded parents from the row reaches pid 1
       or parent 0 (no visible parent), or a process older than the target's
       live row in this census, without reaching the target, an unresolved pid
@@ -271,7 +278,14 @@ def _census_complete_for(snapshot, *, anchor_birth: Any, pid: int | None = None,
         if row is None or row_pid == pid:
             return False
         if group is not None and (row_pid == group or row["process_group"] == group):
-            return False
+            # A resolved member: _classified_row has agreed this record with the
+            # live row, whose own scoped birth must be in this census's boot and
+            # PID namespace for its group to be the target group's. An
+            # unattributable member keeps no live row and still refuses.
+            live = snapshot.get(row_pid)
+            live_scope = None if live is None else pg.linux_birth_scope(getattr(live, "birth", None))
+            if live_scope is None or live_scope[1:] != scope[1:]:
+                return False
         rows[row_pid] = row
     if descendants_of is None:
         return True
