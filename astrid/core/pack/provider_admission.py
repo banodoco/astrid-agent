@@ -287,11 +287,22 @@ def _attention_rows(surface: str) -> tuple[str, ...]:
 
 
 def _competes(first: str, second: str) -> bool:
-    """Two declared writes reach the same rows."""
+    """Two declared writes reach the same rows.
+
+    The ``attention`` resource decides first, by the rows a spelling reaches.
+    Then a wrapper entry: a wrapper's declared key names the entry it installs,
+    and :func:`enforcement_plan` orders the entries of one call by that
+    declaration -- exactly as it orders wrappers on different calls -- so two
+    wrappers on one call with different keys are two ordered entries, never a
+    tie on the pack name. Every other write is decided by the one resource it
+    reaches.
+    """
     if resource_of(first) == ATTENTION and resource_of(second) == ATTENTION:
         return _path_overlap(_attention_rows(first), _attention_rows(second))
+    if _surface_parts(first)[0] == 'wrapper' or _surface_parts(second)[0] == 'wrapper':
+        return surfaces_overlap(first, second)
     if resource_of(first) == resource_of(second):
-        return True  # one call, one key, one override slot: the resource decides
+        return True  # one key, one override slot: the resource decides
     return surfaces_overlap(first, second)
 
 

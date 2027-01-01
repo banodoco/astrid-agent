@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 from .contributions import ContributionSnapshot
-from .engine_facts import admission
 
 PIN_FILE = Path(__file__).parents[1] / 'testkit/engine.json'
 _MISSING = object()
@@ -1010,10 +1009,13 @@ def _run(request):
         observer.findings.add(f'undeclared runtime hook: {hook}')
     for hook in sorted(hooks - observer.runtime):
         observer.findings.add(f'unobserved runtime hook: {hook}')
-    # The observer's own surfaces, compared with the sealed footprint by the
-    # admission module: one comparison for both the journal a host installs and
-    # the diff this harness performs, so a transient write is never excused.
-    observer.findings.update(admission().observed_write_findings(snapshot, observed))
+    # The harness's own two sets, compared by name in both directions: what each
+    # adapter installed and what its footprint declared. Admission is not asked
+    # to decide this -- a declaration's reach (a conservative ``weights:*``, the
+    # ``attention`` resource) answers the host's question about a manifest, while
+    # a measurement names the exact surfaces it saw.
+    for surface in sorted(observed - declared):
+        observer.findings.add(f'undeclared surface: {surface}')
     for surface in sorted(declared - observed):
         observer.findings.add(f'unobserved declared surface: {surface}')
     # One native CFG=1 Euler evaluation; footprint costs are extra evaluations.
