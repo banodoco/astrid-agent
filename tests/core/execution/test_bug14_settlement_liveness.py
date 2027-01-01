@@ -217,24 +217,25 @@ def _assert_resolved(case, state):
 
 
 def test_conflict_fails_exact_owner_without_conflicting_evidence(settlement_case):
+    """Equal bytes under another descriptor no longer conflict at Runtime.
+
+    astrid-runtime a1f7fa49 ("preserve managed output descriptors per
+    association") removed the "output metadata does not match existing object"
+    refusal: a digest identifies verified bytes, and each association keeps its
+    own filename and media type. The BUG-14 replay publishes the ingested
+    z_image_turbo source bytes as JSON evidence, so it settles on the first
+    attempt, with no failure and no conflicting evidence to retract.
+    """
     case = settlement_case
-    with pytest.raises(RuntimeError, match="output metadata does not match existing object"):
-        _run(case)
-    _assert_resolved(case, "failed")
-    assert len(case.writes) == len(case.failures) == 1
-    attempt_id, body, key = case.failures[0]
-    assert attempt_id == case.attempt["attempt_id"]
-    assert key == f"fail-{attempt_id}-{case.attempt['fence']}"
-    assert {k: body[k] for k in ("lease_id", "fence", "runtime_epoch")} == {
-        k: case.attempt[k] for k in ("lease_id", "fence", "runtime_epoch")}
-    assert "outputs" not in body and "result" not in body
-    assert body["error"]["code"] == "publication_rejected"
-    assert "output metadata does not match existing object" in body["error"]["message"]
-    assert case.root.exists() and (case.root / "outputs/manifest.json").exists()
-    assert case.host.last_cleanup_receipt["intended_disposition"] == "retained"
-    request = json.loads((case.root / "settle-request.json").read_text())
-    assert request == {"operation": "settle_attempt", "identifier": case.writes[0][0],
-                       "idempotency_key": case.writes[0][2], "body": case.writes[0][1]}
+    _run(case)
+    _assert_resolved(case, "completed")
+    assert len(case.writes) == 1 and not case.failures and not case.cancels
+    outputs = {item["output_port"]: item for item in case.service.managed_outputs(case.task_id)}
+    assert set(outputs) == {"answer", "result_manifest"}
+    assert (outputs["answer"]["filename"], outputs["answer"]["media_type"]) == (
+        "evidence-source-source.json", "application/json")
+    assert (outputs["result_manifest"]["filename"], outputs["result_manifest"]["media_type"]) == (
+        "durable.json", "application/json")
 
 
 def test_lost_ack_reads_success_without_duplicate_submission(settlement_case):

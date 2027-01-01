@@ -207,6 +207,25 @@ def test_stalled_stage_deadline_publishes_before_stage_returns(case, monkeypatch
     worker.start()
     try:
         assert entered.wait(2)
+        if stage == "settlement":
+            # A settle call in flight may already have committed at Runtime,
+            # so the deadline cannot fail the owner: custody is kept until
+            # Runtime answers (the local reconciliation timeout was removed;
+            # see test_bug14_settlement_liveness).
+            passed = time.monotonic() + 0.6
+            while time.monotonic() < passed:
+                time.sleep(0.01)
+            assert worker.is_alive()
+            assert case.task["task"]["status"] == "running"
+            assert not case.runtime.failures
+            assert not (case.root / "result.json").exists()
+            release.set()
+            worker.join(timeout=3)
+            assert not worker.is_alive()
+            assert returned == [{"task": {"id": "task-result", "status": "completed"}}]
+            assert not case.runtime.failures
+            assert receipt(case)["ok"] is True and receipt(case)["error"] is None
+            return
         expiry = time.monotonic() + 2
         while not (case.root / "result.json").exists() and time.monotonic() < expiry:
             time.sleep(0.01)

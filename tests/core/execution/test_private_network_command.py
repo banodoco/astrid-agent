@@ -31,7 +31,8 @@ def _command(tmp_path, form):
     )
     if form == "-m":
         (root / "command.py").write_text(code)
-        args = ["-m", "command"]
+        # v3 external -m commands run inside the selected pack namespace.
+        args = ["-m", "astrid.packs.leaf.command"]
     else:
         encoded = base64.b64encode(code.encode()).decode()
         args = ["-c", "exec(__import__('base64').b64decode(" + repr(encoded) + "))"]

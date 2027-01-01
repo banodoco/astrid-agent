@@ -18,6 +18,7 @@ from astrid.core.generation import preflight
 from astrid.core.generation.backends.comfy_target import ComfyTargetClient
 from astrid.core.generation.backends.vibecomfy import VibeComfyBackend
 from astrid.core.generation.model_root import canonical_model_inventory_digest
+from astrid.core.model_catalog.registry import ModelRegistry
 from astrid.sdk import generation
 from tests.core.generation.backends.test_comfy_model_resolution import target_info
 
@@ -35,13 +36,38 @@ def _digest(value: bytes) -> str:
     return "sha256:" + hashlib.sha256(value).hexdigest()
 
 
+def _producer_target_info():
+    """A target advertising the installed catalog's first local image producer."""
+    from vibecomfy.porting.object_info import get_class
+    from vibecomfy.registry.ready import workflow_from_ready
+
+    spec = ModelRegistry.load_default().get("qwen-image-2.1-turbo").modes["t2i"].backends["local"]
+    info = target_info()
+    for node in workflow_from_ready(spec.template).runtime_nodes().values():
+        if node.class_type not in info:
+            entry = get_class(node.class_type)
+            assert entry is not None
+            info[node.class_type] = {
+                "input": copy.deepcopy(entry["inputs"]),
+                "input_order": copy.deepcopy(entry["input_order"]),
+                "output": [item["type"] for item in entry["outputs"]],
+                "output_name": [item["name"] for item in entry["outputs"]],
+                "output_is_list": [item["is_list"] for item in entry["outputs"]],
+            }
+    for role in spec.model_roles.values():
+        info[role.node_class]["input"]["required"][role.input] = [list(role.names)]
+    return info
+
+
 @pytest.fixture
 def retained_producer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Real model validation, fake already-prepared graph, no processes or RPCs."""
     root = tmp_path / "model-base" / "models"
     inventory = []
-    for subdir, name in (("diffusion_models", "z_image_turbo_bf16.safetensors"),
-                         ("text_encoders", "qwen_3_4b.safetensors"), ("vae", "ae.safetensors")):
+    # The installed catalog's first local image producer is qwen-image-2.1-turbo.
+    for subdir, name in (("diffusion_models", "qwen_image_2.1_turbo_int8_convrot.safetensors"),
+                         ("text_encoders", "qwen3vl_8b_int8_convrot.safetensors"),
+                         ("vae", "qwen_image_2.1_vae_bf16.safetensors")):
         model = root / subdir / name
         model.parent.mkdir(parents=True, exist_ok=True)
         model.write_bytes(("fixture:" + name).encode())
@@ -182,19 +208,23 @@ def test_private_dispatch_freezes_real_installed_producer_recipe(retained_produc
     observed = []
     def object_info(client):
         observed.append(client.target.url)
-        return target_info(vaes=("ae.safetensors",))
+        return _producer_target_info()
     def forbidden(*args, **kwargs):
         pytest.fail("private producer submitted a provider request")
     monkeypatch.setattr(ComfyTargetClient, "object_info", object_info)
     monkeypatch.setattr(ComfyTargetClient, "request_json", forbidden)
     monkeypatch.setattr(ComfyTargetClient, "submit_prompt", forbidden)
-    result = fixture.preparation.dispatch(fixture.request)
+    # qwen-image-2.1-turbo t2i supports prompt, negative_prompt, seed, count and
+    # size (models.yaml); its template has no steps or guidance input.
+    request = {**fixture.request, "controls": {key: value for key, value in fixture.request["controls"].items()
+                                               if key in ("seed", "size", "negative_prompt")}}
+    result = fixture.preparation.dispatch(request)
     assert result["status"] == "prepared"
     raw = base64.b64decode(result["recipe_base64"], validate=True)
     assert result["recipe_digest"] == _digest(raw)
     recipe = json.loads(raw)
     assert raw == _canonical(recipe)
-    assert recipe["entry"] == "z-image"
+    assert recipe["entry"] == "qwen-image-2.1-turbo"
     assert recipe["effective_inputs"]["prompt"] == fixture.prompt
     assert recipe["resolved_randomness"] == {"seed": 42}
     assert recipe["effective_inputs"]["seed"] == 42
