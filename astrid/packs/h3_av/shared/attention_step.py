@@ -43,12 +43,16 @@ from .attention_broker import (
     REMEDY,
     AttentionGuard,
     AttentionPlan,
-    AttentionTerm,
     PackedLayout,
-    compose as compose_attention,
     plan_attention,
     resolve,
     sample_under_guard,
+)
+from .attention_broker import (
+    AttentionTerm as _AttentionTerm,
+)
+from .attention_broker import (
+    compose as compose_attention,
 )
 from .errors import PreparationError
 
@@ -102,9 +106,9 @@ class AttentionBroker:
     """
 
     #: The canonical term class of ``attention_broker``, by identity.
-    AttentionTerm = AttentionTerm
+    AttentionTerm = _AttentionTerm
 
-    def declared(self, transformer_options: Mapping[str, Any] | None = None) -> tuple[AttentionTerm, ...]:
+    def declared(self, transformer_options: Mapping[str, Any] | None = None) -> tuple[_AttentionTerm, ...]:
         """The terms a pack declared on this step, in the order it declared them.
 
         An absent slot (every pack that declares nothing), an explicit ``None``
@@ -142,7 +146,7 @@ class AttentionStep:
         options.setdefault(BROKER_KEY, self.broker)
         return options
 
-    def declaration(self, transformer_options: Mapping[str, Any] | None = None) -> tuple[AttentionTerm, ...]:
+    def declaration(self, transformer_options: Mapping[str, Any] | None = None) -> tuple[_AttentionTerm, ...]:
         """This step's declared terms, every row resolved against the step's layout.
 
         The broker is required on the slot: without the host object that carries

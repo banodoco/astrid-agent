@@ -800,7 +800,7 @@ def assemble_snapshot(
     sockets_used: dict[str, str] = {}
     requirements: set[str] = set()
     total = [0.0] * steps
-    effective = {}
+    effective: dict[str, dict[str, Any]] = {}
     features = (set(facts.get('features', ())) | requested | set(used_kinds)
                 | {f'kind={kind}' for kind in used_kinds})
     external_ids = {provider.id for provider in providers}

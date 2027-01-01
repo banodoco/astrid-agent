@@ -380,8 +380,8 @@ def comfyui_facts(registry: Any = None) -> EngineFacts:
     from functools import partial
 
     from astrid.core.generation.workflows import BuildTransport, RemoteBuildTransport
-    from astrid.core.pack import provider_admission
     from astrid.core.media_framing import fill_filter, probe_streams
+    from astrid.core.pack import provider_admission
     from astrid.sdk.exceptions import CapabilityInvocationError
 
     return EngineFacts(comfy_commit, locked_models, bind_model_root, build_asset_manifest, read_archive,

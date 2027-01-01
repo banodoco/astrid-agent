@@ -19,7 +19,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from .engine_facts import admission
 
@@ -48,12 +48,6 @@ SOCKETS = _API.SOCKETS
 UNEXPECTED_ASSET_TYPE = _API.UNEXPECTED_ASSET_TYPE
 UNKNOWN_LOWERING_PRESET = _API.UNKNOWN_LOWERING_PRESET
 UNKNOWN_PROJECTION_OUTPUT = _API.UNKNOWN_PROJECTION_OUTPUT
-ContributionSnapshot = _API.ContributionSnapshot
-ExecutionCounters = _API.ExecutionCounters
-IsolatedTarget = _API.IsolatedTarget
-ProtectedWrites = _API.ProtectedWrites
-ProviderContribution = _API.ProviderContribution
-WriteEvent = _API.WriteEvent
 admit_projection_binding = _API.admit_projection_binding
 core_function_findings = _API.core_function_findings
 core_function_identity = _API.core_function_identity
@@ -77,6 +71,24 @@ verify_core_function_identity = _API.verify_core_function_identity
 wrapper_order = _API.wrapper_order
 write_grammar = _API.write_grammar
 admit_snapshot = _API.assemble_snapshot
+if TYPE_CHECKING:
+    # The pack imports Astrid for types only, never at runtime: the host hands the
+    # authority over (``engine_facts.admission``) and mypy reads the one home.
+    from astrid.core.pack.provider_admission import (
+        ContributionSnapshot as ContributionSnapshot,
+        ExecutionCounters as ExecutionCounters,
+        IsolatedTarget as IsolatedTarget,
+        ProtectedWrites as ProtectedWrites,
+        ProviderContribution as ProviderContribution,
+        WriteEvent as WriteEvent,
+    )
+else:
+    ContributionSnapshot = _API.ContributionSnapshot
+    ExecutionCounters = _API.ExecutionCounters
+    IsolatedTarget = _API.IsolatedTarget
+    ProtectedWrites = _API.ProtectedWrites
+    ProviderContribution = _API.ProviderContribution
+    WriteEvent = _API.WriteEvent
 
 __all__ = [
     'API_VERSION', 'ArchivedBindings', 'COMPILER_PORTS', 'ContributionSnapshot',
