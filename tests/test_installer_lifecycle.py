@@ -2464,17 +2464,18 @@ def test_stop_does_not_treat_malformed_or_empty_discovery_as_removed(tmp_path, m
 
 def test_stop_treats_discovery_removed_during_read_as_stopped(tmp_path, monkeypatch):
     backend, data, discovery = _runtime_with_discovery(tmp_path, monkeypatch, 7, "birth-1")
-    original_read_bytes = Path.read_bytes
+    original_open = os.open
     service_stopped = []
 
     def remove_before_read(path, *args, **kwargs):
-        if path == discovery:
-            path.unlink()
-            path.with_name("instance.lock").unlink()
+        # Runtime's fenced stop reads the discovery itself (os.open, no symlink follow).
+        if Path(path) == discovery:
+            discovery.unlink()
+            discovery.with_name("instance.lock").unlink()
             raise FileNotFoundError(path)
-        return original_read_bytes(path, *args, **kwargs)
+        return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", remove_before_read)
+    monkeypatch.setattr(os, "open", remove_before_read)
     backend.runtime = lambda *_args, **_kwargs: pytest.fail("removed discovery needs no Runtime down")
     backend.service.stop = lambda: service_stopped.append(True)
 
