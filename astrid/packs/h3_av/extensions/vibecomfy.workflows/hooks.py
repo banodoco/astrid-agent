@@ -475,7 +475,7 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     if not isinstance(view, Mapping) or stored_plan.get("resolved_job_view") != view:
         raise ValueError("H3 settled resolved-job view differs from its authenticated preparation and compilation")
     composition = compose_candidate(preparation=preparation, generated=outputs[0], source=source,
-                                    out_dir=work / "compose")
+                                    out_dir=work / "compose", compiled=compilation)
     verification_source = source if source is not None else (composition.get("source") or {}).get("path")
     still = next((row for row in preparation.get("job", {}).get("placed", [])
                   if row.get("modality") == "image"), None)
@@ -523,9 +523,22 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     if "local_admission" in compilation:
         verification["local_admission"] = evidence["local_admission"] = compilation["local_admission"]
     facts.write_json_atomic(work / "verify.json", verification)
+    _publish_receipt(work, preparation["intent"], composition, verification, facts)
     _continuation_take(work, preparation["intent"], composition, facts)
     return _SettledOutputs([composition["candidate"]["path"]], evidence,
                            build_commitments={commitment["output_role"]: commitment})
+
+
+def _publish_receipt(work, request, composition, verification, facts) -> None:
+    """Publish the verified take's receipt beside its settled evidence when the job ran declared passes."""
+    if verification.get("pass_receipt") is None:
+        return
+    take = _shared("take")
+    probe = facts.probe_media(Path(composition["candidate"]["path"]))
+    selected = take.selected_range(request, composition, media_duration=take.video_duration(probe))
+    take.write_receipt(work, take.build_receipt(verification=verification, composition=composition,
+                                                selected_range=selected))
+    facts.run_logs.declare(work.parent, facts.run_logs.LogDecl("h3.receipt", "run", str(Path("h3") / "receipt.json")))
 
 
 def _continuation_take(work, request, composition, facts) -> None:

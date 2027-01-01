@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -300,3 +301,91 @@ def test_a_receipt_needs_a_verified_candidate_and_its_pass_rows():
     with pytest.raises(take.TakeError, match='no pass receipt'):
         take.build_receipt(verification={'status': 'verified', 'candidate_sha256': 'a'},
                            composition={'candidate': {'sha256': 'a'}}, selected_range=[0, 1])
+
+
+# -- the shipped compose, verify and publish entry --------------------------------------------------------------
+
+def _hooks():
+    import importlib.util
+
+    path = REPO / 'astrid/packs/h3_av/extensions/vibecomfy.workflows/hooks.py'
+    spec = importlib.util.spec_from_file_location('h3_hp6_hooks', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _two_pass_job(tmp_path: Path):
+    """A two-pass request built and settled by the shipped hooks; the test constructs no receipt."""
+    from astrid.core.execution.build_commitment import retain_context
+    from astrid.core.generation.engine_facts import comfyui_facts
+
+    def clip(path: Path, video: str, tone: int) -> Path:
+        subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', video,
+                        '-f', 'lavfi', '-i', f'sine=frequency={tone}:sample_rate=48000', '-frames:v', '48', '-t', '2',
+                        '-c:v', 'ffv1', '-pix_fmt', 'yuv420p', '-c:a', 'pcm_s16le', str(path)],
+                       check=True, capture_output=True)
+        return path
+
+    source = clip(tmp_path / 'source.mkv', 'testsrc2=size=1024x576:rate=24', 440)
+    generated = clip(tmp_path / 'generated.mkv', 'color=c=red:s=1024x576:r=24', 880)
+    request = tmp_path / 'request.json'
+    request.write_text(json.dumps({
+        'version': 2, 'duration': 2, 'prompt': 'preserve the protected source',
+        'media': [{'id': 'source', 'asset': 'source', 'role': 'timeline', 'modality': 'video',
+                   'at': {'frame': 0}, 'range': [0, 2],
+                   'edit': [{'stream': 'video', 'during': [1, 2], 'mask': {'full_frame': True}}]}],
+        'passes': [{'id': 'edit', 'sampling': {'seed': 11}},
+                   {'id': 'extend', 'init': {'pass': 'edit', 'output': 'decoded'}, 'edit': 'carry',
+                    'sampling': {'seed': 12}, 'denoise': {'start': 0.55}}]}))
+    hooks, job = _hooks(), tmp_path / 'job'
+    built = hooks.build({'request': str(request), 'asset_map': {'source': str(source)}}, {}, job, engine=comfyui_facts())
+    admitted = retain_context({'build_commitment': built['transport'].build_commitment},
+                              task_id='task', attempt_id='attempt')
+    outputs = hooks.after_outputs(job, {}, {}, [str(generated)], engine=comfyui_facts(),
+                                  execution_context=admitted.for_role('vibecomfy_run:0'))
+    return job, outputs
+
+
+@pytest.mark.ffmpeg
+def test_a_two_pass_job_publishes_a_receipt_a_fresh_process_reads_without_the_graph(tmp_path: Path):
+    import hashlib
+
+    job, outputs = _two_pass_job(tmp_path)
+    receipt_path = job / 'h3' / 'receipt.json'
+    assert receipt_path.is_file()
+    verification = json.loads((job / 'h3' / 'verify.json').read_text())
+    assert verification['status'] == 'verified'
+    candidate = hashlib.sha256(Path(outputs[0]).read_bytes()).hexdigest()
+    assert verification['candidate_sha256'] == candidate
+
+    # the receipt names the exact source bytes composition used, which are the prepared copy of the asset
+    composed_source = json.loads((job / 'h3' / 'compose' / 'composition-manifest.json').read_text())['source']['sha256']
+
+    # the graph and every other custody file are gone: the receipt alone answers
+    for name in ('plan', 'compose', 'execution-bundle', 'build-state.json'):
+        target = job / 'h3' / name
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.exists():
+            target.unlink()
+    reader = (
+        'import json, sys\n'
+        'from astrid.packs.h3_av.shared import take\n'
+        'print(json.dumps(take.read_receipt(sys.argv[1])))\n')
+    done = subprocess.run([sys.executable, '-c', reader, str(receipt_path)], check=True, capture_output=True,
+                          text=True, cwd=REPO, env={'PYTHONPATH': str(REPO), 'PATH': '/usr/bin:/bin'})
+    view = json.loads(done.stdout)
+    assert view['media_id'] == f'sha256:{candidate}' and view['digest'] == candidate
+    assert (view['width'], view['height']) == (1024, 576)
+    assert view['timing']['fps'] == 24.0 and view['timing']['frames'] == 48
+    assert view['audio_policy']['rate'] == 48000
+    assert view['range'] == [1.0, 2.0]
+    assert [row['id'] for row in view['passes']] == ['edit', 'extend']
+    assert [row['seed'] for row in view['passes']] == [11, 12]
+    assert view['passes'][0]['inputs'] == [{'role': 'canvas', 'owner': 'source',
+                                            'sha256': composed_source}]
+    assert view['passes'][1]['inputs'] == [{'role': 'init', 'owner': 'pass:edit', 'output': 'decoded'}]
+    assert view['passes'][1]['settings']['denoise'] == {'start': 0.55}
+    assert view['ownership']['video'][0]['frames'] == [0, 24] and view['ownership']['video'][0]['owner'] == 'source'
+    assert view['ownership']['audio'][0]['samples'] == [0, 96000]  # the request grants no audio edit
