@@ -1691,12 +1691,15 @@ def test_local_verification_rejects_mismatched_transaction_binding(installed, mo
     env = installed
     backend = Backend(env.root, env.tmp_path / "install.log", env.tmp_path / "uv", managed_by="pinokio")
     version = env.old
+    # Runtime's own 128-bit hex form, the only instance id a diagnostic reports.
+    health_instance, different_instance = "a" * 32, "c" * 32
+    identity = {"release": version.release, "managed_by": version.managed_by}
     status = {
         "health": {
-            "status": "ok", "runtime_instance_id": "instance-local",
+            "status": "ok", "runtime_instance_id": health_instance, "identity": identity,
             "services": [{"name": "pack-host", "state": "running"}],
         },
-        "discovery": {"runtime_instance_id": "instance-local"},
+        "discovery": {"runtime_instance_id": health_instance},
         "support": {"pid_alive": True},
     }
     raw_health = dict(status["health"])
@@ -1704,12 +1707,11 @@ def test_local_verification_rejects_mismatched_transaction_binding(installed, mo
     backend.runtime = lambda *_args, **_kwargs: status
     monkeypatch.setattr("astrid_runtime.runtime_boundary.LocalRuntimeBoundary.owner_startup_identity",
                         lambda _self, **_kwargs: raw_health)
-    # Runtime's own 128-bit hex form, the only instance id the diagnostic reports.
-    different_instance = "c" * 32
     runtime = env.data / "runtime"
     runtime.mkdir(parents=True, exist_ok=True)
+    # Release identity matches everywhere: only the discovery's Runtime instance differs.
     write_json(runtime / "discovery.json", {
-        "active_realm": "realm", "runtime_instance_id": different_instance,
+        "active_realm": "realm", "runtime_instance_id": different_instance, "identity": identity,
     })
     write_json(runtime / "instance.lock", {
         "runtime_instance_id": different_instance, "realm_id": "realm",
@@ -1718,8 +1720,8 @@ def test_local_verification_rejects_mismatched_transaction_binding(installed, mo
     monkeypatch.setattr("urllib.request.build_opener", lambda *_args: SimpleNamespace(
         open=lambda *_a, **_k: pytest.fail("Local verification must not contact the hosted browser door")))
 
-    # The mismatch is retried until the deadline, then reported with the sanitized
-    # diagnostic fields (see test_door_verification_permanent_mismatch_reports_sanitized_endpoints).
+    # verify() retries the mismatch until the deadline, then reports the discovery's
+    # instance in its sanitized diagnostic.
     with pytest.raises(VerificationError,
                        match=f"did not become ready before the verification deadline.*"
                              f"discovery runtime_instance_id: {different_instance}"):

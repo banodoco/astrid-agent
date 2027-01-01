@@ -342,9 +342,10 @@ def test_windows_staged_version_folder_is_a_protected_record_parent(tmp_path, mo
         # explicit pin against the staged Agent first), so stop at the Runtime.
         if name == "agent":
             return destination
-        # A failed stage removes its own candidate folder, so observe the
-        # version folder at the moment the Runtime fetch begins.
+        # A failed stage removes its own candidate folder (Backend.stage), so
+        # observe the version folder while the Runtime fetch is in progress.
         folder = destination.parent
+        staged["versions"] = sorted((root / "versions").iterdir())
         staged["folder"] = folder
         staged["protected"] = windows_dacls.key(folder) in windows_dacls.protected
         staged["manifest_private_read"] = _runtime_private_read(folder / "manifest.json")
@@ -356,7 +357,7 @@ def test_windows_staged_version_folder_is_a_protected_record_parent(tmp_path, mo
     with pytest.raises(Staged):
         backend.stage(manifest, root, tmp_path / "workspace")
 
-    assert staged["folder"].parent == root / "versions"
+    assert staged["versions"] == [staged["folder"]]
     assert staged["protected"]
     assert staged["manifest_private_read"]
 

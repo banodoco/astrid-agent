@@ -13,7 +13,7 @@ def sample(contract):
     manifest = {"agent": {"sha": candidate["agent"]},
                 "runtime": {"sha": candidate["runtime"], "schema_digest": "sha256:schema"},
                 "tools": {"uv": {"version": "1"}}}
-    checks = {key: "pass" for key in (*contract["checks"], "task_settled", "workspace_content", "one_runtime", "unrelated_sentinel")}
+    checks = {key: "pass" for key in (*contract["checks"], "task_settled", "workspace_content", "unrelated_sentinel")}
     row = {"schema_version": 2, "receipt_kind": "gpu-installed-journey", "scenario": contract["scenario_id"],
            "mode": contract["mode"], "status": "pass", "runner_image": "runpod", "shell": "sh",
            "runner_provenance": {"RUNNER_OS": "Linux", "ImageOS": "runpod", "ImageVersion": "image@sha256:observed"},
