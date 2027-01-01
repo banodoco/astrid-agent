@@ -101,6 +101,35 @@ def test_layout_rejects_undeclared_nested_skill_and_accepts_declared_extra(tmp_p
     assert validate_pack_layout(tmp_path, data) == []
 
 
+def test_layout_accepts_skill_inside_a_bundled_subpack_root(tmp_path: Path) -> None:
+    subpack = tmp_path / "subpacks" / "ramp"
+    (subpack / "docs").mkdir(parents=True)
+    (subpack / "pack.yaml").write_text("schema_version: 3\nid: ramp\n", encoding="utf-8")
+    (subpack / "docs" / "SKILL.md").write_text("subpack skill")
+    data = {
+        "schema_version": 3,
+        "documentation": {"kind": "skill", "path": "docs/SKILL.md"},
+        "resources": [],
+    }
+
+    assert validate_pack_layout(tmp_path, data) == []
+
+
+def test_layout_still_rejects_nested_skill_without_a_subpack_manifest(tmp_path: Path) -> None:
+    stray = tmp_path / "subpacks" / "ramp" / "docs"
+    stray.mkdir(parents=True)
+    (stray / "SKILL.md").write_text("stray skill")
+    data = {
+        "schema_version": 3,
+        "documentation": {"kind": "skill", "path": "docs/SKILL.md"},
+        "resources": [],
+    }
+
+    assert [issue.path for issue in validate_pack_layout(tmp_path, data)] == [
+        "subpacks/ramp/docs/SKILL.md"
+    ]
+
+
 def test_unit_digest_is_stable_excludes_generated_files_and_separates_main(tmp_path: Path) -> None:
     pack = _make_pack(tmp_path, resources="- kind: skill\n  path: docs/extra/SKILL.md\n")
     extra_dir = pack / "docs" / "extra"
