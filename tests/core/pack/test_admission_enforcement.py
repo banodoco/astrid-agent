@@ -1576,3 +1576,47 @@ def test_the_adapter_re_publishes_the_absorbed_surface():
             adapter.DYNAMIC_BINDING_ON_SCALAR) == ('mismatched_projection_port',
                                                    'unknown_projection_output',
                                                    'dynamic_binding_on_scalar')
+
+
+# --- Finding 16: one module, two pack identities, and the pack's own index ----
+
+def test_the_native_pack_identity_defaults_to_h3_av():
+    """`MOD-5b-agent-2`: every existing caller keeps the document it had."""
+    snapshot = assemble_snapshot(_validation_limits(), [], selected=['h3_av.settings'],
+        admitted_actions=[], available_requirements=[])
+    assert [row['id'] for row in snapshot.document['providers']] == ['h3_av.prompt', 'h3_av.settings']
+    assert list(snapshot.document['footprints']) == ['h3_av.settings']
+    assert 'operations' not in snapshot.document
+
+
+def test_a_pack_admits_its_own_native_rows():
+    """A pack other than `h3_av` names its own rows through this one module."""
+    snapshot = assemble_snapshot(_validation_limits(), [], selected=['steerable_motion.settings'],
+        native_pack_id='steerable_motion', admitted_actions=[], available_requirements=[])
+    assert [row['id'] for row in snapshot.document['providers']] == [
+        'steerable_motion.prompt', 'steerable_motion.settings']
+    assert {row['provenance']['pack'] for row in snapshot.document['providers']} == {'steerable_motion'}
+    assert snapshot.document['selected'] == ('steerable_motion.settings',)
+    assert list(snapshot.document['footprints']) == ['steerable_motion.settings']
+    assert 'operations' not in snapshot.document
+
+
+def test_an_unqualified_native_pack_identity_is_refused_by_name():
+    """A pack id is the same shape a capability prefix is; nothing else admits."""
+    with pytest.raises(ValueError, match='native_pack_id must name a pack'):
+        admit([], native_pack_id='H3-AV')
+
+
+def test_an_explicit_operations_hook_supplies_the_pack_index():
+    """The occurrence index is the pack's contract, so the pack passes it in."""
+    seen = {}
+
+    def hook(document):
+        seen.update(document)
+        return {'colour.gain@1': {'operation': 'colour.gain', 'version': 1}}
+
+    snapshot = admit([], native_pack_id='steerable_motion', operations_hook=hook)
+    assert set(seen) == {'providers', 'capabilities'}
+    assert seen['capabilities'] == thaw(snapshot.document['capabilities'])
+    assert [row['id'] for row in seen['providers']] == ['steerable_motion.prompt']
+    assert thaw(snapshot.document['operations']) == {'colour.gain@1': {'operation': 'colour.gain', 'version': 1}}

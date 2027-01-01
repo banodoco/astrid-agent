@@ -15,6 +15,13 @@ from two distinct named branches — and projection-sourced input bindings, whos
 representation is compared with the wire type of the port they feed. Both are
 stated here and nowhere else.
 
+149 `MOD-5b-agent-2` parameterizes the last two things this module had fixed for
+one pack: the identity its native capability rows carry (``native_pack_id``, so
+``steerable_motion.settings`` admits here rather than ``h3_av.settings``) and
+the occurrence index a pack's own contract builds (``operations_hook``). Both
+default to today's behaviour, so no caller changes and no document gains a key
+it did not carry.
+
 Two rules keep the bans honest:
 
 * **No undeclared mutating capability.** The host reports what executed through
@@ -53,6 +60,10 @@ API_VERSION = 1
 SOCKETS = ('actions', 'conditioning', 'conditioning_pair', 'model', 'guider', 'sampler_wrap', 'loop', 'media')
 EXCLUSIVE_SOCKETS = ('guider', 'loop', 'conditioning_pair')
 QUALIFIED = re.compile(r'^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*$')
+#: The pack half of a qualified id, and the one home for a native capability's
+#: pack prefix: a pack other than ``h3_av`` names its own rows with it, so the
+#: inventory this module admits is the pack's rather than this adapter's.
+PACK_ID = re.compile(r'^[a-z][a-z0-9_-]*$')
 #: The generated point schemas admission reads: the write vocabulary and the
 #: library metadata contract. Their directory is the adapter's to name, since
 #: the point is the pack's and this module is generic.
@@ -677,14 +688,27 @@ def assemble_snapshot(
     requirement_conditions: Sequence[str] = (), native_models: Sequence[Mapping[str, Any]] = (),
     native_host_lock_identity: Mapping[str, Any] | None = None,
     native_runtime: Mapping[str, Any] | None = None, native_workflow_sources: Mapping[str, str] | None = None,
-    libraries: Sequence[Mapping[str, Any]] = (), point_dir: str | Path,
+    libraries: Sequence[Mapping[str, Any]] = (),
+    operations_hook: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    native_pack_id: str = 'h3_av', point_dir: str | Path,
 ) -> ContributionSnapshot:
     """Admit once before claim; unused providers add no job requirements or cost.
 
     ``selected`` identifies requested providers, while discovery retains all
     admitted metadata. Requirement conditions are explicit facts from H3's
     existing arrangement analysis, not inferred from a kind's mere presence.
+
+    ``native_pack_id`` names the pack whose native capabilities ``limits``
+    carries, so a pack other than ``h3_av`` admits its own inventory
+    (``steerable_motion.settings``) through this one module; the default leaves
+    every existing caller byte-identical. ``operations_hook`` is the pack's
+    occurrence index — the adapter that owns the occurrence contract passes
+    ``operation_index`` — and the returned document then carries the
+    ``operations`` key this module cannot build for itself. Both are optional:
+    with neither, admission is exactly as before.
     """
+    if not PACK_ID.fullmatch(native_pack_id):
+        raise ValueError(f'native_pack_id must name a pack: {native_pack_id!r}')
     facts = freeze(job_facts or {})
     steps = facts.get('steps', 1)
     if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
@@ -700,14 +724,14 @@ def assemble_snapshot(
     schema = load_provider_schema(Path(point_dir) / PROVIDER_SCHEMA)
     surface_pattern, write_modes = write_grammar(schema)
     inventory: dict[str, ProviderContribution] = {
-        f'h3_av.{kind.lower()}': ProviderContribution(f'h3_av.{kind.lower()}', API_VERSION,
-            {'pack': 'h3_av', 'version': '1', 'digest': hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()},
+        f'{native_pack_id}.{kind.lower()}': ProviderContribution(f'{native_pack_id}.{kind.lower()}', API_VERSION,
+            {'pack': native_pack_id, 'version': '1', 'digest': hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()},
             {'sockets': [], 'footprint': {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0},
              'capabilities': {kind: row},
              **({'models': native_models, 'runtime': native_runtime or {}, 'host_lock_identity': native_host_lock_identity or {}, 'workflow_sources': native_workflow_sources or {}} if kind == 'settings' else {})})
         for kind, row in rows.items()
     }
-    kinds: dict[str, str] = {k: f'h3_av.{k.lower()}' for k in rows}
+    kinds: dict[str, str] = {k: f'{native_pack_id}.{k.lower()}' for k in rows}
     seen = set(inventory)
     for provider in sorted(providers, key=lambda value: value.id):
         if provider.id in seen:
@@ -941,9 +965,13 @@ def assemble_snapshot(
                 validator.validate(thaw(library['fields']))
             except jsonschema.ValidationError as exc:
                 raise ValueError(f"{library['id']}: invalid library metadata: {exc.message}") from None
+    providers_document = [{'id': p.id, 'api': p.api, 'provenance': p.provenance, 'fields': p.fields}
+                          for p in sorted(inventory.values(), key=lambda p: p.id)]
     document = freeze({'api': API_VERSION, 'capabilities': rows,
+        **({'operations': operations_hook({'providers': providers_document, 'capabilities': rows})}
+           if operations_hook is not None else {}),
         **({'libraries': sorted(libraries, key=lambda row: row['id'])} if libraries else {}),
-        'providers': [{'id': p.id, 'api': p.api, 'provenance': p.provenance, 'fields': p.fields} for p in sorted(inventory.values(), key=lambda p: p.id)],
+        'providers': providers_document,
         'selected': sorted(requested), 'used_kinds': sorted(set(used_kinds)),
         'job_facts': facts, 'requirement_conditions': sorted(set(requirement_conditions)),
         'requirements': sorted(requirements), 'node_requirements': sorted(nodes, key=lambda r: json.dumps(r, sort_keys=True)),
