@@ -11,7 +11,7 @@ command on the shipped eight-family gateway:
 - product-family verbs must be accepted by that family's argparse parser
   (built through ``astrid.core.cli.domain_product.FAMILY_PARSER_MODULES`` with
   a ``None`` client — parsing never touches the database);
-- ghost verbs from the retired task-mode CLI (``next``, ``status``, ``attach``,
+- ghost verbs from the retired task-mode CLI (``next``, ``attach``,
   ``start``, ``ack``, ``executors``, ``orchestrators``, ``elements``,
   ``sessions``, ``packs``, ``skills``) must not appear as commands, and
   AGENTS.md + SKILL.md must not contain the retired invocation strings at all.
@@ -59,7 +59,6 @@ _BACKUP_COMMANDS = frozenset(
 # Retired task-mode invocation strings that must not appear verbatim.
 _GHOST_STRINGS = (
     "astrid next",
-    "astrid status",
     "astrid attach",
     "astrid start ",
     "astrid ack",

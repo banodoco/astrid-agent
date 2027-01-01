@@ -2,7 +2,7 @@
 
 Pack event writes must route through the pack repositories' own methods —
 never through legacy timeline event-log entrypoints. This lint scans the v10
-schema packs and the live cut/assemble/refine task workers and forbids:
+schema pack(s) shipped in this checkout and forbids:
 
 - calls to ``pack_write_gateway``, ``EventLogBackend``, or any
   ``append_event`` call target — the direct event-append entrypoints
@@ -28,12 +28,11 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[2]
 _PACKS_ROOT = _ROOT / "astrid" / "packs"
 
-_SCHEMA_PACKS: tuple[str, ...] = ("timeline", "shots", "references")
-_TASK_WORKER_ROOTS: tuple[Path, ...] = (
-    _PACKS_ROOT / "video_editing/actions/cut",
-    _PACKS_ROOT / "iteration/actions/assemble",
-    _PACKS_ROOT / "editorial/actions/refine",
-)
+# ``shots``, ``references`` and the cut/assemble/refine task workers
+# (``video_editing``, ``iteration``, ``editorial``) no longer ship in this
+# checkout: they moved to poms_packs and are installed separately
+# (``config/astrid-beta-capabilities.json``: "Moved to poms_packs").
+_SCHEMA_PACKS: tuple[str, ...] = ("timeline",)
 
 # Event-append entrypoints a pack must never call directly.
 _FORBIDDEN_CALL_TAILS: tuple[str, ...] = ("pack_write_gateway", "append_event")
@@ -48,19 +47,13 @@ _ALLOWED_ENTRYPOINT_FILES: frozenset[Path] = frozenset(
 
 
 def _schema_pack_sources() -> list[Path]:
-    schema_files = [
-        path
-        for pack in _SCHEMA_PACKS
-        for path in sorted((_PACKS_ROOT / pack).rglob("*.py"))
-    ]
-    worker_files = [
-        path
-        for worker_root in _TASK_WORKER_ROOTS
-        for path in sorted(worker_root.rglob("*.py"))
-    ]
-    if not schema_files or not worker_files:
-        raise AssertionError("write-path lint did not scan every required source root")
-    return schema_files + worker_files
+    files: list[Path] = []
+    for pack in _SCHEMA_PACKS:
+        pack_files = sorted((_PACKS_ROOT / pack).rglob("*.py"))
+        if not pack_files:
+            raise AssertionError("write-path lint did not scan every required source root")
+        files.extend(pack_files)
+    return files
 
 
 def _dotted_tail(node: ast.AST) -> str:
