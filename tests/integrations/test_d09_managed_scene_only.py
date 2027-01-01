@@ -80,9 +80,11 @@ def _assert_current_source_imports() -> None:
         assert path.is_relative_to(ROOT), f"{name} imported outside candidate tree: {path}"
     assert ROOT.resolve() in {Path(entry or ".").resolve() for entry in sys.path}
 
-# This node is selected only by the explicit central live test request.  It is
-# intentionally not marked ``integration`` because the bounded targeted lane
-# otherwise applies the repository's default ``not integration`` expression.
+# This proof runs only on the owner's workstation: it reads the read-only public13 profile's Remotion
+# project, Node 20.19.4 toolchain, timeline-schema venv and Runtime checkout from /home/user/work (each
+# overridable for the project, Runtime and schema path).  It is wholly in the default-off ``workstation`` lane
+# (tests/lanes.py), so it is collected only when a run selects the lane, and then missing files fail it.
+pytestmark = pytest.mark.workstation
 
 
 @pytest.fixture(autouse=True)
