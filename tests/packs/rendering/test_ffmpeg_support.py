@@ -1445,6 +1445,8 @@ def test_cr7_ffmpeg_remotion_audio_parity(tmp_path: Path, remotion_runtime_envir
     for samples in (ff_samples, remotion_samples):
         assert _cr7_peak(samples, 0.1, 0.3) < 0.005
         assert _cr7_peak(samples, 3.7, 3.9) < 0.005
+
+
 # --- rendering.ffmpeg accepts Astrid's own Remotion-family output ------------
 
 _EMBEDDED_AUDIO_REASON = "requests embedded audio that rendering.ffmpeg would discard"

@@ -150,7 +150,7 @@ def test_cache_key_ignores_media_clips_and_window_position() -> None:
 
 
 @pytest.fixture
-def element_env(tmp_path, monkeypatch):
+def element_env(tmp_path, monkeypatch, registered_chapter_card):
     monkeypatch.setattr(elements, "cache_root", lambda: tmp_path / "cache")
     monkeypatch.setattr(elements, "_element_digests", lambda clips, theme_path, registry=None: {"chapter-card": "src"})
     monkeypatch.setattr(elements, "renderer_digest", lambda project_dir, composition_id: "remotion")
@@ -277,9 +277,18 @@ def test_element_transition_is_refused() -> None:
     assert any("transition" in r for r in structural_reasons(timeline, allow_elements=True))
 
 
-def test_routing_takes_the_hybrid_path_for_element_only_refusals(registered_chapter_card) -> None:
+def test_routing_takes_the_hybrid_path_for_element_only_refusals(registered_chapter_card, monkeypatch) -> None:
+    find = elements._ElementLookup.find
+    resolved = []
+
+    def record_lookup(self, clip):
+        resolved.append(clip["id"])
+        return find(self, clip)
+
+    monkeypatch.setattr(elements._ElementLookup, "find", record_lookup)
     assert choose_renderer(_timeline(), remotion_ok=True) == ("rendering.ffmpeg", None)
     assert choose_renderer(_timeline(_card("a", 1)), remotion_ok=True) == ("rendering.ffmpeg", None)
+    assert resolved == ["a"]
 
 
 def test_routing_keeps_remotion_for_other_refusals(registered_chapter_card) -> None:
@@ -324,7 +333,7 @@ def test_without_remotion_ffmpeg_refuses_naming_the_element_clips(tmp_path, monk
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg unavailable")
-def test_ffmpeg_backend_composes_element_intermediate(tmp_path, monkeypatch) -> None:
+def test_ffmpeg_backend_composes_element_intermediate(tmp_path, monkeypatch, registered_chapter_card) -> None:
     def ffmpeg(*args):
         subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True, capture_output=True)
 
@@ -357,6 +366,20 @@ def test_ffmpeg_backend_composes_element_intermediate(tmp_path, monkeypatch) -> 
                             assets_registry_path=str(tmp_path / "assets.json"), output_name="out.mp4",
                             backend_config={ffmpeg_run.BACKEND_ID: {}})
 
+    resolve = elements.resolve_element_clips
+
+    def resolve_then_evict(*args, **kwargs):
+        resolved, records = resolve(*args, **kwargs)
+        key = records[0]["cache_key"]
+        # A concurrent cache user can evict after resolution, before FFmpeg
+        # opens its inputs. The existing pixel assertions must still pass.
+        with monkeypatch.context() as limits:
+            limits.setattr(elements, "WINDOW_CACHE_MAX_ENTRIES", 0)
+            assert elements._WindowCache().read(key, tmp_path / "another-consumer.mov")
+        assert not (elements.cache_root() / key).exists()
+        return resolved, records
+
+    monkeypatch.setattr(elements, "resolve_element_clips", resolve_then_evict)
     result = ffmpeg_run._protocol_render(request, workspace=tmp_path)
 
     fragment = result.backend_fragments[ffmpeg_run.BACKEND_ID]
@@ -411,6 +434,43 @@ def test_generic_host_gives_hybrid_renders_the_remotion_runtime(tmp_path, regist
 
 from tests.packs.rendering import test_python_element_adapter as fixture_pack
 from tests.packs.rendering.test_python_element_adapter import pack, workspace
+
+
+def test_python_remotion_overlap_refused_before_render(pack, workspace, monkeypatch, registered_chapter_card) -> None:
+    timeline = fixture_pack._element_only_timeline(
+        _card("chapter", 1, hold=2), fixture_pack._clip("square", 2),
+    )
+    timeline["tracks"] = [{"id": "titles", "kind": "visual", "label": "Titles"}]
+    monkeypatch.setattr(ffmpeg_run, "_element_runtime_problem", lambda: None)
+    request = fixture_pack._request(workspace, timeline, assets={"assets": {}})
+    report = ffmpeg_run.support(request, workspace=workspace)
+    assert not report.supported
+    assert any("different renderers" in reason and "'chapter'" in reason and "'square'" in reason
+               and "another track" in reason for reason in report.reasons), report.reasons
+    with pytest.raises(ValueError, match="another track"):
+        elements.element_windows(timeline, elements.clip_adapter)
+    selector, reason = choose_renderer(timeline, remotion_ok=True)
+    assert selector == "rendering.ffmpeg"
+    assert reason and "different renderers" in reason and "another track" in reason
+
+    timeline["tracks"].insert(0, {"id": "overlay", "kind": "visual", "label": "Overlay"})
+    timeline["clips"][1]["track"] = "overlay"
+    request = fixture_pack._request(workspace, timeline, assets={"assets": {}})
+    report = ffmpeg_run.support(request, workspace=workspace)
+    assert report.supported, report.reasons
+    assert choose_renderer(timeline, remotion_ok=True) == ("rendering.ffmpeg", None)
+
+
+def test_routing_keeps_ffmpeg_for_python_and_media_entrance(pack, workspace) -> None:
+    timeline = fixture_pack._timeline(fixture_pack._clip("square", 2))
+    timeline["clips"][0]["entrance"] = {"type": "fade", "duration": 0.3}
+    for remotion_ok in (True, False):
+        selector, reason = choose_renderer(timeline, remotion_ok=remotion_ok)
+        assert selector == "rendering.ffmpeg"
+        assert reason and "entrance" in reason
+    report = ffmpeg_run.support(fixture_pack._request(workspace, timeline), workspace=workspace)
+    assert not report.supported
+    assert any("'base'" in reason and "entrance" in reason for reason in report.reasons), report.reasons
 
 
 def test_cr2_duplicate_renderer_claim(tmp_path) -> None:
@@ -535,6 +595,7 @@ def render(job):
     with pytest.raises(python_adapter.PythonAdapterError, match="py_fixture.short.*short-clip.*9 of 10"):
         fixture_pack._resolve(workspace, timeline, {"assets": {}})
     assert not list((workspace.parent / "cache").glob("*.mov"))
+    assert not list((workspace.parent / "cache").rglob("*.mov"))
 
 
 def test_cr2_wrong_video_source_rate_refused(pack, workspace) -> None:
@@ -550,6 +611,7 @@ def test_cr2_wrong_video_source_rate_refused(pack, workspace) -> None:
         fixture_pack._resolve(workspace, timeline, {"assets": {}})
     assert "source frame rate 20 differs from requested 10 fps" in str(caught.value)
     assert not list((workspace.parent / "cache").glob("*.mov"))
+    assert not list((workspace.parent / "cache").rglob("*.mov"))
 
 
 @pytest.mark.parametrize("mode", ["stream", "png"])
@@ -643,6 +705,7 @@ def render(job):
         assert time.monotonic() < deadline, f"renderer child {pid} is still alive: {status.stdout}"
         time.sleep(0.05)
     assert not list((workspace.parent / "cache").glob("*.mov"))
+    assert not list((workspace.parent / "cache").rglob("*.mov"))
 
 
 def test_cr2_inherited_renderer_digest_is_reverified(pack, workspace, monkeypatch, tmp_path) -> None:

@@ -20,11 +20,11 @@
       "id": "video-editor",
       "manifest": {
         "path": "pack.yaml",
-        "sha256": "3db6a6d8289b5e88003dd2311a291641f6f5846db2a3ec98ccfe0599c59e625a"
+        "sha256": "c560235cbae5b20de5150fc6c49a37cfe0bb3bafe1123da54c3cf0422df3b6bd"
       },
       "pack_id": "rendering",
       "pack_version": "1.0.0",
-      "release_sha256": "5ffeb5be2edcbe07dff98d5fea32b74c0f3780025f89394191e0329fc65f167b",
+      "release_sha256": "d87b205dc1fc8f11647c6d8354c35941c07a138e82fa12e9b23d6eb81b2fbab0",
       "resources": [],
       "target": "astrid"
     }

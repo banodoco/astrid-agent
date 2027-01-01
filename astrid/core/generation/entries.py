@@ -49,7 +49,8 @@ def user_entries() -> list[dict[str, Any]]:
             if row.get("kind") == "audio" and not row.get("modes")
             and any(need.get("code") == "audio_mode_unknown" for need in row.get("needs", []))
             else row for row in rows]
-    return rows + contributed_entries(exclude={row.get("id") for row in rows})
+    # Keep both owners visible so an unqualified collision fails closed in find_entry.
+    return rows + contributed_entries()
 
 
 def _yaml(path: Path) -> Any:
@@ -70,33 +71,57 @@ def _admitted_workflow_manifests(registry: Any = None) -> set[Path]:
             for contribution in _extension_registry(registry).contributions(POINT)}
 
 
-def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
+def _registry_pack_roots(registry: Any) -> list[Any]:
+    """The pack folders of the registry's admitted workflow contributions, as scoped roots.
+
+    Each folder is a one-pack root (``pack.yaml`` is not required here: the registry already
+    admitted the manifest), so discovery follows the caller's registry and nothing else.
+    """
+    from types import SimpleNamespace
+
+    from astrid.core.generation.workflows import POINT
+
+    seen, roots = set(), []
+    for contribution in registry.contributions(POINT):
+        pack = contribution.path.parents[2]
+        if pack not in seen:
+            seen.add(pack)
+            roots.append(SimpleNamespace(path=pack, scope=contribution.scope, single_pack=True))
+    return roots
+
+
+def contributed_entries(*, exclude: Any = (), registry: Any = None) -> list[dict[str, Any]]:
     """Thin entries of every admitted ``vibecomfy.workflows`` contribution, per pack manifest.
 
     Reads YAML only (no import, no hook), but offers only what the extension registry admits:
     a manifest it refuses is never offered here, whichever step later resolves the entry.
+    With ``registry`` the projection is that registry's admitted contributions, wherever its
+    roots are; without one it is the process default's.
     """
     try:
-        from astrid.core.extensions.scopes import contribution_roots
-        roots = contribution_roots()
+        if registry is None:
+            from astrid.core.extensions.scopes import contribution_roots
+            roots = contribution_roots()
+        else:
+            roots = _registry_pack_roots(registry)
     except Exception:  # noqa: BLE001 - best-effort fallback; diagnostic at debug, never a user-facing traceback
         # Contributions are optional; preserve the prior empty projection if discovery fails.
         logger.debug('Could not discover workflow contribution roots', exc_info=True)
         return []
-    # A saved entry shadows a contribution of the same id. Two contributions that share an id
+    # Two contributions that share an id
     # but belong to different packs are both kept: each is a distinct, qualified owner, and
     # picking one silently would lose the other. The same pack seen again in a later root
     # is that pack's own override, so it still yields to the first.
     rows, excluded, owned = [], set(exclude), set()
     # Admission is the registry's: a manifest it refuses (disabled, quarantined, experimental or
     # shadowed) is never read, so selection is never offered a contribution the registry refuses.
-    admitted = _admitted_workflow_manifests()
+    admitted = _admitted_workflow_manifests(registry)
     for root in roots:
         path = Path(root.path)
         if not path.is_dir():
             continue
         try:
-            packs = (path,) if (path / "pack.yaml").is_file() else tuple(p for p in path.iterdir() if p.is_dir())
+            packs = (path,) if getattr(root, "single_pack", False) or (path / "pack.yaml").is_file() else tuple(p for p in path.iterdir() if p.is_dir())
         except OSError:
             continue
         for pack in packs:
@@ -2153,15 +2178,20 @@ def entry_hooks(entry: Mapping[str, Any], registry: Any = None) -> dict[str, Any
     """The ``build`` / ``after_outputs`` callables of a contributed entry, or ``{}``.
 
     Only entries whose YAML declares a hook (``hooks_declared``) touch the registry.
+    Resolution matches the exact admitted contribution (owner, point
+    contribution, entry, pack root and current bundle revision) and imports
+    that contribution's hooks only — an unrelated pack is never imported.
     """
     if not entry.get('hooks_declared'):
         return {}
     from astrid.core.extensions.registry import ExtensionRegistry
     from astrid.core.generation import workflows
-    for row in workflows.workflow_entries(registry or ExtensionRegistry().load()):
-        if row['id'] == entry['id'] and row.get('contribution') == entry.get('contribution'):
-            return dict(row.get('hooks') or {})
-    return {}
+    registry = registry or ExtensionRegistry().load()
+    contribution = _entry_contribution(entry, registry)
+    if contribution is None:
+        return {}
+    return {name: fn for name in workflows.HOOKS
+            if (fn := workflows.hook(registry, contribution, name)) is not None}
 
 
 def _entry_contribution(entry: Mapping[str, Any], registry: Any = None) -> Any:
@@ -2175,6 +2205,17 @@ def _entry_contribution(entry: Mapping[str, Any], registry: Any = None) -> Any:
         ):
             if entry.get('pack_root') and str(contribution.path.parents[2].resolve()) != entry['pack_root']:
                 return None
+            if entry.get('bundle'):
+                # The projected row must still be the admitted row: a manifest
+                # edited since projection (new ready root/bundle) is stale.
+                try:
+                    current = {row['id']: row for row in workflows.entries(contribution, with_inputs=True)}
+                except Exception:  # noqa: BLE001 - an unprojectable contribution admits nothing
+                    logger.debug('Could not project workflow contribution %s', contribution.id, exc_info=True)
+                    return None
+                row = current.get(entry['id'])
+                if row is None or Path(row['bundle']).resolve() != Path(entry['bundle']).resolve():
+                    return None
             return contribution
     return None
 
@@ -2317,13 +2358,71 @@ def _current_build_registry() -> Any:
     return _BUILD_REGISTRY.get()
 
 
+class EffectSelectionRefused(ValueError):
+    """A saved or previewed optional-effect selection no longer matches what is installed.
+
+    ``result`` is ``recheck_selection``'s refusal: its preserved ``intent`` and the remedies
+    (preview again, restore the pinned host or provider, or reset the effect).
+    """
+
+    def __init__(self, result: Mapping[str, Any]):
+        remedy = (result.get('remedies') or [{}])[0]
+        super().__init__(f"{remedy.get('reason', 'the effect selection no longer matches')}; "
+                         f"{remedy.get('fix', 'preview the operation again')}")
+        self.result = dict(result)
+
+
+def recheck_entry_effects(entry: Mapping[str, Any], effects: Sequence[Mapping[str, Any]], *,
+                          registry: Any = None, group: Any = None,
+                          shot: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Submit-time recheck of every optional-effect selection against the entry being submitted.
+
+    Each selection must name this entry's own owner and id, and must still match the host
+    entry, owner, point, contribution and revision of the registry's installed discovery.
+    Anything else raises :class:`EffectSelectionRefused` with the intent preserved; nothing is
+    changed, dropped or substituted. Returns the accepted bindings.
+    """
+    if not effects:
+        return []
+    from astrid.core.pack.capabilities import recheck_selection
+
+    registry = _extension_registry(registry)
+    owner = entry_owner(entry)
+    bindings = []
+    for selection in effects:
+        pinned = selection.get('host_contribution')
+        if (selection.get('host') != owner or selection.get('entry') != entry.get('id')
+                or (pinned and pinned != entry.get('contribution'))):
+            where = f"{selection.get('host')}.{selection.get('entry')}"
+            if pinned and pinned != entry.get('contribution'):
+                where = f"{where} ({pinned})"
+            raise EffectSelectionRefused({
+                'status': 'unavailable',
+                'intent': {k: selection.get(k) for k in ('operation', 'version', 'provider', 'digest')},
+                'remedies': [{'reason': f"the selection is for {where}, "
+                                        f"not {owner}.{entry.get('id')} ({entry.get('contribution')})",
+                              'fix': 'preview the operation again for this entry, or reset the effect'}]})
+        result = recheck_selection(selection, registry=registry, group=group, shot=shot)
+        if result['status'] != 'ok':
+            raise EffectSelectionRefused(result)
+        bindings.append(result['binding'])
+    return bindings
+
+
 def build_entry(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: Any, *, registry: Any = None,
                 check_runtime: bool = False, publish_source: Any = None,
-                execution_context: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
-    """Run the entry's ``build`` through the engine's ``prepare``: ``{workflow, bindings, plan, ...}``, or None."""
+                execution_context: Mapping[str, Any] | None = None,
+                effects: Sequence[Mapping[str, Any]] = (), effects_group: Any = None,
+                effects_shot: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    """Run the entry's ``build`` through the engine's ``prepare``: ``{workflow, bindings, plan, ...}``, or None.
+
+    ``effects`` are saved or previewed optional-effect selections; each is rechecked before
+    anything runs (:func:`recheck_entry_effects`) and a stale one refuses the submit.
+    """
     from astrid.core.extensions.registry import ExtensionRegistry
     from astrid.core.generation.engine_facts import _BUILD_REGISTRY
 
+    recheck_entry_effects(entry, effects, registry=registry, group=effects_group, shot=effects_shot)
     if registry is None and entry.get('hooks_declared') and not entry.get('hooks'):
         registry = ExtensionRegistry().load()
     attached = entry if entry.get('hooks') else attach_hooks(entry, inputs, job_dir, registry=registry)
