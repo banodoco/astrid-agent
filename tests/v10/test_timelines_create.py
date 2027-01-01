@@ -464,8 +464,10 @@ def test_remote_create_empty_emits_guarded_raw_config_and_replays_exact_receipt(
     config = {
         "tracks": [],
         "theme_overrides": {
-            "visual": {"canvas": {"width": 640, "height": 360, "fps": 24}},
-            "opaque_theme": [None, False],
+            "visual": {
+                "canvas": {"width": 640, "height": 360, "fps": 24},
+                "opaque_theme": [None, False],
+            },
         },
         "meta": {"org.example": {"null": None, "opaque": [None, False, 0]}},
     }

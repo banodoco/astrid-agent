@@ -46,9 +46,9 @@ def test_runtime_lock_covers_runpod_source_dependencies_without_source_distribut
         "aiohttp", "aiohttp-retry", "backoff", "boto3", "click", "colorama",
         "cryptography", "fastapi", "inquirerpy", "paramiko", "prettytable",
         "psutil", "py-cpuinfo", "requests", "tomli", "tomlkit", "tqdm-loggable",
-        "urllib3", "watchdog",
+        "urllib3", "watchdog", "runpod",
     } <= pins.keys()
-    assert not {"runpod", "runpod-lifecycle"} & pins.keys()
+    assert "runpod-lifecycle" not in pins
 
 
 def test_lock_validation_fails_closed_on_ranges_urls_and_missing_hashes(

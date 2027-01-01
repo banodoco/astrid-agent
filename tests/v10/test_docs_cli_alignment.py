@@ -11,9 +11,9 @@ command on the shipped eight-family gateway:
 - product-family verbs must be accepted by that family's argparse parser
   (built through ``astrid.core.cli.domain_product.FAMILY_PARSER_MODULES`` with
   a ``None`` client — parsing never touches the database);
-- ghost verbs from the retired task-mode CLI (``next``, ``status``, ``attach``,
+- ghost verbs from the retired task-mode CLI (``next``, ``attach``,
   ``start``, ``ack``, ``executors``, ``orchestrators``, ``elements``,
-  ``sessions``, ``packs``, ``skills``) must not appear as commands, and
+  ``sessions``, ``packs``) must not appear as commands, and
   AGENTS.md + SKILL.md must not contain the retired invocation strings at all.
 
 Pack STAGE.md / skill/SKILL.md files under
@@ -59,7 +59,6 @@ _BACKUP_COMMANDS = frozenset(
 # Retired task-mode invocation strings that must not appear verbatim.
 _GHOST_STRINGS = (
     "astrid next",
-    "astrid status",
     "astrid attach",
     "astrid start ",
     "astrid ack",
@@ -231,6 +230,19 @@ def _pack_route_verbs() -> dict[str, frozenset[str]]:
     return {pack: frozenset(verbs) for pack, verbs in routes.items()}
 
 
+def _generate_verbs() -> frozenset[str]:
+    """``astrid generate`` verbs: the generation CLI's own plus registry ``list``."""
+    from astrid.core.generation.cli import subcommand_names
+
+    return frozenset(subcommand_names()) | {"list"}
+
+
+def _skills_verbs() -> frozenset[str]:
+    from astrid.skills.cli import build_parser
+
+    return _subcommands(build_parser())
+
+
 def _known_top_level() -> frozenset[str]:
     from astrid.core.gateway.dispatch import _top_level_commands
 
@@ -341,6 +353,10 @@ def _validate_command(tokens: list[str], where: str) -> list[str]:
         return _validate_verb(tokens, where, _subcommands(_auth_parser()))
     if first == "dev":
         return _validate_verb(tokens, where, _DEV_COMMANDS)
+    if first == "generate":
+        return _validate_verb(tokens, where, _generate_verbs())
+    if first == "skills":
+        return _validate_verb(tokens, where, _skills_verbs())
     if first == "backup":
         return _validate_backup(tokens, where)
     pack_verbs = _pack_route_verbs()
