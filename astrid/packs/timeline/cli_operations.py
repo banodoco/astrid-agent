@@ -73,6 +73,7 @@ def commit_operations(session, parsed, options):
         return operations
 
     timeline = Timeline.open(session.project_id, session.timeline_id, client=session.client)
+    timeline._commit_via = options.get('via', 'python')
     transport = session.client._remote._transport
     original_import = transport.import_project_media
     imports = []

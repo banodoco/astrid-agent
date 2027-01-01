@@ -8,7 +8,7 @@
 - the candidate bootstrap served from an **isolated test origin**;
 - for Pinokio, a **test fork or branch** of the launcher that you advance yourself.
 
-**Never publish to production, and never touch the real tracked launcher branch.** Each run uses a fresh account or VM. On Linux, use systemd 254 or newer for the in-app button (older shows the install command; that's expected).
+**Never publish to production, and never touch the real tracked launcher branch.** Each run uses a fresh account or VM. On Linux, use systemd 249 or newer for the in-app button (older shows the install command; that's expected).
 
 ## A. Every OS (macOS, Windows 11, Linux desktop)
 1. **Install release 0** with the current public line (direct install).

@@ -71,16 +71,33 @@ def _uploaded_media_targets(bundle: Any, run_inputs: Mapping[str, Any] | None) -
 
 
 def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str, destination: Path, *,
-                    client: Any = None, target_custody: Any = None, prepared_models: Any = None) -> Any:
-    """Read the live schema, without preparing or installing dependencies."""
-    from vibecomfy.node_packs import missing_packs_for_workflow, resolve_node_packs
+                    client: Any = None, target_custody: Any = None, prepared_models: Any = None,
+                    submit_first: bool = False) -> Any:
+    """Read the live schema for this workflow, without preparing or installing dependencies.
+
+    This is the workflow-scoped check: the server is asked only for this
+    workflow's node classes, whose picker choices ComfyUI regenerates from the
+    folders they load, so an added or removed model is seen without listing the
+    installation. The answer is reused for the job's own reconciliation; a first
+    job, a job after Astrid installed or downloaded, and any later job ask the
+    engine again. Dry run, readiness, listings and download planning keep the
+    full `/object_info` check.
+
+    ``submit_first`` is the attested-engine lane (D9): the read still happens,
+    because the prompt is compiled against it, but a picker choice or an input
+    shape it disagrees with is not a refusal — ComfyUI's own validation is the
+    authority on what this graph needs, and the refusal comes back through its
+    answer in exactly these words (see ``_submit_refusal``). A node class the
+    engine does not have still refuses here: without that class's schema the
+    prompt cannot be expressed at all, and ComfyUI never runs a class it lacks.
+    """
     from vibecomfy.schema.validate import (
         _choice_scope,
         validate_api_against_schema,
         validate_api_link_shapes,
     )
 
-    from astrid.core.generation.backends.comfy_schema import TargetSchemaProvider
+    from astrid.core.generation.backends.comfy_schema import TargetSchemaProvider, WorkflowSchemaCapture
     from astrid.core.generation.backends.comfy_target import ComfyTarget, ComfyTargetClient
 
     client = client if client is not None else ComfyTargetClient(ComfyTarget(url, "attached"))
@@ -97,8 +114,10 @@ def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str,
                 inputs[field] = dataclasses.replace(inputs[field], choices=None, unresolved_choices=True)
             return dataclasses.replace(schema, inputs=inputs)
 
+    scoped_read = WorkflowSchemaCapture(client, bundle.workflow)
+
     def read_object_info():
-        observed = client.object_info()
+        observed = scoped_read()
         if not isinstance(observed, Mapping):
             raise ProductionEngineError('ComfyUI object_info is not an object')
         for node in bundle.workflow.runtime_nodes().values():
@@ -174,38 +193,14 @@ def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str,
                     and isinstance(value, str) and value not in spec.choices
                     and _choice_scope(node["class_type"], name, value) == "environment_asset"):
                 missing_models.append(f"{value} ({node['class_type']}.{name}, node {node_id})")
-    if missing_nodes or missing_models:
-        packs, _unresolved = missing_packs_for_workflow(
-            bundle.workflow, lockfile_path=destination / "custom_nodes.lock"
-        )
-        # The helper excludes classes known to the agent's offline schemas;
-        # they may still be absent from this user's live server.
-        packs = list({pack.name: pack for pack in [
-            *packs, *resolve_node_packs(set(missing_nodes), lockfile_path=destination / "custom_nodes.lock"),
-        ]}.values())
-        nodes = [
-            name + "".join(f" (pack {pack.name})" for pack in packs if name in pack.classes)
-            for name in missing_nodes
-        ]
-        gaps = []
-        if nodes:
-            gaps.append("missing nodes: " + ", ".join(nodes))
-        if missing_models:
-            gaps.append("missing models: " + ", ".join(missing_models))
-        from astrid.core.generation.asset_gaps import attached_asset_readiness
-        readiness = attached_asset_readiness(
-            getattr(bundle.workflow, 'metadata', {}).get('registry_id'),
-            nodes=missing_nodes, models=missing_models,
-            lockfile_path=destination / "custom_nodes.lock",
-        )
-        error = ProductionEngineError(
-            f"ComfyUI at {url}: {'; '.join(gaps)}. "
-            + ' '.join(issue['message'] for issue in readiness['issues']) +
-            ". See 'Missing nodes and models' in the VibeComfy skill (packs/vibecomfy/docs/SKILL.md)."
-        )
-        error.readiness = readiness
-        error.code = readiness['issues'][0]['code']
-        raise error
+    if missing_nodes or (missing_models and not submit_first):
+        # A class the engine does not have still refuses here, on either lane:
+        # without its schema the prompt cannot be expressed, and ComfyUI never
+        # runs a class it lacks, so this reads in the preflight's own words.
+        raise _gap_refusal(bundle.workflow, url, destination,
+                           nodes=missing_nodes, models=missing_models)
+    if submit_first:
+        return provider
     errors = [issue.message for issue in issues if issue.severity == "error"]
     if errors:
         raise ProductionEngineError("ComfyUI workflow preflight failed: " + "; ".join(errors))
@@ -441,6 +436,87 @@ def _managed_result_error(result: Any) -> ProductionEngineError:
     return error
 
 
+def _gap_refusal(workflow: Any, url: str, destination: Path, *, nodes, models) -> ProductionEngineError:
+    """The typed refusal for the node classes and model files a workflow needs.
+
+    One home for the message: the live preflight raises it before queueing, and a
+    prompt ComfyUI refuses is translated into the same classes and files (see
+    ``_submit_refusal``), so neither path can drift from the other.
+    """
+    from astrid.core.generation.asset_gaps import attached_gap_refusal
+
+    refusal = attached_gap_refusal(url=url, workflow=workflow, nodes=nodes, models=models,
+                                   lockfile_path=destination / "custom_nodes.lock")
+    error = ProductionEngineError(refusal['message'])
+    error.readiness = refusal['readiness']
+    error.code = refusal['code']
+    return error
+
+
+def _submit_refusal(runtime_client: Any, workflow: Any, url: str,
+                    destination: Path) -> ProductionEngineError | None:
+    """ComfyUI refused this attempt's prompt: raise the refusal a preflight would have raised.
+
+    The engine keeps the structured refusal its ``/prompt`` call received, so a
+    missing node class or model file that ComfyUI reports is refused in exactly
+    the words the live preflight uses. Any other refusal, or none, reads as None
+    and the caller keeps ComfyUI's own report.
+    """
+    from astrid.core.generation.asset_gaps import comfy_validation_gaps
+
+    nodes, models = comfy_validation_gaps(getattr(runtime_client, 'rejection', None))
+    if not nodes and not models:
+        return None
+    return _gap_refusal(workflow, url, destination, nodes=nodes, models=models)
+
+
+def _attested_engine(prepared: Any) -> bool:
+    """Whether Astrid's own record attests this engine for the task's requirements (D2/D9).
+
+    ``read_preparation`` writes a record only after the host prepared this engine
+    for this exact task, attempt and endpoint and health-checked it, so the
+    record is Astrid's attestation that the engine carries this workflow's
+    requirements. Its ``trust`` mode declares its rows unverified instead, which
+    is not an attestation; without a record today's check stands.
+    """
+    return isinstance(prepared, Mapping) and prepared.get("mode") != "trust"
+
+
+def _accepted_prompt_id(runtime_client: Any) -> str | None:
+    """The prompt ComfyUI accepted while its validation rejected part of the graph.
+
+    ComfyUI queues the valid branches of a graph it also refuses and answers with
+    a ``prompt_id`` beside ``node_errors``; an outright refusal (status 400 and
+    its siblings) carries neither. The engine keeps whichever answer it received,
+    so this reads the witnessed acceptance and never guesses.
+    """
+    rejection = getattr(runtime_client, "rejection", None)
+    prompt_id = rejection.get("prompt_id") if isinstance(rejection, Mapping) else None
+    return prompt_id if isinstance(prompt_id, str) and prompt_id else None
+
+
+def _stop_accepted_prompt(runtime_client: Any) -> None:
+    """Stop the branches ComfyUI queued for a graph it also refused (SP-42).
+
+    Nothing of a refused attempt may keep running, and a partly valid graph is
+    never resubmitted, so the caller stops this exact witnessed prompt.
+    """
+    prompt_id = _accepted_prompt_id(runtime_client)
+    if prompt_id is not None:
+        runtime_client.client.cancel_prompt(prompt_id)
+
+
+def _refused_before_queueing(runtime_client: Any) -> bool:
+    """Positive evidence that nothing was queued: ComfyUI refused the prompt outright.
+
+    A refusal carries no ``prompt_id``, so no branch of this graph is running and
+    one resubmit is safe (SP-42); a partly valid graph carries one, and a lost or
+    ambiguous acceptance carries no answer at all.
+    """
+    rejection = getattr(runtime_client, "rejection", None)
+    return isinstance(rejection, Mapping) and _accepted_prompt_id(runtime_client) is None
+
+
 def run_local_server(
     resolved: Any, destination: Path, *, comfy_url: str, comfy_output_dir: str,
     task_identity: str, attempt_identity: str | None, run_inputs: Mapping[str, Any] | None,
@@ -466,6 +542,9 @@ def run_local_server(
     if attempt_identity is not None:
         validate_identity(attempt_identity)
     bundle = _canonical_bundle_value(resolved)
+    # The admitted workflow names every gap, whether the live preflight found it
+    # or ComfyUI itself refused this attempt's derived prompt.
+    admitted_workflow = bundle.workflow
     values = _workflow_comfy_configuration(bundle)
     values.update({
         "runtime_root": str(vibecomfy_runtime_root(destination)),
@@ -483,39 +562,14 @@ def run_local_server(
     from astrid.core.generation.backends.comfy_target import ComfyTarget, ComfyTargetClient
     from astrid.core.generation.managed_preparation import read_preparation
     prepared = read_preparation(task=task_identity, attempt=attempt_identity, endpoint=url)
-    client = ComfyTargetClient(ComfyTarget(url, "attached"))
+    # An attested engine (the host prepared and health-checked it for this exact
+    # task) submits first: the job carries the prompt to ComfyUI and lets its
+    # validation decide, instead of refusing what ComfyUI would run (D9). Without
+    # that record the job keeps the workflow-scoped check it has today.
+    attested = _attested_engine(prepared)
     custody = _trust_from_environment(bundle)
     from astrid.core.generation.target_inventory import declared_rows
-    provider = _live_preflight(bundle, run_inputs, url, destination, client=client, target_custody=custody,
-                               prepared_models=declared_rows(bundle.workflow) if prepared is not None else None)
-    # Unknown connected classes may not survive a canonical rewrite. Report
-    # live dependency gaps before deriving the attempt's private save prefixes.
-    bundle = local_server_bundle(
-        bundle, destination, output_identity=attempt_identity or task_identity, run_inputs=run_inputs,
-    )
-    bindings = dict(run_inputs or {})
-    output_ids = {str(output.node_id) for output in bundle.workflow.outputs}
-    original_prefixes = {}
-    for name, value in list(bindings.items()):
-        spec = bundle.workflow.inputs[name]
-        if str(spec.node_id) in output_ids and spec.field == "filename_prefix":
-            original_prefixes[name] = value
-            bindings[name] = spec.value
-    for name, value in bindings.items():
-        spec = bundle.workflow.inputs[name]
-        media = str(getattr(spec, "media_semantics", "") or "").lower()
-        if media in {"image", "mask", "video", "audio"}:
-            source = destination / "engine-input" / str(value)
-            if media in {"image", "mask"}:
-                bindings[name] = upload_image(url, source, task_id=task_identity)
-            else:
-                # Same custody as images, plus the digest the managed-assets
-                # archive was verified against when it was staged.
-                bindings[name] = upload_media(
-                    url, source, task_id=task_identity, kind=media,
-                    expected_sha256=_staged_digest(destination, str(value)),
-                )
-    record = _approve_live(bundle, bindings, provider)
+    prepared_models = declared_rows(bundle.workflow) if prepared is not None else None
 
     from astrid.core.generation.target_inventory import POD_STOP
     pod_stop = POD_STOP.get()
@@ -530,97 +584,156 @@ def run_local_server(
             "VIBECOMFY_SCHEMA_WARN_ONLY": "0"}
     previous = {key: os.environ.get(key) for key in pins}
     restore = platform.install_stop_handlers(stop)
+    # D9: an attested engine submits first and, when ComfyUI refuses the prompt
+    # outright, re-asks the engine and submits exactly once more — a refusal is
+    # positive evidence that nothing was queued (SP-42). Every other outcome is
+    # final, and a partly valid graph is stopped rather than resubmitted.
+    retries_left = 1 if attested else 0
     try:
         os.environ.update(pins)
-        try:
-            context = None
-            if prepared is not None:
-                from vibecomfy.runtime.run_context import RunContext
-                run_id = "run-" + uuid.uuid4().hex
-                run_dir = vibecomfy_runtime_root(destination) / "out" / "runs" / run_id
-                if any(part.is_symlink() for part in (run_dir, *run_dir.parents)):
-                    raise ProductionEngineError("local_server native attempt escaped attempt custody")
-                run_dir.mkdir(parents=True, exist_ok=False)
-                if not _inside_custody(run_dir.resolve(), destination):
-                    raise ProductionEngineError("local_server native attempt escaped attempt custody")
-                context = RunContext(run_id, run_dir, task_id=task_identity,
-                                     attempt_id=attempt_identity, execution_id=prepared.get("execution_identity"))
-                context.begin(str(bundle.python_path))
-                try:
-                    from astrid.core._shared import run_logs
-                    run_logs.declare_child(destination, run_dir / "logs.json")
-                except Exception:  # noqa: BLE001 -- log declaration must not affect the job.
-                    pass
-                _custody_file(context.receipt_path, destination, "native attempt")
+        from astrid.core.generation.progress import write_event
+        while True:
+            client = ComfyTargetClient(ComfyTarget(url, "attached"))
+            # ComfyUI's own progress and preview events reach the caller through
+            # this attempt's subscription: each step lands in the progress file
+            # the host forwards, so the command line, the SDK and the App follow
+            # the job instead of only learning that it ended.
+            runtime_client = TargetRuntimeClient(client, on_event=write_event)
+            provider = _live_preflight(bundle, run_inputs, url, destination, client=client,
+                                       target_custody=custody, prepared_models=prepared_models,
+                                       submit_first=attested)
+            # Unknown connected classes may not survive a canonical rewrite. Report
+            # live dependency gaps before deriving the attempt's private save prefixes.
+            attempt_bundle = local_server_bundle(
+                bundle, destination, output_identity=attempt_identity or task_identity, run_inputs=run_inputs,
+            )
+            bindings = dict(run_inputs or {})
+            output_ids = {str(output.node_id) for output in attempt_bundle.workflow.outputs}
+            original_prefixes = {}
+            for name, value in list(bindings.items()):
+                spec = attempt_bundle.workflow.inputs[name]
+                if str(spec.node_id) in output_ids and spec.field == "filename_prefix":
+                    original_prefixes[name] = value
+                    bindings[name] = spec.value
+            for name, value in bindings.items():
+                spec = attempt_bundle.workflow.inputs[name]
+                media = str(getattr(spec, "media_semantics", "") or "").lower()
+                if media in {"image", "mask", "video", "audio"}:
+                    source = destination / "engine-input" / str(value)
+                    if media in {"image", "mask"}:
+                        bindings[name] = upload_image(url, source, task_id=task_identity)
+                    else:
+                        # Same custody as images, plus the digest the managed-assets
+                        # archive was verified against when it was staged.
+                        bindings[name] = upload_media(
+                            url, source, task_id=task_identity, kind=media,
+                            expected_sha256=_staged_digest(destination, str(value)),
+                        )
+            record = _approve_live(attempt_bundle, bindings, provider)
             try:
-                result = run_sync(
-                    record, bundle, server_url=url, config=config, schema_provider=provider,
-                    server_client=TargetRuntimeClient(client),
-                    artifact_client=AttachedArtifacts(client, legacy_output_directory=output_directory),
-                    **({"run_context": context} if context is not None else {}),
-                )
-            except Exception as exc:
-                # Engine boundary: expose the engine's sanitised diagnostic under the
-                # engine-neutral name the shared generation core reads.
-                _expose_engine_diagnostic(exc)
-                raise
-            finally:
-                if context is not None and prepared is not None:
-                    original_error = sys.exc_info()[1]
+                context = None
+                if prepared is not None:
+                    from vibecomfy.runtime.run_context import RunContext
+                    run_id = "run-" + uuid.uuid4().hex
+                    run_dir = vibecomfy_runtime_root(destination) / "out" / "runs" / run_id
+                    if any(part.is_symlink() for part in (run_dir, *run_dir.parents)):
+                        raise ProductionEngineError("local_server native attempt escaped attempt custody")
+                    run_dir.mkdir(parents=True, exist_ok=False)
+                    if not _inside_custody(run_dir.resolve(), destination):
+                        raise ProductionEngineError("local_server native attempt escaped attempt custody")
+                    context = RunContext(run_id, run_dir, task_id=task_identity,
+                                         attempt_id=attempt_identity, execution_id=prepared.get("execution_identity"))
+                    context.begin(str(attempt_bundle.python_path))
                     try:
-                        _project_native_attempt(context.receipt_path, destination,
-                                                alignment=prepared["alignment"], prepared=prepared)
-                    except Exception as projection_error:
-                        if original_error is None:
-                            raise
-                        original_error.add_note(f"native attempt projection failed: {projection_error}")
-            if not getattr(result, "managed_generation_result_path", None):
-                raise _managed_result_error(result)
-            result_path = Path(result.managed_generation_result_path)
-            _custody_file(result_path, destination, "managed result")
-            # The pinned producer reports public-input defaults in metadata.
-            # Preserve its evidence, but report the detached invocation values
-            # (including the chosen seed) that actually reached /prompt.
-            payload = json.loads(result_path.read_text(encoding="utf-8"))
-            payload["inputs"].update({**bindings, **original_prefixes})
-            if custody is not None:
-                alignment = {"mode": "trust", "status": "unverified", "verified": False}
-                payload["evidence"]["producer"]["alignment"] = alignment
-                _project_native_attempt(result_path.with_name("attempt.json"), destination, alignment=alignment)
-            if prepared is not None:
-                alignment = public_alignment_evidence(prepared["alignment"])
-                payload["evidence"]["producer"]["alignment"] = alignment
-                payload["evidence"]["transport"]["placement"] = "managed"
-                payload["evidence"]["producer"]["attempt"]["record"].update(
-                    placement="managed", alignment=alignment, managed_engine_preparation=prepared)
-            if workflow_conversion_object_info_sha256 is not None:
-                schema_provenance = payload["evidence"]["producer"]["runtime"]["schema_provenance"]
-                schema_provenance["workflow_conversion_object_info_sha256"] = (
-                    workflow_conversion_object_info_sha256
-                )
-            from astrid.core.foundation.atomic_io import write_json_atomic
-            _custody_file(result_path, destination, "managed result")
-            write_json_atomic(result_path, payload)
-            return _result_from_runtime_result(result, tuple(Path(path) for path in result.outputs))
-        except BaseException as exc:
-            try:
-                cleanup_prompts(url, destination)
-            except Exception as cleanup_error:  # noqa: BLE001 - reported through the raised error or fallback; diagnostic at debug, never a user-facing traceback
-                # Preserve the failure that triggered cleanup (especially a
-                # custody refusal) while retaining the cleanup failure as
-                # diagnostic context. cleanup_prompts validates journals
-                # before trusting their prompt IDs, so an unsafe journal must
-                # never replace the original attempt error.
-                logging.getLogger(__name__).debug(
-                    'local_server prompt cleanup failed after attempt error at %s', destination, exc_info=True,
-                )
-                exc.add_note(f"local_server prompt cleanup failed: {cleanup_error}")
-            if "vibecomfy schema refresh" in str(exc) or getattr(exc, "next_action", None) == "vibecomfy schema refresh":
-                # local_server is always the person's own ComfyUI: never point at align, which writes to the managed engine.
-                fix = ("update ComfyUI if the node is part of ComfyUI, or install its custom node pack in your "
-                       "ComfyUI's custom_nodes and restart ComfyUI yourself; then retry")
-                raise ProductionEngineError(str(exc).replace("vibecomfy schema refresh", fix)) from exc
-            raise
+                        from astrid.core._shared import run_logs
+                        run_logs.declare_child(destination, run_dir / "logs.json")
+                    except Exception:  # noqa: BLE001 -- log declaration must not affect the job.
+                        pass
+                    _custody_file(context.receipt_path, destination, "native attempt")
+                try:
+                    result = run_sync(
+                        record, attempt_bundle, server_url=url, config=config, schema_provider=provider,
+                        server_client=runtime_client,
+                        artifact_client=AttachedArtifacts(client, legacy_output_directory=output_directory),
+                        **({"run_context": context} if context is not None else {}),
+                    )
+                except Exception as exc:
+                    # Engine boundary: expose the engine's sanitised diagnostic under the
+                    # engine-neutral name the shared generation core reads.
+                    _expose_engine_diagnostic(exc)
+                    raise
+                finally:
+                    if context is not None and prepared is not None:
+                        original_error = sys.exc_info()[1]
+                        try:
+                            _project_native_attempt(context.receipt_path, destination,
+                                                    alignment=prepared["alignment"], prepared=prepared)
+                        except Exception as projection_error:
+                            if original_error is None:
+                                raise
+                            original_error.add_note(f"native attempt projection failed: {projection_error}")
+                if not getattr(result, "managed_generation_result_path", None):
+                    raise _managed_result_error(result)
+                result_path = Path(result.managed_generation_result_path)
+                _custody_file(result_path, destination, "managed result")
+                # The pinned producer reports public-input defaults in metadata.
+                # Preserve its evidence, but report the detached invocation values
+                # (including the chosen seed) that actually reached /prompt.
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+                payload["inputs"].update({**bindings, **original_prefixes})
+                if custody is not None:
+                    alignment = {"mode": "trust", "status": "unverified", "verified": False}
+                    payload["evidence"]["producer"]["alignment"] = alignment
+                    _project_native_attempt(result_path.with_name("attempt.json"), destination, alignment=alignment)
+                if prepared is not None:
+                    alignment = public_alignment_evidence(prepared["alignment"])
+                    payload["evidence"]["producer"]["alignment"] = alignment
+                    payload["evidence"]["transport"]["placement"] = "managed"
+                    payload["evidence"]["producer"]["attempt"]["record"].update(
+                        placement="managed", alignment=alignment, managed_engine_preparation=prepared)
+                if workflow_conversion_object_info_sha256 is not None:
+                    schema_provenance = payload["evidence"]["producer"]["runtime"]["schema_provenance"]
+                    schema_provenance["workflow_conversion_object_info_sha256"] = (
+                        workflow_conversion_object_info_sha256
+                    )
+                from astrid.core.foundation.atomic_io import write_json_atomic
+                _custody_file(result_path, destination, "managed result")
+                write_json_atomic(result_path, payload)
+                return _result_from_runtime_result(result, tuple(Path(path) for path in result.outputs))
+            except BaseException as exc:
+                try:
+                    cleanup_prompts(url, destination)
+                except Exception as cleanup_error:  # noqa: BLE001 - reported through the raised error or fallback; diagnostic at debug, never a user-facing traceback
+                    # Preserve the failure that triggered cleanup (especially a
+                    # custody refusal) while retaining the cleanup failure as
+                    # diagnostic context. cleanup_prompts validates journals
+                    # before trusting their prompt IDs, so an unsafe journal must
+                    # never replace the original attempt error.
+                    logging.getLogger(__name__).debug(
+                        'local_server prompt cleanup failed after attempt error at %s', destination, exc_info=True,
+                    )
+                    exc.add_note(f"local_server prompt cleanup failed: {cleanup_error}")
+                try:
+                    # A partly valid graph: ComfyUI queued its valid branches beside
+                    # the refusal. Nothing of this attempt may keep running, and it
+                    # is never resubmitted (SP-42).
+                    _stop_accepted_prompt(runtime_client)
+                except Exception as stop_error:  # noqa: BLE001 - reported through the attempt error
+                    exc.add_note(f"local_server partial prompt cancellation failed: {stop_error}")
+                refusal = _submit_refusal(runtime_client, admitted_workflow, url, destination)
+                if refusal is not None:
+                    if retries_left and _refused_before_queueing(runtime_client):
+                        # The resolver has run; the engine refused this prompt and
+                        # queued nothing, so one more submission is safe.
+                        retries_left -= 1
+                        continue
+                    raise refusal from exc
+                if "vibecomfy schema refresh" in str(exc) or getattr(exc, "next_action", None) == "vibecomfy schema refresh":
+                    # local_server is always the person's own ComfyUI: never point at align, which writes to the managed engine.
+                    fix = ("update ComfyUI if the node is part of ComfyUI, or install its custom node pack in your "
+                           "ComfyUI's custom_nodes and restart ComfyUI yourself; then retry")
+                    raise ProductionEngineError(str(exc).replace("vibecomfy schema refresh", fix)) from exc
+                raise
     finally:
         restore()
         for key, value in previous.items():

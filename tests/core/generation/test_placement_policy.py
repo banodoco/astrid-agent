@@ -556,7 +556,7 @@ def _refusing_admitted(exc):
 
 
 def test_an_unpriced_pin_names_the_operator_pin_and_the_status_recheck():
-    """A missing price card blocks the quote with the operator's own file and a read-only check."""
+    """A missing price card blocks the quote with the operator's pin command and a read-only check."""
     exc = UnknownPriceError("the modal deployment pin cannot produce a conservative ceiling")
     with pytest.raises(GenerationInputError, match="refused the generation policy") as caught:
         _machine_policy(_refusing_admitted(exc), engine="comfyui", consent=())
@@ -565,7 +565,9 @@ def test_an_unpriced_pin_names_the_operator_pin_and_the_status_recheck():
     assert fix["details"]["then_argv"] == ["astrid", "cloud_tools", "status", "--json"]
     assert fix["details"]["operator_doc"] == "astrid/packs/cloud_tools/docs/SKILL.md"
     assert fix["details"]["action"].startswith("Operator must pin the approved deployment image_id")
-    assert "extensions/generation.machine/machine.py" in fix["details"]["action"]
+    assert "astrid cloud_tools pin --profile" in fix["details"]["action"]
+    assert "ASTRID_MODAL_DEPLOYMENT_PROFILE" in fix["details"]["action"]
+    assert "machine.py" not in fix["details"]["action"]
 
 
 def test_a_price_card_message_without_the_refusal_name_is_still_actionable():

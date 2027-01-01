@@ -383,6 +383,84 @@ def test_muted_or_silent_clip_with_a_stored_transcript_is_not_captioned():
     assert project_words(bundle, transcripts, "parent", media="any") == []
 
 
+def test_default_audio_lookup_excludes_muted_and_silent_audio_clips():
+    muted = _shot_clip("m1", src_from=0.0, to=4.0, muted=True)
+    silent = _shot_clip("m2", src_from=0.0, to=4.0, volume=0)
+    bundle = _bundle(placements=[("s1", 0, 4000)], shots={"s1": (MEDIA, [muted, silent])})
+    transcripts = {MEDIA: {IMPORT_SOURCE: _doc(MEDIA, WORDS)}}
+
+    assert project_words(bundle, transcripts, "parent") == []
+
+    local = _shot_clip("m3", src_from=0.0, to=4.0, muted=True,
+                       app={"astrid": {"words": [[0.0, 0.5, "local"]]}})
+    local_bundle = _bundle(placements=[("s1", 0, 4000)], shots={"s1": (MEDIA, [local])})
+    assert project_words(local_bundle, {}, "parent") == []
+
+
+def test_any_mode_muted_audio_track_does_not_hide_picture_clip():
+    video = _shot_clip("v1", track="visual", src_from=0.0, to=4.0)
+    audio = _shot_clip("a1", track="vo", src_from=0.0, to=4.0, muted=True)
+    bundle = _bundle(placements=[("s1", 0, 4000)], shots={"s1": (MEDIA, [video, audio])})
+    transcripts = {MEDIA: {IMPORT_SOURCE: _doc(MEDIA, WORDS)}}
+
+    rows = project_words(bundle, transcripts, "parent", media="any")
+
+    assert _texts(rows) == ["one", "two", "three", "four"]
+    assert {row["clip_id"] for row in rows} == {"v1"}
+
+
+def test_any_mode_audio_in_another_placement_does_not_hide_picture_clip():
+    bundle = _bundle(
+        placements=[("s1", 0, 4000), ("s2", 10000, 4000)],
+        shots={"s1": (MEDIA, [_shot_clip("a1", track="vo", src_from=0.0, to=4.0)]),
+               "s2": (MEDIA, [_shot_clip("v1", track="visual", src_from=0.0, to=4.0)])})
+    transcripts = {MEDIA: {IMPORT_SOURCE: _doc(MEDIA, WORDS)}}
+
+    rows = project_words(bundle, transcripts, "parent", media="any")
+
+    assert [(row["clip_id"], row["text"]) for row in rows] == [
+        ("a1", "one"), ("a1", "two"), ("a1", "three"), ("a1", "four"),
+        ("v1", "one"), ("v1", "two"), ("v1", "three"), ("v1", "four")]
+
+
+def test_any_mode_audio_elsewhere_in_time_does_not_hide_picture_clip():
+    video = _shot_clip("v1", track="visual", at=0.0, src_from=0.0, to=4.0)
+    audio = _shot_clip("a1", track="vo", at=10.0, src_from=0.0, to=4.0)
+    bundle = _bundle(placements=[("s1", 0, 20000)], shots={"s1": (MEDIA, [video, audio])})
+    transcripts = {MEDIA: {IMPORT_SOURCE: _doc(MEDIA, WORDS)}}
+
+    rows = project_words(bundle, transcripts, "parent", media="any")
+
+    assert [(row["clip_id"], row["text"]) for row in rows] == [
+        ("v1", "one"), ("v1", "two"), ("v1", "three"), ("v1", "four"),
+        ("a1", "one"), ("a1", "two"), ("a1", "three"), ("a1", "four")]
+
+
+def test_any_mode_slipped_audio_does_not_hide_picture_clip():
+    video = _shot_clip("v1", track="visual", src_from=0.0, to=4.0)
+    audio = _shot_clip("a1", track="vo", src_from=1.0, to=5.0)
+    bundle = _bundle(placements=[("s1", 0, 4000)], shots={"s1": (MEDIA, [video, audio])})
+    transcripts = {MEDIA: {IMPORT_SOURCE: _doc(MEDIA, WORDS)}}
+
+    rows = project_words(bundle, transcripts, "parent", media="any")
+
+    assert [(row["clip_id"], row["text"]) for row in rows] == [
+        ("a1", "two"), ("v1", "one"), ("a1", "three"), ("v1", "two"),
+        ("a1", "four"), ("v1", "three"), ("v1", "four")]
+
+
+def test_any_mode_audio_source_window_only_suppresses_overlapping_words():
+    video = _shot_clip("v1", track="visual", src_from=0.0, to=4.0)
+    audio = _shot_clip("a1", track="vo", src_from=0.0, to=2.0)
+    bundle = _bundle(placements=[("s1", 0, 4000)], shots={"s1": (MEDIA, [video, audio])})
+    transcripts = {MEDIA: {IMPORT_SOURCE: _doc(MEDIA, WORDS)}}
+
+    rows = project_words(bundle, transcripts, "parent", media="any")
+
+    assert [(row["clip_id"], row["text"]) for row in rows] == [
+        ("a1", "one"), ("a1", "two"), ("v1", "three"), ("v1", "four")]
+
+
 def test_caption_status_names_a_stored_transcript_only_when_one_supplies_the_words():
     from astrid.packs.rendering.actions.timeline_visualize.filmstrip_cards import _word_status
 

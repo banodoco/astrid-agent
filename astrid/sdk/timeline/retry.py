@@ -683,7 +683,8 @@ def commit_preview(timeline, result):
             expected_state=expected, base={"revision_id": request["base_revision_id"],
                                             "publication_id": request["base_publication_id"]},
             pending_id=pending_id, pending_path=path, pending_part=current.get("part", 0), pending_how="retry",
-            pending_identity=_part_identity(current))
+            pending_identity=_part_identity(current),
+            via=getattr(timeline, "_commit_via", "python"))
         accepted = timeline._accepted(submitted)
         saved = next((record for record_path, record in timeline._pending_records_with_paths("all")
                       if record.get("id") == pending_id and str(record_path) == path), None)

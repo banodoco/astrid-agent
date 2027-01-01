@@ -1478,6 +1478,10 @@ def test_generate_image_reconstructs_typed_result_from_generation_payload(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     astrid = _import_public_module()
     sdk = importlib.import_module("astrid.sdk")
     from astrid.core.generation import GENERATION_RESULT_KEY
@@ -2531,6 +2535,10 @@ def test_video_explicit_execution_validated_against_backends(
 ) -> None:
     """An explicit *execution* for a video model that matches the available
     backends must pass through unchanged."""
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     astrid = _import_public_module()
     sdk = importlib.import_module("astrid.sdk")
     fake_invoke, seen = _make_success_invoke(astrid, tmp_path)

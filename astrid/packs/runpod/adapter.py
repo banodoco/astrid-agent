@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import threading
 from pathlib import Path
@@ -34,6 +35,7 @@ from astrid.packs.runpod.worker_preparation import (
     RunPodTargetContract,
     inspect_volume_records,
     resolve_existing_volume,
+    validate_lease_preparation,
 )
 
 
@@ -419,7 +421,11 @@ def build_host_adapter(*, preferences, engine, holds, quiesce, credentials, envi
         raise PaidSelectionError("retained host credential resolver is unavailable")
     credential = credentials(credential_name)
     if not isinstance(credential, str) or not credential:
-        raise PaidSelectionError("configured provider credential is unavailable to the retained host")
+        raise PaidSelectionError(
+            f"configured provider credential {preferences.credential_ref or 'env:RUNPOD_API_KEY'} is unavailable "
+            "to the retained host: the running Runtime was started without it in its environment; restart it "
+            "from a shell where the variable is set with `astrid-runtime restart`, or set the credential the "
+            "way the preference expects and try again")
     recipe = engine_recipe.load_recipe(engine, "linux-x86_64-cu130")
     root = f"{ENGINE_BASE}/{engine}"
     plan = engine_runner.plan_install(recipe, root=root, placement="local")
@@ -524,6 +530,9 @@ class TargetProviderBindings:
         self.provider = self.signature = self.active = None
         self.constructing = None
         self.operations = 0
+        # Bounded window for the cooperative drain before containment on
+        # positive stop evidence is considered (see _quiesce).
+        self.drain_timeout_seconds = 30.0
 
     def _check_reuse_policy(self, *, kind, engine, preferences, current_saved=False):
         """The same fence used immediately before a paid create POST."""
@@ -616,6 +625,34 @@ class TargetProviderBindings:
             if active is not None and active["key"] == self._key(lease):
                 active["done"].set()
 
+    @staticmethod
+    def _contained_stop_evidence(record, key):
+        """Positive stop evidence for a producer that never signals done.
+
+        Containment is the durable releasing fence on this exact record
+        plus its checkpointed remote jobs positively stopped
+        (``validate_lease_preparation`` in releasing mode). The fence
+        refuses every later producer checkpoint and settlement for this
+        invocation, and any transport call already in flight is confined
+        to the exact pod this release is about to delete. Exact release
+        revalidates the same evidence against the journaled record
+        before provider deletion, so a producer write in between fails
+        closed. Anything doubtful is not evidence.
+        """
+        try:
+            lease = record.get("lease") if isinstance(record, dict) else None
+            if (not isinstance(lease, dict)
+                    or record.get("state") not in {"release_pending", "cleanup_pending"}
+                    or record.get("observer_unreaped") is True
+                    or lease.get("state") != "releasing"
+                    or (record.get("operation_id"), lease.get("owner_epoch"),
+                        lease.get("generation"), lease.get("invocation_id")) != key):
+                return False
+            validate_lease_preparation(record, releasing=True)
+        except Exception:  # noqa: BLE001 - doubtful custody is never stop evidence.
+            return False
+        return True
+
     def _quiesce(self, record):
         lease = record["lease"]
         key = (record["operation_id"], lease["owner_epoch"], lease["generation"], lease["invocation_id"])
@@ -626,13 +663,22 @@ class TargetProviderBindings:
                     raise ValueError("target drain does not name the retained invocation")
                 self.active = active = None
         if active is not None:
+            timeout = self.drain_timeout_seconds
+            if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout < 0:
+                raise ValueError("target invocation drain remains unresolved")
             # The host's cancel check stops the machine job; the machine then
             # marks it done before releasing. A job already done (its outputs
             # fetched, the machine now releasing it) is not cancelled.
             if not active["done"].is_set():
                 active["cancel"].set()
-            if not active["done"].wait(timeout=30):
-                raise ValueError("target invocation drain remains unresolved")
+            if not active["done"].wait(timeout=timeout):
+                # The producer is blocked past its cancel check and may
+                # never signal done. Do not drain on the timeout alone:
+                # only the fenced record with positively stopped remote
+                # jobs contains it, and the active invocation stays
+                # retained (fail closed) when that evidence is absent.
+                if not self._contained_stop_evidence(record, key):
+                    raise ValueError("target invocation drain remains unresolved")
             with self.lock:
                 if self.active is active:
                     self.active = None

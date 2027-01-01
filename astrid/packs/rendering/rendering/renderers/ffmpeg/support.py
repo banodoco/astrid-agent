@@ -8,13 +8,13 @@ the FFmpeg renderer cannot preserve the requested semantics.
 from __future__ import annotations
 
 import hashlib
-import os
 import math
+import os
 import re
 import shutil
 import struct
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -22,16 +22,23 @@ from typing import Any
 
 from astrid.core.media import MediaProbe, ffprobe_metadata_strict
 from astrid.core.rendering.assets import AssetMaterializer
-from astrid.core.rendering.contracts import SCHEMA_VERSION
-from astrid.core.rendering.contracts import AudioOwnership, RenderRequest, SupportReport
+from astrid.core.rendering.contracts import (
+    AUDIO_ONLY_CODECS,
+    NO_PICTURE_CODEC,
+    SCHEMA_VERSION,
+    AudioOwnership,
+    RenderRequest,
+    SupportReport,
+)
 from astrid.core.rendering.profile import _mp4_time_base
+from astrid.core.theme import ThemeValidationError, builtin_theme, load_runtime_theme
+from astrid.core.timeline import audio_curves
 from astrid.core.timeline.duration import (
     clip_end_frame,
     clip_source_duration,
     clip_start_frame,
     validate_clip_timing,
 )
-from astrid.core.theme import ThemeValidationError, builtin_theme, load_runtime_theme
 from astrid.packs.rendering.rendering.renderers.ffmpeg import audio_reactive_colour
 from astrid.packs.rendering.rendering.renderers.ffmpeg.text import (
     _finite_number,
@@ -44,7 +51,7 @@ from astrid.packs.rendering.rendering.renderers.ffmpeg.text import (
 )
 
 BACKEND_ID = "rendering.ffmpeg"
-BACKEND_VERSION = "1.1.0"
+BACKEND_VERSION = "1.2.0"
 ALTERNATIVE_BACKENDS = ("rendering.remotion",)
 
 _TRACK_KINDS = frozenset({"visual", "audio"})
@@ -90,24 +97,31 @@ def _number(value: Any, label: str) -> float:
     return result
 
 
-def _gain(value: Any, label: str, *, default: float = 1.0) -> float:
+def _gain(
+    value: Any, label: str, *, default: float = 1.0, allow_boost: bool = False,
+) -> float:
     resolved = default if value is None else _number(value, label)
-    if not 0.0 <= resolved <= 1.0:
-        raise ValueError(f"{label} must be between 0 and 1")
+    if resolved < 0.0 or (not allow_boost and resolved > 1.0):
+        allowed = "between 0 and 1 or a finite boost above 1" if allow_boost else "between 0 and 1"
+        raise ValueError(f"{label} must be {allowed}")
     return resolved
 
 
 def effective_gain(track: Mapping[str, Any], clip: Mapping[str, Any]) -> float:
     """Return the exact timeline gain for one media clip.
 
-    Track mute is authoritative; otherwise track and clip gains multiply.  A
-    missing gain means unity, while malformed or out-of-range values are
-    rejected instead of clamped.
+    Track and clip gain multiply, unless either is muted. Audio media clips
+    allow finite boosts above unity; keep the existing track and visual gain
+    bounds and reject malformed values even on muted tracks.
     """
 
     muted = track.get("muted", False)
     if not isinstance(muted, bool):
         raise ValueError(f"Track {track.get('id')!r} muted must be a boolean")
+    audio = track.get("kind") == "audio"
+    clip_muted = clip.get("muted", False) if audio else False
+    if not isinstance(clip_muted, bool):
+        raise ValueError(f"Clip {clip.get('id')!r} muted must be a boolean")
     track_gain = _gain(
         track.get("volume"),
         f"Track {track.get('id')!r} volume",
@@ -115,8 +129,37 @@ def effective_gain(track: Mapping[str, Any], clip: Mapping[str, Any]) -> float:
     clip_gain = _gain(
         clip.get("volume"),
         f"Clip {clip.get('id')!r} volume",
+        allow_boost=audio,
     )
-    return 0.0 if muted else track_gain * clip_gain
+    return 0.0 if muted or clip_muted else track_gain * clip_gain
+
+
+def audio_fades(clip: Mapping[str, Any]) -> list[tuple[str, float, str]]:
+    """Read the authored fade lengths and curve names for the media mixer.
+
+    Frame quantization belongs to command construction, which has the resolved
+    canvas FPS. Both directions use the same canonical curve registry.
+    """
+    params = clip.get("params")
+    if not isinstance(params, Mapping):
+        return []
+    fades = []
+    for name in ("fadeIn", "fadeOut"):
+        raw = params.get(name)
+        if raw is None or raw is False:
+            continue
+        length = _number(raw, f"Clip {clip.get('id')!r} {name}")
+        if length < 0:
+            raise ValueError(f"Clip {clip.get('id')!r} {name} must not be negative")
+        if not length:
+            continue
+        curve = params.get(f"{name}Curve")
+        curve = "linear" if curve is None else curve
+        if not isinstance(curve, str):
+            raise ValueError(f"Clip {clip.get('id')!r} {name} curve must be a string")
+        audio_curves.validate(curve)
+        fades.append((name, length, curve))
+    return fades
 
 
 def _has_hold(clip: Mapping[str, Any]) -> bool:
@@ -145,15 +188,15 @@ def is_media_clip(clip: Mapping[str, Any], track: Mapping[str, Any]) -> bool:
 # Clip kinds that are not Remotion elements: FFmpeg draws them itself, or
 # refuses them for reasons the element pass cannot remove (media spellings
 # FFmpeg does not read, adjustment layers that filter what lies beneath them,
-# live scenes that need another composition, its own audio-reactive path).
+# its own audio-reactive path). Worlds use the built-in three.js element renderer.
 _NON_ELEMENT_CLIP_TYPES = frozenset({
     "media", "video", "image", "audio", "hold", "text",
-    "effect-layer", "haus.astrid.liveScene", audio_reactive_colour.EFFECT_ID,
+    "effect-layer", audio_reactive_colour.EFFECT_ID,
 })
 
 
 def is_element_clip(clip: Mapping[str, Any], track: Mapping[str, Any]) -> bool:
-    """A Remotion element on a visual track: its frames come from the element pass."""
+    """A rendered element on a visual track: its frames come from the element pass."""
 
     clip_type = clip.get("clipType")
     return (
@@ -264,6 +307,7 @@ def _validate_clip_semantics(
     reasons: list[str] = []
     clip_id = clip.get("id")
     is_text = clip.get("clipType") == "text"
+    is_audio = track.get("kind") == "audio" and is_media_clip(clip, track)
     # FFmpeg's media filter implements contain only.
     fit = clip.get("fit", track.get("fit", "contain"))
     app = track.get("app") if isinstance(track.get("app"), Mapping) else {}
@@ -272,15 +316,16 @@ def _validate_clip_semantics(
         reasons.append(f"Clip {clip_id!r} property fit is unresolved on an unnormalized track")
     if not is_text and fit not in (None, "contain"):
         reasons.append(f"Clip {clip_id!r} property fit {fit!r} is unsupported by rendering.ffmpeg")
-    if "muted" in clip:
+    if "muted" in clip and not is_audio:
         reasons.append(
             f"Clip {clip_id!r} uses unsupported clip-level muted; use volume: 0"
         )
     try:
         speed = _number(clip.get("speed", 1), f"Clip {clip_id!r} speed")
-        if speed != 1.0:
+        if speed <= 0 or (not is_audio and speed != 1.0):
             reasons.append(
-                f"Clip {clip_id!r} uses unsupported speed {speed}; rendering.ffmpeg requires 1.0"
+                f"Clip {clip_id!r} uses unsupported speed {speed}; "
+                + ("audio speed must be positive" if is_audio else "rendering.ffmpeg requires 1.0")
             )
     except ValueError as exc:
         reasons.append(str(exc))
@@ -323,16 +368,24 @@ def _validate_clip_semantics(
     if params is not None and not isinstance(params, Mapping):
         reasons.append(f"Clip {clip_id!r} params must be an object")
     elif isinstance(params, Mapping):
-        fades = [
-            name
-            for name in ("fadeIn", "fadeOut")
-            if name in params and _nonempty(params.get(name))
-        ]
-        if fades:
-            reasons.append(
-                f"Clip {clip_id!r} uses unsupported audio fades: {', '.join(fades)}"
-            )
-        other_params = sorted(set(params) - {"fadeIn", "fadeOut"})
+        fade_keys = {"fadeIn", "fadeOut"}
+        if is_audio:
+            fade_keys.update({"fadeInCurve", "fadeOutCurve"})
+            try:
+                audio_fades(clip)
+            except ValueError as exc:
+                reasons.append(str(exc))
+        else:
+            fades = [
+                name
+                for name in ("fadeIn", "fadeOut")
+                if name in params and _nonempty(params.get(name))
+            ]
+            if fades:
+                reasons.append(
+                    f"Clip {clip_id!r} uses unsupported audio fades: {', '.join(fades)}"
+                )
+        other_params = sorted(set(params) - fade_keys)
         if other_params and is_media_clip(clip, track):
             reasons.append(
                 f"Clip {clip_id!r} uses unsupported media params: {', '.join(other_params)}"
@@ -350,7 +403,10 @@ def _validate_clip_semantics(
             _source_bounds(clip)
         except ValueError as exc:
             reasons.append(str(exc))
-        if _is_static_hold_clip(clip) and track.get("kind") != "visual":
+        # A held clip on an audio track plays its source from 0 for ``hold``
+        # seconds, as Remotion plays it (Plan 136 SWN-10: V4's score and
+        # linked tones are written so).
+        if _is_static_hold_clip(clip) and track.get("kind") not in ("visual", "audio"):
             reasons.append(f"Clip {clip_id!r} uses static hold outside a visual track")
         try:
             effective_gain(track, clip)
@@ -445,6 +501,7 @@ def structural_reasons(
     *,
     allow_audio_reactive: bool = True,
     allow_elements: bool = False,
+    element_claim: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> list[str]:
     """Return semantic rejections that do not require filesystem probing.
 
@@ -537,7 +594,6 @@ def structural_reasons(
     visual_clips_by_track: dict[str, list[Mapping[str, Any]]] = {
         track_id: [] for track_id in visual_track_ids
     }
-    audio_ranges: list[_ClipRange] = []
     element_ranges: list[tuple[int, int, Mapping[str, Any]]] = []
     for clip in clips:
         track = tracks.get(str(clip.get("track")), {})
@@ -551,13 +607,7 @@ def structural_reasons(
             continue
         if track.get("kind") == "visual":
             visual_clips_by_track.setdefault(str(clip.get("track")), []).append(clip)
-        elif track.get("kind") == "audio":
-            try:
-                audio_ranges.append(_clip_range(clip, fps))
-            except ValueError:
-                continue
 
-    base_ranges: list[_ClipRange] = []
     for track_id, track_clips in visual_clips_by_track.items():
         ranges: list[_ClipRange] = []
         for clip in track_clips:
@@ -575,7 +625,30 @@ def structural_reasons(
         )
         cursor = 0
         previous_element = False
+        active_elements: list[tuple[int, Mapping[str, Any]]] = []
         for start, end, clip, is_element in spans:
+            active_elements = [item for item in active_elements if item[0] > start]
+            if is_element:
+                if active_elements:
+                    if element_claim is None:
+                        from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import (
+                            renderer_for,
+                        )
+
+                        element_claim = renderer_for
+                    try:
+                        claim = element_claim(clip)
+                        for _, other in active_elements:
+                            other_claim = element_claim(other)
+                            if claim.id != other_claim.id:
+                                reasons.append(
+                                    f"Visual overlap on track {track_id!r}: clip {other.get('id')!r} "
+                                    f"({other_claim.id}) and {clip.get('id')!r} ({claim.id}) use different renderers; "
+                                    "move one clip to another track"
+                                )
+                    except Exception as exc:  # noqa: BLE001 - support returns refusal evidence
+                        reasons.append(f"Clip {clip.get('id')!r}: {exc}")
+                active_elements.append((end, clip))
             if start < cursor and not (is_element and previous_element):
                 reasons.append(
                     f"Visual overlap at clip {clip.get('id')!r}: starts at frame {start}, previous visual ends at frame {cursor}"
@@ -583,43 +656,53 @@ def structural_reasons(
             if end >= cursor:
                 previous_element = is_element
             cursor = max(cursor, end)
-        base_ranges.extend(ranges)
     if element_ranges:
         reasons.extend(_text_below_element_reasons(clips, tracks, visual_track_ids, element_ranges, fps))
 
-    if not base_ranges and not element_ranges:
-        reasons.append("rendering.ffmpeg needs at least one visual media clip")
-    else:
-        # Element windows become media clips, so they extend the picture, and a
-        # timeline made of elements alone gets its picture from them.
-        cursor = max([bounds.end for bounds in base_ranges] + [end for _, end, _ in element_ranges])
-        audio_ranges.sort(key=lambda item: item.start)
-        audio_cursor = 0
-        for bounds in audio_ranges:
-            clip_id = bounds.clip.get("id")
-            if bounds.start < audio_cursor:
-                reasons.append(
-                    f"Overlapping audio at clip {clip_id!r}: starts at frame {bounds.start}, previous audio ends at frame {audio_cursor}"
-                )
-            if bounds.end > cursor:
-                reasons.append(
-                    f"Audio clip {clip_id!r} ends outside the visual frame bounds"
-                )
-            audio_cursor = max(audio_cursor, bounds.end)
-        media_coverage_end = cursor
-        for clip in clips:
-            if clip.get("clipType") != "text":
-                continue
-            try:
-                _, text_end = _text_window(clip)
-            except ValueError:
-                continue
-            if math.floor(text_end * fps + 0.5) > media_coverage_end:
-                reasons.append(
-                    f"Text clip {clip.get('id')!r} ends at {text_end:.6f}, beyond "
-                    f"the visual media coverage end {media_coverage_end / fps:.6f}"
-                )
+    # The compositor uses picture_frames for the theme background. Native
+    # titles can extend it beyond media, and an empty film has one frame.
+    # Audio can outlast the picture (Plan 136 SWN-10).
     return _dedupe(reasons)
+
+
+def picture_frames(timeline_data: Mapping[str, Any]) -> int:
+    """Canonical visual extent shared by support and the background compositor."""
+    fps = _canvas(timeline_data)[2]
+    tracks = {track.get("id"): track for track in timeline_data.get("tracks", [])
+              if isinstance(track, Mapping)}
+    end = 1
+    metadata = timeline_data.get("metadata")
+    if isinstance(metadata, Mapping):
+        duration = metadata.get("duration_seconds")
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and math.isfinite(duration):
+            end = max(end, math.ceil(duration * fps))
+    for clip in timeline_data.get("clips", []):
+        if not isinstance(clip, Mapping) or tracks.get(clip.get("track"), {}).get("kind") != "visual":
+            continue
+        try:
+            end = max(end, clip_end_frame(clip, fps))
+        except ValueError:
+            pass  # The semantic check reports malformed timing separately.
+    return end
+
+
+def pack_renderer_clip_reasons(clip: Mapping[str, Any]) -> list[str]:
+    """The per-clip pack contract draws a full canvas, without compositing effects."""
+    label = f"Pack-rendered clip {clip.get('id')!r}"
+    reasons = []
+    transforms = sorted(key for key in (_POSITION_KEYS | _CROP_KEYS |
+                         {"position", "rotation", "rotate", "scale", "scaleX", "scaleY", "transform"})
+                        if key in clip)
+    if transforms:
+        reasons.append(f"{label} uses unsupported transforms: {', '.join(transforms)}")
+    opacity = clip.get("opacity")
+    if opacity is not None and (isinstance(opacity, bool) or not _is_default(opacity, 1)):
+        reasons.append(f"{label} uses unsupported non-default opacity")
+    effects = sorted(key for key in (_EFFECT_KEYS | {"transition"})
+                     if _nonempty(clip.get(key)))
+    if effects:
+        reasons.append(f"{label} uses unsupported effects: {', '.join(effects)}")
+    return reasons
 
 
 def _validate_element_semantics(clip: Mapping[str, Any]) -> list[str]:
@@ -990,7 +1073,12 @@ def _profile_support_reasons(
 ) -> list[str]:
     """Fail closed when the requested profile deviates from what the FFmpeg
     backend actually produces (canvas dims/fps, codecs, pixel format, and
-    canonical audio rate/layout)."""
+    canonical audio rate/layout).
+
+    An audio-only profile is a bounce: the canvas is only the clock the mix
+    runs on, nothing is encoded as picture, and the container's lossless codec
+    replaces AAC.
+    """
     profile = request.profile
     if profile is None:
         return []
@@ -999,14 +1087,22 @@ def _profile_support_reasons(
         width, height, fps = _canvas(timeline_data)
     except ValueError:
         return reasons  # canvas failure already reported elsewhere
+    from astrid.packs.rendering.shared.rendering_backend import _timeline_alpha
+
+    alpha = _timeline_alpha(timeline_data)
+    audio_only = profile.is_audio_only
     checks = (
-        ("width", profile.width, width),
-        ("height", profile.height, height),
-        ("fps", profile.fps_rational, (fps, 1)),
-        ("time_base", profile.time_base, _mp4_time_base(Fraction(fps))),
-        ("container", profile.container, "mp4"),
-        ("video_codec", profile.video_codec, "h264"),
-        ("pixel_format", profile.pixel_format, "yuv420p"),
+        (("fps", profile.fps_rational, (fps, 1)),)
+        if audio_only
+        else (
+            ("width", profile.width, width),
+            ("height", profile.height, height),
+            ("fps", profile.fps_rational, (fps, 1)),
+            ("time_base", profile.time_base, (1, 90000) if alpha or "review" in request.metadata else _mp4_time_base(Fraction(fps))),
+            ("container", profile.container, "mov" if alpha else "mp4"),
+            ("video_codec", profile.video_codec, "prores" if alpha else "h264"),
+            ("pixel_format", profile.pixel_format, "yuva444p12le" if alpha else "yuv420p"),
+        )
     )
     for field, requested, produced in checks:
         if requested is None:
@@ -1041,17 +1137,35 @@ def _profile_support_reasons(
                 f"by rendering.ffmpeg (encoder default or stream-copy preserves "
                 f"source values; omit {field} to use defaults)"
             )
+    if audio_only:
+        for field in ("video_codec", "pixel_format"):
+            requested = getattr(profile, field)
+            if requested != NO_PICTURE_CODEC:
+                reasons.append(
+                    f"an audio-only bounce encodes no picture, but the requested "
+                    f"profile {field}={requested!r} (a bounce declares "
+                    f"{NO_PICTURE_CODEC!r})"
+                )
     if profile.has_audio:
         for field, requested, produced in (
             ("audio_sample_rate", profile.audio_sample_rate, 48000),
             ("audio_channel_layout", profile.audio_channel_layout, "stereo"),
-            ("audio_codec", profile.audio_codec, "aac"),
+            (
+                "audio_codec",
+                profile.audio_codec,
+                AUDIO_ONLY_CODECS[profile.container] if audio_only else ("pcm_s16le" if alpha else "aac"),
+            ),
         ):
             if requested is not None and requested != produced:
                 reasons.append(
                     f"requested profile {field}={requested!r} is not produced by "
                     f"rendering.ffmpeg (produces {produced!r})"
                 )
+    elif audio_only:
+        reasons.append(
+            "an audio-only bounce needs audio_codec, audio_sample_rate and "
+            "audio_channel_layout; omit --profile with --audio-only"
+        )
     return reasons
 
 
@@ -1194,98 +1308,19 @@ def _embedded_audio_is_silent(
         return False
 
 
-def support(
-    request: RenderRequest,
-    timeline_data: Mapping[str, Any],
-    assets: Mapping[str, Any],
-    *,
-    probe: Probe | None = None,
-    which: BinaryResolver | None = None,
-    element_runtime_problem: Callable[[], str | None] | None = None,
-    element_adapter: Callable[[Mapping[str, Any]], str] | None = None,
-    element_resolution_problem: Callable[[Mapping[str, Any]], str | None] | None = None,
-    python_runtime_problem: Callable[[], str | None] | None = None,
-    silence_probe: SilenceProbe | None = None,
-) -> SupportReport:
-    """Return strict support evidence for one already-decoded request.
+def _default_element_claim(clip: Mapping[str, Any]) -> Any:
+    """The claim of ``clip`` when the caller supplies no resolver (host default)."""
 
-    Element clips are accepted when the runtime of their adapter for the
-    element pass is usable: ``element_runtime_problem`` reports on Remotion
-    (the default adapter) and ``python_runtime_problem`` on the ``python``
-    adapter, each returning ``None`` when usable.  ``element_adapter`` names
-    a clip's adapter (``remotion`` when omitted); ``element_resolution_problem``
-    says why a clip's pinned element reference does not resolve, which is
-    reported instead of letting the clip pass for a Remotion element.
-    """
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import renderer_for
 
+    return renderer_for(clip)
+
+
+def _registry_reasons(
+    request: RenderRequest, assets: Mapping[str, Any]
+) -> tuple[list[str], Mapping[str, Any], Path]:
+    """The assets table and registry path, with any refusal of the registry itself."""
     reasons: list[str] = []
-    probe_media = probe or ffprobe_metadata_strict
-    resolve_binary = which or shutil.which
-    probe_silence = silence_probe or (
-        lambda p: probe_audio_silent(p, resolve_binary("ffmpeg") or "ffmpeg")
-    )
-    binary_available: dict[str, bool] = {}
-    for binary in ("ffmpeg", "ffprobe"):
-        available = resolve_binary(binary) is not None
-        binary_available[binary] = available
-        if not available:
-            reasons.append(f"required binary is unavailable: {binary}")
-
-    if request.window is not None:
-        reasons.append(
-            "rendering.ffmpeg accepts complete timelines, not native frame windows"
-        )
-    config = request.backend_config.get(BACKEND_ID, {})
-    if config:
-        reasons.append(
-            "rendering.ffmpeg does not accept backend-specific configuration"
-        )
-    if request.assets_registry_path is None:
-        reasons.append("rendering.ffmpeg requires an assets registry")
-    try:
-        _canvas(timeline_data)
-    except ValueError as exc:
-        reasons.append(str(exc))
-    else:
-        reasons.extend(_theme_canvas_reasons(request, timeline_data))
-    reasons.extend(structural_reasons(timeline_data, allow_elements=True))
-    elements = element_clips(timeline_data)
-    if elements:
-        unresolved = {}
-        for clip in elements:
-            why = element_resolution_problem(clip) if element_resolution_problem is not None else None
-            if why:
-                unresolved[id(clip)] = why
-                reasons.append(f"Clip {clip.get('id')!r}: {why}")
-        resolved = [clip for clip in elements if id(clip) not in unresolved]
-        python_clips = [clip for clip in resolved
-                        if element_adapter is not None and element_adapter(clip) == "python"]
-        remotion_clips = [clip for clip in resolved if clip not in python_clips]
-        problem = (
-            None if not remotion_clips
-            else "rendering.ffmpeg was given no Remotion runtime for its element pass"
-            if element_runtime_problem is None
-            else element_runtime_problem()
-        )
-        if problem:
-            reasons.extend(
-                f"Clip {clip.get('id')!r} has unsupported clip kind {clip.get('clipType')!r} "
-                f"without the Remotion element pass: {problem}"
-                for clip in remotion_clips
-            )
-        python_problem = (
-            None if not python_clips
-            else "rendering.ffmpeg was given no Python runtime for its element pass"
-            if python_runtime_problem is None
-            else python_runtime_problem()
-        )
-        if python_problem:
-            reasons.extend(
-                f"Clip {clip.get('id')!r} has unsupported clip kind {clip.get('clipType')!r} "
-                f"without the Python element adapter: {python_problem}"
-                for clip in python_clips
-            )
-
     table = _assets_table(assets)
     if table is None:
         reasons.append("assets registry must contain an assets object")
@@ -1305,42 +1340,27 @@ def support(
                 pass
         except Exception as exc:  # noqa: BLE001 - folded into support evidence
             reasons.append(f"attempt-local managed assets are not renderable: {exc}")
-    tracks = {
-        track.get("id"): track
-        for track in timeline_data.get("tracks", [])
-        if isinstance(track, Mapping)
-    }
-    media_clips = [
-        clip
-        for clip in timeline_data.get("clips", [])
-        if isinstance(clip, Mapping) and is_media_clip(clip, tracks.get(clip.get("track"), {}))
-    ]
-    audio_clips = [
-        clip
-        for clip in media_clips
-        if tracks.get(clip.get("track"), {}).get("kind") == "audio"
-    ]
-    text_clips = [
-        clip
-        for clip in timeline_data.get("clips", [])
-        if isinstance(clip, Mapping) and clip.get("clipType") == "text"
-    ]
-    static_overlay_clips = [
-        clip for clip in media_clips if _is_static_hold_clip(clip)
-    ]
-    if text_clips:
-        for bold in sorted({text_wants_bold(clip) for clip in text_clips}):
-            if _resolve_font_path(bold=bold) is None:
-                reasons.append(
-                    "no TTF font found for text rendering (searched "
-                    "Supplemental Arial, /Library/Fonts Arial, DejaVu)"
-                )
-    ownership, ownership_reasons = _requested_ownership(
-        request,
-        has_audio_clips=bool(audio_clips),
-    )
-    reasons.extend(ownership_reasons)
+    return reasons, table, assets_path
 
+
+def _probed_clip_reasons(
+    media_clips: Sequence[Mapping[str, Any]],
+    tracks: Mapping[str, Mapping[str, Any]],
+    table: Mapping[str, Any],
+    assets_path: Path,
+    *,
+    probe_media: Probe,
+    binary_available: Mapping[str, bool],
+    probe_silence: SilenceProbe,
+    audio_only: bool = False,
+) -> tuple[list[str], dict[str, MediaProbe]]:
+    """Probe every media clip's source and refuse what this renderer cannot read.
+
+    A picture render needs each visual source's video stream and its bounds. An
+    audio-only bounce renders no picture and skips those two checks; it still
+    refuses audible embedded audio on a visual clip, which the mix would discard.
+    """
+    reasons: list[str] = []
     probes: dict[str, MediaProbe] = {}
     for clip in media_clips:
         clip_id = clip.get("id")
@@ -1371,7 +1391,8 @@ def support(
             continue
         track = tracks.get(clip.get("track"), {})
         kind = track.get("kind")
-        if kind == "visual" and not media_probe.has_video_stream:
+        picture_clip = kind == "visual" and not audio_only
+        if picture_clip and not media_probe.has_video_stream:
             reasons.append(
                 f"Visual clip {clip_id!r} source {asset_id!r} has no video stream"
             )
@@ -1388,7 +1409,7 @@ def support(
                 reasons.append(
                     f"Visual clip {clip_id!r} requests embedded audio that rendering.ffmpeg would discard"
                 )
-        if _is_static_hold_clip(clip):
+        if _is_static_hold_clip(clip) or (kind == "visual" and audio_only):
             continue
         try:
             _, source_to = _source_bounds(clip)
@@ -1404,6 +1425,276 @@ def support(
                 f"Clip {clip_id!r} source bound {source_to:.6f} exceeds "
                 f"asset {asset_id!r} duration {source_duration:.6f}"
             )
+    return reasons, probes
+
+
+def _audio_bounce_support(
+    request: RenderRequest,
+    timeline_data: Mapping[str, Any],
+    assets: Mapping[str, Any],
+    *,
+    reasons: list[str],
+    probe_media: Probe,
+    binary_available: Mapping[str, bool],
+    probe_silence: SilenceProbe,
+) -> SupportReport:
+    """Support evidence for a picture-less bounce of the mix.
+
+    Nothing of the picture is produced, so text, element and visual clips are
+    not judged as picture. The audio clips the mix reads are validated and
+    probed exactly as a picture render probes them.
+    """
+    reasons = list(reasons)
+    reasons.extend(_unapplied_timeline_reasons(timeline_data))
+    raw_tracks = timeline_data.get("tracks")
+    raw_clips = timeline_data.get("clips")
+    if not isinstance(raw_tracks, list):
+        reasons.append("timeline tracks must be an array")
+    if not isinstance(raw_clips, list):
+        reasons.append("timeline clips must be an array")
+    tracks = {
+        track.get("id"): track
+        for track in (raw_tracks if isinstance(raw_tracks, list) else [])
+        if isinstance(track, Mapping)
+    }
+    media_clips = [
+        clip
+        for clip in (raw_clips if isinstance(raw_clips, list) else [])
+        if isinstance(clip, Mapping) and is_media_clip(clip, tracks.get(clip.get("track"), {}))
+    ]
+    audio_clips = [
+        clip
+        for clip in media_clips
+        if tracks.get(clip.get("track"), {}).get("kind") == "audio"
+    ]
+    if not audio_clips:
+        reasons.append(
+            "an audio-only bounce needs an audio clip on an audio track; "
+            "the timeline has none"
+        )
+    for track in tracks.values():
+        if track.get("kind") == "audio":
+            reasons.extend(_validate_track_semantics(track))
+    for clip in audio_clips:
+        reasons.extend(_validate_clip_semantics(clip, tracks.get(clip.get("track"), {})))
+
+    registry_reasons, table, assets_path = _registry_reasons(request, assets)
+    reasons.extend(registry_reasons)
+    clip_reasons, _probes = _probed_clip_reasons(
+        media_clips, tracks, table, assets_path,
+        probe_media=probe_media, binary_available=binary_available,
+        probe_silence=probe_silence, audio_only=True,
+    )
+    reasons.extend(clip_reasons)
+
+    ownership, ownership_reasons = _requested_ownership(
+        request, has_audio_clips=bool(audio_clips)
+    )
+    reasons.extend(ownership_reasons)
+    reasons.extend(_profile_support_reasons(request, timeline_data))
+    reasons = _dedupe(reasons)
+    return SupportReport(
+        schema_version=SCHEMA_VERSION,
+        supported=not reasons,
+        reasons=reasons,
+        features={
+            # A bounce has no picture to copy, overlay or pass through Remotion.
+            "audio_only": True,
+            "media_only": False,
+            "full_timeline": request.window is None,
+            "windows": request.window is not None,
+            "sequential_audio": True,
+            "audio_reactive_colour": False,
+            "text_overlay": False,
+            "fade_envelope": False,
+            "whole_media": False,
+            "whole_media_optimization": False,
+            "stream_copy": False,
+            "concat_copy": False,
+            "static_image_overlay": False,
+            "element_pass": False,
+            "audio_ownership": ownership.value,
+        },
+        alternatives=[],
+        backend=BACKEND_ID,
+        backend_version=BACKEND_VERSION,
+    )
+
+
+def support(
+    request: RenderRequest,
+    timeline_data: Mapping[str, Any],
+    assets: Mapping[str, Any],
+    *,
+    probe: Probe | None = None,
+    which: BinaryResolver | None = None,
+    element_runtime_problem: Callable[[], str | None] | None = None,
+    element_claim: Callable[[Mapping[str, Any]], Any] | None = None,
+    element_resolution_problem: Callable[[Mapping[str, Any]], str | None] | None = None,
+    python_runtime_problem: Callable[[], str | None] | None = None,
+    silence_probe: SilenceProbe | None = None,
+) -> SupportReport:
+    """Return strict support evidence for one already-decoded request.
+
+    Element clips are accepted when the runtime their bound runner requires is
+    usable: ``element_runtime_problem`` reports on the Remotion capture runtime
+    and ``python_runtime_problem`` on admitted pack renderer code, each
+    returning ``None`` when usable.  ``element_claim`` resolves a clip's
+    renderer claim (its runner states the requirement, so no adapter name is
+    compared); ``element_resolution_problem`` says why a clip's pinned element
+    reference does not resolve, which is reported instead of letting the clip
+    pass for a Remotion element.
+    """
+
+    reasons: list[str] = []
+    probe_media = probe or ffprobe_metadata_strict
+    resolve_binary = which or shutil.which
+    probe_silence = silence_probe or (
+        lambda p: probe_audio_silent(p, resolve_binary("ffmpeg") or "ffmpeg")
+    )
+    binary_available: dict[str, bool] = {}
+    for binary in ("ffmpeg", "ffprobe"):
+        available = resolve_binary(binary) is not None
+        binary_available[binary] = available
+        if not available:
+            reasons.append(f"required binary is unavailable: {binary}")
+
+    reasons.extend(_window_reasons(request, timeline_data))
+    config = request.backend_config.get(BACKEND_ID, {})
+    if config:
+        reasons.append(
+            "rendering.ffmpeg does not accept backend-specific configuration"
+        )
+    if request.assets_registry_path is None:
+        reasons.append("rendering.ffmpeg requires an assets registry")
+    try:
+        _canvas(timeline_data)
+    except ValueError as exc:
+        reasons.append(str(exc))
+    else:
+        reasons.extend(_theme_canvas_reasons(request, timeline_data))
+    if request.profile is not None and request.profile.is_audio_only:
+        return _audio_bounce_support(
+            request,
+            timeline_data,
+            assets,
+            reasons=reasons,
+            probe_media=probe_media,
+            binary_available=binary_available,
+            probe_silence=probe_silence,
+        )
+    reasons.extend(structural_reasons(timeline_data, allow_elements=True, element_claim=element_claim))
+    elements = element_clips(timeline_data)
+    if elements:
+        from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
+        worlds = [clip for clip in elements if clip.get("clipType") == threejs.CLIP_TYPE]
+        if worlds:
+            reasons.extend(threejs.support_reasons(timeline_data))
+        unresolved = {}
+        for clip in elements:
+            why = element_resolution_problem(clip) if element_resolution_problem is not None else None
+            if why:
+                unresolved[id(clip)] = why
+                reasons.append(f"Clip {clip.get('id')!r}: {why}")
+        from astrid.packs.rendering.rendering.renderers import clip_runner
+
+        resolved = [clip for clip in elements if id(clip) not in unresolved]
+        python_clips = []
+        remotion_clips = []
+        for clip in resolved:
+            try:
+                claim = element_claim(clip) if element_claim is not None else _default_element_claim(clip)
+                # The bound runner, not the adapter's spelling, states the runtime.
+                runner = clip_runner.bind(claim)
+            except Exception as exc:  # noqa: BLE001 - report invalid renderer claims
+                reasons.append(f"Clip {clip.get('id')!r}: {exc}")
+                continue
+            if clip_runner.CAPTURE_RUNTIME in runner.requirements:
+                remotion_clips.append(clip)
+            else:
+                reasons.extend(pack_renderer_clip_reasons(clip))
+                python_clips.append(clip)
+        problem = (
+            None if not remotion_clips
+            else "rendering.ffmpeg was given no Remotion runtime for its element pass"
+            if element_runtime_problem is None
+            else element_runtime_problem()
+        )
+        if problem:
+            reasons.extend(
+                f"Clip {clip.get('id')!r} has unsupported clip kind {clip.get('clipType')!r} "
+                f"without the Remotion element pass: {problem}"
+                for clip in remotion_clips
+            )
+        python_problem = (
+            None if not python_clips
+            else "rendering.ffmpeg was given no Python runtime for its element pass"
+            if python_runtime_problem is None
+            else python_runtime_problem()
+        )
+        if python_problem:
+            reasons.extend(
+                f"Clip {clip.get('id')!r} has unsupported clip kind {clip.get('clipType')!r} "
+                f"without the Python element adapter: {python_problem}"
+                for clip in python_clips
+            )
+
+    registry_reasons, table, assets_path = _registry_reasons(request, assets)
+    reasons.extend(registry_reasons)
+    tracks = {
+        track.get("id"): track
+        for track in timeline_data.get("tracks", [])
+        if isinstance(track, Mapping)
+    }
+    media_clips = [
+        clip
+        for clip in timeline_data.get("clips", [])
+        if isinstance(clip, Mapping) and is_media_clip(clip, tracks.get(clip.get("track"), {}))
+    ]
+    audio_clips = [
+        clip
+        for clip in media_clips
+        if tracks.get(clip.get("track"), {}).get("kind") == "audio"
+    ]
+    text_clips = [
+        clip
+        for clip in timeline_data.get("clips", [])
+        if isinstance(clip, Mapping) and clip.get("clipType") == "text"
+    ]
+    static_overlay_clips = [
+        clip for clip in media_clips if _is_static_hold_clip(clip)
+    ]
+    if text_clips:
+        for bold in sorted({text_wants_bold(clip) for clip in text_clips}):
+            if _resolve_font_path(bold=bold) is None:
+                reasons.append(
+                    "no TTF font found for text rendering (searched "
+                    "Supplemental Arial, /Library/Fonts Arial, DejaVu)"
+                )
+    from astrid.packs.rendering.shared.rendering_backend import _timeline_alpha
+
+    alpha = _timeline_alpha(timeline_data)
+    review = request.metadata.get("review") is not None
+    # Review/alpha retain the capture route's always-muxed audio, including
+    # silence. An explicit rendered-audio request can ask for the same thing;
+    # ordinary visual-only requests keep their existing NONE contract.
+    mux_audio = bool(audio_clips) or alpha or review or request.audio is AudioOwnership.RENDERED
+    ownership, ownership_reasons = _requested_ownership(
+        request,
+        has_audio_clips=mux_audio,
+    )
+    reasons.extend(ownership_reasons)
+
+    clip_reasons, probes = _probed_clip_reasons(
+        media_clips,
+        tracks,
+        table,
+        assets_path,
+        probe_media=probe_media,
+        binary_available=binary_available,
+        probe_silence=probe_silence,
+    )
+    reasons.extend(clip_reasons)
 
     reactive = any(
         isinstance(clip, Mapping)
@@ -1422,6 +1713,8 @@ def support(
             reasons.append(f"audio-reactive-colour specialization is unsupported: {exc}")
         else:
             specialization = spec is not None
+    if specialization and (alpha or review):
+        reasons.append("audio-reactive-colour specialization does not support review or alpha output")
 
     has_text_overlay = bool(text_clips)
     fade_envelope = False
@@ -1433,22 +1726,40 @@ def support(
         if fade_in > 0 or fade_out > 0:
             fade_envelope = True
             break
+    # A copied picture cannot be padded with black to the end of the sound.
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
+        picture_and_render_end_frames,
+    )
+
+    try:
+        picture_end, render_end = picture_and_render_end_frames(timeline_data)
+        padded = render_end > picture_end
+    except (ValueError, TypeError, KeyError):
+        padded = True
+    # Stream copy describes the whole source and cannot cut on an arbitrary
+    # frame, so a windowed render is never reported as copyable.
     whole_media = (
-        not reactive
+        request.window is None
+        and not reactive
+        and not alpha
+        and not review
         and not elements
         and not has_text_overlay
+        and not padded
         and _whole_media_optimization(timeline_data, assets, probes)
     )
     cut_list = (
         _whole_media_cut_list(timeline_data, assets, probes)
-        if not reactive and not elements and not has_text_overlay and not static_overlay_clips
+        if request.window is None and not reactive and not alpha and not review and not elements and not has_text_overlay
+        and not static_overlay_clips
+        and not padded
         else None
     )
     concat_copy = cut_list is not None and len(cut_list) > 1
     features: dict[str, bool | str] = {
         "media_only": not specialization and not has_text_overlay and not elements,
-        "full_timeline": True,
-        "windows": False,
+        "full_timeline": request.window is None,
+        "windows": request.window is not None,
         "sequential_audio": True,
         "audio_reactive_colour": specialization,
         "text_overlay": has_text_overlay,
@@ -1459,6 +1770,8 @@ def support(
         "concat_copy": concat_copy,
         "static_image_overlay": bool(static_overlay_clips),
         "element_pass": bool(elements),
+        "alpha": alpha,
+        "review_overlay": review,
         "audio_ownership": ownership.value,
     }
     if specialization:
@@ -1476,6 +1789,42 @@ def support(
         backend=BACKEND_ID,
         backend_version=BACKEND_VERSION,
     )
+
+
+def _window_reasons(request: RenderRequest, timeline_data: Mapping[str, Any]) -> list[str]:
+    """Refuse a frame window this renderer would not honour exactly.
+
+    A window is served by re-encoding the composed picture and the mixed audio
+    cut to ``[start_frame, end_frame)`` and restarting both clocks at zero (no
+    Chromium/Remotion pass is involved), so the window must name the canvas rate
+    the renderer draws at and must stay inside the timeline's own render clock.
+    """
+    window = request.window
+    if window is None:
+        return []
+    try:
+        fps = _canvas(timeline_data)[2]
+    except ValueError:
+        return []
+    if not _rational_equal(window.fps_rational, (fps, 1)):
+        return [
+            f"frame window runs at {window.fps_rational[0]}/{window.fps_rational[1]} fps "
+            f"but the timeline renders at {fps} fps"
+        ]
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
+        picture_and_render_end_frames,
+    )
+
+    try:
+        _picture_end, render_end = picture_and_render_end_frames(timeline_data)
+    except (ValueError, TypeError, KeyError):
+        return []
+    if window.end_frame > render_end:
+        return [
+            f"frame window ends at frame {window.end_frame}, beyond the timeline's "
+            f"{render_end}-frame render clock"
+        ]
+    return []
 
 
 __all__ = [

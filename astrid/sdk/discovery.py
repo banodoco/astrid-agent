@@ -109,27 +109,45 @@ def _load_registries(
     include_elements: bool = False,
     include_internal: bool = False,
 ) -> tuple[Any, Any, Any | None]:
-    sdk_module = _sdk_module()
-    executor_registry = sdk_module._load_executor_registry(
-        project_root=project_root,
-        extra_pack_roots=extra_pack_roots,
-        banodoco_config=banodoco_config,
-        include_internal=include_internal,
-    )
-    orchestrator_registry = sdk_module._load_orchestrator_registry(
-        executor_registry=executor_registry,
-        project_root=project_root,
-        extra_pack_roots=extra_pack_roots,
-        banodoco_config=banodoco_config,
-    )
-    element_registry = None
-    if include_elements:
-        element_registry = sdk_module._load_element_registry(
+    def load() -> tuple[Any, Any, Any | None]:
+        sdk_module = _sdk_module()
+        executor_registry = sdk_module._load_executor_registry(
             project_root=project_root,
             extra_pack_roots=extra_pack_roots,
-            include_missing_roots=include_missing_roots,
+            banodoco_config=banodoco_config,
+            include_internal=include_internal,
         )
-    return executor_registry, orchestrator_registry, element_registry
+        orchestrator_registry = sdk_module._load_orchestrator_registry(
+            executor_registry=executor_registry,
+            project_root=project_root,
+            extra_pack_roots=extra_pack_roots,
+            banodoco_config=banodoco_config,
+        )
+        element_registry = None
+        if include_elements:
+            element_registry = sdk_module._load_element_registry(
+                project_root=project_root,
+                extra_pack_roots=extra_pack_roots,
+                include_missing_roots=include_missing_roots,
+            )
+        return executor_registry, orchestrator_registry, element_registry
+
+    if banodoco_config is not None:
+        # A caller-supplied catalog is not part of the pack fingerprint.
+        return load()
+    from astrid.core.pack.discovery import reuse_discovery
+    from astrid.core.pack.personal import resolve_personal_packs_root
+
+    # One load per discovery scope: the three registries are projections of the
+    # admitted pack set, so an unchanged fingerprint (including the personal
+    # collection) reuses them instead of re-reading every pack manifest.
+    return reuse_discovery(
+        ("registries", include_missing_roots, include_elements, include_internal),
+        load,
+        project_root=project_root,
+        extra_pack_roots=extra_pack_roots,
+        personal_packs_root=resolve_personal_packs_root(),
+    )
 
 
 def _discover_pack_inventory(

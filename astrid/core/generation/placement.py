@@ -315,6 +315,103 @@ class PlacementAdmission:
         machine.validate_policy(policy)
 
 
+#: The four prices one call's card declares, in the host's own vocabulary. A pinned
+#: card is the operator-recorded, agent-writable side of F9 (Plan 146); the machine's
+#: ``deployment_pricing()`` summary is the reference it is compared against.
+PRICE_CARD_FIELDS = ("usd_micros_per_second", "setup_usd_micros", "storage_usd_micros",
+                     "transfer_usd_micros")
+
+
+class PaidCallUnpriced(ValueError):
+    """A pinned price card and a ``deployment_pricing()`` reference cannot bound one call.
+
+    Raised by :func:`compare_pricing` and by :meth:`PaidCallApproval.price_surface`: either the
+    reference the machine reported carries no price for this profile/GPU, or the pinned card is
+    not a complete, non-negative card. A caller with a refusal vocabulary of its own names it
+    there; nothing here silently drops an operand and prices the call from the other alone.
+    """
+
+
+class PaidCallAboveApproval(ValueError):
+    """One call's conservative ceiling is above the approval's approved maximum."""
+
+
+def price_card_ceiling(price_card: Mapping[str, Any], max_run_seconds: float) -> int:
+    """One call's conservative cost ceiling in USD micros, from one pinned price card.
+
+    The card is the operator-recorded, agent-writable side of F9 (Plan 146). It is
+    required to be complete and non-negative, or the call is refused (fail closed)
+    rather than silently priced at zero; nothing here trusts the card as pricing.
+    """
+    if not isinstance(price_card, Mapping) or set(price_card) != set(PRICE_CARD_FIELDS):
+        raise ValueError("a price card declares exactly " + ", ".join(PRICE_CARD_FIELDS))
+    values: list[int] = []
+    for name in PRICE_CARD_FIELDS:
+        value = price_card[name]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"a price card's {name} must be a non-negative integer")
+        values.append(value)
+    per_second, setup, storage, transfer = values
+    return math.ceil(per_second * max_run_seconds) + setup + storage + transfer
+
+
+@dataclass(frozen=True)
+class PricedCall:
+    """The pinned price beside the ``deployment_pricing()`` reference (Plan 146 F9).
+
+    ``pinned_usd_micros`` is the ceiling the operator's card implies; ``reference_usd_micros``
+    is the machine's own authoritative summary. Because the registry is agent-writable, the
+    budget is evaluated on ``max(pinned, reference)``: an understated pin cannot lower it below
+    the reference, and a reference with no entry for the requested profile/GPU refuses rather
+    than defaulting to the pinned number alone.
+    """
+
+    profile: str
+    gpu: str
+    source: str
+    pinned_usd_micros: int
+    reference_usd_micros: int
+    max_run_seconds: float
+
+    @property
+    def effective_usd_micros(self) -> int:
+        return max(self.pinned_usd_micros, self.reference_usd_micros)
+
+    @property
+    def diverges(self) -> bool:
+        return self.pinned_usd_micros != self.reference_usd_micros
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"profile": self.profile, "gpu": self.gpu, "source": self.source,
+                "pinned_usd_micros": self.pinned_usd_micros,
+                "reference_usd_micros": self.reference_usd_micros,
+                "effective_usd_micros": self.effective_usd_micros,
+                "max_run_seconds": self.max_run_seconds, "diverges": self.diverges}
+
+
+def compare_pricing(*, profile: str, gpu: str, source: str,
+                    pinned_price_card: Mapping[str, Any],
+                    reference: Mapping[str, Any] | None, max_run_seconds: float) -> PricedCall:
+    """Render one call's pinned price beside the machine reference, refusing on a gap.
+
+    ``reference`` is the mapping a machine's ``deployment_pricing()`` returns. A missing or
+    unpriced reference for the requested profile/GPU is a refusal, never a zero: the pinned
+    card alone is what an agent can write, so it can never be the only price consulted.
+    """
+    ceiling = reference.get("conservative_ceiling_usd_micros") if isinstance(reference, Mapping) else None
+    if (not isinstance(reference, Mapping) or reference.get("priced") is not True
+            or isinstance(ceiling, bool) or not isinstance(ceiling, int) or ceiling < 0):
+        raise PaidCallUnpriced(
+            f"deployment_pricing() has no reference price for profile {profile!r} on {gpu!r}; "
+            "refusing rather than trusting the pinned card alone")
+    try:
+        pinned = price_card_ceiling(pinned_price_card, max_run_seconds)
+    except ValueError as exc:
+        raise PaidCallUnpriced(f"the pinned price card cannot bound this call: {exc}") from exc
+    return PricedCall(profile=profile, gpu=gpu, source=source, pinned_usd_micros=pinned,
+                      reference_usd_micros=ceiling, max_run_seconds=max_run_seconds)
+
+
 @dataclass(frozen=True)
 class PaidCallApproval:
     """One host-approved call. Prices are conservative upper bounds in millionths of a USD.
@@ -398,6 +495,27 @@ class PaidCallApproval:
             raise ValueError("paid execution requires a known total cost bound")
         if sum(costs) > self.max_usd_micros:
             raise ValueError("paid execution exceeds the approved cost ceiling")
+
+    def price_surface(self, *, profile: str, gpu: str, source: str,
+                      pinned_price_card: Mapping[str, Any], reference: Mapping[str, Any] | None,
+                      max_run_seconds: float) -> dict[str, Any]:
+        """Render the pinned card beside the ``deployment_pricing()`` reference, then enforce the cap.
+
+        The effective bound is ``max(pinned, reference)``, so a pinned card an agent
+        understated cannot slip beneath an approved maximum; a reference that carries no price
+        for this profile/GPU refuses (fail closed) instead of trusting the pinned card alone.
+        Raises :class:`PaidCallAboveApproval` above the approved maximum and
+        :class:`PaidCallUnpriced` when the two operands cannot bound the call at all.
+        """
+        priced = compare_pricing(profile=profile, gpu=gpu, source=source,
+                                 pinned_price_card=pinned_price_card, reference=reference,
+                                 max_run_seconds=max_run_seconds)
+        if priced.effective_usd_micros > self.max_usd_micros:
+            raise PaidCallAboveApproval(
+                f"the call can cost up to {priced.effective_usd_micros} USD micros (max of pinned "
+                f"{priced.pinned_usd_micros} and reference {priced.reference_usd_micros}), above the "
+                f"approved {self.max_usd_micros}")
+        return priced.as_dict()
 
 
 def paid_request_sha256(*, policy, metadata, files, execution, build_commitment) -> str:
@@ -488,12 +606,15 @@ def admit_placement(placement: Placement, *, repo: str | Path | None = None,
                     machine_kinds: tuple[str, ...] | None = None,
                     live_leases: LiveLeases | None = None) -> PlacementAdmission:
     """Validate metadata once. Listing hints never confer admission."""
+    # A placement is read by what it declares: a caller that hands over only the
+    # fields it knows (a mapping-backed or duck-typed placement) has no endpoint
+    # for a local one, exactly as an omitted field means absent on ``Placement``.
     if placement.kind == "attached":
-        if not placement.endpoint:
+        if not getattr(placement, "endpoint", None):
             raise _refuse("an attached placement needs an endpoint", field_name="endpoint")
         return PlacementAdmission(placement)
     if placement.kind == "local":
-        if placement.endpoint or placement.machine:
+        if getattr(placement, "endpoint", None) or getattr(placement, "machine", None):
             raise _refuse("a local placement takes a device, not an endpoint or machine", field_name="endpoint")
         return PlacementAdmission(placement)
     if getattr(placement, "device", None) is not None or getattr(placement, "endpoint", None):

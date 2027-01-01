@@ -454,7 +454,7 @@ export const ThreeTimelineComposition = (
           const duration = (clip.hold ?? ((clip.to ?? from) - from)) / speed;
           if (time < clip.at || time >= clip.at + duration) return null;
           const source = (clip as typeof clip & {app?: {liveScene?: unknown}}).app?.liveScene;
-          return <LiveSceneClip key={clip.id} source={source} sourceTime={from + (time - clip.at) * speed} width={width} height={height} />;
+          return <LiveSceneClip key={clip.id} source={source} sourceTime={from + (time - clip.at) * speed} width={width} height={height} alpha={alpha} />;
         })}
         {props.timeline.clips.some(clip => clip.track === track.id && clip.clipType === 'text')
           ? <TextLayer props={ordinaryProps(props.timeline.tracks?.filter(value => value.id === track.id))} alpha /> : null}

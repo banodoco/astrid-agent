@@ -18,7 +18,7 @@ class _ComfyUIValidationError(ValueError):
     unpinned: bool
 
 
-_WORKFLOWS: dict[Any, list[Any]] = {}
+_WORKFLOWS: dict[Any, tuple[str | None, list[Any]]] = {}
 
 
 def _call_hook(hook: Any, *args: Any, check_runtime: bool | None = None, publish_source: Any = None,
@@ -53,9 +53,21 @@ def _workflows(entry: Any, inputs: Any = None) -> list[Any]:
     if build is not None:  # requirements() reads the built graph's rows; build is deterministic, so not cached
         return [_call_hook(build, inputs or {}, entry.get("files") or {}, _job_dir(entry))["workflow"]]
     key = (entry.get("action"), entry.get("bundle"), tuple(entry.get("requirements") or ()) if entry.get("action") else ())
-    if key not in _WORKFLOWS:
-        _WORKFLOWS[key] = _load_workflows(entry)
-    return _WORKFLOWS[key]
+    # A user bundle can be replaced without changing its path. Compare the
+    # same content seal that entry selection checks, including same-size edits.
+    # Action profiles keep their own cache key and resolution path.
+    revision = None
+    if not entry.get("action") and entry.get("bundle"):
+        from astrid.core.generation import entries
+        revision = entries._content_seal(entries.bundle_path(entry))
+        if revision == "unreadable":
+            _WORKFLOWS.pop(key, None)
+            return _load_workflows(entry)
+    saved = _WORKFLOWS.get(key)
+    if saved is None or saved[0] != revision:
+        saved = (revision, _load_workflows(entry))
+        _WORKFLOWS[key] = saved
+    return saved[1]
 
 
 def _load_workflows(entry: Any) -> list[Any]:
@@ -351,7 +363,15 @@ class ComfyUIEngine:
 
         A thin delegation to vibecomfy's run action (_run_and_settle), which is also what the
         comfyui-workflow backend reaches. Returns its manifest: {"outputs": [...], ...}.
+        A machine job the common runner dispatched here (Plan 12 E1) takes ComfyUI's own
+        prepared, workflow-file or named-entry path on this machine.
         """
+        from astrid.core.generation.local_job import MACHINE_JOB
+        if job.get("kind") == MACHINE_JOB:
+            if job.get("engine") != self.name:
+                raise ValueError(f"comfyui cannot execute a job selected for engine {job.get('engine')!r}")
+            from astrid.packs.vibecomfy.local_job import run_dispatched_job
+            return run_dispatched_job(job)
         from astrid.packs.vibecomfy.actions.run import run as run_action
         keys = ("execution_identity", "attempt_identity", "readiness_profile_path", "readiness_profile_hash",
                 "comfy_url", "comfy_output_dir", "placement", "execution_request")

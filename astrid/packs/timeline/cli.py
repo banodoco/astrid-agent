@@ -1470,7 +1470,7 @@ def _cmd_elements(parsed: argparse.Namespace) -> int:
     if not opened.ok or not isinstance(opened.data,Mapping):return print_result(opened,as_json=parsed.json)
     data=opened.data
     try:
-        authoring=timeline_element_authoring(parsed.realm or configured_realm(),str(data['project_id']),str(data['timeline_id']),data['bundle'],client=parsed.client)
+        authoring=timeline_element_authoring(parsed.realm or configured_realm(client=parsed.client),str(data['project_id']),str(data['timeline_id']),data['bundle'],client=parsed.client)
         return print_result(DomainResult.success(authoring),as_json=parsed.json)
     except (ValueError,OSError) as exc:
         from astrid.sdk.contracts import ErrorObject
@@ -2437,12 +2437,26 @@ def _cmd_render(parsed: argparse.Namespace) -> int:
     from astrid.sdk.contracts import ErrorObject
 
     inputs: dict[str, Any] = {}
+    clip = getattr(parsed, "clip", None)
+    if clip is not None:
+        if (
+            parsed.range is not None
+            or getattr(parsed, "draft", None) is not None
+            or getattr(parsed, "audio_only", None)
+        ):
+            return print_result(DomainResult.failure(ErrorObject(
+                "validation_error", "--clip is exclusive with --range, --draft and --audio-only", {},
+            )), as_json=parsed.json)
+        inputs["clip"] = clip
     if parsed.ref not in (None, ""):
         inputs["timeline_ref"] = parsed.ref
     for name in ("expected_version", "output_name", "profile", "review"):
         value = getattr(parsed, name, None)
         if value not in (None, ""):
             inputs[name] = value
+    if getattr(parsed, "audio_only", None):
+        # The bounce switch. Dropped here, it would render a video instead.
+        inputs["audio_only"] = True
     if parsed.range is not None:
         inputs["range"] = parsed.range
     if parsed.backend not in (None, ""):
@@ -2593,6 +2607,10 @@ def _cmd_render(parsed: argparse.Namespace) -> int:
                     )
                     if location:
                         print(f"output: {location}")
+        if clip is not None:
+            for key, label in (("clip_copy", "clip copy"), ("contact_sheet", "contact sheet")):
+                if outputs.get(key):
+                    print(f"{label}: {outputs[key]}")
         if data.get("video"):
             print(f"video: {data['video']}   (export: {data['export']})")
     return 0

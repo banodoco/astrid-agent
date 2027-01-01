@@ -169,7 +169,7 @@ def test_classifier_to_ladder(case, rung, reason):
     if case == "stale":
         assert action["alternative"] == {
             "kind": "separate_copy", "owner": "plan-94", "available": False,
-            "step": "Managed ComfyUI install is not available in Release 16. "
+            "step": "Managed ComfyUI install is not available in Release 18. "
                     "For a separate copy, manually install and start your own ComfyUI.",
         }
     if case == "incomplete":

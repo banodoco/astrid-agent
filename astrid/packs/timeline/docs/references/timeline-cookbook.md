@@ -98,6 +98,14 @@ The default H.264/AAC output needs an `.mp4` filename. Alpha-stamped timelines
 may use `.mov` for their declared ProRes 4444/PCM contract. Do not infer a
 different extension or codec from a backend alias.
 
+To hear the mix alone, `timelines render --audio-only` bounces it as a
+lossless WAV with no picture and no Chromium/Remotion launch; add
+`--range START END` for an excerpt. `rendering.ffmpeg` renders it from a
+read-only copy of the timeline, so the published head is never changed. For
+FLAC, pass a `--profile` whose `container` is `flac`, or an `--output-name`
+ending in `.flac`. A profile naming `wav` or `flac` is an audio-only bounce even
+without the flag.
+
 ## Visual evidence
 
 Render only when the user asks for one; by default, publish and point the

@@ -104,7 +104,7 @@ REASONS = {
     "other-runtime-running": "two copies of Astrid are running for the same workspace.",
     "windows-upgrade-unsupported": "upgrading from an earlier Windows version isn't supported yet.",
     "autostart-off": "start at sign-in is off, so this update has to run from a terminal.",
-    "unsupported-service-manager": "in-app updates need user systemd 254 or newer on this Linux computer.",
+    "unsupported-service-manager": "in-app updates need user systemd 249 or newer on this Linux computer.",
     "acknowledgement-unknown": "the update was started, but Astrid can't confirm yet that it was accepted.",
     "legacy-update-record": "this update was started by an older Astrid, so this one can't continue it.",
     "pinokio-managed": "this Astrid is managed by Pinokio; use Pinokio's Update button.",
@@ -117,6 +117,24 @@ REASONS = {
     "error": "setup stopped with an error.",
     "installer-bug": "the installer finished without installing the new release. This is a bug in Astrid, not something you did.",
 }
+
+
+# The stable wire codes of the installer reason enum, exported as JSON for the App. This module holds the copy
+# (REASONS); the published JSON Schema beside it (reasons.schema.json) holds the shape. The Agent test and the
+# App's src/integrations/runtime/installerUpdateReasons.test.ts both check against that schema, so a reason added
+# on one side only fails there (LA-4).
+REASONS_FORMAT = "astrid-installer-reasons/v1"
+REASONS_SCHEMA_PATH = Path(__file__).with_name("reasons.schema.json")
+
+
+def reasons_schema() -> dict[str, Any]:
+    """The published JSON Schema for the reason-table export (``REASONS_FORMAT``)."""
+    return json.loads(REASONS_SCHEMA_PATH.read_text(encoding="utf-8"))
+
+
+def reasons_json() -> str:
+    """The reason enum as JSON: the wire codes the installer can emit and their one line of copy."""
+    return json.dumps({"format": REASONS_FORMAT, "reasons": REASONS}, sort_keys=True, separators=(",", ":"))
 
 
 @dataclass(frozen=True)

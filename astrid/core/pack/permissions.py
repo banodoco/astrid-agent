@@ -346,7 +346,7 @@ def _normalize_generation_backends(value: Any, *, path: str) -> list[dict[str, A
         raise PackValidationError(f"{path} must be an array")
 
     normalized: list[dict[str, Any]] = []
-    allowed_keys = {"id", "label", "module", "class", "init_kwargs", "placement"}
+    allowed_keys = {"id", "label", "module", "class", "init_kwargs", "placement", "operations"}
     for index, raw_backend in enumerate(value):
         backend_path = f"{path}[{index}]"
         backend = _require_mapping(raw_backend, backend_path)
@@ -379,8 +379,40 @@ def _normalize_generation_backends(value: Any, *, path: str) -> list[dict[str, A
                 ).to_dict()
             except ValueError as exc:
                 raise PackValidationError(f"{backend_path}.placement: {exc}") from exc
+        if "operations" in backend:
+            normalized_backend["operations"] = _normalize_backend_operations(
+                backend["operations"], path=f"{backend_path}.operations"
+            )
         normalized.append(normalized_backend)
     return normalized
+
+
+def _normalize_backend_operations(value: Any, *, path: str) -> dict[str, Any]:
+    """Validate one backend's managed-operation policy declaration.
+
+    A managed backend names the provider it calls, the credential that provider
+    needs and the submit, poll and media destinations the operation may reach.
+    """
+    operations = _require_mapping(value, path)
+    allowed_keys = {"provider", "credential", "destinations"}
+    unknown_keys = sorted(set(operations) - allowed_keys)
+    if unknown_keys:
+        raise PackValidationError(f"{path} has unknown field(s): {', '.join(unknown_keys)}")
+    destinations = operations.get("destinations")
+    if not isinstance(destinations, list) or not destinations:
+        raise PackValidationError(f"{path}.destinations must be a non-empty array")
+    normalized_destinations: list[str] = []
+    for index, raw_destination in enumerate(destinations):
+        if not isinstance(raw_destination, str) or not raw_destination.strip():
+            raise PackValidationError(
+                f"{path}.destinations[{index}] must be a non-empty string"
+            )
+        normalized_destinations.append(raw_destination)
+    return {
+        "provider": _require_string(operations, "provider", f"{path}.provider"),
+        "credential": _require_string(operations, "credential", f"{path}.credential"),
+        "destinations": normalized_destinations,
+    }
 
 
 def _normalize_named_extension_list(value: Any, *, path: str) -> list[dict[str, str]]:
