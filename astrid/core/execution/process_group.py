@@ -200,6 +200,16 @@ def _process_snapshot() -> dict[int, _ProcessInfo]:
     return _failed_census("ps " + "; ".join(outcomes))
 
 
+class LinuxIdentityScopeUnavailable(OSError):
+    """A live process this host cannot attribute: its scope fields are denied.
+
+    A caller that must attribute a *specific* process (custody, launch
+    verification) still refuses. A caller scanning the whole machine cannot
+    attribute this row, so it skips the row instead of losing every other
+    observation it made.
+    """
+
+
 def linux_birth_scope(birth: Any) -> tuple[str, str, str] | None:
     """Validate a complete Runtime Linux birth, never infer missing scope.
 
@@ -219,7 +229,7 @@ def scoped_linux_identity(pid: int) -> Mapping[str, Any] | None:
         raise OSError("Linux process identity observation malformed") from exc
     if identity is not None and (identity.get("pid") != pid
                                 or linux_birth_scope(identity.get("birth_id")) is None):
-        raise OSError("Linux process identity scope unavailable")
+        raise LinuxIdentityScopeUnavailable("Linux process identity scope unavailable")
     return identity
 
 
