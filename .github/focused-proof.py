@@ -148,7 +148,10 @@ def trailer(message):
     p = subprocess.run(['git', 'interpret-trailers', '--parse'], input=message, text=True, capture_output=True, check=True)
     values = [line[6:].strip() for line in p.stdout.splitlines() if line.lower().startswith('proof:')]
     if len(values) != 1:
-        raise ValueError('expected exactly one Proof: trailer')
+        # Name the count and the parsed values: a malformed commit (a second `Proof:` line, or none)
+        # otherwise burns a hosted run at the `Run focused proof` step, before any test. The prefix is
+        # kept verbatim so readers that match it (`scripts/ci_compare.py`, `test_ci_compare.py`) still do.
+        raise ValueError(f'expected exactly one Proof: trailer, found {len(values)}: {values!r}')
     return values[0]
 
 def uses_h3_engine(selector):
@@ -276,6 +279,25 @@ class SelectorTests(unittest.TestCase):
         self.assertIsNone(marker_override(listed, {listed}))
         self.assertEqual(pytest_command(listed, 'r.xml', declared={listed}),
                          [*ENGINE_DEPS_LANE, 'run', '-q', '-rA', listed, '--junitxml=r.xml'])
+
+
+class TrailerTests(unittest.TestCase):
+    def test_single_trailer_is_returned(self):
+        self.assertEqual(trailer('Subject line\n\nbody prose\n\nProof: tests/test_a.py'),
+                         'tests/test_a.py')
+
+    def test_no_trailer_names_the_count_and_values(self):
+        with self.assertRaises(ValueError) as ctx:
+            trailer('Subject line\n\njust a body, no trailer')
+        self.assertIn('expected exactly one Proof: trailer', str(ctx.exception))
+        self.assertIn('found 0', str(ctx.exception))
+
+    def test_two_trailers_name_the_count_and_both_values(self):
+        with self.assertRaises(ValueError) as ctx:
+            trailer('Subject line\n\nProof: tests/test_a.py\nProof: tests/test_b.py')
+        self.assertIn('expected exactly one Proof: trailer', str(ctx.exception))
+        self.assertIn('found 2', str(ctx.exception))
+        self.assertIn("['tests/test_a.py', 'tests/test_b.py']", str(ctx.exception))
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
