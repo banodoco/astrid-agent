@@ -12,12 +12,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 import astrid.core.pack.transaction as transaction
 from astrid.core.pack.identity import pack_digest
 from astrid.core.pack.transaction import read_group
 from tests.core.pack.test_transaction import (  # noqa: F401  (pytest fixtures)
     GROUP, Repository, accepted_refresh, browser, browser_records, install, packs_root, repo, tree_bytes,
 )
+
+# Every test here builds real packs with the pinned Node/esbuild: wholly in the default-off ``pack_build_tools`` lane
+# (tests/lanes.py), so a run that selects the lane without the tools fails at the ``browser`` fixture.
+pytestmark = pytest.mark.pack_build_tools
 
 REQUEST_KEYS = {"version", "transaction_id", "pack_id", "stage_root", "source_digest", "entry",
                 "extension_manifest", "toolchain"}

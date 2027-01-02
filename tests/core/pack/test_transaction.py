@@ -2084,6 +2084,7 @@ def test_rollback_uses_explicit_interpreter_snapshot_for_python_requirements(
     assert group_bytes(packs_root) == before
 
 
+@pytest.mark.pack_build_tools
 def test_rollback_restores_build_hook_metadata_with_the_pack_generation(
         repo: Repository, packs_root: Path, browser) -> None:
     import os
@@ -2335,6 +2336,7 @@ def test_rollback_refuses_conflicting_current_source_pin(repo: Repository, packs
     assert group_bytes(packs_root) == before
 
 
+@pytest.mark.pack_build_tools
 @pytest.mark.parametrize("fault", ["entry", "chunk", "manifest", "record", "missing"])
 def test_rollback_refuses_corrupt_retired_browser_admission_without_changing_live_generation(
         repo: Repository, packs_root: Path, browser, fault: str) -> None:
@@ -2374,6 +2376,7 @@ def test_rollback_refuses_corrupt_retired_browser_admission_without_changing_liv
     assert first.transaction_id != current.transaction_id
 
 
+@pytest.mark.pack_build_tools
 def test_rollback_interruption_refuses_without_live_change_and_can_retry(
         repo: Repository, packs_root: Path, browser) -> None:
     from astrid.core.pack.transaction import rollback_group
@@ -2547,6 +2550,7 @@ def change_browser(repo: Repository):
     return repo.next_revision()
 
 
+@pytest.mark.pack_build_tools
 def test_browser_install_update_rollback_and_replay_publish_complete_records(
         repo: Repository, packs_root: Path, browser) -> None:
     notifications = []
@@ -2588,6 +2592,7 @@ def test_browser_install_update_rollback_and_replay_publish_complete_records(
     assert not replay.refresh_pending
 
 
+@pytest.mark.pack_build_tools
 @pytest.mark.parametrize("fault", ["manifest", "record", "entry", "chunk", "extra", "source", "pin"])
 @pytest.mark.parametrize("phase", ["built", "before_swap"])
 def test_browser_tamper_refuses_publication_and_keeps_complete_old_tree(
@@ -2631,6 +2636,7 @@ def test_browser_tamper_refuses_publication_and_keeps_complete_old_tree(
     assert not calls
 
 
+@pytest.mark.pack_build_tools
 @pytest.mark.parametrize("phase", ["prepared", "before_swap", "swapped", "before_refresh"])
 def test_browser_process_death_preserves_complete_records_and_refresh_retry(
         repo: Repository, packs_root: Path, tmp_path: Path, browser, phase: str) -> None:
@@ -2668,6 +2674,7 @@ def test_browser_process_death_preserves_complete_records_and_refresh_retry(
         browser_records(read_group(packs_root))
 
 
+@pytest.mark.pack_build_tools
 def test_retained_browser_records_keep_their_admission_revision_and_replacement_clears_them(
         repo: Repository, packs_root: Path, browser) -> None:
     first = install(repo, packs_root, **browser, refresh=accepted_refresh)
@@ -2698,6 +2705,7 @@ def test_retained_browser_records_keep_their_admission_revision_and_replacement_
     assert {p.name for p in (packs_root / "shared/.build").iterdir()} == {"definitions.json"}
 
 
+@pytest.mark.pack_build_tools
 @pytest.mark.parametrize("fault", ["compile", "tool_hash", "unsafe_import"])
 def test_real_browser_build_refusal_preserves_prior_admitted_tree(
         repo: Repository, packs_root: Path, browser, fault: str) -> None:
@@ -2718,6 +2726,7 @@ def test_real_browser_build_refusal_preserves_prior_admitted_tree(
     browser_records(read_group(packs_root))
 
 
+@pytest.mark.pack_build_tools
 def test_browser_refresh_refusal_retries_same_records_without_rebuild(
         repo: Repository, packs_root: Path, browser) -> None:
     calls = []
@@ -2744,6 +2753,7 @@ def test_browser_refresh_refusal_retries_same_records_without_rebuild(
     assert len(calls) == 2
 
 
+@pytest.mark.pack_build_tools
 @pytest.mark.parametrize("location", ["installed", "candidate"])
 @pytest.mark.parametrize("fault", ["manifest", "record", "chunk", "missing", "future_revision", "identity",
                                   "transactionId", "committedRevision"])

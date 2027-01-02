@@ -32,8 +32,8 @@ def _runtime_fixture(name):
 
 def _repository(root):
     git = root.parent / ".git"
-    (git / "objects").mkdir(parents=True)
-    (git / "refs/heads").mkdir(parents=True)
+    (git / "objects").mkdir(parents=True, exist_ok=True)
+    (git / "refs/heads").mkdir(parents=True, exist_ok=True)
     (git / "HEAD").write_text("ref: refs/heads/main\n")
     (git / "config").write_text('[core]\nrepositoryformatversion = 0\nbare = false\n[remote "origin"]\nurl = https://example.test/owner/tool.git\n')
 
@@ -58,6 +58,61 @@ def _repository(root):
     revision = obj("commit", f"tree {top}\nauthor Owner <o@example.test> 1 +0000\ncommitter Owner <o@example.test> 1 +0000\n\nfixture\n".encode())
     (git / "refs/heads/main").write_text(revision + "\n")
     return revision, subtree
+
+
+def _install_pack(collection, pack_root, definitions, *, repository="https://example.test/owner/tool.git",
+                   revision=None, tree=None):
+    """Write the install record a grant is now derived from, and return that grant.
+
+    The Runtime deleted the owner-only writer: since Runtime-6 a grant for an
+    installed pack is derived from the selected installed collection
+    (``config["installed_pack_root"]``), so a test must build the same install
+    record ``packs add`` writes: ``<collection>/.group.json``,
+    ``<pack>/.build/definitions.json`` and ``<pack>/PIN``.
+    """
+    from astrid.core.pack.identity import pack_digest, write_pin
+    from runtime_protocol import external_pack_sources as producer
+
+    if revision is None or tree is None:
+        recorded_revision, recorded_tree = _repository(pack_root)
+        revision = revision or recorded_revision
+        tree = tree or recorded_tree
+    source = {"kind": "git", "repository": repository, "revision": revision, "tree": tree}
+    record = {"version": 1, "repository": repository, "revision": revision, "tree": tree,
+              "subpath": f"packs/{pack_root.name}", "source": source, "definitions": definitions}
+    raw = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+    (pack_root / ".build").mkdir(exist_ok=True)
+    (pack_root / ".build" / "definitions.json").write_bytes(raw)
+    # The pack's own PIN, in the format the agent installs: the Runtime's install
+    # record reads it for the revision and source-digest binding.
+    pin = {"version": 1, "source": f"{repository}#{revision}", "commit": revision,
+           "digest_rule": "pack-tree-v1", "digest": pack_digest(pack_root), "origin": "user"}
+    write_pin(pack_root / "PIN", pin)
+    digest = pin["digest"]
+    state = collection / ".group.json"
+    group = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {
+        "version": 1, "revision": 1, "transaction_id": "d" * 32, "removals": [], "refresh": None, "admissions": {}}
+    group["admissions"][pack_root.name] = {"packId": pack_root.name, "sourceDigest": digest, "committedRevision": 1,
+        "transactionId": "d" * 32, "definitionsDigest": hashlib.sha256(raw).hexdigest()}
+    state.write_text(json.dumps(group), encoding="utf-8")
+    return producer._derive_installed_grant(str(collection), pack_root.name)
+
+
+def _revoke(case):
+    """The owner revokes: the install record stops verifying, so the owner's next
+    launch re-derives the collection and drops the stored grant. There is no
+    writer left to empty ``grants.json`` by hand, and the launch carries no grant.
+    """
+    from astrid.core.pack.identity import read_pin, write_pin
+
+    pin = read_pin(case.root / "PIN")
+    pin["commit"] = "f" * 40
+    write_pin(case.root / "PIN", pin)
+    preparation = copy.deepcopy(case.preparation)
+    preparation["profile"]["host_launch"]["additional_pack_roots"] = []
+    capture = case.producer.OwnerSourceCapture(preparation=preparation, config=case.config)
+    assert capture.launch_roots == []
+    return capture
 
 
 @pytest.fixture
@@ -88,28 +143,26 @@ def case(tmp_path, monkeypatch, request):
     host.discover()
     definition, admission = host.admit("executor", "unrelated.calculate")
     record = host.capabilities["unrelated.calculate"]
-    revision, tree = _repository(root)
+    collection = root.parent
+    definitions = [{"path": "pack.yaml", "capability_kind": "executor",
+                    "capability_id": record.id, "definition_digest": record.capability_digest}]
+    grant = _install_pack(collection, root, definitions)
     f = _runtime_fixture("test_verified_host_launch").fixture_authority(tmp_path / "authority")
     realm = tmp_path / "realm"
     RealmStore.initialize(realm).close()
     service = RuntimeService(realm, support_root=tmp_path / "support")
-    grant = {"repository": "https://example.test/owner/tool.git", "checkout": str(root.parent),
-             "revision": revision, "subpath": root.name, "tree": tree, "root": str(root),
-             "files": {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-                       for p in root.rglob("*") if p.is_file()},
-             "definitions": [{"path": "pack.yaml", "capability_kind": "executor",
-                              "capability_id": record.id, "definition_digest": record.capability_digest}]}
-    f.args["config"]["support_root"] = str(service.support_root)
+    config = f.args["config"]
+    config["support_root"] = str(service.support_root)
+    config["installed_pack_root"] = str(collection)
     preparation = f.args["preparation"]
     preparation["profile"].update(workspace_uuid=service.realm["id"], support_root=str(service.support_root), host_launch={
         "additional_pack_roots": [{"path": str(root), "files": grant["files"]}]})
-    owner = _runtime_fixture("test_remote_worker_activation").OWNER
-    producer._write_owner_grants(service, [grant], identity=owner)
-    capture = producer.OwnerSourceCapture(preparation=preparation, config=f.args["config"])
+    capture = producer.OwnerSourceCapture(preparation=preparation, config=config)
     selected = gate._RuntimeExternalSources(capture.payload)
     yield SimpleNamespace(root=root, host=host, definition=definition, admission=admission,
                           record=record, capture=capture, selected=selected, preparation=preparation,
-                          producer=producer, gate=gate, grant=grant, service=service, owner=owner)
+                          config=config, collection=collection, definitions=definitions,
+                          producer=producer, gate=gate, grant=grant, service=service)
     service.store.close()
 
 
@@ -157,7 +210,10 @@ def test_mutation_before_discovery_or_selection_fails_closed(case, edge):
             custody.select(record)
         return
     if edge == "revision":
-        (case.root.parent / ".git/refs/heads/main").write_text("f" * 40 + "\n")
+        # The install record is the revision binding now: a re-installed pack that
+        # names another revision must not keep its captured custody.
+        _install_pack(case.collection, case.root, case.definitions,
+                      revision="f" * 40, tree=case.grant["tree"])
     elif edge == "root":
         case.root.rename(case.root.with_name("moved"))
         case.root.mkdir()
@@ -186,10 +242,13 @@ def test_selection_rejects_caller_handles_and_duplicate_consumption(case):
 
 @pytest.mark.parametrize("name", ["astrid.py", "runtime_protocol.py", "astrid_runtime_client.py"])
 def test_owner_grants_cannot_authorize_package_collisions(case, name):
-    grant = copy.deepcopy(case.grant)
-    grant["files"][name] = "a" * 64
+    # One grant path: the derived grant pins the pack's own files, so a reserved
+    # package in the installed pack refuses the derivation by name.
+    path = case.root / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"")
     with pytest.raises(case.gate.HostLaunchError, match="collision"):
-        case.producer._write_owner_grants(case.service, [grant], identity=case.owner)
+        case.producer._derive_installed_grant(str(case.collection), case.root.name)
 
 
 def test_capture_after_bind_mutation_is_rejected_before_execution(case):
@@ -262,7 +321,7 @@ def test_production_command_executes_only_capture_after_last_check(case, tmp_pat
 
 def test_revoked_owner_custody_never_becomes_a_source_grant(case):
     custody = _bind(case)
-    case.producer._write_owner_grants(case.service, [], identity=case.owner)
+    _revoke(case)
     with pytest.raises(host_module.HostError, match="revoked"):
         custody.descriptor(case.record)
 
@@ -288,14 +347,25 @@ def test_wrong_source_root_cannot_fall_back_to_live_execution(case):
         custody.descriptor(record)
 
 
-def test_task_claims_cannot_write_runtime_owner_grants(case, monkeypatch):
-    from runtime_protocol.errors import AuthorizationError
-
+def test_task_claims_cannot_write_runtime_owner_grants(case, monkeypatch, tmp_path):
+    # The owner-only writer is gone: a task claim has no route to write grants,
+    # and no caller-supplied claim, config or environment can create one.
     before = case.capture.payload
+    assert not hasattr(case.producer, "_write_owner_grants")
     monkeypatch.setenv("PYTHONPATH", str(case.root))
-    with pytest.raises(AuthorizationError):
-        case.producer._write_owner_grants(case.service, [case.grant],
-            identity={"actor": "executor:host", "scopes": ["admin"]})
+    monkeypatch.setenv("ASTRID_SOURCE_STATE", str(case.root / "pack.yaml"))
+    elsewhere = tmp_path / "elsewhere"
+    foreign = elsewhere / "foreign"
+    foreign.mkdir(parents=True)
+    (foreign / "pack.yaml").write_text("schema_version: 3\nid: foreign\n")
+    foreign_grant = _install_pack(elsewhere, foreign, [{"path": "pack.yaml", "capability_kind": "executor",
+        "capability_id": "foreign.demo", "definition_digest": "sha256:" + "e" * 64}])
+    preparation = copy.deepcopy(case.preparation)
+    preparation["profile"]["host_launch"]["additional_pack_roots"] = [
+        {"path": str(foreign), "files": foreign_grant["files"]}]
+    config = {**case.config, "external_source_grants": [case.grant]}
+    with pytest.raises(case.gate.HostLaunchError, match="no owner grant"):
+        case.producer.OwnerSourceCapture(preparation=preparation, config=config)
     assert case.capture.payload == before
 
 
