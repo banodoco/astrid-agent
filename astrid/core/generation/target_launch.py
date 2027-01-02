@@ -189,11 +189,20 @@ class ProcLaunchObserver:
             if not folder.name.isdigit():
                 continue
             try:
+                entries = tuple((folder / "fd").iterdir())
+            except (FileNotFoundError, PermissionError):
+                # A pid whose descriptor table cannot be read cannot be a proven
+                # owner of this port, so it is skipped before any birth scope is
+                # demanded of it (another uid's process, ``/proc/1``, a pid that
+                # vanished mid-scan). Fail-closed is untouched: an unaccounted
+                # listening inode still trips ``found != inodes`` below.
+                continue
+            try:
                 before = self.process(int(folder.name), deadline=deadline)
                 if before is None:
                     continue
                 owned = set()
-                for fd_index, fd in enumerate((folder / "fd").iterdir()):
+                for fd_index, fd in enumerate(entries):
                     self._check(deadline)
                     if fd_index > 65536:
                         raise LaunchVerificationError("descriptor scan exceeds its bound")
@@ -210,6 +219,10 @@ class ProcLaunchObserver:
                     found.update(owned)
                     owners.append(before)
             except (FileNotFoundError, PermissionError):
+                # A row this observer cannot fully describe is not a proven
+                # owner of this port. Skipping it never weakens the answer: the
+                # ``found != inodes`` check below still refuses whenever any
+                # listening inode is unaccounted for.
                 continue
         if found != inodes or not owners:
             raise LaunchVerificationError("listener ownership is unknown")
