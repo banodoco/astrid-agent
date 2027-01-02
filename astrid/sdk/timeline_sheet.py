@@ -797,7 +797,10 @@ class NativeSheet:
                 def fixed(tokens):
                     return [token for token in tokens[1:]
                             if not re.match(r"^[A-Za-z_][\w.-]*=", token)]
-                allowed = set(original["params"]) | {"asset", "hold", "transition", "trim"}
+                # ``on`` is the clip's word-anchor cell: export renders it from
+                # ``app.astrid.word_anchors`` and ``emit_anchor`` commits it, so
+                # the editable set must admit the cell the sheet itself writes.
+                allowed = set(original["params"]) | {"asset", "hold", "transition", "trim", "on"}
                 if (fixed(before) != fixed(after) or not left.keys() <= right.keys()
                         or not right.keys() <= allowed
                         or len(right) != len(row["params"]) + (row["trim"] is not None) or row["at"] is None

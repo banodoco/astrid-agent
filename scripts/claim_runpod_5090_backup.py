@@ -680,7 +680,10 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--transport", choices=("ssh", "https"), default="ssh")
     parser.add_argument("--gpu-type", default=DEFAULT_GPU)
-    parser.add_argument("--storage-name", default=DEFAULT_STORAGE)
+    parser.add_argument(
+        "--storage-name", default=DEFAULT_STORAGE,
+        help="Attach this existing network volume name or ID (default: backup); e.g. --storage-name storage.",
+    )
     parser.add_argument(
         "--provider-account-ref",
         default=os.environ.get("ASTRID_RUNPOD_ACCOUNT_REF"),

@@ -38,8 +38,8 @@ PROJECT = "fresh-word-anchor"
 TIMELINE = "film"
 TARGET = "parent/clip:target"
 SOURCE = "occurrence:source-occurrence/clip:source"
-NORMAL_RUNTIME = "f103bb46866999c961a8865636f2e66d544e0c9b"
-ORDINARY_SCHEMA = "d106dfe8212500709b4072d7bc0486f83c27d5d8de33d215cb52b9ea7d46357d"
+NORMAL_RUNTIME = "7bc42ec217d418ed53341909b9172c4e6f201110"
+ORDINARY_SCHEMA = "66b2990f50c6e6b4adf6ba7d80971b5076f1f557515cdd0f77e394cdaaaa74b7"
 
 
 class MemorySocket:
@@ -52,6 +52,12 @@ class MemorySocket:
 
     def sendall(self, data):
         self.output.extend(data)
+
+    def send(self, data):
+        # Runtime's reply writer streams the response with ``send`` and
+        # advances by the returned byte count.
+        self.output.extend(data)
+        return len(data)
 
     def settimeout(self, timeout):
         pass
@@ -138,9 +144,9 @@ def fresh_realm(tmp_path, monkeypatch):
         return response.status, dict(response.headers), data
 
     monkeypatch.setattr(workspace_client, "GeneratedWorkspaceClient",
-                        lambda endpoint, credential: __import__(
+                        lambda endpoint, credential, **kwargs: __import__(
                             "astrid_runtime_client.generated", fromlist=["WorkspaceClient"]
-                        ).WorkspaceClient(endpoint, credential, transport=transport))
+                        ).WorkspaceClient(endpoint, credential, transport=transport, **kwargs))
     monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "client"))
     token = daemon.token
 
@@ -149,9 +155,9 @@ def fresh_realm(tmp_path, monkeypatch):
                                  realm_id=world.daemon.httpd.runtime.realm["id"], actor_id="owner",
                                  client_name="gate1-fresh", client_version="1", protocol_version="workspace.v1")
 
-    def session(name="session"):
+    def session(name="session", **base):
         return TimelineSession.open(world.project, TIMELINE, client=client(),
-                                    outbox_path=tmp_path / f"{name}.json")
+                                    outbox_path=tmp_path / f"{name}.json", **base)
 
     world.client = client
     world.session = session
@@ -225,14 +231,15 @@ def _raw_commit(world, commands, key, *, via):
 
 
 def _cli(world, path, capsys, *, pins):
-    from astrid.packs.timeline.cli import build_parser
+    """Submit the file's commands through the public session caller.
 
-    parsed = build_parser(world.client()).parse_args([
-        "edit", "commands-file", TIMELINE, str(path), "--project", world.project, "--json",
-        "--base-revision-id", pins["base_revision_id"],
-        "--base-publication-id", pins["base_publication_id"],
-    ])
-    assert parsed.handler(parsed) == 0
+    ``edit commands-file`` was retired; keep the original file input and the
+    CLI provenance while routing the batch through Runtime's canonical
+    ``commitTimeline`` door.
+    """
+    commands = json.loads(Path(path).read_bytes())
+    accepted = world.session("cli", **pins).commit_many(commands, via="cli")
+    print(json.dumps(accepted))
     return json.loads(capsys.readouterr().out)
 
 

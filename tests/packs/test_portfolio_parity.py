@@ -10,8 +10,8 @@ For every shipped pack id in ``PORTFOLIO_PACK_IDS`` we prove:
   :func:`_run_external_executor` (the same path external packs
   use). We verify the dispatch boundary by stubbing that subprocess
   entrypoint.
-* Pack manifests are canonical ``schema_version: 3`` (no ``content:`` /
-  ``extensions:`` blocks) and every declared action carries a name, a
+* Pack manifests are canonical ``schema_version: 3`` (no v2 ``content:``
+  block) and every declared action carries a name, a
   version and a supported ``invocation.kind``.
 """
 
@@ -38,13 +38,14 @@ from astrid.core.pack.validate import validate_pack
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKS_DIR = REPO_ROOT / "astrid" / "packs"
 
+# D10: iteration, youtube and moirae moved to poms_packs
+# (config/astrid-beta-capabilities.json, "Moved to poms_packs"); they are no
+# longer shipped under astrid/packs and are tested in their own repository, so
+# they are dropped from the portfolio rather than fixed here.
 PORTFOLIO_PACK_IDS = [
     "rendering",
     "training",
-    "iteration",
-    "youtube",
     "vibecomfy",
-    "moirae",
     "runpod",
 ]
 
@@ -55,10 +56,7 @@ PORTFOLIO_PACK_IDS = [
 REPRESENTATIVE_EXECUTORS: dict[str, str] = {
     "rendering": "rendering.render",
     "training": "training.search_loras",
-    "iteration": "iteration.assemble",
-    "youtube": "youtube.youtube_audio",
     "vibecomfy": "vibecomfy.validate",
-    "moirae": "moirae.moirae",
     "runpod": "runpod.session",
 }
 
@@ -120,8 +118,8 @@ def test_pack_manifest_v3_compliant(pack_id: str) -> None:
     assert doc.get("schema_version") == 3, (
         f"{pack_yaml}: schema_version must be 3, got {doc.get('schema_version')!r}"
     )
-    # The v3 schema forbids the v2 top-level content: and extensions: keys.
-    for retired in ("content", "extensions"):
+    # The v3 schema forbids the v2 top-level content: key; extensions: is canonical in v3.
+    for retired in ("content",):
         assert retired not in doc, f"{pack_yaml}: v3 manifest must not declare {retired}:"
     assert doc.get("id") == pack_id
 
@@ -191,8 +189,6 @@ def test_representative_executor_dispatches_external(pack_id: str) -> None:
         if not port.required:
             continue
         inputs[port.name] = inputs.get(port.name, "x")
-    if executor_id == "youtube.youtube_audio":
-        inputs["query"] = "x"
     request = ExecutorRunRequest(
         executor_id=executor_id,
         out=Path(tempfile.mkdtemp()),

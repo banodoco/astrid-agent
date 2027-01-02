@@ -519,7 +519,7 @@ def test_claim_arguments_and_gpu_fallback(tmp_path, video):
     assert len(pod.launches) == 2 and "claim" not in session.state
     argv = pod.launches[-1]
     assert argv[argv.index("--allowed-cuda-versions") + 1] == "13.0,13.1,13.2,13.3"
-    assert argv[argv.index("--container-disk-gb") + 1] == "120"
+    assert argv[argv.index("--container-disk-gb") + 1] == "189"
     assert argv[argv.index("--disk-size-gb") + 1] == "10"
     assert argv[argv.index("--image") + 1] == ps.recipe_image() and "--detach" in argv
     assert argv[argv.index("--storage-name") + 1] == ps.STORAGE_NAME
@@ -761,7 +761,7 @@ def test_exhausted_capacity_wait_can_advance(tmp_path):
 
 
 def test_https_bootstrap_sdk_serialization_roundtrips():
-    from runpod.api.mutations.pods import generate_pod_deployment_mutation
+    from runpod_lifecycle.graphql import generate_pod_deployment_mutation
     from runpod_lifecycle.https import agent_bootstrap
 
     arguments = agent_bootstrap("synthetic-offline-token-not-a-credential")["docker_args"]
@@ -875,11 +875,18 @@ def test_known_pod_release_requires_verified_empty_account_list(tmp_path, video,
 
 def test_container_disk_is_sized_from_the_recipe():
     footprint = ps.recipe_footprint_gb()
-    assert 60 <= footprint <= 70
-    assert ps.container_disk_gb(None, footprint) == 120
+    assert 120 <= footprint <= 130
+    assert ps.container_disk_gb(None, footprint) == 189
     assert ps.container_disk_gb(200, footprint) == 200
     with pytest.raises(ps.SessionError):
         ps.container_disk_gb(footprint, footprint)
+
+
+def test_container_disk_default_keeps_the_120_gb_floor_for_a_small_footprint():
+    # 60 GB * 1.5 = 90 GB is below the floor, so the default stays at 120 GB.
+    assert ps.container_disk_gb(None, 60) == 120
+    assert ps.container_disk_gb(None, 80) == 120
+    assert ps.container_disk_gb(None, 81) == 122
 
 
 def test_bundle_contents_and_size_check(tmp_path, video):

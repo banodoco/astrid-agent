@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -244,6 +245,26 @@ process.stdout.write(renderToStaticMarkup(tree));
 @pytest.mark.remotion
 class RemotionTypecheckSmokeTest(unittest.TestCase):
     def test_remotion_typecheck_when_dependencies_present(self) -> None:
+        # `npm run typecheck` compiles the generated Remotion artifacts the
+        # checkout gitignores (`types.generated.ts` plus the element
+        # registries), so produce them first, exactly as the repo's
+        # `make remotion-typecheck` gate does.
+        generated = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "gen_remotion_types.py"),
+                "--include-element-registries",
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            generated.returncode,
+            0,
+            msg=f"remotion type generation failed:\n{generated.stdout}\n{generated.stderr}",
+        )
         result = subprocess.run(
             ["npm", "run", "typecheck"],
             cwd=str(REMOTION),
@@ -520,7 +541,7 @@ if (process.env.ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES === '-1') {
   const repo = path.dirname(root);
   assert.equal(webpack.resolve.alias.keep, 'kept');
   for (const kind of ['effects','animations','transitions']) {
-    const alias = webpack.resolve.alias['@workspace-' + kind];
+    const alias = webpack.resolve.alias['@pack-rendering-elements-' + kind];
     assert.ok(alias && fs.existsSync(alias));
     assert.ok(alias.startsWith(repo + '/astrid/packs/rendering/'));
     assert.ok(!alias.includes('/@remotion/cli/dist/'));

@@ -388,7 +388,8 @@ def test_pack_descriptor_roundtrip_and_discovery_are_inert(tmp_path, monkeypatch
     raw = descriptor.to_dict()
     pack_root = tmp_path / "probe"
     pack_root.mkdir()
-    manifest = {"schema_version": 2, "id": "probe", "name": "Probe", "version": "1.0.0",
+    manifest = {"schema_version": 3, "pack_api": "2.3", "id": "probe", "name": "Probe",
+                "version": "1.0.0", "documentation": {"kind": "none", "reason": "Backend discovery fixture."},
                 "extensions": {"generation": {"backends": [raw]}}}
     (pack_root / "pack.yaml").write_text(yaml.safe_dump(manifest))
     pack = load_pack_manifest(pack_root / "pack.yaml")

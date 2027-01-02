@@ -113,7 +113,14 @@ def test_sent_bytes_are_the_hashed_bytes(upload, tmp_path):
 def test_media_type_must_match_the_declared_kind(upload, tmp_path, kind, name):
     source = tmp_path / name
     source.write_bytes(b"x")
-    with pytest.raises(ValueError, match=f"managed {kind} asset must have a {kind}/"):
+    # A video container declared as an audio input is probed for an audio stream
+    # (60f838a21); bytes that cannot be probed are refused before any upload.
+    refusal = (
+        "could not inspect clip.mp4 for an audio stream"
+        if kind == "audio" and name == "clip.mp4"
+        else f"managed {kind} asset must have a {kind}/"
+    )
+    with pytest.raises(ValueError, match=refusal):
         upload_media(upload.url, source, task_id="task-1", kind=kind, expected_sha256=_sha(b"x"))
     assert upload.bodies == []
 

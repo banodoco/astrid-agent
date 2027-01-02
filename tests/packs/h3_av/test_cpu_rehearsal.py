@@ -31,9 +31,9 @@ FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "h3_cpu"
 
 def _request() -> object:
     return normalize_request({
-        "version": 2, "duration": 8 / 3, "prompt": "continue", "continuation": True,
+        "version": 2, "duration": "8/3", "prompt": "continue",
         "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
-                   "at": {"frame": 0}, "range": [0, 5 / 3]}],
+                   "at": {"frame": 0}, "range": [0, "5/3"]}],
         "settings": {},
     })
 
@@ -121,7 +121,7 @@ def fake_comfy(tmp_path):
     source = tmp_path / "source.mp4"
     subprocess.run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24:d=1.6666666667", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.6666666667",
+        "-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24:d=1.6666666667", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.6666666667",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(source),
     ], check=True, capture_output=True, timeout=60)
     graph, compilation = _generate_graph(tmp_path, source)
@@ -136,10 +136,10 @@ def fake_comfy(tmp_path):
 
 def test_fake_comfy_accepts_the_real_h3_generate_graph_and_returns_a_valid_history(fake_comfy):
     fake, graph = fake_comfy
-    # The real graph has one saved sink and one preview sink; the preview must not make it ambiguous.
+    # The native generate graph has exactly one video sink, and it is the saved one.
     saved = [k for k, n in graph.items() if n["inputs"].get("save_output") is True]
-    previews = [k for k, n in graph.items() if n["class_type"] == "VHS_VideoCombine"]
-    assert len(saved) == 1 and previews and saved[0] not in previews
+    sinks = [k for k, n in graph.items() if n["class_type"] == "VHS_VideoCombine"]
+    assert len(saved) == 1 and sinks == saved
 
     status, body = fake.post(graph)
     assert status == 200, body
@@ -179,7 +179,8 @@ def test_fake_comfy_still_rejects_graphs_the_real_run_must_not_send(fake_comfy, 
     if fault == "dangling_link":
         next(n for n in graph.values() if n["class_type"] == "VAEDecode")["inputs"]["samples"] = ["no-such-node", 0]
     elif fault == "two_saved_sinks":
-        next(n for n in graph.values() if n["class_type"] == "VHS_VideoCombine")["inputs"]["save_output"] = True
+        sink = next(n for n in graph.values() if n["class_type"] == "VHS_VideoCombine")
+        graph["second_saved_sink"] = json.loads(json.dumps(sink))
     elif fault == "wrong_source":
         graph["99"]["inputs"]["video"] = "other.mp4"
     else:

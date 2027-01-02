@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,10 +18,12 @@ from astrid.installer.core import (
     Installer,
     Version,
     current,
+    read_json,
     recover_transaction,
     switch,
     write_json,
 )
+from astrid.installer.custody import stopped_custody
 from astrid.installer.service import activation_lock_held
 from tests.test_installer_self_contained_launchers import (
     LEGACY_VERSION,
@@ -77,7 +81,30 @@ def _runtime_environment(tmp_path: Path) -> dict[str, str]:
     return environment
 
 
-def _start_release0_runtime(root: Path, marker: Path, environment: dict[str, str]) -> None:
+def _pinokio_backend(tmp_path: Path) -> SimpleNamespace:
+    return SimpleNamespace(service=SimpleNamespace(home=tmp_path / "home", system=sys.platform))
+
+
+@contextlib.contextmanager
+def _pinokio_custody(root: Path, backend: SimpleNamespace):
+    """Hold the stopped-update custody Pinokio's updater keeps through activation."""
+    # A Pinokio-managed Runtime is admitted to a pending update only with this
+    # custody's ticket (astrid/installer/service.py, launch_admission), and the
+    # recovering Installer is Pinokio-managed (astrid/installer/app_update.py).
+    with stopped_custody(root, backend) as custody:
+        assert custody is not None
+        backend._pinokio_custody = custody
+        try:
+            yield custody
+        finally:
+            del backend._pinokio_custody
+
+
+def _start_release0_runtime(
+    root: Path, marker: Path, environment: dict[str, str],
+    custody, version: Version, data: Path,
+) -> None:
+    environment = {**environment, "ASTRID_INSTALL_CUSTODY": json.dumps(custody.arm(version, data))}
     launched = subprocess.run(
         [str(root / "run"), "--hosted-origin", "off"],
         check=False,
@@ -133,17 +160,21 @@ def test_rollback_selects_and_starts_authentic_release0_runtime(tmp_path: Path) 
         selected.append(version)
         switch(root, version)
 
-    def activate_old(version: Version, _data: Path, _realm: dict) -> None:
+    def activate_old(version: Version, data_root: Path, _realm: dict) -> None:
         assert current(root) == version
         assert activation_lock_held(root, version)
-        _start_release0_runtime(root, marker, _runtime_environment(tmp_path))
+        _start_release0_runtime(root, marker, _runtime_environment(tmp_path), custody, version, data_root)
 
     # Pinokio recovery owns this lock until the selected old Runtime starts.
-    with locked(root / ".app-update.lock"):
+    backend = _pinokio_backend(tmp_path)
+    installer = Installer(root, data, backend, say=lambda _message: None, managed_by="pinokio")
+    pending = read_json(root / "update-transaction.json")
+    with locked(root / ".app-update.lock"), _pinokio_custody(root, backend) as custody:
         recover_transaction(
             root,
             data,
-            SimpleNamespace(),
+            backend,
+            save=lambda step, **details: installer._save_update(pending, step, **details),
             stop=lambda version, _data: stopped.append(version),
             switch_old=select_old,
             activate_old=activate_old,
@@ -179,7 +210,7 @@ def test_pre_stop_interruption_recovers_and_starts_authentic_release0_runtime(
         path.relative_to(root): path.read_bytes()
         for path in root.rglob("*") if path.is_file()
     }
-    backend = SimpleNamespace()
+    backend = _pinokio_backend(tmp_path)
     installer = Installer(root, data, backend, say=lambda _message: None, managed_by="pinokio")
     original_save = installer._save_update
 
@@ -228,18 +259,21 @@ def test_pre_stop_interruption_recovers_and_starts_authentic_release0_runtime(
         selected.append(version)
         assert current(root) == version
 
-    def activate_old(version: Version, _data: Path, _realm: dict) -> None:
+    def activate_old(version: Version, data_root: Path, _realm: dict) -> None:
         assert current(root) == version
         assert activation_lock_held(root, version)
-        _start_release0_runtime(root, marker, _runtime_environment(tmp_path))
+        _start_release0_runtime(root, marker, _runtime_environment(tmp_path), custody, version, data_root)
 
     # A restarted Pinokio recovery reacquires its own operation lock before
     # rolling back and activating the retained release-0 Runtime.
-    with locked(root / ".app-update.lock"):
+    recovery = Installer(root, data, backend, say=lambda _message: None, managed_by="pinokio")
+    unfinished = read_json(root / "update-transaction.json")
+    with locked(root / ".app-update.lock"), _pinokio_custody(root, backend) as custody:
         recover_transaction(
             root,
             data,
             backend,
+            save=lambda step, **details: recovery._save_update(unfinished, step, **details),
             stop=lambda version, _data: stopped.append(version),
             switch_old=select_old,
             activate_old=activate_old,

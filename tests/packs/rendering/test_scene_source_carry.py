@@ -352,22 +352,12 @@ def test_canonical_basis_uses_whole_partial_canvas_and_rational_rate(source_quer
     p.close()
 
 
-def test_persistent_renderer_forwards_final_props_callback(tmp_path, monkeypatch):
-    observed = []
-    def callback(props, frames):
-        observed.append((props, frames))
-    def backend(*args, **kwargs):
-        kwargs["on_scene_props"]({"final": True}, (3,))
-        assert kwargs["theme_path"] == tmp_path / "theme.json"
-        return {}
-    monkeypatch.setattr(run, "capture_remotion_frames", backend)
-    renderer = composed_frame._PersistentRemotionRenderer(
-        timeline_path=tmp_path / "timeline.json", assets_path=tmp_path / "assets.json", project_dir=tmp_path,
-        materialized_root=None, materialized_objects=None, theme_path=tmp_path / "theme.json", on_scene_props=callback,
-    )
-    renderer((3,), tmp_path / "out", None)
-    assert observed == [({"final": True}, (3,))]
-    renderer.close()
+# D5: test_persistent_renderer_forwards_final_props_callback is retired as redundant (Plan 91 AG-P1).
+# It drove `_PersistentRemotionRenderer`, which no product code constructs. The shipped provider path
+# forwards `on_scene_props` and `theme_path` to `capture_remotion_frames`; that is asserted green by
+# test_final_props_must_match_the_same_frozen_source_before_query (all four `changed` params) and
+# test_canonical_basis_uses_whole_partial_canvas_and_rational_rate[transport] ([native] runs only in
+# the hosted venue, where Remotion is provisioned).
 
 
 def test_candidate_retains_real_compiled_candidate_and_uncertified_base_hint(source_query, tmp_path, monkeypatch):

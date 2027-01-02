@@ -240,28 +240,50 @@ def _canonical_bundle_value(resolved: Any) -> Any:
     return bundle
 
 
-def workflow_members(source: Path) -> dict[str, tuple[Path, bool]]:
+def _bundle_declares_companion(source: Path) -> bool:
+    """Whether the admitted bundle at ``source`` declares a ``.vibe.json`` companion.
+
+    This is the signal ``_atomic_publish_pair`` publishes by: a companion is written only
+    when ``bundle.ui_sidecar`` is set. A workflow that cannot be admitted cannot show its
+    companion is legitimately absent, so it is treated as declaring one.
+    """
+    try:
+        from vibecomfy.security.provenance import Provenance
+        from vibecomfy.workflow_bundle import load_bundle
+
+        return load_bundle(source, trust=Provenance.USER_CONFIRMED).ui_sidecar is not None
+    except Exception:
+        return True
+
+
+def workflow_members(source: Path, *, companion_required: bool | None = None) -> dict[str, tuple[Path, bool]]:
     """Name each file of an admitted workflow and whether it is required.
 
     Declared once: staging and execution identity both read this. A Python
-    workflow is its module and companion; its source evidence is optional.
+    workflow is its module and, when its bundle declares one, its companion;
+    its source evidence is optional. ``companion_required`` is the bundle's own
+    declaration when the caller already holds the admitted bundle; otherwise it
+    is read from the bundle, and only when the companion is absent.
     """
     if source.suffix.lower() != ".py":
         return {"workflow": (source, True)}
+    companion = source.with_suffix(".vibe.json")
+    if companion_required is None:
+        companion_required = companion.exists() or _bundle_declares_companion(source)
     return {
         "python": (source, True),
-        "companion": (source.with_suffix(".vibe.json"), True),
+        "companion": (companion, companion_required),
         "source": (source.with_name("source.json"), False),
     }
 
 
-def _workflow_content_digest(source: Path) -> str:
+def _workflow_content_digest(source: Path, *, companion_required: bool | None = None) -> str:
     """Bind execution identity to the exact admitted input member bytes."""
     digest = hashlib.sha256()
-    absent = False
-    for member, required in workflow_members(source).values():
+    absent: list[str] = []
+    for name, (member, required) in workflow_members(source, companion_required=companion_required).items():
         if not required and not member.exists():
-            absent = True
+            absent.append(name)
             continue
         try:
             payload = member.read_bytes()
@@ -271,8 +293,11 @@ def _workflow_content_digest(source: Path) -> str:
             ) from exc
         digest.update(len(payload).to_bytes(8, "big"))
         digest.update(payload)
-    if absent:
+    # An absent member is bound by name, so a missing companion and a missing source never collide.
+    if "source" in absent:
         digest.update(b"\0source.json:absent\0")
+    if "companion" in absent:
+        digest.update(b"\0companion.vibe.json:absent\0")
     return "sha256:" + digest.hexdigest()
 
 
@@ -549,7 +574,10 @@ def load_workflow_path(
         template_id=effective_template_id,
         workflow_identity=workflow_identity,
         workflow_revision=workflow_revision,
-        workflow_content_digest=_workflow_content_digest(source),
+        workflow_content_digest=_workflow_content_digest(
+            source,
+            companion_required=(bundle.ui_sidecar is not None) if source.suffix.lower() == ".py" else None,
+        ),
         workflow_conversion_object_info_sha256=workflow_conversion_object_info_sha256,
         saved_seed_controls=saved_seed_controls,
     )

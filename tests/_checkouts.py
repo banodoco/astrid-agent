@@ -77,7 +77,7 @@ def runpod_checkout() -> Path:
 
 def runpod_lifecycle_checkout() -> Path:
     return _git_checkout_from_package(
-        ("runpod_lifecycle",), "ASTRID_RUNPOD_LIFECYCLE_CHECKOUT", "RunPod Lifecycle"
+        ("runpod_lifecycle",), "ASTRID_TEST_LIFECYCLE_CHECKOUT", "RunPod Lifecycle"
     )
 
 

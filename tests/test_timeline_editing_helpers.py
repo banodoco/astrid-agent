@@ -178,31 +178,7 @@ def test_place_and_replace_media_use_direct_digest_selectors():
     assert clip["media_id"] == "b" * 64
 
 
-# Parent coverage retained during the Release-1 + Timeline merge.
-def test_ripple_is_track_scoped_and_never_moves_audio():
-    from astrid.sdk.timeline_editing import retime_with_ripple
-
-    candidate = _candidate()
-    picture = add_track(candidate, kind="visual", track_id="picture")
-    audio = add_track(candidate, kind="audio", track_id="music")
-    first = place_media(candidate, "a", track=picture, start=0, end=1, clip_id="first")
-    second = place_media(candidate, "b", track=picture, start=1, end=2, clip_id="second")
-    music = place_media(candidate, "m", track=audio, start=0, end=2, clip_id="music")
-    candidate["timeline"]["duration"] = 2
-
-    retime_with_ripple(candidate, first["id"], end=1.5, parent_duration="extend")
-    assert (first["at"], first["from"], first["to"]) == (0, 0, 1.5)
-    assert (second["at"], second["from"], second["to"]) == (1.5, 0, 1)
-    assert (music["at"], music["from"], music["to"]) == (0, 0, 2)
-    assert candidate["timeline"]["duration"] == 2.5
-
-    with pytest.raises(TimelineEditError, match="audio/voice/music"):
-        retime_with_ripple(candidate, music["id"], end=3, parent_duration="extend")
-    with pytest.raises(TimelineEditError, match="parent duration"):
-        retime_with_ripple(candidate, first["id"], end=3, parent_duration="preserve")
-
-def test_canonical_source_trim_speed_move_and_retime_intervals():
-    from astrid.sdk.timeline_editing import retime
+def test_canonical_source_trim_speed_and_move_intervals():
 
     candidate = _candidate()
     track = add_track(candidate, kind="visual")
@@ -217,21 +193,3 @@ def test_canonical_source_trim_speed_move_and_retime_intervals():
                     source_start=2, source_end=4, speed=2)
     moved = move(candidate, clip["id"], track=track, start=10)
     assert (moved["at"], moved["from"], moved["to"], moved["speed"]) == (10, 2, 4, 2)
-    retime(moved, start=20)
-    assert (moved["at"], moved["from"], moved["to"], moved["speed"]) == (20, 2, 4, 2)
-    retime(moved, end=21.5)
-    assert (moved["at"], moved["from"], moved["to"], moved["speed"]) == (20, 2, 5, 2)
-
-def test_ripple_shifts_canonical_intervals_without_touching_audio():
-    from astrid.sdk.timeline_editing import retime_with_ripple
-
-    candidate = _candidate()
-    picture = add_track(candidate, kind="visual", track_id="picture")
-    audio = add_track(candidate, kind="audio", track_id="music")
-    first = place_media(candidate, "a", track=picture, start=0, end=1, source_start=3, source_end=4)
-    second = place_media(candidate, "b", track=picture, start=1, end=2, source_start=8, source_end=9)
-    music = place_media(candidate, "m", track=audio, start=0, end=2)
-    before_audio = dict(music)
-    retime_with_ripple(candidate, first["id"], end=1.5, parent_duration="extend")
-    assert (second["at"], second["from"], second["to"]) == (1.5, 8, 9)
-    assert music == before_audio

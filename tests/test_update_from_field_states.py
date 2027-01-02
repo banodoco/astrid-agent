@@ -594,7 +594,7 @@ def test_every_non_zero_outcome_ends_with_next_and_details():
         rolled = Outcome("rolled-back", 1, 1, 2, "error", "update", log).headline()
         assert rolled[-3].startswith("Run the same command again")
     console = Outcome("failed", None, None, 2, "error").headline()
-    assert console[-1] == "Details: shown above in this window (the installer log was not used)."
+    assert console[-1] == "Details: see the error in this window."
     for kind in ("updated", "already-current", "repaired"):
         assert not any(line.startswith("Next: ")
                        for line in Outcome(kind, 2, 1, 2, None, "update", log).headline())
@@ -642,10 +642,16 @@ def test_each_reason_has_its_own_next_step(reason):
     assert set(REASONS) == set(EXPECTED_NEXT)  # every reason in the enum is covered, none invented
     log = "/tmp/install.log"
     for kind in ("not-updated", "failed", "rolled-back"):
-        lines = Outcome(kind, 1, 1, 2, reason, "update", log).headline()
+        lines = Outcome(kind, 1, 1, 2, reason, "update", log, runtime_running=True).headline()
         assert lines[-2:] == [EXPECTED_NEXT[reason], f"Details: {log}"], (kind, lines)
         mentions_support = any("to support" in line for line in lines)
         assert mentions_support == (reason in {"installer-bug", "error"}), (kind, lines)
+        # The Settings route needs the App, so a Settings-based action is offered only while a Runtime is
+        # running; with none, the terminal says to run the command again (896544e95, 15 Nov 2026).
+        if "Settings > Updates" in EXPECTED_NEXT[reason]:
+            without_runtime = Outcome(kind, 1, 1, 2, reason, "update", log).headline()
+            assert without_runtime[-2] == ("Next: run the same command again; if it fails again, "
+                                           "send the error and install log to support."), (kind, lines)
 
 
 def _local_update(c, monkeypatch, capsys, release):

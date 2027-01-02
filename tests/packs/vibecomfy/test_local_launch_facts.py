@@ -126,7 +126,7 @@ def test_probe_server_adds_only_verified_native_launch_facts(observed, monkeypat
     payloads = {
         '/system_stats': {'system': {'argv': ['main.py', '--unsafe-http-argument']}, 'devices': []},
         '/internal/folder_paths': {'custom_nodes': [str(Path(server['base_dir']) / 'custom_nodes')]},
-        '/userdata?dir=workflows': [],
+        '/userdata?dir=workflows&full_info=true&recurse=true': [],
     }
     def get_json(url, **kwargs):
         assert url.startswith(server['url'])

@@ -62,6 +62,11 @@ def _provided_wrapper(name: str):
     def configure(*args):
         def run(parsed):
             return _lookup(name)(*args)(parsed)
+
+        # Name the wrapped handler, as `_provided` does, so a composed verb
+        # (`_as_timeline_verb(_guarded(2, _cmd_edit))`) still names the verb it runs.
+        inner = next((arg for arg in args if callable(arg)), None)
+        run.__name__ = getattr(inner, "__name__", name)
         return run
     return configure
 

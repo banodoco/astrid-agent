@@ -23,6 +23,7 @@ def _pack(root: Path, pack_id: str) -> PackDefinition:
         manifest_path=root / "pack.yaml",
         metadata={},
         schema_version="3",
+        pack_api="2.3",
     )
 
 
@@ -40,7 +41,7 @@ def test_non_strict_pack_scan_quarantines_optional_failure_without_downgrading_d
     def fake_manifest_path(root):
         return Path(root) / "pack.yaml"
 
-    def fake_load(path):
+    def fake_load(path, **_kwargs):
         if Path(path).parent.name == "bad":
             raise PackValidationError("invalid optional pack")
         return _pack(Path(path).parent, "good")
@@ -54,12 +55,17 @@ def test_non_strict_pack_scan_quarantines_optional_failure_without_downgrading_d
     assert [record.pack_id for record in observed.quarantined] == ["bad"]
     assert isinstance(observed.quarantined[0], QuarantinedPack)
 
+    # Discovery shares the non-strict seam: the optional failure is quarantined
+    # and the valid neighbour is still admitted, never raised.
+    assert [pack.id for pack in discover_packs(packs_root)] == ["good"]
+
+    # Strict admission remains the only raising path.
     try:
-        discover_packs(packs_root)
+        scan_packs(packs_root, strict=True)
     except PackValidationError as exc:
         assert "invalid optional pack" in str(exc)
     else:
-        raise AssertionError("strict discovery admitted an invalid pack")
+        raise AssertionError("strict scan admitted an invalid pack")
 
 
 def test_element_loading_isolates_invalid_sibling_and_keeps_diagnostic(monkeypatch, tmp_path):

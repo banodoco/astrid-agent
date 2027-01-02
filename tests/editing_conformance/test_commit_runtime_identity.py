@@ -35,6 +35,9 @@ def identity(request, tmp_path, monkeypatch):
     service = RuntimeService(fixture.duplicate_root)
     edit = Editing(service, film, agent)
     try:
+        # Activate the provider (Runtime's startup path) before any mutation:
+        # the migrated pre-cut realm fences writes until verification completes.
+        service.register_timeline_commit_provider(load_timeline_commit_provider("astrid"))
         service._timeline_commits()[0].install_verified_baseline(
             edit.project, edit.timeline, authorize=lambda: None)
         original = edit.document()
@@ -62,7 +65,6 @@ def identity(request, tmp_path, monkeypatch):
         foreign = service.create_project({"slug": "foreign", "name": "Foreign"},
                                          idempotency_key="foreign")["id"]
         timelines = [(edit.project, edit.timeline)]
-        # Seed valid unrelated films before activating the command provider.
         for project, tag in ((edit.project, "neighbour"), (foreign, "foreign")):
             timeline = tag + "-film"
             occupied = request.param == ("same-project" if project == edit.project else "other-project")
@@ -93,7 +95,6 @@ def identity(request, tmp_path, monkeypatch):
                 "internal_timeline_revisions": [other_internal], "shot_revisions": [other_shot],
             }, idempotency_key=tag + "-publication")
             timelines.append((project, timeline))
-        service.register_timeline_commit_provider(load_timeline_commit_provider("astrid"))
         yield SimpleNamespace(edit=edit, rows=rows, destination=destination, timelines=timelines,
                               mode=request.param, provider=load_timeline_commit_provider)
     finally:

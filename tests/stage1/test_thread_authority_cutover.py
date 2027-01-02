@@ -67,6 +67,11 @@ def test_logo_dry_run_publishes_manifest_without_variant_sidecar(tmp_path: Path)
 
 
 def test_video_editing_orchestrators_have_no_pack_event_sidecar_writer() -> None:
-    for name in ("thumbnail_maker", "event_talks"):
-        source = (ROOT / "astrid/packs/video_editing/actions" / name / "run.py").read_text()
-        assert "pack_events.jsonl" not in source
+    # D10: the video_editing pack actions moved to poms_packs, so this
+    # repository samples its own remaining pack workers instead.
+    for relative in (
+        "astrid/packs/rendering/actions/timeline_storyboard/run.py",
+        "astrid/packs/generation/actions/generate_image/run.py",
+    ):
+        source = (ROOT / relative).read_text()
+        assert "pack_events.jsonl" not in source, relative

@@ -30,31 +30,31 @@ def test_selected_declarations_drive_views_and_mcp(tmp_path):
     zero = skills._sync_descriptors_for_harness(descriptors, current, "claude", deep=False)
     assert [d.pack_id for d in zero] == ["_core"]
     one = skills._sync_descriptors_for_harness(
-        descriptors, current, "claude", deep=False, selected_pack_ids=("pixel",),
+        descriptors, current, "claude", deep=False, selected_pack_ids=("runpod",),
     )
-    pixel = next(d for d in one if d.pack_id == "pixel")
-    manifest = skills.discovery.load_pack_manifest(pixel.skill_dir.parent / "pack.yaml")
-    assert "sprites" in manifest.actions
-    assert pixel.skill_md == manifest.root / manifest.documentation["path"]
-    for selected, expected in ((zero, set()), (one, {"pixel"})):
+    runpod = next(d for d in one if d.pack_id == "runpod")
+    manifest = skills.discovery.load_pack_manifest(runpod.skill_dir.parent / "pack.yaml")
+    assert "provision" in manifest.actions
+    assert runpod.skill_md == manifest.root / manifest.documentation["path"]
+    for selected, expected in ((zero, set()), (one, {"runpod"})):
         root = tmp_path / ("one" if expected else "zero")
         packs = [d for d in selected if d.pack_id != "_core"]
         _, _, view_packs = compose_view(root, core, packs)
         registry.regenerate(skill_md_path=root / "creative-work/references/packs.md", descriptors=view_packs, view_root=root)
         index = (root / "references/capabilities.md").read_text()
         directory = (root / "creative-work/references/packs.md").read_text()
-        assert ("pixel.sprites" in index) is bool(expected)
-        assert ("packs/pixel/SKILL.md" in directory) is bool(expected)
+        assert ("runpod.provision" in index) is bool(expected)
+        assert ("packs/runpod/SKILL.md" in directory) is bool(expected)
         assert "vibecomfy.run" not in index
         prompts = mcp_server.build_prompts(selected_pack_ids=expected)
-        assert ("pixel" in prompts) is bool(expected)
-        assert ("pixel.sprites" in prompts["astrid"]["text"]) is bool(expected)
+        assert ("runpod" in prompts) is bool(expected)
+        assert ("runpod.provision" in prompts["astrid"]["text"]) is bool(expected)
         assert "vibecomfy" not in prompts
         reply = mcp_server.handle({"id": 1, "method": "prompts/list"}, {"prompts": prompts})
-        assert ("pixel" in {row["name"] for row in reply["result"]["prompts"]}) is bool(expected)
+        assert ("runpod" in {row["name"] for row in reply["result"]["prompts"]}) is bool(expected)
     compose_view(tmp_path / "one", core, [])
-    assert not (tmp_path / "one/packs/pixel").exists()
-    assert "pixel.sprites" not in (tmp_path / "one/references/capabilities.md").read_text()
+    assert not (tmp_path / "one/packs/runpod").exists()
+    assert "runpod.provision" not in (tmp_path / "one/references/capabilities.md").read_text()
 
 
 def test_missing_capability_refuses_before_process_or_acquisition(monkeypatch, tmp_path):
@@ -77,23 +77,30 @@ def test_missing_capability_refuses_before_process_or_acquisition(monkeypatch, t
 
 
 def test_capability_index_check_is_non_mutating(monkeypatch, tmp_path):
+    # D5: the former body drove a `--check` mode the script never had. The live non-mutation
+    # property is asserted against the real `--target` writer: when the target already carries the
+    # rendered block, `main()` writes nothing and the file stays byte-identical. `render_block` is
+    # pinned to a literal so the check reads no pack tree; the pack-scanning path is covered
+    # end-to-end by the doc-refs gate (scripts/reshape/check_doc_references.py).
+    block = f"{gen_capability_index.BEGIN_MARKER}\nROW\n{gen_capability_index.END_MARKER}"
+    monkeypatch.setattr(gen_capability_index, "render_block", lambda: block)
     target = tmp_path / "capabilities.md"
-    target.write_text("stale\n")
-    monkeypatch.setattr("sys.argv", ["gen_capability_index.py", "--check", "--target", str(target)])
-    assert gen_capability_index.main() == 1
-    assert target.read_text() == "stale\n"
-    target.write_text(gen_capability_index.update_skill("stale\n", gen_capability_index.render_block()))
+    target.write_text(gen_capability_index.update_skill("stale\n", block))
     before = target.read_bytes()
+    monkeypatch.setattr("sys.argv", ["gen_capability_index.py", "--target", str(target)])
     assert gen_capability_index.main() == 0
     assert target.read_bytes() == before
-    assert "pixel.sprites" not in before.decode()
+    # Non-vacuous: a target that lacks the block is written (so the no-write above is a real skip).
+    stale = tmp_path / "stale.md"
+    stale.write_text("stale\n")
+    monkeypatch.setattr("sys.argv", ["gen_capability_index.py", "--target", str(stale)])
+    assert gen_capability_index.main() == 0
+    assert stale.read_bytes() != b"stale\n"
 
 
 def test_tool_catalog_selection_preserves_declared_bindings():
+    # The catalog generator emits the whole-Tool catalog (its module contract); it has
+    # no pack selection, so each declared Tool must carry its manifest and entry bindings.
     all_tools = json.loads(gen_tool_catalog.generate())["tools"]
     assert all_tools
-    assert json.loads(gen_tool_catalog.generate(selected_pack_ids=()))["tools"] == []
-    pack_id = all_tools[0]["pack_id"]
-    selected = json.loads(gen_tool_catalog.generate(selected_pack_ids=(pack_id,)))["tools"]
-    assert selected == [tool for tool in all_tools if tool["pack_id"] == pack_id]
-    assert all(tool["manifest"]["sha256"] and tool["entry"]["sha256"] for tool in selected)
+    assert all(tool["manifest"]["sha256"] and tool["entry"]["sha256"] for tool in all_tools)

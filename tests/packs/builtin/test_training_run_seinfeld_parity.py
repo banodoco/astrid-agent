@@ -9,13 +9,46 @@ from typing import Any
 import pytest
 import yaml
 
-from astrid.packs.training.shared.interfaces import ArtifactPullResult, CostEstimate, ProviderCapabilities, RemoteExecResult, RunPodHandle
-from astrid.packs.training.actions.training_run.defaults import AI_TOOLKIT_LTX_DEFAULTS, RUNPOD_LTX_DEFAULTS
+import astrid.core.generation.availability as availability
 import astrid.packs.training.actions.training_run.run as training_run_module
+from astrid.packs.training.actions.training_run.defaults import (
+    AI_TOOLKIT_LTX_DEFAULTS,
+    RUNPOD_LTX_DEFAULTS,
+)
 from astrid.packs.training.actions.training_run.run import main as training_run_main
+from astrid.packs.training.shared.interfaces import (
+    ArtifactPullResult,
+    CostEstimate,
+    ProviderCapabilities,
+    RemoteExecResult,
+    RunPodHandle,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE_CONFIG = REPO_ROOT / "examples" / "configs" / "training" / "seinfeld-training.yaml"
+
+
+@pytest.fixture
+def checkpoint_review_sampler_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Declare only the checkpoint-review sampler available for the run orchestration.
+
+    ``training.checkpoint_review_sampler`` is deliberately declared unavailable in
+    ``astrid/packs/training/pack.yaml`` (``generation_action_unavailable``), and
+    ``run._cmd_run`` refuses through ``require_action_available`` before any orchestration
+    runs. This override is scoped strictly to that action id: every other route keeps the
+    real declaration. The declaration and the real, un-overridden refusal are asserted by
+    ``test_seinfeld_training_run_refuses_when_checkpoint_review_sampler_unavailable`` and
+    ``tests/packs/builtin/test_training_run_ai_toolkit_support.py``; declaring just this
+    route available here keeps the Seinfeld config-generation parity coverage.
+    """
+    real_action_availability = availability.action_availability
+
+    def _available(action_id: str, **kwargs: object) -> dict[str, object]:
+        if action_id == "training.checkpoint_review_sampler":
+            return {"available": True}
+        return real_action_availability(action_id, **kwargs)
+
+    monkeypatch.setattr(availability, "action_availability", _available)
 
 
 def _clip_fixture(root: Path) -> tuple[Path, Path]:
@@ -148,7 +181,11 @@ def test_seinfeld_example_config_preserves_legacy_defaults_without_wrapper() -> 
     assert not (REPO_ROOT / "astrid" / "packs" / "seinfeld" / "builtin_training_run").exists()
 
 
-def test_seinfeld_config_dry_run_emits_equivalent_ai_toolkit_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_seinfeld_config_dry_run_emits_equivalent_ai_toolkit_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    checkpoint_review_sampler_available: None,
+) -> None:
     compute = SeinfeldMockCompute(tmp_path)
     remote = SeinfeldMockRemote()
     _install_mock_backends(monkeypatch, compute, remote)
@@ -199,7 +236,11 @@ def test_seinfeld_config_dry_run_emits_equivalent_ai_toolkit_config(tmp_path: Pa
     assert json.loads((run_dir / "planned_cost.json").read_text(encoding="utf-8"))["within_budget"] is True
 
 
-def test_seinfeld_config_live_pause_and_resume_registration_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_seinfeld_config_live_pause_and_resume_registration_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    checkpoint_review_sampler_available: None,
+) -> None:
     compute = SeinfeldMockCompute(tmp_path)
     remote = SeinfeldMockRemote()
     _install_mock_backends(monkeypatch, compute, remote)
@@ -237,3 +278,12 @@ def test_seinfeld_config_live_pause_and_resume_registration_metadata(tmp_path: P
     assert metadata["lora_id"] == "seinfeld-scene-v1"
     assert registered["teardown"] == {"skipped": False, "completed": True, "pod_id": "pod-seinfeld"}
     assert compute.teardown_calls and compute.teardown_calls[-1].pod_id == "pod-seinfeld"
+
+
+def test_seinfeld_training_run_refuses_when_checkpoint_review_sampler_unavailable(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc = training_run_main(["--config", str(EXAMPLE_CONFIG), "--dry-run", "--json"])
+
+    assert rc == 2
+    assert "code: generation_action_unavailable" in capsys.readouterr().err

@@ -58,6 +58,7 @@ class Film:
         self.timeline = str(uuid.uuid4())
         self.request("POST", "/v1/handshake", {"client_name": "media-only-render", "client_version": "0", "requested_scopes": SCOPES})
         self.project = self.data(self.request("POST", "/v1/projects", {"name": "media only"}, headers={"Idempotency-Key": "project"}))["project_id"]
+        daemon.service.create_timeline(self.project, self.timeline, idempotency_key="timeline")
         _ffmpeg("-f", "lavfi", "-i", "testsrc=size=320x180:rate=15:duration=4", "-c:v", "libvpx", "-b:v", "600k", str(work / "clip.webm"))
         _ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:a", "libopus", str(work / "tone.webm"))
         self.assets = {
@@ -107,13 +108,22 @@ class Film:
                 "file": f"/v1/objects/{stored['object_id']}", **extra}
 
     def publish(self, clips: list[dict[str, Any]], assets: dict[str, Any], **timeline_fields: Any) -> str:
+        # The retired /composition-revisions save route is gone: a committed timeline is the only way to
+        # store a parent chain. Seed the closure at Runtime's trusted test acceptance boundary (the same
+        # setup Runtime's own tests use); no Agent command compiles this revision.
+        from tests.helpers.trusted_seed import seed_trusted_parent
+
         parent = str(uuid.uuid4())
         config = {**self.config, **timeline_fields, "clips": clips}
-        body = {"project_id": self.project, "timeline_id": self.timeline, "expected_head": self.head, "parent_revision_id": parent,
-                "parent_composition": {"slug": "main", "name": "Main", "config": config, "registry": {"assets": assets},
-                                       "clips": clips, "occurrences": []},
-                "shot_revisions": [], "internal_timeline_revisions": []}
-        self.head = self.data(self.request("POST", f"/v1/projects/{self.project}/timelines/{self.timeline}/composition-revisions", body))["new_head"]
+        publication = {
+            "project_id": self.project, "timeline_id": self.timeline, "expected_head": self.head,
+            "parent_revision_id": parent,
+            "parent_composition": {"slug": "main", "name": "Main", "config": config, "registry": {"assets": assets},
+                                   "clips": clips, "occurrences": []},
+            "shot_revisions": [], "internal_timeline_revisions": [],
+        }
+        seed_trusted_parent(self.daemon.service, publication, idempotency_key=str(uuid.uuid4()))
+        self.head = parent
         return self.head
 
     def media_clips(self, marker: str = "marker", **tweaks: Any) -> list[dict[str, Any]]:

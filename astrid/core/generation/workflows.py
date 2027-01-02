@@ -173,6 +173,11 @@ def entries(contribution: Any, *, with_inputs: bool = False) -> list[dict[str, A
     return rows
 
 
+def declares_build_hook(fields: Mapping[str, Any]) -> bool:
+    """Whether the contribution fields declare the ``build`` hook (``HOOKS[0]``)."""
+    return bool(fields.get(HOOKS[0]))
+
+
 # Content hashes of hook files already imported through ``hook`` (by resolved
 # path). ``_import_ref`` caches modules in ``sys.modules`` under a name derived
 # from the path alone, so a dependency rewritten at the same path would keep

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -25,8 +26,36 @@ def _declaration(input_name: str) -> dict:
         "bundle": "unused/workflow.py",
         "binds": {},
         "defaults": {},
-        "contribution": "test.pack.workflow",
     }
+
+
+def _install_admitting_registry(monkeypatch, tmp_path, pack):
+    """Install a registry that admits ``pack``'s manifests as the process default.
+
+    ``contributed_entries`` takes admission from the process default registry, and
+    ``ExtensionRegistry`` binds ``contribution_roots`` at import, so patching ``scopes`` alone
+    leaves that registry on the real roots and this synthetic pack is never admitted. The
+    registry built here is installed as the default, exactly as
+    ``test_entries._install_admitting_registry`` installs its own.
+    """
+    from shutil import copytree
+
+    from astrid.core.extensions import registry as registry_module
+    from astrid.core.extensions.registry import ExtensionRegistry
+    from astrid.core.extensions.scopes import Root
+
+    owner = tmp_path / "vibecomfy"  # the pack whose point declaration covers vibecomfy.workflows
+    (owner / "extensions").mkdir(parents=True)
+    copytree(Path(__file__).resolve().parents[3] / "astrid/packs/vibecomfy/extensions/points",
+             owner / "extensions" / "points")
+    monkeypatch.setattr(registry_module, "disabled_ids", lambda: frozenset())
+    registry = ExtensionRegistry(
+        roots=[Root("user", tmp_path, True, "test pack")],
+        sdk_root=tmp_path / "sdk",
+        discover=lambda **_: [SimpleNamespace(id=p.name, pack_dir=p, pack=SimpleNamespace(version="1.0"))
+                              for p in (owner, pack)],
+    ).load()
+    monkeypatch.setattr(ExtensionRegistry, "load", lambda _: registry)
 
 
 def _install_discovery_sources(monkeypatch, tmp_path):
@@ -45,11 +74,16 @@ def _install_discovery_sources(monkeypatch, tmp_path):
         import yaml
 
         source.write_text(yaml.safe_dump({
+            "api": 1,
+            "summary": "Sample thin manifest",
+            "example": "sample",
+            "effects": "none",
             "ready_root": "ready",
             "entries": [_declaration(input_name)],
         }), encoding="utf-8")
 
     write_declaration("style")
+    _install_admitting_registry(monkeypatch, tmp_path, pack)
     observations = {"registry": [], "users": [], "actions": []}
 
     original_load = ModelRegistry.load_default

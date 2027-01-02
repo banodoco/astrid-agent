@@ -7,6 +7,9 @@ from functools import lru_cache
 from ._command_state import CommandError, State, equal
 
 
+_PARAM_KEYS = ('params.element', 'scalar.target', 'scalar.owner')
+
+
 def _bound(record, expected):
     bindings = [b for b in record['bindings'] if b['key'] == expected['key']]
     if len(bindings) != 1:
@@ -18,7 +21,14 @@ def _association(record, select, source=None, boundary=None):
     from .commit import _document_pin
 
     def bound(expected):
-        if source is not None:
+        # A record is re-proved against the reconstructed closure when any of
+        # its selected-PARAM bindings stored a physical image, so a binding
+        # stripped of its image beside one that kept it is refused, never
+        # excused. Only a record with none (a batch accepted before enforcement,
+        # with its compiler effects) keeps the logical shape it was recorded with.
+        if source is not None and any(
+                'physical_ref' in binding and binding['key'] in _PARAM_KEYS
+                for binding in record['bindings']):
             from ._commit_patch import canonical_site
 
             physical, path = canonical_site(source, expected['ref'], [])

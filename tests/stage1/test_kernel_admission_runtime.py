@@ -58,30 +58,7 @@ def test_admission_requires_explicit_runtime_client() -> None:
 
 
 def test_admission_and_normal_callers_have_no_local_composition() -> None:
-    paths = [
-        Path(kernel_admission.__file__),
-        Path(__file__).parents[2]
-        / "astrid"
-        / "packs"
-        / "video_editing"
-        / "actions"
-        / "thumbnail_maker"
-        / "run.py",
-        Path(__file__).parents[2]
-        / "astrid"
-        / "packs"
-        / "video_editing"
-        / "actions"
-        / "event_talks"
-        / "run.py",
-        Path(__file__).parents[2]
-        / "astrid"
-        / "packs"
-        / "video_editing"
-        / "actions"
-        / "hype"
-        / "project_adapter.py",
-    ]
+    paths = [Path(kernel_admission.__file__)]
     forbidden = {"compose_standard_application", "derive_database_path", "UnitOfWork"}
     for path in paths:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

@@ -4,11 +4,12 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "pod_bootstrap.sh"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_syntax_ok():
@@ -21,8 +22,10 @@ def test_strict_mode_and_marker():
     assert '${ASTRID_BOOTSTRAP_ROOT:-/root/astrid/bootstrap}' in text
     assert 'marker_dir="$BOOTSTRAP_ROOT/$digest"' in text
     assert 'marker="$marker_dir/ok"' in text
-    assert "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_RUNPOD" in text
-    assert "1.12.0+astrid.2" in text
+    # The runpod SDK is pinned by the Agent lock at run time, never a pretend version
+    # baked into the script (see tests/scripts/test_pod_install_route.py).
+    assert 'AGENT_LOCK="src/astrid-agent/requirements/runtime.lock"' in text
+    assert "install_runpod_from_lock" in text
     assert "3.12.10" in text
 
 
@@ -61,6 +64,7 @@ def _run_setup(tmp_path: Path, runtime_bin: Path, venv: Path) -> subprocess.Comp
         "set -euo pipefail\n"
         f'VENV="{venv}"\n'
         'DATA_ROOT="$ASTRID_RUNTIME_DATA_ROOT"\nREALM_ROOT="$ASTRID_REALM_ROOT"\n'
+        f'SOURCE_MANIFEST="{tmp_path / "source-manifest.json"}"\n'
         + _setup_runtime_function()
         + "setup_runtime\n"
     )
@@ -125,15 +129,19 @@ def test_setup_runtime_with_real_runtime_creates_workspace_once(tmp_path):
 
 def test_vibecomfy_is_in_noneditable_package_step_before_marker():
     text = SCRIPT.read_text()
-    assert "SRC_DIRS=(src/runpod-python src/astrid-runtime src/runpod-lifecycle src/astrid-agent src/VibeComfy)" in text
+    assert "SRC_DIRS=(src/astrid-runtime src/runpod-lifecycle src/astrid-agent src/VibeComfy)" in text
     package_step = 'staged_uv_install "$mode" "${SRC_DIRS[@]}"'
     assert text.count(package_step) == 1
     assert text.index('[ -f "$marker" ]') < text.index(package_step) < text.index('mkdir -p "$marker_dir"')
+    # Only the two checkouts that own their source identity install editable; VibeComfy
+    # and the lifecycle install non-editably from the disposable stage copy.
+    assert 'src/astrid-agent|src/astrid-runtime) install_args+=(-e "$(pwd)/$source")' in text
+    assert '*) install_args+=("$stage/$source")' in text
     install_lines = re.findall(r"^\s*uv pip install[^\n]*", text, re.M)
     assert all(not re.search(r"(?:^|\s)(?:-e|--editable)(?:[=\s]|$)", line) for line in install_lines)
 
 
-TOOLS = ["find", "sort", "xargs", "sha256sum", "cut", "date", "mkdir", "dirname", "grep", "id", "cat", "env", "bash", "chmod", "ln", "cp", "mktemp", "tar", "rm"]
+TOOLS = ["find", "sort", "xargs", "sha256sum", "cut", "date", "mkdir", "dirname", "grep", "id", "cat", "env", "bash", "chmod", "ln", "cp", "mktemp", "tar", "rm", "awk", "mv"]
 PROBE_MODULES = ("engine_runner.py", "engine_runner_target.py")
 PROBE_TEXT = {name: f"# {name} from src/astrid-agent\n" for name in PROBE_MODULES}
 
@@ -141,7 +149,7 @@ PROBE_TEXT = {name: f"# {name} from src/astrid-agent\n" for name in PROBE_MODULE
 def _identity_stub(src: Path):
     # Existing setup tests isolate workspace/profile behavior; the real identity
     # implementation is exercised by test_pod_source_identity.py.
-    stub = src / "astrid-agent" / "scripts" / "pod_source_identity.py"
+    stub = src / "astrid-agent" / "astrid" / "packs" / "runpod" / "pod_source_identity.py"
     stub.parent.mkdir(parents=True, exist_ok=True)
     if not stub.exists():
         stub.write_text("print('fixture source identity verified')\n")
@@ -152,11 +160,12 @@ def _site(venv: Path) -> Path:
 
 
 def _fake_venv(tmp_path: Path, copies: dict | None) -> Path:
-    """A venv whose interpreter reports its own site-packages, optionally holding astrid copies."""
+    """A real venv whose interpreter reports only its own site-packages, optionally holding astrid copies."""
     venv = tmp_path / "venv"
-    (venv / "bin").mkdir(parents=True, exist_ok=True)
-    (venv / "bin" / "python").symlink_to(sys.executable)
-    (venv / "pyvenv.cfg").write_text(f"home = {Path(sys.executable).resolve().parent}\n")
+    # A genuine `python -m venv`. A bare pyvenv.cfg over a symlinked interpreter is not enough: when
+    # the test runner's own interpreter is not a venv (as in CI), that hand-made directory leaks the
+    # runner's site-packages into `$VENV/bin/python`, so a deleted package still imports.
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True)
     stub = venv / "bin" / "astrid-runtime"  # what the fake uv venv command writes, for setup_runtime
     stub.write_text(
         "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --realm-root ] && { mkdir -p \"$2\"; : > \"$2/realm.sqlite3\"; }; shift; done\n"
@@ -165,6 +174,11 @@ def _fake_venv(tmp_path: Path, copies: dict | None) -> Path:
     lifecycle = _site(venv) / "runpod_lifecycle"
     lifecycle.mkdir(parents=True, exist_ok=True)
     (lifecycle / "__init__.py").write_text("# fixture lifecycle\n")
+    # The two editable checkouts resolve to the transported sources under src/.
+    (_site(venv) / "_editable.pth").write_text(
+        f"import sys; sys.path.insert(0, '{tmp_path / 'src' / 'astrid-agent'}')\n"
+        f"import sys; sys.path.insert(0, '{tmp_path / 'src' / 'astrid-runtime'}')\n"
+    )
     if copies is not None:
         gen = _site(venv) / "astrid" / "core" / "generation"
         gen.mkdir(parents=True, exist_ok=True)
@@ -178,7 +192,7 @@ def _uv_calls(log: Path) -> list:
 
 
 def _line_index(calls: list, prefix: str) -> int:
-    matches = [i for i, c in enumerate(calls) if c.startswith(prefix) and (not prefix.endswith(" ") or "src/runpod-python" in c or "--reinstall-package astrid" in c)]
+    matches = [i for i, c in enumerate(calls) if c.startswith(prefix)]
     assert len(matches) == 1, (prefix, calls)
     return matches[0]
 
@@ -201,14 +215,22 @@ def _tool_bin(tmp_path: Path, with_uv: bool) -> Path:
             '[ -z "${UV_LOG:-}" ] || echo "$*" >> "$UV_LOG"\n'
             'case "$1 $2" in\n'
             '  "pip list") if [ -n "${FAKE_UV_FREEZE:-}" ]; then cat "$FAKE_UV_FREEZE"; else exit 1; fi;;\n'
-            '  "venv "*) for a; do v="$a"; done; mkdir -p "$v/bin"; ln -sf "$PY" "$v/bin/python"\n'
+            '  "venv "*) for a; do v="$a"; done; "$PY" -m venv --without-pip "$v"\n'
             '    printf \'#!/bin/sh\\nwhile [ $# -gt 0 ]; do [ "$1" = --realm-root ] && { mkdir -p "$2"; : > "$2/realm.sqlite3"; }; shift; done\\n\' > "$v/bin/astrid-runtime"\n'
-            '    chmod +x "$v/bin/astrid-runtime"; printf "home = /tmp\\n" > "$v/pyvenv.cfg";;\n'
-            '  "pip install") for a; do if [[ "$a" == */src/runpod-python ]]; then stage="${a%/src/runpod-python}"; fi; done\n'
-            '    if [ -n "${stage:-}" ]; then\n'
-            "    site=\"$(\"$ASTRID_VENV/bin/python\" -c 'import sysconfig; print(sysconfig.get_paths()[\"purelib\"])')\"\n"
-            '    mkdir -p "$site/astrid/core/generation"; cp "$stage"/src/astrid-agent/astrid/core/generation/*.py "$site/astrid/core/generation/"\n'
-            '    cp -R "$stage"/src/runpod-lifecycle/src/runpod_lifecycle "$site/"; fi;;\n'
+            '    chmod +x "$v/bin/astrid-runtime";;\n'
+            '  "pip install")\n'
+            '    site="$("$ASTRID_VENV/bin/python" -c \'import sysconfig; print(sysconfig.get_paths()["purelib"])\')"\n'
+            '    mkdir -p "$site"; prev=; stage=\n'
+            '    for a in "$@"; do\n'
+            '      [ "$prev" = -e ] && echo "import sys; sys.path.insert(0, \'$a\')" >> "$site/_editable.pth"\n'
+            '      case "$a" in */src/runpod-lifecycle) stage="${a%/src/runpod-lifecycle}";; esac\n'
+            '      prev="$a"\n'
+            '    done\n'
+            '    if [ -n "$stage" ]; then\n'
+            '      cp -R "$stage"/src/runpod-lifecycle/src/runpod_lifecycle "$site/"\n'
+            '      mkdir -p "$site/astrid/core/generation"\n'
+            '      cp "$stage"/src/astrid-agent/astrid/core/generation/*.py "$site/astrid/core/generation/"\n'
+            '    fi;;\n'
             "esac\nexit 0\n"
         )
         uv.chmod(0o755)
@@ -217,7 +239,7 @@ def _tool_bin(tmp_path: Path, with_uv: bool) -> Path:
 
 def _boot(tmp_path: Path, extra: dict, with_uv=True) -> subprocess.CompletedProcess:
     src = tmp_path / "src"
-    for d in ("runpod-python", "astrid-runtime", "runpod-lifecycle", "astrid-agent", "VibeComfy"):
+    for d in ("astrid-runtime", "runpod-lifecycle", "astrid-agent", "VibeComfy"):
         (src / d).mkdir(parents=True, exist_ok=True)
         (src / d / "f.txt").write_text(d)
     _identity_stub(src)
@@ -229,14 +251,41 @@ def _boot(tmp_path: Path, extra: dict, with_uv=True) -> subprocess.CompletedProc
     gen.mkdir(parents=True, exist_ok=True)
     for name in PROBE_MODULES:
         (gen / name).write_text(PROBE_TEXT[name])
+    # The two checkouts that install editable must resolve to these transported sources.
+    for name in ("astrid", "astrid_runtime_client"):
+        pkg = src / "astrid-agent" / name
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "__init__.py").write_text("")
+    for name in ("astrid_runtime", "runtime_protocol"):
+        pkg = src / "astrid-runtime" / name
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "__init__.py").write_text("")
+    # The Agent lock the runpod route reads at run time.
+    lock = src / "astrid-agent" / "requirements" / "runtime.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text("runpod==1.12.0 \\\n    --hash=sha256:" + "0" * 64 + "\n")
     env = {
         "PATH": str(_tool_bin(tmp_path, with_uv)),
         "HOME": str(tmp_path / "home"),
         "PY": sys.executable,
         "ASTRID_RUNTIME_DATA_ROOT": str(tmp_path / "data"),
+        "ASTRID_RUNTIME_SOURCE_MANIFEST": str(tmp_path / "source-manifest.json"),
     }
     env.update(extra)
-    return subprocess.run(["/bin/bash", str(SCRIPT)], cwd=tmp_path, env=env, capture_output=True, text=True)
+    script = tmp_path / "pod_bootstrap.sh"
+    script.write_text(_redirect_pod_paths(SCRIPT.read_text(), tmp_path))
+    return subprocess.run(["/bin/bash", str(script)], cwd=tmp_path, env=env, capture_output=True, text=True)
+
+
+def _redirect_pod_paths(text: str, tmp_path: Path) -> str:
+    # The pod runs this as root with a writable /root; the worker does not, so point the
+    # Runtime's reset state (realm template, ready marker, prepared connection) at the test
+    # root. The literal /root/astrid paths are pinned by tests/packs/runpod/test_remote_placement.py.
+    pod = tmp_path / "astrid"
+    pod.mkdir(exist_ok=True)
+    for name in ("realm-template", "ready.json", "prepared-connection.json"):
+        text = text.replace(f"/root/astrid/{name}", str(pod / name))
+    return text
 
 
 def _workspace_snapshot() -> list:
@@ -266,7 +315,7 @@ def test_bootstrap_root_override_writes_marker_and_avoids_workspace(tmp_path):
 
 def test_identity_refusal_prevents_workspace_and_success_marker(tmp_path):
     _identity_stub(tmp_path / "src")
-    (tmp_path / "src/astrid-agent/scripts/pod_source_identity.py").write_text(
+    (tmp_path / "src/astrid-agent/astrid/packs/runpod/pod_source_identity.py").write_text(
         "raise SystemExit('fixture source identity refused')\n")
     result = _boot(tmp_path, _overrides(tmp_path))
     assert result.returncode != 0
@@ -302,9 +351,9 @@ def test_unwritable_root_fails_clearly(tmp_path):
 
 def test_no_hardcoded_cache_paths_or_curl():
     text = SCRIPT.read_text()
-    assert "/root" not in text
-    assert '${UV_CACHE_DIR:-$DATA_ROOT/uv-cache}' in text
-    assert '${UV_PYTHON_INSTALL_DIR:-$DATA_ROOT/uv-python}' in text
+    # The uv cache and managed Pythons derive from the pod data root, never a literal path.
+    assert 'export UV_CACHE_DIR="${UV_CACHE_DIR:-$DATA_ROOT/uv-cache}"' in text
+    assert 'export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$DATA_ROOT/uv-python}"' in text
     assert "curl" not in text
 
 
@@ -336,7 +385,8 @@ def test_probe_check_runs_on_rerun_and_after_package_install_and_never_cleans_en
     # The bootstrap never deletes engine state; stale state is documented in SETUP.md instead.
     cleanup = 'trap \'rm -rf "$stage"\' EXIT'
     assert text.count(cleanup) == 1
-    assert "rm -" not in text.replace(cleanup, "") and ".astrid-engine" not in text
+    assert ".astrid-engine" not in text
+    assert not [line for line in text.splitlines() if "rm " in line and "ENGINE_ROOT" in line]
 
 
 def test_fresh_boot_orders_noneditable_package_pip_and_probe_check(tmp_path):
@@ -345,15 +395,18 @@ def test_fresh_boot_orders_noneditable_package_pip_and_probe_check(tmp_path):
     assert r.returncode == 0, r.stderr + r.stdout
     calls = _uv_calls(log)
     venv = tmp_path / "venv"
-    pkg = _line_index(calls, f"pip install --python {venv} ")
+    pkg = _line_index(calls, f"pip install --python {venv} -e ")
     pip = _line_index(calls, f"pip install --python {venv} pip")
     package_args = shlex.split(calls[pkg])
     assert package_args[:4] == ["pip", "install", "--python", str(venv)]
-    assert [Path(arg).relative_to(Path(arg).parents[1]).as_posix() for arg in package_args[4:]] == ["src/runpod-python", "src/astrid-runtime", "src/runpod-lifecycle", "src/astrid-agent", "src/VibeComfy"]
-    assert all(str(tmp_path / "boot" / ".install.") in arg for arg in package_args[4:])
+    # The two checkouts that own their identity install editable from the transported
+    # sources; the lifecycle and VibeComfy install from the disposable stage copy.
+    rest = package_args[4:]
+    assert rest[0] == "-e" and rest[1] == str(tmp_path / "src" / "astrid-runtime")
+    assert rest[2].startswith(str(tmp_path / "boot" / ".install.")) and rest[2].endswith("/src/runpod-lifecycle")
+    assert rest[3] == "-e" and rest[4] == str(tmp_path / "src" / "astrid-agent")
+    assert rest[5].startswith(str(tmp_path / "boot" / ".install.")) and rest[5].endswith("/src/VibeComfy")
     assert not list((tmp_path / "boot").glob(".install.*"))
-    assert all(not any(arg == "-e" or arg == "--editable" or arg.startswith("--editable=")
-                       for arg in shlex.split(call)) for call in calls)
     assert pkg < pip
     assert not any("--reinstall-package astrid" in c for c in calls)
 
@@ -368,7 +421,7 @@ def test_existing_packages_skip_install_but_still_get_pip_and_a_matching_probe_c
     assert r.returncode == 0, r.stderr + r.stdout
     assert "skipping install" in r.stdout and "installed astrid matches" in r.stdout
     calls = _uv_calls(log)
-    assert not any(c.startswith(f"pip install --python {venv} src/runpod-python") for c in calls)
+    assert not any("runpod-python" in c for c in calls)
     _line_index(calls, f"pip install --python {venv} pip")
     assert not any("--reinstall-package astrid" in c for c in calls)
 
@@ -404,11 +457,15 @@ def _pack_bootstrap_script() -> str:
     # Read the actual shipped shell payload, not the retired checkout shell script.
     import runpy
 
-    path = SCRIPT.parents[1] / "astrid" / "packs" / "runpod" / "pod_bootstrap.py"
+    path = _REPO_ROOT / "astrid" / "packs" / "runpod" / "pod_bootstrap.py"
     namespace = runpy.run_path(str(path))
     assert Path(namespace["__file__"]).resolve() == path
     print(f"pack bootstrap source={namespace['__file__']}")
     return namespace["SCRIPT"]
+
+
+SCRIPT = Path(tempfile.mkdtemp(prefix="pod-bootstrap-")) / "pod_bootstrap.sh"
+SCRIPT.write_text(_pack_bootstrap_script())
 
 
 def _gpu_sanity_function() -> str:
@@ -494,10 +551,14 @@ def test_missing_lifecycle_is_installed_into_existing_managed_environment(tmp_pa
     r = _boot(tmp_path, {**_overrides(tmp_path), "UV_LOG": str(log), "FAKE_UV_FREEZE": str(freeze)})
     assert r.returncode == 0, r.stderr + r.stdout
     calls = _uv_calls(log)
-    install = _line_index(calls, f"pip install --python {venv} ")
+    install = _line_index(calls, f"pip install --python {venv} --reinstall-package runpod-lifecycle ")
     package_args = shlex.split(calls[install])
     assert package_args[:6] == ["pip", "install", "--python", str(venv), "--reinstall-package", "runpod-lifecycle"]
-    assert [Path(arg).name for arg in package_args[6:]] == ["runpod-python", "astrid-runtime", "runpod-lifecycle", "astrid-agent", "VibeComfy"]
+    rest = package_args[6:]
+    assert rest[0] == "-e" and rest[1] == str(tmp_path / "src" / "astrid-runtime")
+    assert rest[2].startswith(str(tmp_path / "boot" / ".install.")) and rest[2].endswith("/src/runpod-lifecycle")
+    assert rest[3] == "-e" and rest[4] == str(tmp_path / "src" / "astrid-agent")
+    assert rest[5].startswith(str(tmp_path / "boot" / ".install.")) and rest[5].endswith("/src/VibeComfy")
     assert not any(c.startswith(("python install", "venv ")) for c in calls)
     check = subprocess.run([str(venv / "bin/python"), "-c", "import runpod_lifecycle; print(runpod_lifecycle.__file__)"] , check=True, capture_output=True, text=True, cwd=tmp_path)
     assert str(_site(venv) / "runpod_lifecycle") in check.stdout
@@ -516,7 +577,7 @@ def test_marker_with_missing_lifecycle_repairs_install(tmp_path):
     assert second.returncode == 0, second.stderr + second.stdout
     assert "repairing packages" in second.stdout
     new_calls = _uv_calls(log)[before:]
-    install = _line_index(new_calls, f"pip install --python {tmp_path / 'venv'} ")
+    install = _line_index(new_calls, f"pip install --python {tmp_path / 'venv'} --reinstall-package runpod-lifecycle ")
     assert shlex.split(new_calls[install])[4:6] == ["--reinstall-package", "runpod-lifecycle"]
     assert not any(c.startswith(("python install", "venv ")) for c in new_calls)
     check = subprocess.run([str(tmp_path / "venv/bin/python"), "-c", "import runpod_lifecycle; print(runpod_lifecycle.__file__)"] , check=True, capture_output=True, text=True, cwd=tmp_path)

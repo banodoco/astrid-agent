@@ -168,11 +168,11 @@ class RegistryBlockTest(unittest.TestCase):
             registry.regenerate(skill_md_path=path, deep=True)
             text = path.read_text(encoding="utf-8")
             self.assertIn("Skill name", text)
-            self.assertIn("`astrid-foley`", text)
+            self.assertIn("`astrid-timeline`", text)
             # Switching back to shallow drops the skill-name column.
             registry.regenerate(skill_md_path=path, deep=False)
             text2 = path.read_text(encoding="utf-8")
-            self.assertNotIn("`astrid-foley`", text2)
+            self.assertNotIn("`astrid-timeline`", text2)
 
 
 class SyncGatewayTest(unittest.TestCase):
@@ -229,7 +229,7 @@ class SyncGatewayTest(unittest.TestCase):
             self.assertEqual(gateway.resolve(), view.resolve())
             self.assertTrue((view / "SKILL.md").is_file())
             self.assertIn(f"Run SDK scripts with `{sys.executable}`.", (view / "SKILL.md").read_text())
-            pack_link = view / "packs" / "foley"
+            pack_link = view / "packs" / "timeline"
             self.assertTrue(pack_link.is_dir())
             self.assertFalse(pack_link.is_symlink())
             self.assertTrue((pack_link / "SKILL.md").is_file())
@@ -262,7 +262,7 @@ class SyncGatewayTest(unittest.TestCase):
             self.assertNotIn("peteromallet", pack_testing)
             self.assertNotIn("../../../../../", pack_testing)
             registry_text = (view / "creative-work" / "references" / "packs.md").read_text(encoding="utf-8")
-            self.assertIn("packs/foley/SKILL.md", registry_text)
+            self.assertIn("packs/timeline/SKILL.md", registry_text)
             self.assertEqual(registry.CORE_SKILL_MD.read_text(encoding="utf-8"), source_registry)
         finally:
             fx.close()
@@ -281,8 +281,8 @@ class SyncGatewayTest(unittest.TestCase):
                 self.assertTrue(claude.target_for(core).is_symlink())
                 self.assertTrue(codex.target_for(core).is_symlink())
                 # A non-core pack is NOT linked in gateway-only mode.
-                foley = next(d for d in _descriptors() if d.pack_id == "foley")
-                self.assertFalse(claude.target_for(foley).exists())
+                timeline = next(d for d in _descriptors() if d.pack_id == "timeline")
+                self.assertFalse(claude.target_for(timeline).exists())
                 # Registry block written to the temp SKILL.md.
                 self.assertIn(registry.BEGIN_MARKER, md.read_text(encoding="utf-8"))
         finally:
@@ -357,15 +357,15 @@ class SyncGatewayTest(unittest.TestCase):
                 md = _write_skill_md(Path(tmp))
                 skills.sync(skill_md_path=md, deep=True, state_path=fx.state_path)
                 claude = ClaudeAdapter()
-                foley = next(d for d in _descriptors() if d.pack_id == "foley")
-                target = claude.target_for(foley)
+                timeline = next(d for d in _descriptors() if d.pack_id == "timeline")
+                target = claude.target_for(timeline)
                 self.assertTrue(target.is_symlink())
-                self.assertEqual(target.name, "astrid-foley")
+                self.assertEqual(target.name, "astrid-timeline")
 
                 # Plant a stale ours-link for a pack that does not exist, then
                 # re-sync: it must be pruned, real ones kept.
                 stale = claude.skills_dir / "astrid-ghostpack"
-                stale.symlink_to(foley.skill_dir)
+                stale.symlink_to(timeline.skill_dir)
                 report = skills.sync(skill_md_path=md, deep=True, state_path=fx.state_path)
                 self.assertFalse(stale.exists())
                 self.assertTrue(target.is_symlink())
@@ -384,14 +384,14 @@ class SyncGatewayTest(unittest.TestCase):
         try:
             skills.sync(deep=True, state_path=fx.state_path)
             data = skills.state.load(fx.state_path)
-            data["disabled_defaults"]["claude"] = ["foley"]
+            data["disabled_defaults"]["claude"] = ["timeline"]
             skills.state.save(data, fx.state_path)
 
             claude_skills = fx.home / ".claude" / "skills"
             foreign = claude_skills / "image-generation"
             foreign.mkdir()
             (foreign / "SKILL.md").write_text("foreign", encoding="utf-8")
-            managed = claude_skills / "astrid-foley"
+            managed = claude_skills / "astrid-timeline"
             self.assertTrue(managed.is_symlink())
 
             skills.sync(deep=True, state_path=fx.state_path)
@@ -438,8 +438,8 @@ class CheckTest(unittest.TestCase):
                 md = _write_skill_md(Path(tmp))
                 skills.sync(skill_md_path=md, state_path=fx.state_path)
                 claude = ClaudeAdapter()
-                foley = next(d for d in _descriptors() if d.pack_id == "foley")
-                (claude.skills_dir / "astrid-ghostpack").symlink_to(foley.skill_dir)
+                timeline = next(d for d in _descriptors() if d.pack_id == "timeline")
+                (claude.skills_dir / "astrid-ghostpack").symlink_to(timeline.skill_dir)
                 report = skills.check(skill_md_path=md)
                 self.assertTrue(report["has_drift"])
                 self.assertTrue(

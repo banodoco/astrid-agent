@@ -9,6 +9,7 @@ import {
 import type {TimelineCompositionProps} from '@banodoco/timeline-composition';
 import type {
   CanvasOverride,
+  TimelineOutput,
   TimelineThemeOverrides,
   VisualOverrides,
 } from './types.augmentations';
@@ -134,7 +135,9 @@ const DEFAULT_PROPS: TimelineCompositionProps = {
 const DEFAULT_CANVAS: CanvasOverride = {width: 1920, height: 1080, fps: 30};
 
 const getCanvas = (props: TimelineCompositionProps): CanvasOverride => {
-  const output = props.timeline.output;
+  // Upstream declares `output` as `unknown`; `TimelineOutput` is the local
+  // narrowing alias for the generated shape (see types.augmentations.d.ts).
+  const output = props.timeline.output as TimelineOutput | undefined;
   const resolution = typeof output?.resolution === 'string' ? /^(\d+)x(\d+)$/i.exec(output.resolution) : null;
   if (output?.resolution !== undefined) {
     if (!resolution || Number(resolution[1]) <= 0 || Number(resolution[2]) <= 0) {

@@ -537,8 +537,11 @@ def test_public_helper_restart_exact_retry_later_head_inverse_redo(
     for changed in ({'duration': 7}, {'idempotency_key': 'another-key'},
                     {'clip_id': 'missing'}, {'expected_head': 'another-head'}):
         refused = update_parent_element(client.connect(), case.project, 'film', **{**kwargs, **changed})
-        assert not refused.ok and len(client.calls) == 1
-        assert json.loads(client.outbox().read_bytes())['flight'] == flight
+        # The held lost-ack flight is settled first, so the refusal replays that
+        # exact request once and the base advances past it; a changed intent is
+        # then refused against the settled Runtime history, never re-sent.
+        assert not refused.ok and client.calls == [(flight['body'].encode(), flight['key'])] * 2
+        assert json.loads(client.outbox().read_bytes())['flight'] is None
     accepted = case.submit(request, flight['key'])
     pin = request['commands'][-1]['args']['schema_source']
     document = accepted['data']['canonical_document']
@@ -570,7 +573,10 @@ def test_public_helper_restart_exact_retry_later_head_inverse_redo(
         retry.setattr('astrid.sdk.timeline_elements.execute', forbidden)
         retry.setattr('astrid.sdk.timeline_elements._read_document', forbidden)
         retry.setattr(commands, 'execute', forbidden)
-        result = update_parent_element(client.connect(), case.project, 'film', **kwargs)
+        # The refusal loop above already settled the held flight, so the
+        # confirmation is addressed by the key its error carried.
+        result = update_parent_element(client.connect(), case.project, 'film',
+                                       **{**kwargs, 'idempotency_key': flight['key']})
         assert result.ok, result.error
         assert client.calls == [(flight['body'].encode(), flight['key'])] * 2
         assert result.receipt.as_dict() == accepted['receipt']
@@ -747,8 +753,11 @@ def test_legacy_same_selected_hold_reload_inverse_retry(
     for changed in ({'duration': 7}, {'idempotency_key': 'another-key'},
                     {'element': {**case.selected, 'revision': 'another-revision'}}):
         refused = update_parent_element(client.connect(), case.project, 'film', **{**kwargs, **changed})
-        assert not refused.ok and len(client.calls) == 1
-        assert json.loads(client.outbox().read_bytes())['flight'] == flight
+        # The held lost-ack flight is settled first, so the refusal replays that
+        # exact request once and the base advances past it; a changed intent is
+        # then refused against the settled Runtime history, never re-sent.
+        assert not refused.ok and client.calls == [(flight['body'].encode(), flight['key'])] * 2
+        assert json.loads(client.outbox().read_bytes())['flight'] is None
     assert [command['op'] for command in body['commands']] == ['clip.set']
     assert body['commands'][0]['args'] == {'values': {'hold': 6}, 'clear': []}
     assert body['commands'][0]['selections'][0]['key'] == 'element.targets'
@@ -763,7 +772,10 @@ def test_legacy_same_selected_hold_reload_inverse_retry(
     with monkeypatch.context() as retry:
         retry.setattr('astrid.sdk.timeline_elements.execute', forbidden)
         retry.setattr(commands, 'execute', forbidden)
-        result = update_parent_element(client.connect(), case.project, 'film', **kwargs)
+        # The refusal loop above already settled the held flight, so the
+        # confirmation is addressed by the key its error carried.
+        result = update_parent_element(client.connect(), case.project, 'film',
+                                       **{**kwargs, 'idempotency_key': flight['key']})
         assert result.ok, result.error
         assert result.receipt.as_dict() == accepted['receipt']
         assert update_parent_element(client.connect(), case.project, 'film', **kwargs) == result
@@ -863,12 +875,12 @@ def test_preexisting_element_hold_flight_retries_exact_body(retained_pack, helpe
     session._stage(lambda state: commands.execute(case.bundle(), calls,
                    schema_inputs=case.options['schema_inputs'], realm_id='realm').commands)
     client.lost_ack[0] = True
-    with pytest.raises(WorkspaceClientError, match='lost acknowledgement'):
+    with pytest.raises(WorkspaceClientError, match='No reply could be verified'):
         session.flush(idempotency_key='old-flight')
     flight = json.loads(client.outbox().read_bytes())['flight']
     changed = json.loads(flight['body'])['commands']
     changed[0]['args']['schema_source']['version'] += 1
-    with pytest.raises(ValueError, match='pending intent differs'):
+    with pytest.raises(ValueError, match='idempotency key belongs to another edit'):
         session.commit_many(changed, idempotency_key='old-flight')
     assert json.loads(client.outbox().read_bytes())['flight'] == flight
     assert len(client.calls) == 1
@@ -911,7 +923,7 @@ def test_acknowledged_rebased_lost_ack_restart_pagination_and_typed_intent(
     assert not failed.ok
     flight = json.loads(client.outbox().read_bytes())['flight']
     accepted = case.submit(json.loads(flight['body']), flight['key'])
-    assert accepted['data']['status'] == 'rebased'
+    assert accepted['data']['status'] == 'merged'
     assert accepted['data']['base_revision_id'] == expected
     assert accepted['data']['previous_revision_id'] != expected
     case.submit(case.request([capture_track_set(case.bundle(), 'parent/track:picture',

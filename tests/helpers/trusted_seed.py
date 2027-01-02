@@ -73,6 +73,28 @@ def _closure(publication: dict, current: dict, digest) -> dict:
             "dependency_manifest": manifest}
 
 
+def _unpinned_catalog_shots(connection, project: str, current: dict, document: dict) -> list[str]:
+    """Shots this timeline does not pin, so acceptance will not write their projection.
+
+    ``TimelineCommitStore._check_shot_destinations`` treats a shot that already owns a project
+    catalogue row as an occupied destination and authorizes it only when the accepting timeline's
+    own closure pins a matching head. A fixture that stores a catalogue shot first (for example an
+    unplaced library shot carrying a text binding) and then seeds the chain that places it has no
+    such pin, so the write is refused as ``destination_occupied``.
+    """
+    pinned = {image["shot_id"] for image in current["shot_revisions"]}
+    unpinned = []
+    for image in document["shot_revisions"]:
+        if image["shot_id"] in pinned:
+            continue
+        if connection.execute("SELECT 1 FROM shot_revisions WHERE id=?", (image["revision_id"],)).fetchone():
+            continue  # Exact immutable reuse writes no projection.
+        row = connection.execute("SELECT project_id FROM project_shots WHERE id=?", (image["shot_id"],)).fetchone()
+        if row is not None and row["project_id"] == project:
+            unpinned.append(image["shot_id"])
+    return unpinned
+
+
 def seed_trusted_parent(service: Any, publication: dict, *, idempotency_key: str) -> dict:
     """Accept ``publication`` (the retired publisher's body) as the next head of its timeline."""
     use_runtime()
@@ -87,6 +109,13 @@ def seed_trusted_parent(service: Any, publication: dict, *, idempotency_key: str
         assert publication["expected_head"] == head["revision_id"], "seed chain must extend the current head"
     current = commits.revision_closure(project, timeline, head["revision_id"])
     document = _closure(publication, current, digest)
+    # Persist the immutable closure first when it places a catalogue shot this timeline does not pin:
+    # acceptance refuses that write as destination_occupied, while Runtime's own canonical
+    # film-placement setup (tests/test_project_shot_catalog_custody.py) installs the projection
+    # through this same store helper, after which acceptance sees exact immutable reuse.
+    if _unpinned_catalog_shots(service.store.conn, project, current, document):
+        with service.store._transaction():
+            commits._persist_closure(document)
     before = {key: current["parent_revision"][key] for key in ("revision_id", "content_digest")}
     after = {key: document["parent_revision"][key] for key in ("revision_id", "content_digest")}
     command = {"schema_version": 1, "op": "clip.move", "version": "1", "select": "parent/clip:seed",

@@ -89,6 +89,11 @@ def managed_install(session, monkeypatch, request, tmp_path):
                                    'include_h3_model_inventory': getattr(request, 'include_h3_model_inventory', False)})()
     generator = cpu_h3_install.__wrapped__(session, monkeypatch, profile)
     fixture = next(generator)
+    # Real ComfyUI ships ``/custom_nodes/`` in its .gitignore; the tiny witness
+    # must match, or the shipped-node link managed preparation creates there
+    # reads as an uncommitted source change.
+    with (root / 'runtime/ComfyUI/.git/info/exclude').open('a') as excluded:
+        excluded.write('\n/custom_nodes/\n')
     installed_python = root / "runtime/venv/bin/python"
     import vibecomfy
     expected_module = hashlib.sha256(Path(vibecomfy.__file__).read_bytes()).hexdigest()
@@ -280,10 +285,12 @@ def test_managed_host_prepares_before_sandboxed_worker(tmp_path, monkeypatch, re
             return original_check(self)
         monkeypatch.setattr(ManagedEnginePreparation, 'check', cancel_before_start)
     receipt_written = threading.Event()
+    written_attempts = []
     original_write = GenericPackHost._write_task_result
     def write_receipt(self, terminal):
         result = original_write(self, terminal)
         if terminal.get('status') in {'failed', 'cancelled', 'succeeded'} and (tmp_path / 'attempt/result.json').is_file():
+            written_attempts.append(terminal.get('attempt_id'))
             receipt_written.set()
         return result
     monkeypatch.setattr(GenericPackHost, '_write_task_result', write_receipt)
@@ -369,13 +376,18 @@ def test_managed_host_prepares_before_sandboxed_worker(tmp_path, monkeypatch, re
                     assert health['healthy'] and launch['env']['CUDA_VISIBLE_DEVICES'] == '2'
                 if failure == 'device-ambient':
                     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '1')
-                    receipt_written.clear()
+                    # The first attempt's host may still be settling its own receipt: only a
+                    # receipt written for the refused attempt answers this wait.
+                    first_attempts = set(written_attempts)
                     # cause 47950c4a0; ruling: machines 11:35 Sat
                     with pytest.raises(Exception, match=r'Engine request does not match the bound launch or owner\.'):
                         GenerationFacade().workflow(workflow=bundle / 'workflow.py', placement='managed',
                             inputs={}, client=sdk, project=project_id, align='align', wait=True,
                             timeout_seconds=120, poll_seconds=0.05)
-                    assert receipt_written.wait(10), 'host refusal receipt did not complete after Runtime settlement'
+                    refusal_deadline = time.monotonic() + 10
+                    while not set(written_attempts) - first_attempts and time.monotonic() < refusal_deadline:
+                        time.sleep(0.02)
+                    assert set(written_attempts) - first_attempts, 'host refusal receipt did not complete after Runtime settlement'
                     refused = json.loads((tmp_path / 'attempt/result.json').read_text())
                     assert refused['error']['code'] == 'endpoint_ownership'
                     assert service_launches[-2:] == ['0', '1']
