@@ -10,8 +10,12 @@ menus from its install receipt, and returns the real output keys.
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 import json
 import os
+import re
+import shlex
 import socket
 import threading
 from pathlib import Path
@@ -81,6 +85,7 @@ PROMPTS = {("image", "t2i"): {"prompt": "A red cube on a white tabletop."},
            ("audio", "tts"): {"text": "Hello from the pod."},
            ("audio", "music"): {"prompt": "A short upbeat chiptune."},
            ("audio", "sfx"): {"prompt": "Footsteps on gravel."},
+           ("audio", "transcribe"): {},
            ("video", "i2v"): {"prompt": "A boat drifting on a calm lake."}}
 # The i2v default has no facade slot mapping; its workflow is the entry the engine-selection test resolves.
 _CAPABILITY_ENTRIES = {("video", "i2v"): ("ltx-2.3",)}
@@ -186,6 +191,89 @@ class SlotPod(MachineProviderHTTP):
                     engine_recipe.load_recipe(engine, "linux-x86_64-cu130").health.required_nodes}
         self.comfy = PodComfy(set(classes) | required, self._installed_files, extra=pin_object_info())
         self._outputs = {}
+        self._partial_uploads = {}
+        self.worker_digests = {}
+
+    def handle(self, request):
+        """The pod agent's upload endpoint, with its size and digest verified incrementally.
+
+        The base fake re-hashes and re-copies the whole file on every 1 MiB chunk, which makes the
+        controller's source-tuple bootstrap upload (~170 MB) quadratic and longer than the test's own
+        deadline. The pod agent verifies the same size and sha256; it just does so as the chunks arrive.
+        """
+        path = request.url.path
+        if not path.startswith("/uploads/") or request.method != "PUT":
+            return super().handle(request)
+        meta = self.agent_jobs[path.rsplit("/", 1)[1]]
+        request.read()
+        self.events.append((request.method, request.url.host, path))
+        partial = self._partial_uploads.setdefault(path, (bytearray(), hashlib.sha256()))
+        data, digest = partial
+        assert int(request.url.params["offset"]) == len(data), "an upload chunk did not continue the file"
+        data += request.content
+        digest.update(request.content)
+        complete = len(data) == meta["size"] and digest.hexdigest() == meta["sha256"]
+        if complete:
+            self.files[meta["path"]] = bytes(data)
+            del self._partial_uploads[path]
+        encoded = json.dumps({"offset": len(data), "complete": complete}).encode()
+        return httpx.Response(200, stream=httpx.ByteStream(encoded), request=request,
+                              headers={"Content-Type": "application/json", "Content-Length": str(len(encoded))})
+
+    def command(self, command):
+        """The pod's D2 warm-attestation CLI, run for real on a directory standing for the pod's engine root.
+
+        The base fake knows no ``astrid.packs.runpod.attestation observe`` command, which the claim
+        sends after every install; the pod's real answer for a pod holding no stamp is the observation itself.
+        """
+        observe = "/opt/astrid/bin/python -m astrid.packs.runpod.attestation observe "
+        if not command.startswith(observe):
+            return super().command(command)
+        from astrid.packs.runpod import attestation
+        self.commands.append(command)
+        request = json.loads(shlex.split(command)[-1])
+        request.pop("seconds")
+        request["root"] = str(Path(self.attempts).resolve().parent / "pod-attestation-root")
+        return 0, json.dumps(attestation.observe(**request))
+
+    def _start_generation(self, directory, detached):
+        """The detached start's first step extracts the one handoff archive into the run root; the pod does so here."""
+        import io
+        import tarfile
+        extract = re.search(r"^tar -xf (\S+) -C (\S+) \|\| exit 3$", detached, re.MULTILINE)
+        assert extract, "the detached start does not extract the job-inputs archive"
+        archive, root = extract[1], extract[2]
+        # The controller's launch command alone binds the job the pod runs (it exports the job's digest).
+        pinned = re.search(r"^export ASTRID_MACHINE_JOB_SHA256=([0-9a-f]{64})$", detached, re.MULTILINE)
+        assert pinned, "the detached start does not bind the uploaded job to the controller's digest"
+        self.worker_digests[root.rstrip("/")] = pinned[1]
+        with tarfile.open(fileobj=io.BytesIO(self.files.pop(archive))) as handoff:
+            for member in handoff.getmembers():
+                if member.isreg():
+                    self.files[f"{root}/{member.name}"] = handoff.extractfile(member).read()
+        super()._start_generation(directory, detached)
+
+    def _exit(self, directory, code, stdout):
+        """A generation job's last step on the pod builds its return archive; run that real script on its run root."""
+        super()._exit(directory, code, stdout)
+        job = self.detached.get(directory)
+        if job is None:
+            return
+        import subprocess
+        import sys
+        import tempfile
+        from astrid.packs.runpod import remote_placement
+        root = job["root"]
+        self.files[f"{root}/{remote_placement.REPORT_NAME}"] = stdout
+        with tempfile.TemporaryDirectory() as scratch:
+            for path, data in self.files.items():
+                if path.startswith(root + "/"):
+                    target = Path(scratch) / path[len(root) + 1:]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+            subprocess.run([sys.executable, "-c", remote_placement._RETURN_ARCHIVE_SCRIPT, scratch], check=True, timeout=60)
+            self.files[f"{root}/{remote_placement.RETURN_ARCHIVE_NAME}"] = (
+                Path(scratch) / remote_placement.RETURN_ARCHIVE_NAME).read_bytes()
 
     def _installed_files(self):
         files = []
@@ -206,9 +294,26 @@ class SlotPod(MachineProviderHTTP):
 
 
 @contextlib.contextmanager
+def _managed_local_engine_on(provider, installed, monkeypatch, receipts):
+    """The managed local target on a given CPU install, as ``managed_cpu_engine`` sets it up on its own.
+
+    H3 admits its capability table against the engine's product source pins, which the narrowed
+    install ``managed_cpu_engine`` builds does not hold; the video cells bring the install that does.
+    """
+    from astrid.core.generation.engine_local_server import ensure_local_engine_server
+    from tests.integrations._pinned_source import _sparse_model_inventory, owned_cpu_peer
+
+    _sparse_model_inventory(provider, installed, monkeypatch)
+    with owned_cpu_peer(provider, installed, monkeypatch, extra_files=receipts) as records:
+        ensure_local_engine_server("comfyui")
+        yield records
+        read_peer_events(provider, records)
+
+
+@contextlib.contextmanager
 def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_classes=(), call=None,
            machine_identity=False, target_kind="runpod", h3_output=False, trusted_inventory=False,
-           execute_uploaded_job=False, pinned_install=None):
+           execute_uploaded_job=False, pinned_install=None, managed_install=None):
     monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "machine"))
     monkeypatch.setattr('astrid.packs.runpod.managed_sources.ensure_managed_sources', lambda: Path(tuple_sources))
     import subprocess
@@ -262,9 +367,13 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
                     if isinstance(value, list):
                         return [localize(item) for item in value]
                     if isinstance(value, dict):
-                        return {key: localize(item) for key, item in value.items()}
+                        # The admitted inputs' digests are keyed by their paths.
+                        return {localize(key): localize(item) for key, item in value.items()}
                     return value
 
+                from astrid.core.execution.machine_run import MachineJob
+                assert provider.worker_digests[remote_root.rstrip("/")] == MachineJob.worker_digest(job_data), (
+                    "the uploaded job is not the one the controller pinned")
                 job_data = localize(job_data)
                 local_job.write_text(json.dumps(job_data))
                 local_out = Path(scratch) / "out"
@@ -290,6 +399,19 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
                     "        assert hashlib.sha256(data).hexdigest()==ref.sha256; return path,data\\n"
                     "    return original_read_ref(ref, **kwargs)'); "
                     "er._read_ref=read_ref; "
+                    # The engine helper runs in its own interpreter (engine_execution's helper prefix), which
+                    # resolves the recipe afresh. As the install fixture does in its own process, run it
+                    # behind the install's bootstrap so it resolves the same CPU recipe as this job.
+                    "from dataclasses import replace; "
+                    "from astrid.core.generation.engine_execution import LocalLinuxExecutionContext as Local; "
+                    "exec('def patch_run():\\n"
+                    "    original_run=Local.run\\n"
+                    "    def run(self,request):\\n"
+                    "        if request.argv[:4]==(\"python3\",\"-I\",\"-m\",\"astrid.core.generation.engine_runner_target\"):\\n"
+                    "            code=Path(sys.argv[6]).read_text()+chr(10)+\"from astrid.core.generation.engine_runner_target import main\"+chr(10)+\"raise SystemExit(main())\"\\n"
+                    "            request=replace(request,argv=(sys.executable,\"-c\",code,*request.argv[4:]))\\n"
+                    "        return original_run(self,request)\\n"
+                    "    Local.run=run'); patch_run(); "
                     "from astrid.core.generation import model_downloader as md,model_root as mr; "
                     "exec('def install_sparse_model_view():\\n"
                     "    models=er.load_model_lock(test_recipe.models_lock).models; sizes={}; root=test_root/\"models\"\\n"
@@ -311,8 +433,11 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
                     "orig=socket.socket.connect; info=socket.getaddrinfo; "
                     "socket.getaddrinfo=lambda host,port,*a,**kw: (info(host,port,*a,**kw) "
                     "if host in ('127.0.0.1','localhost','::1') else (_ for _ in ()).throw(RuntimeError('network disabled'))); "
-                    "socket.socket.connect=lambda self,address: (orig(self,address) if isinstance(address,tuple) "
-                    "and address[0] in ('127.0.0.1','localhost','::1') else (_ for _ in ()).throw(RuntimeError('network disabled'))); "
+                    # The engine helper runs through the owned engine service, which the worker reaches over
+                    # its local unix socket; every inet address other than loopback stays refused.
+                    "socket.socket.connect=lambda self,address: (orig(self,address) if self.family==socket.AF_UNIX or "
+                    "isinstance(address,tuple) and address[0] in ('127.0.0.1','localhost','::1') "
+                    "else (_ for _ in ()).throw(RuntimeError('network disabled'))); "
                     "p=Path(sys.argv[1]); j=json.loads(p.read_text()); "
                     "r=run_job(j.get('entry') or 'workflow',p,Path(sys.argv[2]),"
                     "mode=j.get('mode'),align=j.get('align')); "
@@ -320,9 +445,13 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
                 )
                 child_env = os.environ.copy()
                 child_env["HOME"] = str(Path(temporary) / "home")
+                # The pod reads the job at its own paths; this stand-in reads it at the same files
+                # moved under its scratch root, so its launch binds that translation of the verified job.
+                child_env[MachineJob.WORKER_DIGEST_ENV] = MachineJob.worker_digest(job_data)
                 try:
                     subprocess.run([sys.executable, "-c", source, str(local_job), str(local_out),
-                                    str(result_path), str(runtime_observation), str(recipe_path)],
+                                    str(result_path), str(runtime_observation), str(recipe_path),
+                                    str(pinned_install[5])],
                                    cwd=Path(__file__).resolve().parents[2], env=child_env,
                                    check=True, timeout=600, capture_output=True, text=True)
                 except subprocess.CalledProcessError as exc:
@@ -444,8 +573,13 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
                         # `owned_cpu_peer` stops the install fixture's starter before
                         # replacing tiny_http.py with the test peer. Re-establish the
                         # supervised owner on this worker-only root, as the managed
-                        # CPU engine harness does, before the uploaded job prepares.
-                        ensure_local_engine_server("comfyui")
+                        # CPU engine harness does, before the uploaded job prepares. The caller restored
+                        # the canonical recipe for the controller build; this install's receipt is bound
+                        # to the recipe it was installed from, so the owner is established under that one.
+                        with monkeypatch.context() as installed_recipe:
+                            installed_recipe.setattr(_engine_recipe, "load_recipe",
+                                                     lambda engine, platform, **kwargs: pinned_install[2])
+                            ensure_local_engine_server("comfyui")
                     setup = client.invoke_result("runpod.setup", kind="action", project=None,
                         inputs={"placement_policy": json.dumps({"kind": "runpod", "engine": "comfyui", "preferences": preferences})},
                         wait=True, timeout_seconds=90, poll_seconds=0.02, read_managed_outputs=False)
@@ -462,7 +596,20 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
                     url = stack.enter_context(_attached_comfy(provider.comfy))
                     controls = dict(placement=url, client=client, project=project_id, wait=True)
                 else:
-                    managed_records = stack.enter_context(_managed_local_engine(provider, tmp_path, monkeypatch))
+                    # The owned peer's loader menus are filled in place the first time ComfyUI is asked, and a
+                    # menu emptied then (by an inventory naming no file of it) stays empty. Like the pod and the
+                    # attached ComfyUI, the peer must list what its engines' install receipts list from the start.
+                    from astrid.core.generation import entries
+                    from tests.integrations import _pinned_source
+                    receipts = [path for engine in dict.fromkeys(("comfyui", *entries.runpod_engines()))
+                                for path in receipt_files(provider._receipt_for(engine))]
+                    if managed_install is not None:
+                        managed_records = stack.enter_context(
+                            _managed_local_engine_on(provider, managed_install, monkeypatch, receipts))
+                    else:
+                        monkeypatch.setattr(_pinned_source, "owned_cpu_peer",
+                                            functools.partial(_pinned_source.owned_cpu_peer, extra_files=receipts))
+                        managed_records = stack.enter_context(_managed_local_engine(provider, tmp_path, monkeypatch))
                     controls = dict(placement="managed", client=client, project=project_id, wait=True)
                 if trusted_inventory:
                     # Trust exercises execution with unverified declarations, rather than real weights.
@@ -525,6 +672,15 @@ def test_default_slot_through_the_runpod_machine(slot, tmp_path, monkeypatch, re
             from PIL import Image
             Image.new("RGB", (64, 64), (200, 30, 30)).save(source)
             inputs["image"] = str(source)
+        if slot == ("audio", "transcribe"):
+            import wave
+            source = tmp / "source.wav"
+            with wave.open(str(source), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\0\0" * 16000)
+            inputs["audio_ref"] = str(source)
         if slot == ("audio", "sfx"):
             import subprocess
             video = tmp / "source.mp4"
@@ -549,6 +705,22 @@ def test_default_slot_through_the_runpod_machine(slot, tmp_path, monkeypatch, re
 H3_REQUEST = Path(__file__).resolve().parents[1] / "fixtures" / "h3_cpu" / "request.v2.json"
 
 
+def _h3_request(tmp_path, *, prompt_suffix="", asset_id=None):
+    """The shared request fixture as request v2 accepts it, and where it was written.
+
+    The fixture still carries the retired top-level ``continuation`` switch (other consumers delete it
+    themselves); request v2 now refuses it, so each consumer sends its own copy without it.
+    """
+    request = json.loads(H3_REQUEST.read_text())
+    del request["continuation"]
+    request["prompt"] += prompt_suffix
+    if asset_id is not None:
+        request["media"][0]["asset"]["id"] = asset_id
+    path = tmp_path / H3_REQUEST.name
+    path.write_text(json.dumps(request))
+    return request, path
+
+
 # Slow on purpose: measured about 327 s on hosted Lanes; the suite default is 120 s.
 @pytest.mark.timeout(600)
 def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, tuple_sources,
@@ -561,17 +733,13 @@ def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, t
                     "color=c=blue:s=1024x576:r=24", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
                     "-frames:v", "57", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
                     str(source)], check=True, timeout=120)
-    request = json.loads(H3_REQUEST.read_text())
-    request["media"][0]["asset"]["id"] = "source"
-    request["prompt"] += " reference https://example.com/a?q=1"
+    request, request_path = _h3_request(tmp_path, prompt_suffix=" reference https://example.com/a?q=1", asset_id="source")
     # The CPU install retains every product source pin and a full H3 declared
     # model inventory; only model bytes and the full inference environment are
     # omitted. Restore the canonical graph recipe for the controller build.
     monkeypatch.setattr(_engine_recipe, "load_recipe", _PRODUCT_LOAD_RECIPE)
     registry_cache = tmp_path / "vibecomfy-registry-cache"
     monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
-    request_path = tmp_path / "request.json"
-    request_path.write_text(json.dumps(request))
     assets = tmp_path / "assets.json"
     assets.write_text(json.dumps({"source": str(source)}))
     h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
@@ -811,8 +979,20 @@ def _capability_call(capability):
 # Slow on purpose: the video/h3 cells measured 267-304 s on hosted Lanes; the suite default is 120 s.
 @pytest.mark.timeout(600)
 def test_capability_reaches_generation_on_each_target(capability, target_kind, align_mode, tmp_path, monkeypatch,
-                                                      real_runtime, tuple_sources):
+                                                      real_runtime, tuple_sources, request):
     composed = set()
+    managed_install = worker_install = None
+    if capability[0] == "video" and target_kind != "attached":
+        # H3 admits its capabilities against the install's product source pins, so each video cell holds the
+        # CPU install that retains them all. On the machine the job runs for real: the controller and the
+        # worker each hold one, and the controller builds the canonical graph
+        # (as test_h3_av_through_the_runpod_machine).
+        controller_install = request.getfixturevalue("pinned_h3_managed_install")
+        if target_kind == "runpod":
+            worker_install = request.getfixturevalue("pinned_worker_h3_managed_install")
+            monkeypatch.setattr(_engine_recipe, "load_recipe", _PRODUCT_LOAD_RECIPE)
+        else:
+            managed_install = controller_install
     if capability == ("video", "h3"):
         # The job directory (and the candidate composed in it) is removed when the run ends; hash it first.
         import hashlib, shutil
@@ -830,17 +1010,33 @@ def test_capability_reaches_generation_on_each_target(capability, target_kind, a
                         "color=c=blue:s=1024x576:r=24", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
                         "-frames:v", "57", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
                         str(source)], check=True, timeout=120)
-        request = json.loads(H3_REQUEST.read_text())
+        h3_request, request_path = _h3_request(tmp_path)
         assets = tmp_path / "assets.json"
-        assets.write_text(json.dumps({request["media"][0]["asset"]["id"]: str(source), "source": str(source)}))
+        assets.write_text(json.dumps({h3_request["media"][0]["asset"]["id"]: str(source), "source": str(source)}))
         h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
                                      / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
-        h3_classes |= _h3_built_classes(H3_REQUEST, json.loads(assets.read_text()), tmp_path)
+        registry_cache = tmp_path / "vibecomfy-registry-cache"
+        monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
+        h3_classes |= _h3_built_classes(request_path, json.loads(assets.read_text()), tmp_path, registry_cache)
         def call(facade, controls, tmp):
-            return facade.video(entry="h3", request=str(H3_REQUEST), asset_map=str(assets), **controls)
-        drive = dict(extra_classes=h3_classes, call=call, machine_identity=True, h3_output=True)
+            # The request's handle must name the actual bytes in this project.
+            digest = controls["client"].media.import_file(project=controls["project"], path=source).data["object_id"]
+            _, run_path = _h3_request(tmp, asset_id=digest)
+            run_assets = tmp / "run-assets.json"
+            run_assets.write_text(json.dumps({digest: str(source), "source": str(source)}))
+            return facade.video(entry="h3", request=str(run_path), asset_map=str(run_assets), **controls)
+        drive = dict(extra_classes=h3_classes, call=call, machine_identity=True, h3_output=True,
+                     execute_uploaded_job=target_kind == "runpod", pinned_install=worker_install)
+    elif capability == ("video", "i2v") and target_kind == "runpod":
+        # The kind's default resolves to h3, whose machine run returns its build commitment under the
+        # credential-verified machine identity and a graph of its own classes.
+        h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
+                                     / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
+        drive = dict(call=_capability_call(capability), extra_classes=h3_classes, machine_identity=True, h3_output=True,
+                     execute_uploaded_job=True, pinned_install=worker_install)
     else:
         drive = dict(call=_capability_call(capability))
+    drive["managed_install"] = managed_install
     if align_mode == "trust":
         drive["trusted_inventory"] = True
         call = drive["call"]
@@ -872,7 +1068,7 @@ def test_capability_reaches_generation_on_each_target(capability, target_kind, a
         if capability == ("video", "h3") and target_kind != "runpod":
             # The composed candidate (vibecomfy.run's after_outputs) is what is delivered, not the raw generation.
             import hashlib
-            files = [f for f in (tmp_path / "delivered").rglob("*") if f.is_file() and f.suffix == ".mp4"]
+            files = [f for f in (tmp_path / "delivered").rglob("*") if f.is_file() and f.suffix == ".mkv"]
             assert len(files) == 1, files
             delivered_sha = hashlib.sha256(files[0].read_bytes()).hexdigest()
             raw = {hashlib.sha256(data).hexdigest() for data, _mime in provider.comfy.outputs.values()}
@@ -894,14 +1090,16 @@ def test_h3_facade_passes_its_after_outputs_job_and_the_hook_composes_the_candid
     turns the generated video into the composed and verified candidate (not the raw output)."""
     import hashlib
     import importlib
-    request = json.loads(H3_REQUEST.read_text())
+    request, request_path = _h3_request(tmp_path)
     source = _video_source_av(tmp_path / "source.mp4")
     assets = {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}
     assets_path = tmp_path / "assets.json"
     assets_path.write_text(json.dumps(assets))
     h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
                                  / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
-    h3_classes |= _h3_built_classes(H3_REQUEST, assets, tmp_path)
+    registry_cache = tmp_path / "vibecomfy-registry-cache"
+    monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
+    h3_classes |= _h3_built_classes(request_path, assets, tmp_path, registry_cache)
     captured = {}
 
     class Stop(Exception):
@@ -912,6 +1110,14 @@ def test_h3_facade_passes_its_after_outputs_job_and_the_hook_composes_the_candid
         captured.update(kwargs)
         spec = json.loads(kwargs["after_outputs_job"])
         assert Path(spec["job_dir"], "h3", "build-state.json").is_file()
+        # The facade's staged copy of the source is removed with the call; read it while it exists.
+        captured["staged_bytes"] = Path(spec["files"]["asset_map"][captured["digest"]]).read_bytes()
+        # The host hands the hook the build it admitted; the stand-in admits the one this job directory holds.
+        from astrid.core.execution.build_commitment import retain_context
+        stages = importlib.import_module("_h3_av_pack.shared.stages")
+        proposal = stages.build_commitment_proposal(stages.load_build_state(Path(spec["job_dir"]) / "h3"))
+        spec["execution_context"] = retain_context({"build_commitment": proposal}, task_id="task-1",
+                                                   attempt_id="attempt-1").for_role("vibecomfy_run:0")
         run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
         generated = _video_source_av(tmp_path / "generated.mp4", seconds=4.5, size="1024x576")
         captured["generated"] = generated
@@ -922,15 +1128,25 @@ def test_h3_facade_passes_its_after_outputs_job_and_the_hook_composes_the_candid
     monkeypatch.setattr(GenerationFacade, "workflow", workflow)
 
     def call(facade, controls, tmp):
+        # The request's handle must name the actual bytes in this project.
+        digest = captured["digest"] = controls["client"].media.import_file(
+            project=controls["project"], path=source).data["object_id"]
+        _, run_path = _h3_request(tmp, asset_id=digest)
+        run_assets = tmp / "run-assets.json"
+        run_assets.write_text(json.dumps({digest: str(source), "source": str(source)}))
         try:
-            facade.video(entry="h3", request=str(H3_REQUEST), asset_map=str(assets_path), **controls)
+            facade.video(entry="h3", request=str(run_path), asset_map=str(run_assets), **controls)
         except Stop:
             return None
     with _drive(("video", "h3"), tmp_path, monkeypatch, real_runtime, tuple_sources, extra_classes=h3_classes,
                 call=call, machine_identity=True, target_kind="attached", h3_output=True):
         pass
     spec = json.loads(captured["after_outputs_job"])
-    assert spec["entry"] == "h3" and spec["files"]["asset_map"] == assets
+    # The facade resolves the request's handle to the project's own copy of the source.
+    asset_map = spec["files"]["asset_map"]
+    assert spec["entry"] == "h3" and set(asset_map) == {captured["digest"], "source"}
+    assert asset_map["source"] == str(source)
+    assert captured["staged_bytes"] == source.read_bytes()
     generated = captured["generated"]
     assert hashlib.sha256(captured["composed_bytes"]).hexdigest() != hashlib.sha256(generated.read_bytes()).hexdigest()
     assert captured["composed_bytes"]
