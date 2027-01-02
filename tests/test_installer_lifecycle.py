@@ -1689,6 +1689,7 @@ def test_real_backend_upgrade_binding_survives_fresh_controller_recovery(tmp_pat
     """Run real migration and rollback activation using selected version identity."""
     import importlib
     import socket
+    import sysconfig
     import time
     from contextlib import contextmanager
 
@@ -1713,18 +1714,28 @@ def test_real_backend_upgrade_binding_survives_fresh_controller_recovery(tmp_pat
     root, data = tmp_path / "program", tmp_path / "data"
     root.mkdir()
     (root / "versions").mkdir()
-    source = SourceProfile(profile="astrid", runtime_checkout=str(runtime_root),
-                           source_checkout=str(agent_root))
     def installed_version(name, release):
         folder = root / "versions" / name
         folder.mkdir()
+        # A selected managed install names a provenance checkout inside its own version directory
+        # (as the installer's profile does); the Runtime refuses any other path for an installed
+        # home. Code still loads from the source tree through the .pth below.
+        provenance = folder / "astrid"
+        provenance.mkdir()
+        source = SourceProfile(profile="astrid", runtime_checkout=str(runtime_root),
+                               source_checkout=str(provenance))
         environment = folder / "runtime-env"
         subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(environment)], check=True)
         python = environment / "bin" / "python"
         site = python.parent.parent / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+        # --system-site-packages reaches only the base interpreter, not the virtualenv this test runs in, so a
+        # virtualenv-run suite (the worker venv) would start a Runtime with none of its dependencies. Append the
+        # running interpreter's own site-packages, the same dependency set the hosted system Python provides.
+        outer_site = sysconfig.get_paths()["purelib"]
         (site / "astrid-f2-sources.pth").write_text(
             "import sys; sys.path[:0]="
-            f"[{str(runtime_root)!r},{str(runtime_root / 'packages/python')!r},{str(agent_root)!r}]\n",
+            f"[{str(runtime_root)!r},{str(runtime_root / 'packages/python')!r},{str(agent_root)!r}]; "
+            f"sys.path.append({outer_site!r})\n",
             encoding="utf-8",
         )
         profile = folder / "profile.json"
@@ -1761,9 +1772,12 @@ def test_real_backend_upgrade_binding_survives_fresh_controller_recovery(tmp_pat
     }
     journal = root / "update-transaction.json"
     write_json(journal, transaction)
+    # The real journal writer records the held activation lock at the switched
+    # step; launch admission requires it before admitting the selected version
+    # while the update is unfinished.
+    journal_writer = Installer(root, data, backend, say=lambda _line: None)
     def save(step, **details):
-        transaction.update(step=step, **details)
-        write_json(journal, transaction)
+        journal_writer._save_update(transaction, step, **details)
 
     @contextmanager
     def installer_scope():
