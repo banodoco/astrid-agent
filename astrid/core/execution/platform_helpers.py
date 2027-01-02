@@ -229,6 +229,8 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
         row = topology.get(pid)
         if not isinstance(row, Mapping) or pid in owned:
             return False
+        if _linux_kernel_row_excluded(row, pid, groups, sessions):
+            continue
         if (type(pid) is not int or pid <= 0 or type(row.get("pid")) is not int or row["pid"] != pid
                 or any(type(row.get(key)) is not int or row[key] < 0
                        for key in ("parent_pid", "process_group", "session_id"))
@@ -255,6 +257,31 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
                 snapshot, pid, oldest, owned, groups, sessions, adopters)):
             return False
     return True
+
+
+def _linux_kernel_row_excluded(row, pid, groups, sessions) -> bool:
+    """Whether this row's own recorded topology proves it is no launch member.
+
+    A kernel thread is kthreadd's (pid 2) direct child and has no process
+    group and no session: 0 is not a pid in any namespace, so such a row can
+    never be this launch's child, a member of one of its owned groups, or a
+    member of one of its owned sessions. Its own topology is the whole proof;
+    requiring launch-ancestry proof as well refuses it on any host whose
+    kernel threads an unprivileged observer cannot describe, and the row is
+    no candidate for the owned tree.
+
+    Nothing else is excluded here: every field must be the row's own, the
+    start tick must be observed, and an owned group or session that is 0
+    (which would make the row a genuine member) keeps the existing path. A row
+    that is our child or a real group or session member still refuses.
+    """
+    tick = row.get("start_ticks")
+    return (type(pid) is int and pid > 0 and row.get("pid") == pid
+            and type(row.get("parent_pid")) is int and row["parent_pid"] == 2
+            and type(row.get("process_group")) is int and row["process_group"] == 0
+            and type(row.get("session_id")) is int and row["session_id"] == 0
+            and isinstance(tick, str) and tick.isascii() and tick.isdigit()
+            and 0 not in groups and 0 not in sessions)
 
 
 def _linux_chain_record(snapshot, pid):
