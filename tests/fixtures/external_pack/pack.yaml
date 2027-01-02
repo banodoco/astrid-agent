@@ -1,4 +1,5 @@
-schema_version: 2
+schema_version: 3
+pack_api: "2.3"
 id: external_pack
 name: External Pack
 version: 1.0.0
@@ -17,8 +18,13 @@ extensions:
       plural: widgets
       label: Widgets
       description: Custom widget elements from an external pack.
-content:
-  elements: elements
+rendering:
+  widgets/glow:
+    type: element
+    path: rendering/elements/widgets/glow/element.yaml
+    resources:
+    - kind: implementation
+      path: rendering/elements/widgets/glow/component.tsx
 documentation:
   kind: none
   reason: Fixture intentionally has no pack skill.
