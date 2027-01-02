@@ -10613,10 +10613,9 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             if cancelled is not None and cancelled():
                 raise HostCancelled(f"capability {record.id!r} cancelled")
             returncode = process.returncode
-            process_id = process.pid
-            if render_scope and (type(returncode) is not int
-                                 or (hasattr(process, "wait") and process.wait(timeout=0) != returncode)):
+            if render_scope and (returncode := _task_scope.reap_exit_result(process)) is None:
                 raise HostError("render command lacks its original process exit result")
+            process_id = process.pid
             if returncode != 0:
                 detail = self._scrub_secret_text((stderr or stdout).strip(), secrets)
                 raise HostError(f"capability {record.id!r} exited {returncode}: {detail}")
