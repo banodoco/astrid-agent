@@ -153,6 +153,8 @@ astrid = [
     # resources from the installed wheel exactly like astrid/packs/**; core/**/*.yaml covers pack.yaml.
     "core/**/docs/*",
     "core/**/docs/**/*",
+    # The files `packs new --role ui` writes: a real panel and its format, as written.
+    "core/pack/starter_ui/**/*",
     "core/hivemind/LICENSE",
     "core/rendering/fixtures/renderer_parity/*",
     "core/rendering/schemas/v1/*.json",

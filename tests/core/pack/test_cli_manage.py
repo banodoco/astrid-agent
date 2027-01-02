@@ -85,7 +85,8 @@ def test_managed_descriptor_keeps_binary_and_api_hash_checks(tmp_path, monkeypat
     sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
     descriptor.write_text(json.dumps({'version': 1, 'node_path': str(node), 'node_version': '20.19.4',
         'node_sha256': sha(node), 'esbuild_path': str(esbuild), 'esbuild_version': '0.27.7',
-        'esbuild_sha256': sha(esbuild), 'shared_modules_lock': str(shared)}))
+        'esbuild_sha256': sha(esbuild), 'shared_modules_lock': str(shared),
+        'shared_modules_lock_sha256': sha(shared)}))
     monkeypatch.setattr(pack_build, '_API_HASH', sha(api))
     monkeypatch.setattr(cli_manage.subprocess, 'run', lambda args, **kw: SimpleNamespace(
         stdout='v20.19.4' if args[0] == str(node) else '0.27.7'))
@@ -93,6 +94,55 @@ def test_managed_descriptor_keeps_binary_and_api_hash_checks(tmp_path, monkeypat
     esbuild.write_bytes(b'tampered')
     with pytest.raises(PackInstallError, match='pinned sha256'):
         cli_manage._toolchain(None)
+
+
+def _prepared_toolchain(tmp_path, monkeypatch):
+    """A descriptor the launcher prepared, with every tool and the shared-module lock in place."""
+    import hashlib
+    from astrid import pack_build
+
+    node = tmp_path / 'node'; node.write_bytes(b'node')
+    esbuild = tmp_path / 'esbuild' / 'bin' / 'esbuild'
+    esbuild.parent.mkdir(parents=True); esbuild.write_bytes(b'esbuild')
+    api = esbuild.parent.parent / 'lib' / 'main.js'; api.parent.mkdir(); api.write_bytes(b'api')
+    shared = tmp_path / 'shared.json'
+    shared.write_text(json.dumps({'shared_modules': {k: {'url': f'/{i}.js'} for i, k in enumerate(sorted(pack_build._SINGLETONS))}}))
+    sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+    descriptor = tmp_path / 'toolchain.json'
+    fields = {'version': 1, 'node_path': str(node), 'node_version': '20.19.4', 'node_sha256': sha(node),
+              'esbuild_path': str(esbuild), 'esbuild_version': '0.27.7', 'esbuild_sha256': sha(esbuild),
+              'shared_modules_lock': str(shared), 'shared_modules_lock_sha256': sha(shared)}
+    descriptor.write_text(json.dumps(fields))
+    monkeypatch.setattr(pack_build, '_API_HASH', sha(api))
+    monkeypatch.setattr(cli_manage.subprocess, 'run', lambda args, **kw: SimpleNamespace(
+        stdout='v20.19.4' if args[0] == str(node) else '0.27.7'))
+    return descriptor, shared, fields
+
+
+def test_a_shared_module_lock_that_changed_after_preparation_is_refused(tmp_path, monkeypatch):
+    descriptor, shared, _ = _prepared_toolchain(tmp_path, monkeypatch)
+    # The same host that was prepared against is accepted, and its lock digest is what the artifacts record.
+    assert cli_manage._toolchain(str(descriptor))['lock_sha256'] == json.loads(descriptor.read_text())['shared_modules_lock_sha256']
+
+    other = json.loads(shared.read_text())
+    other['shared_modules']['react'] = {'url': '/other-react.js'}
+    shared.write_text(json.dumps(other))
+
+    with pytest.raises(PackInstallError, match='Restart the launcher') as refused:
+        cli_manage._toolchain(str(descriptor))
+    assert refused.value.code == 'toolchain_unavailable'
+    assert 'Nothing was changed' in str(refused.value)
+
+
+def test_a_descriptor_without_the_lock_digest_or_with_a_bad_one_is_refused(tmp_path, monkeypatch):
+    descriptor, _, fields = _prepared_toolchain(tmp_path, monkeypatch)
+    without = {k: v for k, v in fields.items() if k != 'shared_modules_lock_sha256'}
+    descriptor.write_text(json.dumps(without))
+    with pytest.raises(PackInstallError, match='must hold exactly'):
+        cli_manage._toolchain(str(descriptor))
+    descriptor.write_text(json.dumps({**fields, 'shared_modules_lock_sha256': 'not-a-digest'}))
+    with pytest.raises(PackInstallError, match='sha256 digest'):
+        cli_manage._toolchain(str(descriptor))
 
 
 def test_packs_add_with_a_pending_host_refresh_prints_the_one_availability_line(tmp_path, monkeypatch, capsys):

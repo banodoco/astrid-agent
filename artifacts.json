@@ -93,7 +93,7 @@
     "astrid/packs/rendering/ui/transcript/extension.tsx": "sha256:870ef0dadec02b41246161fdd74653756a26fc5d53c4458d7221af67202bee1e",
     "astrid/packs/rendering/ui/video-editor/entry.json": "sha256:ae53de8e3eb3b8fe6157a18f7bdaabda7d0f6886a120f45482e05c982a6523b0",
     "astrid/tools/catalog.json": "sha256:6c9e5e1627502bd081bbe27e8bf54b2c1c6aa9d932210810160b9a5c525b026d",
-    "cli-surface.json": "sha256:ac1edc905e1bf63fc41cb90f8d3d51ec536508cb61aa500dedf3f08e066d833a",
+    "cli-surface.json": "sha256:3bebaa2dac6abcbf395697c98d50f0cb26d7bc630fdf133a687f42d10f702324",
     "remotion/public/fonts/DepartureMono-Regular.woff2": "sha256:5b4fed1daa90708aa9c6ee1190abca9dc22164a1c1def0020386e46b61038cfb",
     "remotion/public/fonts/FONT_PROVENANCE.md": "sha256:f67cf424fcb63d4fc17e5cef0e4dbeea837aae1eb3f1eb1e081170c5822e2eec",
     "remotion/public/fonts/Gelasio-Bold.woff2": "sha256:2fdaa469d51ef618d648e27819f10a1df08721ed2331614c3123850162cc147a",
@@ -115,5 +115,5 @@
     "schemas/public-boundary/fixtures/redaction.json": "sha256:d827821a8b1c1bd9b50fa695550deeb770175e283b9949635d1c85ee03bece46"
   },
   "producer": "astrid-agent",
-  "version": "sha256:c9a488da40d388c03303ae0dc86faca59f4e1dda2fa39340fca04807b68011b4"
+  "version": "sha256:b3e330ca17ad8dc89a6b13d0e46a996b79b4cf1a4049e92ff424bd5b0a9c3856"
 }

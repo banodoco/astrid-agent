@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -108,6 +109,44 @@ def _normalise_starter_roles(roles: tuple[str, ...] | list[str] | None) -> tuple
     return tuple(normalized)
 
 
+# The manifest fields a person edits by hand. PyYAML writes a plain scalar that
+# folds at eighty columns and stops being YAML the moment an edit introduces
+# ": " — a colon is the whole reason these are written single-quoted instead.
+_EDITABLE_SCALAR_KEYS = frozenset({"name", "description", "purpose", "summary"})
+
+
+class _QuotedScalar(str):
+    """A manifest scalar written single-quoted, so an edit cannot break the file."""
+
+
+class _ManifestDumper(yaml.SafeDumper):
+    """The dumper behind ``pack.yaml``, which quotes the fields people edit."""
+
+
+_ManifestDumper.add_representer(
+    _QuotedScalar, lambda dumper, data: dumper.represent_scalar("tag:yaml.org,2002:str", str(data), style="'")
+)
+
+
+def _quote_editable_scalars(value: Any) -> Any:
+    """Wrap each editable manifest scalar, leaving every other value as written."""
+    if isinstance(value, dict):
+        return {
+            key: _QuotedScalar(item)
+            if isinstance(item, str) and key in _EDITABLE_SCALAR_KEYS
+            else _quote_editable_scalars(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_quote_editable_scalars(item) for item in value]
+    return value
+
+
+def _manifest_yaml(manifest: dict[str, Any]) -> str:
+    """Render one scaffolded ``pack.yaml``."""
+    return yaml.dump(_quote_editable_scalars(manifest), Dumper=_ManifestDumper, sort_keys=False)
+
+
 def _starter_target(
     pack_id: str,
     *,
@@ -200,12 +239,26 @@ def _starter_manifest(
         manifest["agent"]["normal_entrypoints"] = [f"{pack_id}.{action_name}"]
 
     if "ui" in roles:
+        # One panel and the project data it edits. The sidecar manifest beside the
+        # entry is the one `packs add` admits and the one the entry imports, so a
+        # pack like this is installable as generated.
         manifest["ui"] = {
             "editor": {
                 "type": "editor",
                 "entry": "ui/editor/extension.tsx",
                 "target": "video-editor",
+                "compatibility": {"sdk": "1"},
+                "resources": [
+                    {"kind": "support", "path": "ui/editor/astrid-extension.json"},
+                    {"kind": "support", "path": "ui/editor/NotesPanel.tsx"},
+                    {"kind": "support", "path": "ui/editor/notes.ts"},
+                ],
             }
+        }
+        # The format key is `note`, so the kind is `<pack_id>.note` and the content
+        # marker is `<pack_id>.note/v1`.
+        manifest["documents"] = {
+            "note": {"format_version": 1, "schema": "schemas/note.schema.json"}
         }
 
     if "rendering" in roles:
@@ -220,6 +273,8 @@ def _starter_manifest(
         {"kind": "reference", "path": "docs/references/guide.md"},
         {"kind": "template", "path": "docs/templates/input.json"},
     ]
+    if "ui" in roles:
+        resources.append({"kind": "example", "path": "examples/note.json"})
     if "shared" in roles:
         resources.append({"kind": "shared", "path": "shared/README.md"})
     if starter == "nested":
@@ -232,12 +287,23 @@ def _starter_skill(pack_id: str, pack_name: str) -> str:
     return _SKILL_MD_STUB.format(pack_id=pack_id, pack_name=pack_name)
 
 
+# The published documentation root: a pack generated outside this checkout links to the
+# public guide rather than to a path that only exists on the machine that wrote it.
+_PUBLIC_DOCS = "https://github.com/banodoco/astrid-agent/blob/main"
+
+
 def _guide_link_for(target: Path) -> str:
-    """The repo-relative link to the installed workflow guide, from one pack root."""
+    """The link to the workflow guide: relative inside this checkout, else the published one.
+
+    A pack generated anywhere else — a user's own folder, a wheel install — cannot link
+    to a path inside this checkout, so it points at the public documentation instead.
+    """
     from astrid.core.foundation.paths import REPO_ROOT
     from astrid.pack_extensions import GUIDE_ANCHOR, GUIDE_PATH
 
     guide = REPO_ROOT / GUIDE_PATH
+    if not target.resolve().is_relative_to(REPO_ROOT.resolve()):
+        return f"{_PUBLIC_DOCS}/{GUIDE_PATH}#{GUIDE_ANCHOR}"
     return f"{Path(os.path.relpath(guide, target)).as_posix()}#{GUIDE_ANCHOR}"
 
 
@@ -249,6 +315,7 @@ def _starter_readme(
     roles: tuple[str, ...],
     nested_subpath: str,
     guide_link: str,
+    pack_path: str,
 ) -> str:
     role_text = ", ".join(roles)
     if starter == "wrapper":
@@ -268,6 +335,7 @@ def _starter_readme(
             "This standalone pack owns its small public implementation. Add only the role folders "
             "you use; supporting references, templates, and assets stay beside their owner."
         )
+    panel = "\n" + _fill_starter("readme.md", pack_id, pack_name, pack_path) if "ui" in roles else ""
     return f"""# {pack_name}
 
 This starter uses the `{starter}` authoring route and declares the `{role_text}` role(s).
@@ -286,7 +354,7 @@ python3 -m astrid.core.pack.cli validate .
 
 The authored guide is [docs/SKILL.md](docs/SKILL.md). It links to the supporting
 [reference](docs/references/guide.md) and [input template](docs/templates/input.json).
-"""
+{panel}"""
 
 
 def _starter_reference(*, starter: str) -> str:
@@ -310,6 +378,28 @@ the pack declares that role; there are no required empty category folders.
 """
 
 
+# The `--role ui` starter is a folder of real files beside this module, so the panel's own
+# tests can import them. The generated pack mirrors that folder; `__PACK_ID__`,
+# `__PACK_NAME__` and `__PACK_PATH__` are the only tokens filled in.
+_STARTER_UI = Path(__file__).parent / "starter_ui"
+_PANEL_FILES = {
+    "ui/editor/extension.tsx": "ui/editor/extension.tsx",
+    "ui/editor/NotesPanel.tsx": "ui/editor/NotesPanel.tsx",
+    "ui/editor/notes.ts": "ui/editor/notes.ts",
+    "ui/editor/astrid-extension.json": "ui/editor/astrid-extension.json",
+    "schemas/note.schema.json": "schemas/note.schema.json",
+    "examples/note.json": "examples/note.json",
+    # Named so that nothing in this checkout reads it as one of Astrid's own skills.
+    "docs/SKILL.md": "skill.md",
+}
+
+
+def _fill_starter(template: str, pack_id: str, pack_name: str, pack_path: str = "") -> str:
+    text = (_STARTER_UI / template).read_text(encoding="utf-8")
+    return text.replace("__PACK_ID__", pack_id).replace("__PACK_NAME__", pack_name).replace("__PACK_PATH__", pack_path)
+
+
+
 def _starter_files(
     pack_id: str,
     pack_name: str,
@@ -319,6 +409,7 @@ def _starter_files(
     external_module: str,
     nested_subpath: str,
     guide_link: str,
+    pack_path: str,
 ) -> dict[str, str]:
     files: dict[str, str] = {
         "README.md": _starter_readme(
@@ -328,6 +419,7 @@ def _starter_files(
             roles=roles,
             nested_subpath=nested_subpath,
             guide_link=guide_link,
+            pack_path=pack_path,
         ),
         "docs/SKILL.md": _starter_skill(pack_id, pack_name),
         "docs/references/guide.md": _starter_reference(starter=starter),
@@ -347,7 +439,7 @@ def _starter_files(
             action_name = "run" if starter == "nested" else "echo"
             files[f"actions/{action_name}.py"] = '''"""Small runnable action starter."""\n\n\ndef run(value: str) -> str:\n    return value\n'''
     if "ui" in roles:
-        files["ui/editor/extension.tsx"] = '''// Existing editor host contribution. Keep host-specific helpers beside this entry.\nexport default function extension() {\n  return { id: "editor-starter" };\n}\n'''
+        files.update({path: _fill_starter(template, pack_id, pack_name) for path, template in _PANEL_FILES.items()})
     if "rendering" in roles:
         files["rendering/demo/renderer.yaml"] = f'''id: {pack_id}.demo\nschema_version: 1\nprotocol_version: 1\ncommand:\n  - python3\n  - run.py\n'''
         files["rendering/demo/run.py"] = '''"""Minimal renderer process placeholder for the existing renderer host."""\n\n\ndef render(value):\n    return value\n\n\nif __name__ == "__main__":\n    raise SystemExit(0)\n'''
@@ -540,7 +632,14 @@ def _validation_errors(pack_root: Path, schema_errors: list[str]) -> list[str]:
         # astrid_video) is checked as itself, not as one of its siblings.
         candidate = pack_root
         named_roots = {pack_root.resolve(): declared_id}
-    compatibility_scan = scan_configured_packs((candidate,), include_hidden=True, named_roots=named_roots)
+    try:
+        # The folder being checked replaces the copy installed from it, for
+        # this check only; any other pack with its id is still a clash.
+        compatibility_scan = scan_configured_packs(
+            (candidate,), include_hidden=True, named_roots=named_roots, candidate=pack_root)
+    except PackValidationError as exc:
+        errors.append(str(exc))
+        return errors
     incompatible = next(
         (record for record in compatibility_scan.quarantined if record.pack_dir.resolve() == pack_root.resolve()),
         None,
@@ -669,10 +768,7 @@ def _create_pack_skeleton(
         roles=selected_roles,
         dependency=dependency.strip(),
     )
-    (target / "pack.yaml").write_text(
-        yaml.safe_dump(manifest, sort_keys=False),
-        encoding="utf-8",
-    )
+    (target / "pack.yaml").write_text(_manifest_yaml(manifest), encoding="utf-8")
     files = _starter_files(
         pack_id,
         pack_name,
@@ -683,6 +779,7 @@ def _create_pack_skeleton(
         if target.is_relative_to(Path.cwd().resolve())
         else target.name,
         guide_link=_guide_link_for(target),
+        pack_path=shlex.quote(str(target.resolve())),
     )
     if point is not None:
         resolved = resolve_point(point, Path.cwd())
@@ -709,9 +806,7 @@ def _create_pack_skeleton(
             if resolved.owner not in packs:
                 packs.append(resolved.owner)
             dependencies["packs"] = packs
-        (target / "pack.yaml").write_text(
-            yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8",
-        )
+        (target / "pack.yaml").write_text(_manifest_yaml(manifest), encoding="utf-8")
     for relative, content in files.items():
         path = target / relative
         path.parent.mkdir(parents=True, exist_ok=True)

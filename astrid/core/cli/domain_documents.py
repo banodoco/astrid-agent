@@ -39,6 +39,11 @@ def _render(result, *, as_json=False):
     return 0
 
 
+def _parse_json_text(text: str):
+    """Parse submitted JSON, refusing the non-finite constants Python accepts by default."""
+    return json.loads(text, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(f"Invalid JSON constant {value}")))
+
+
 def _list(args):
     return _render(args.client.documents.list(args.project, kind=args.kind), as_json=args.json)
 
@@ -46,8 +51,22 @@ def _list(args):
 def _create(args):
     try:
         text = args.file.read_text(encoding="utf-8")
-        content = text if args.format == "markdown" and args.kind != "media.transcript" else json.loads(text, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(f"Invalid JSON constant {value}")))
+        content = text if args.format == "markdown" and args.kind != "media.transcript" else _parse_json_text(text)
         result = args.client.documents.create(kind=args.kind, content=content, project=args.project, document_id=args.document_id, idempotency_key=args.idempotency_key)
+    except (OSError, ValueError) as exc:
+        result = DomainResult.failure(ErrorObject("validation_error", str(exc), {"file": str(args.file)}))
+    if result.ok and not args.json:
+        print(f"{result.data['document_id']}  {result.data['kind']}  v{result.data['version']}")
+        return 0
+    return _render(result, as_json=args.json)
+
+
+def _update(args):
+    """Replace one whole document with the file the caller read at its version."""
+    try:
+        text = args.file.read_text(encoding="utf-8")
+        content = text if args.format == "markdown" else _parse_json_text(text)
+        result = args.client.documents.update(args.document, content=content, expected_version=args.expected_version, project=args.project, idempotency_key=args.idempotency_key)
     except (OSError, ValueError) as exc:
         result = DomainResult.failure(ErrorObject("validation_error", str(exc), {"file": str(args.file)}))
     if result.ok and not args.json:
@@ -84,6 +103,16 @@ def _configure_create(parser):
     parser.set_defaults(handler=_create)
 
 
+def _configure_update(parser):
+    _common(parser)
+    parser.add_argument("document", help="Document ID to replace.")
+    parser.add_argument("--expected-version", required=True, type=int, help="The version you read; a stale write is refused and names the current version.")
+    parser.add_argument("--file", required=True, type=Path, help="The whole replacement document.")
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="How to read the file: Markdown text, or parsed JSON. Use json for a pack's JSON document.")
+    parser.add_argument("--idempotency-key")
+    parser.set_defaults(handler=_update)
+
+
 def _configure_show(parser):
     _common(parser)
     parser.add_argument("document")
@@ -106,6 +135,7 @@ COMMANDS = (
     CommandSpec("list", help="List all project documents, optionally filtered by kind.", configure=_configure_list),
     CommandSpec("create", help="Create a Markdown or arbitrary JSON project document.", configure=_configure_create),
     CommandSpec("show", help="Read one project document.", configure=_configure_show),
+    CommandSpec("update", help="Replace one document, refusing content its pack's declared schema does not accept.", configure=_configure_update),
     CommandSpec("checkout", help="Get a working copy and identity/version sidecar.", configure=_configure_checkout),
     CommandSpec("checkin", help="Save a checked-out file using its pinned identity and version.", configure=_configure_checkin),
 )

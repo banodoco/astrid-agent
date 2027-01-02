@@ -154,3 +154,6 @@ dist/
 
 # Separate Next.js project (Ideogram x Banodoco competition page); not part of Astrid
 /ideogram-competition/
+
+# The generated starter panel the checkout lane builds and removes (tests/packs/starter).
+tests/packs/starter/.generated-*/

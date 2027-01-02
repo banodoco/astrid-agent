@@ -31,7 +31,10 @@ BuildResult = dict[str, Any]
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _VERSION = re.compile(r"\d+\.\d+\.\d+\Z")
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*\Z")
-_SINGLETONS = frozenset({"react", "react/jsx-runtime", "react/jsx-dev-runtime", "react-dom/client", "remotion", "@astrid/editor-sdk"})
+# The host's locked singletons: the modules an installed pack may import instead of bundling. `react-dom` is here
+# beside `react-dom/client` because a panel that moves its own DOM into a host slot needs `createPortal` from the
+# same React that renders the host.
+_SINGLETONS = frozenset({"react", "react/jsx-runtime", "react/jsx-dev-runtime", "react-dom/client", "react-dom", "remotion", "@astrid/editor-sdk"})
 # The esbuild JavaScript API is also executable code. Pin it in addition to the
 # native binary supplied by the release lock (esbuild 0.27.7 npm distribution).
 _API_HASH = "bce772de103e1cbb118f1b7313916caa81f0e85461b3b6e3531607e7ed75ec85"
@@ -73,8 +76,11 @@ def build_pack_assets(request: BuildRequest) -> BuildResult:
             return {"version": 1, "ok": True, "pack_id": pack_id, "source_digest": request["source_digest"], "artifact_manifest": None}
         if not _relative(entry) or not entry.endswith(".tsx") or not isinstance(manifest, dict):
             return invalid()
-        if not {"id", "version", "label", "apiVersion", "contributions"}.issubset(manifest) or not all(isinstance(manifest[k], str) and manifest[k] for k in ("id", "version", "label")) or type(manifest["apiVersion"]) is not int or manifest["apiVersion"] < 1 or not isinstance(manifest["contributions"], list):
-            return invalid()
+        # The editor's own manifest rules, the ones `packs validate` and `packs add` already applied.
+        from astrid.core.pack.editor_manifest import manifest_problems
+        problems = manifest_problems(manifest)
+        if problems:
+            return _error(pack_id, "invalid_manifest", problems[0], "Fix the extension manifest and add the pack again.")
         source = root / entry
         if not source.is_file() or source.resolve() != source:
             return invalid()

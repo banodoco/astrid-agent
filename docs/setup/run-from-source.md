@@ -53,7 +53,15 @@ export RUNTIME_CHECKOUT=/absolute/path/to/astrid-runtime
 export PYTHONPATH="$ASTRID_CHECKOUT:$RUNTIME_CHECKOUT"
 export DATA=$HOME/astrid-scratch        # disposable; any empty path
 mkdir -p "$DATA"
+```
 
+`PYTHONPATH` is what makes both checkouts importable, and it must be set in
+every terminal — not only the one running the Runtime. Without it the first
+command fails with `ModuleNotFoundError: No module named 'runtime_protocol'`,
+from `astrid.core.pack.cli`, `astrid.services` and `astrid_runtime` alike. Skip
+it only if step 1's `pip install -e` put both packages in your venv.
+
+```sh
 # The Runtime starts the agent's services (the pack host and chat) only from a
 # declaration named in the manifest. Without it the chat panel reports that
 # chat is not running.
@@ -81,6 +89,15 @@ python -m astrid_runtime workspace create --profile astrid \
 python -m astrid_runtime run --profile astrid --data-root "$DATA" \
   --source-manifest "$DATA/source-manifest.json" --hosted-origin off
 ```
+
+Start it with `run`, not `up`. `up` re-executes the Runtime as a detached child
+through `astrid_runtime.custody_broker`, which Python starts with `-I`; an
+isolated interpreter ignores `PYTHONPATH`, so from checkouts alone the child
+cannot import `astrid_runtime`, its custody registration never arrives, and `up`
+answers `Runtime rollback cleanup remains uncertain; support state retained.`
+after a ten-second admission timeout. `up`, `restart` and `down` need step 1's
+install. `run` starts in the foreground in your own interpreter and works either
+way; stop it with Ctrl+C.
 
 `run` stays in the foreground and prints nothing for a while. Its log goes to the
 platform log directory, not to `--data-root`:

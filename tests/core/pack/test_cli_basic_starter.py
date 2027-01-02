@@ -58,3 +58,18 @@ def test_ui_rendering_and_support_only_starters_do_not_force_action_entrypoints(
             assert "normal_entrypoints" not in manifest["agent"]
             errors, _warnings = validate_pack(destination)
             assert errors == []
+
+
+def test_every_panel_starter_file_ships_in_the_wheel() -> None:
+    """`packs new --role ui` reads these files from the installed package, so each must be package data."""
+    import tomllib
+
+    from astrid.core.pack.cli_basic import _PANEL_FILES, _STARTER_UI
+
+    astrid_dir = Path(__file__).resolve().parents[3] / "astrid"
+    config = tomllib.loads((astrid_dir.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    shipped = {path for pattern in config["tool"]["setuptools"]["package-data"]["astrid"] for path in astrid_dir.glob(pattern)}
+
+    templates = {_STARTER_UI / name for name in (*_PANEL_FILES.values(), "readme.md")}
+    assert templates <= shipped
+    assert all(template.is_file() for template in templates)
