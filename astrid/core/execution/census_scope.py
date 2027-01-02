@@ -547,13 +547,20 @@ def _linux_parent_edge(parent: int, parent_birth: str, child: int, child_birth: 
         after = pg.scoped_linux_identity(parent)
     except OSError as exc:
         raise pg.CleanupUncertainError("owned parent/child birth unavailable") from exc
+    if allow_decline and (before is None or after is None
+                          or current is None or current["birth_id"] != child_birth):
+        # Either end simply left (or was replaced) while the bracket was read:
+        # that is the terminal race this observation-only mode exists for, not
+        # an identity change, and proving non-existence proves no live edge.
+        # Nothing is granted here -- the caller still owes independent terminal
+        # proof before any member is admitted, and the strict callers below
+        # (allow_decline=False) keep refusing exactly as before.
+        return False
     if (before is None or after is None
             or before["birth_id"] != parent_birth or after["birth_id"] != parent_birth
             or before["uid"] != after["uid"]
             or (parent_uid is not None and before["uid"] != parent_uid)):
         raise pg.CleanupUncertainError("owned parent or child identity changed after census")
-    if allow_decline and (current is None or current["birth_id"] != child_birth):
-        return False  # Observation only; independent terminal proof is still required.
     if (current is None or (child_uid is not None and current["uid"] != child_uid)
             or current["birth_id"] != child_birth or current["parent_pid"] != parent):
         raise pg.CleanupUncertainError("owned parent or child identity changed after census")

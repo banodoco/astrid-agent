@@ -10570,7 +10570,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 process._astrid_process_birth = process_birth_identity(process.pid)
                 process._astrid_review_launch_nonce = review_nonce
             guards_due = 0.0
-            while _task_scope.poll(process) is None:
+            while not _task_scope.exited(process):
                 if render_scope:
                     observe_tree(process)
                 if review_session:
@@ -10901,7 +10901,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             if remotion_lease is not None:
                 remotion_lease.launched()
             guards_due = 0.0
-            while _task_scope.poll(process) is None:
+            while not _task_scope.exited(process):
                 if render_scope:
                     observe_tree(process)
                 if time.monotonic() >= guards_due:
