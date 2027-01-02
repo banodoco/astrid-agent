@@ -6,12 +6,8 @@ name: CI
 on:
   push:
     branches: [main, release-1, "int/**", "release/*/main"]
-# Plan and fix branches land in release/<N>/main by pull request; their own pushes start nothing. A pull request
-# runs only the cheap subset: fast checks, unit shards 1-4 of 32 (and the unit aggregate), boundary and the engine
-# deps lane. The heavy jobs (windows, darwin, release wheels, shards 5-32) carry
-# `if: github.event_name != 'pull_request'` or narrow the matrix and run on the push.
-# Four 1/32 shards cover the same 1/8 of the suite a single 1/8 shard did, four times
-# faster; a push still runs all 32.
+  # The landing verdict compares all unit IDs with the release push, even
+  # when a test moves between shards. Native jobs and wheels stay push-only.
   pull_request:
     branches: ["release/*/main"]
   workflow_dispatch:
@@ -187,8 +183,7 @@ jobs:
       - name: Import cycles gate
         run: make cycles
 
-      # Root-level TLS tests are outside the PR's single unit shard. Keep the
-      # transport inventory and certificate refusal probes on every PR.
+      # Keep the transport inventory and certificate refusal probes on every PR.
       - name: Check Agent TLS policy and review regressions
         if: ${{ !cancelled() }}
         run: >-
@@ -264,9 +259,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        # A pull request runs the first four of thirty-two shards: the same eighth of the
-        # suite one shard used to carry, on four runners instead of one. A push runs all 32.
-        group: ${{ fromJSON(github.event_name == 'pull_request' && '[1,2,3,4]' || '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]') }}
+        group: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
 
     steps:
       - name: Check out repository
