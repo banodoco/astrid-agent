@@ -139,7 +139,15 @@ def _socket_provider(socket, **record_changes):
         'ports': ports, 'parameters_schema': {'type': 'object', 'additionalProperties': False,
             'properties': {'at': {'type': 'number', 'default': 0.5}}},
         'clocks': {'at': {'clock': 'clip_time', 'kept_policy': 'allow', 'unsampled_policy': 'refuse'}},
-        'footprint': {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0,
+        # OH3-1 makes a contribution that ships raw node code exclusive over the
+        # whole model unless its manifest bounds it with a declared write, so the
+        # fixture declares the wrapper its node installs over the socket it takes
+        # over -- the same shape the admitted ``h3_experiments.timeline_offset``
+        # manifest uses for its ``model`` socket. ``_mask_provider`` clears it
+        # with the node, since that one declares mask claims instead.
+        'footprint': {'writes': [{'surface': f'wrapper:{socket}/fixture_{socket}_apply',
+                                 'mode': 'single', 'scope': 'global'}],
+                      'requirements': [], 'refuses': [], 'cost': 0,
                       'node_classes': [klass]}, 'dependencies': [], 'capabilities': {}, 'actions': [],
         'intent': {'line': 'Inspect a socket fixture', 'choose_when': 'Prove concrete graph bindings.',
                    'gives_up': 'This synthetic fixture has no live execution claim.'},
@@ -240,6 +248,7 @@ def _mask_provider():
     fields = thaw(provider.fields)
     fields.update(lowerings=[], sockets=[], nodes=[], ports={})
     fields['footprint']['node_classes'] = []
+    fields['footprint']['writes'] = []
     for name, interval in [('first', [2, 10]), ('second', [6, 14]), ('audio', [4, 7])]:
         fields['parameters_schema']['properties'][name] = {
             'type': 'array', 'items': {'type': 'integer'}, 'default': interval}
