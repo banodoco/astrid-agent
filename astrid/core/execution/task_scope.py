@@ -303,6 +303,26 @@ def wait(process: subprocess.Popen, timeout: float) -> int:
     return code
 
 
+def reap_exit_result(process: subprocess.Popen, timeout: float = 5.0) -> int | None:
+    """Consume the leader's exit result within ``timeout``, or ``None``.
+
+    A command loop observes a leader's exit through ``exited``, which keeps the
+    scope anchor unreaped so a live group can still be proved against the
+    leader's own zombie. A render scope is launched with retained birth-fenced
+    custody, whose cleanup fences its descendants from the retained birth
+    rather than through that zombie, so its loop holds an unread result for a
+    command that has already exited normally. This bounded wait is the only way
+    left to learn that result; ``None`` means it was still unavailable, and the
+    caller refuses such a command rather than inventing a status.
+    """
+    if process.returncode is not None:
+        return process.returncode
+    try:
+        return wait(process, timeout)
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def _command_of(pid: int) -> str:
     try:
         out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], stdin=subprocess.DEVNULL, capture_output=True,
