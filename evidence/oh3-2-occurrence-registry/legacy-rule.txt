@@ -1,0 +1,7 @@
+# The wire-format rule this card replaces, on both revisions.
+# base 0433af4a6 :
+wire format refuses an asset on a conditioning lowering: fixture.pack.fixture.asset_in: asset input requires a declared model socket parameter
+#   (copied into the base worktree)
+wire format refuses an asset on a conditioning lowering: fixture.pack.fixture.asset_in: asset input requires a declared model socket parameter
+# branch task/151/OH3-2-occurrence-registry:
+wire format refuses an asset on a conditioning lowering: fixture.pack.fixture.asset_in: asset input requires a declared model socket parameter

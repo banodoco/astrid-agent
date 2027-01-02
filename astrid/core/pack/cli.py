@@ -53,6 +53,7 @@ from .cli_basic import (  # noqa: E402, F401
     cmd_new,
     cmd_validate,
 )
+from .cli_draft import _handle_from_node  # noqa: E402, F401
 from .cli_inspect import (  # noqa: E402, F401
     _INSPECT_COMPONENT_MANIFEST_NAMES,
     _find_component_manifest,
@@ -145,6 +146,7 @@ __all__ = [
     "_handle_list",
     "_handle_new",
     "_handle_search",
+    "_handle_from_node",
     "_handle_status",
     "_handle_validate",
     "_inspect_discovered_pack",

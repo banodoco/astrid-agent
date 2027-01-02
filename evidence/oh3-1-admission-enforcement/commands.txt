@@ -1,0 +1,37 @@
+# Plan 151 OH3-1 — one admission module and observed enforcement: exact commands
+#
+# Repository: banodoco/astrid-agent
+# Branch:     task/151/OH3-1
+# Base:       a368effed4e0d49d44730f4874f61520f8b60265 (release/19/plan-151, the
+#             RS1.2/RS1.5/RS1.8 merge) — rebased from cd19cfe55 (its previous base)
+# Scope:      the single admission module, the h3_av.provider adapter, the merged
+#             proof and this bundle only. No release/18/*, no GPU, no project suite.
+
+# 1. Rebase — the consolidation replayed on the RS1-frozen base, in a dedicated
+#    worktree cut from the branch head (never the shared checkout).
+git -C /home/ec2-user/astrid/agent-work/astrid-agent fetch origin release/19/plan-151
+git -C /home/ec2-user/astrid/agent-work/astrid-agent worktree add --detach /tmp/oh31-rb ebe3e70c9
+#    Conflicts resolved keeping both intents: the extraction into
+#    astrid/core/pack/provider_admission.py is this card's, and the merged proof
+#    keeps plan-151's RS1.2/RS1.5/RS1.8 cases and RS1-frozen spellings.
+
+# 2. Focused proof (GREEN).
+bash scripts/worker-env/agent-pytest.sh -q \
+    tests/core/pack/test_admission_enforcement.py \
+    tests/core/pack/test_attention_algebra_fixture.py \
+    tests/core/pack/test_reference_occurrence_registry.py \
+    tests/packs/h3_av/test_provider_contributions.py
+#    -> 218 passed in 7.02s   (see pytest-green.txt)
+
+# 3. Collection proof for the card's own proof module.
+bash scripts/worker-env/agent-pytest.sh -q --collect-only \
+    tests/core/pack/test_admission_enforcement.py
+#    -> 94 tests collected, every id resolves (see collect-only.txt)
+
+# 4. RED, retained as history: stage 1 of this PR reproduced C7 on the pre-RS1
+#    base cd19cfe55, before any product code, in both declaration orders.
+#    -> 16 failed, 2 passed   (see pytest-red.txt)
+
+# Environment: bash scripts/worker-env/agent-pytest.sh wraps <worktree>.env (Python
+# 3.13, pytest, jsonschema, referencing, PyYAML). CPU only; nothing installed into
+# the project, no ComfyUI checkout, no GPU, no rendering.

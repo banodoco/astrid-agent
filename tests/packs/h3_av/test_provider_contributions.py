@@ -6,7 +6,9 @@ import yaml
 
 from astrid.core.extensions.model import parse_contribution, parse_point
 from astrid.packs.h3_av.shared.contributions import (
-    ProviderContribution, assemble_snapshot, thaw,
+    ProviderContribution,
+    assemble_snapshot,
+    thaw,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -140,6 +142,7 @@ def test_cost_at_limit_and_past_limit_uses_job_steps_and_sum():
         admit([over], used_kinds=['fixture.tint'], job_facts={'steps': 2})
     f['capabilities'] = {}
     f['footprint']['cost'] = [1, 1]
+    f['footprint']['writes'][0]['surface'] = 'object_patch:other.tint'
     other = ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, {**f, 'actions': []})
     # A different contributor is outside this parent's aggregate limit.
     assert admit([at, other], used_kinds=['fixture.tint'], selected=[other.id], job_facts={'steps': 2}).document['cost'] == (2.0, 3.0)
@@ -360,9 +363,10 @@ def test_local_fragment_parameter_reference_still_admits_and_checks_values(monke
 
 def test_validator_cannot_retrieve_even_if_reference_keyword_guard_is_bypassed(monkeypatch):
     import urllib.request
-    from astrid.packs.h3_av.shared import contributions
 
-    monkeypatch.setattr(contributions, '_local_schema', lambda *args: None)
+    from astrid.core.pack import provider_admission
+
+    monkeypatch.setattr(provider_admission, '_local_schema', lambda *args: None)
     monkeypatch.setattr(urllib.request, 'urlopen', lambda *a, **k: pytest.fail('validator fetched a schema'))
     provider = fixture(parameters_schema={'$dynamicRef': 'https://example.org/provider-schema.json'})
     with pytest.raises(ValueError) as error:

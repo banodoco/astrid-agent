@@ -1009,6 +1009,11 @@ def _run(request):
         observer.findings.add(f'undeclared runtime hook: {hook}')
     for hook in sorted(hooks - observer.runtime):
         observer.findings.add(f'unobserved runtime hook: {hook}')
+    # The harness's own two sets, compared by name in both directions: what each
+    # adapter installed and what its footprint declared. Admission is not asked
+    # to decide this -- a declaration's reach (a conservative ``weights:*``, the
+    # ``attention`` resource) answers the host's question about a manifest, while
+    # a measurement names the exact surfaces it saw.
     for surface in sorted(observed - declared):
         observer.findings.add(f'undeclared surface: {surface}')
     for surface in sorted(declared - observed):

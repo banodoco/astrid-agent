@@ -1,0 +1,16 @@
+
+==================================== ERRORS ====================================
+____ ERROR collecting tests/core/pack/test_reference_occurrence_registry.py ____
+ImportError while importing test module '/tmp/oh32-red/tests/core/pack/test_reference_occurrence_registry.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/home/ec2-user/.local/share/uv/python/cpython-3.13.18-linux-x86_64-gnu/lib/python3.13/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/core/pack/test_reference_occurrence_registry.py:25: in <module>
+    from astrid.packs.h3_av.shared.references import (
+E   ModuleNotFoundError: No module named 'astrid.packs.h3_av.shared.references'
+=========================== short test summary info ============================
+ERROR tests/core/pack/test_reference_occurrence_registry.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 0.91s

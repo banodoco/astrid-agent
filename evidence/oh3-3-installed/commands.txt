@@ -1,0 +1,46 @@
+# OH3-3 installed/GPU half — exact commands run (2026-12-29)
+# Pins: astrid-agent@e26129bf6efb6562e458385f84fec5c5079556a4 (release/19/plan-151)
+#       Steerable-Motion@8b79396f1f97e237ead7595dcb9d6cdf5d352b1b (release/19/plan-151)
+
+## 0. Branch (cut from e26129bf6)
+cd /home/ec2-user/astrid/agent-work/astrid-agent
+git fetch origin release/19/plan-151:refs/remotes/origin/release/19/plan-151
+git checkout -b task/151/OH3-3-installed e26129bf6efb6562e458385f84fec5c5079556a4
+
+## 1. E07 deletion grep
+grep -rn "optimized_attention_override" astrid/ --include=*.py --include=*.json        # (astrid-agent production)
+grep -rn "optimized_attention_override" subpacks/ramp --include=*.py                  # (Steerable-Motion RAMP subpack)
+grep -rn "patches_replace" subpacks/ramp --include=*.py
+grep -rnE "attn\.forward|\.forward[[:space:]]*=[[:space:]]" subpacks/ramp --include=*.py
+grep -rn "optimized_attention_override[[:space:]]*=" /home/ec2-user/astrid/agent-work/Steerable-Motion --include=*.py
+
+## 1b. E07 focused tests
+cd /home/ec2-user/astrid/agent-work/Steerable-Motion
+/home/ec2-user/work/rs1.3-agent.env/venv/bin/python -m pytest -q -p no:cacheprovider subpacks/ramp/tests/test_ramp_paths.py
+# -> 20 passed
+
+cd /home/ec2-user/astrid/agent-work/astrid-agent
+PYTHONPATH="/home/ec2-user/astrid/agent-work/astrid-agent:/home/ec2-user/work/astrid-runtime" \
+  ASTRID_RUNTIME_CHECKOUT=/home/ec2-user/work/astrid-runtime \
+  ASTRID_RUNTIME_SOURCE_ROOT=/home/ec2-user/work/astrid-runtime \
+  /home/ec2-user/work/rs1.3-agent.env/venv/bin/python -m pytest -q -p no:cacheprovider \
+    tests/packs/h3_av/test_attention_broker.py \
+    tests/packs/h3_av/test_attention_broker_wiring.py \
+    tests/packs/h3_av/test_attention_broker_share_budget.py \
+    tests/packs/h3_av/test_attention_broker_carry_phrase.py \
+    tests/packs/h3_av/test_attention_terms.py \
+    tests/packs/h3_av/test_partitioned_attention.py \
+    tests/packs/h3_av/test_partitioned_ramp_parity.py \
+    tests/packs/h3_av/test_attention_step_partition.py
+# -> 113 passed
+
+## 2. E06 installed-path GPU probe (Modal, L40S)
+~/.local/bin/omp-modal container list                    # pre-flight: 0 active containers
+/home/ec2-user/work/rs1.3-agent.env/venv/bin/python evidence/oh3-3-installed/build.py   # write the probe
+~/.local/bin/omp-modal run evidence/oh3-3-installed/oh3-3-installed-probe.py            # ap-dNBIXHl7HmCeYIExNnIMYT
+
+## 3. Teardown
+~/.local/bin/omp-modal container list                    # post-run: 0 active containers
+~/.local/bin/omp-modal app list -e main --json | jq '.[]|select(.description=="astrid-r19-oh3-3-installed")'
+# -> {"state":"stopped","tasks":"0","created_at":"2026-12-29 22:38:04+00:00","stopped_at":"2026-12-29 22:38:18+00:00"}
+~/.local/bin/omp-modal billing report --for today -r h --json

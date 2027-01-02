@@ -1,0 +1,6 @@
+$ PYTHONPATH=... ASTRID_RUNTIME_CHECKOUT=... /home/ec2-user/work/rs1.3-agent.env/venv/bin/python -m pytest -q -p no:cacheprovider \
+    tests/packs/h3_av/test_attention_broker.py test_attention_broker_wiring.py test_attention_broker_share_budget.py test_attention_broker_carry_phrase.py test_attention_terms.py test_partitioned_attention.py test_partitioned_ramp_parity.py test_attention_step_partition.py   # astrid-agent @ e26129bf6efb6562e458385f84fec5c5079556a4
+
+........................................................................ [ 63%]
+.........................................                                [100%]
+113 passed in 6.53s

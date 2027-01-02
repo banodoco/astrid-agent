@@ -46,6 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
         _handle_status,
         _handle_validate,
     )
+    from .cli_draft import _handle_from_node  # noqa: PLC0415
     from .cli_inspect import _handle_inspect  # noqa: PLC0415
     from .cli_search import _handle_agent_index, _handle_search  # noqa: PLC0415
     from .cli_manage import (  # noqa: PLC0415
@@ -60,6 +61,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     build_add_parser(subparsers)
     build_remove_parser(subparsers)
+
+    from_node_parser = subparsers.add_parser(
+        "from-node",
+        help="Draft an H3 provider manifest (ports, pins, parameters) from an external ComfyUI node.",
+    )
+    from_node_parser.add_argument(
+        "spec", metavar="REPO@COMMIT",
+        help="Node source: repository URL and the full 40-hex commit it was read at.",
+    )
+    from_node_parser.add_argument("class_name", metavar="CLASS", help="ComfyUI node class name.")
+    from_node_parser.add_argument(
+        "--input-types", required=True, dest="input_types", metavar="PATH",
+        help="JSON file with the node's sample INPUT_TYPES (and optional return_types/return_names).",
+    )
+    from_node_parser.add_argument(
+        "--id", dest="pack_id", help="Pack id to draft; defaults to one derived from the repository.",
+    )
+    from_node_parser.add_argument("--out", metavar="PATH", help="Write the manifest here (default: stdout).")
+    from_node_parser.set_defaults(handler=_handle_from_node)
 
     update_parser = subparsers.add_parser(
         "update", help="Update a selected dependency group after reviewing the exact staged changes."

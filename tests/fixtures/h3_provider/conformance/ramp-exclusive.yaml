@@ -1,0 +1,15 @@
+# The deliberately conflicting third pack: block 12, claimed exclusively,
+# which the phrase-pull pack already reached.
+id: acme.ramp
+sockets: []
+nodes: []
+ports: {}
+parameters_schema: {type: object, additionalProperties: false, properties: {}}
+clocks: {}
+dependencies: []
+capabilities: {}
+actions: []
+templates: [acme.ramp-example]
+skill_section: docs/tier1.md
+intent: {line: Replace one block outright., choose_when: One screen of YAML., gives_up: No quality claim.}
+footprint: {writes: [{surface: 'patch_replace:dit/double_block/12', mode: exclusive}], requirements: [], refuses: [], cost: 1}
