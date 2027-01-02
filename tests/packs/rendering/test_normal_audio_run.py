@@ -30,6 +30,7 @@ from astrid.packs.rendering.rendering.renderers.remotion import run as remotion
 from astrid.packs.rendering.rendering.renderers.remotion.normal_audio import (
     prepare_normal_audio_sources,
 )
+from tests.helpers.remotion_runtime import configure_remotion_runtime, remotion_install_problems
 
 
 def _profile(fps_rational=(30000, 1001)):
@@ -142,6 +143,11 @@ def normal_scene(request):
 
 @pytest.fixture(params=["full", "window", "layer"])
 def normal_run(tmp_path, monkeypatch, request, normal_profile, normal_scene):
+    problems = remotion_install_problems()
+    if problems:
+        pytest.fail("the normal-audio reference check needs the provisioned Remotion install (run `make remotion-install`): "
+                    + "; ".join(problems), pytrace=False)
+    configure_remotion_runtime(monkeypatch)
     monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
     monkeypatch.delenv("ASTRID_PROGRESS_PATH", raising=False)
     monkeypatch.setenv("ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES", "0")
@@ -247,6 +253,7 @@ def normal_run(tmp_path, monkeypatch, request, normal_profile, normal_scene):
     assert not (tmp_path / ".remotion-props.json").exists()
 
 
+@pytest.mark.remotion
 @pytest.mark.parametrize("normal_profile", [(30, 1), (30000, 1001)], indirect=True)
 @pytest.mark.parametrize("normal_scene", ["compiled"], indirect=True)
 def test_normal_serialized_root_clock_and_single_scalar_gain(normal_run):
@@ -315,6 +322,7 @@ assert.deepEqual(readFileSync(path), Buffer.from(audioEnvelopeWav(channels, 3000
     assert all(not path.exists() for path in state.paths)
 
 
+@pytest.mark.remotion
 @pytest.mark.parametrize("error", [RuntimeError("consumer failed"), KeyboardInterrupt(), subprocess.TimeoutExpired("consumer", 1)])
 def test_normal_consumer_failure_cancel_and_timeout_release_attempt(normal_run, error):
     def fail():
@@ -327,6 +335,7 @@ def test_normal_consumer_failure_cancel_and_timeout_release_attempt(normal_run, 
     assert all(not path.exists() for path in normal_run.paths)
 
 
+@pytest.mark.remotion
 def test_normal_pcm_error_never_launches_consumer(normal_run):
     raw = json.loads(normal_run.timeline_path.read_text())
     raw["clips"][1]["params"]["fadeInCurve"] = "unknown"
@@ -340,6 +349,7 @@ def test_normal_pcm_error_never_launches_consumer(normal_run):
     assert normal_run.events == ["server-enter", "server-exit"]
 
 
+@pytest.mark.remotion
 def test_normal_source_digest_error_never_prepares_or_launches(normal_run):
     original = normal_run.registry.read_bytes()
     raw = json.loads(original)
@@ -353,6 +363,7 @@ def test_normal_source_digest_error_never_prepares_or_launches(normal_run):
     assert normal_run.events == []
 
 
+@pytest.mark.remotion
 def test_normal_native_decode_error_releases_attempt_before_consumer(normal_run):
     original = normal_run.registry.read_bytes()
     raw = json.loads(original)
@@ -368,6 +379,7 @@ def test_normal_native_decode_error_releases_attempt_before_consumer(normal_run)
     assert normal_run.events == ["server-enter", "server-exit"]
 
 
+@pytest.mark.remotion
 def test_shared_threejs_executor_keeps_its_existing_source_path(normal_run, monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("Three.js sliced source ownership is outside normal PCM activation")
@@ -378,6 +390,7 @@ def test_shared_threejs_executor_keeps_its_existing_source_path(normal_run, monk
     assert normal_run.events == ["server-enter", "consume", "server-exit"]
 
 
+@pytest.mark.remotion
 @pytest.mark.parametrize("failure", [False, True])
 def test_read_only_root_context_holds_normal_pcm_until_query_exits(normal_run, tmp_path, failure):
     state = normal_run
