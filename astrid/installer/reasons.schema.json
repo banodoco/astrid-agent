@@ -33,6 +33,7 @@
           "self-update-too-old",
           "source-checkout",
           "unsupported-service-manager",
+          "update-deferred",
           "windows-upgrade-unsupported"
         ]
       },

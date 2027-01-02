@@ -272,7 +272,6 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
     from astrid.core.foundation.paths import REPO_ROOT
     from astrid.sdk.execution_receipt import NOT_FETCHED, RESET_FAILED, SETTLED
 
-
     from . import phase_timing
     from .machine_run import MachineRunCancelled, run_on_machine
 

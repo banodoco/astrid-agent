@@ -18,6 +18,7 @@ import os
 import platform
 import socket
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -241,6 +242,31 @@ def _patch_socket(originals: Mapping[tuple[Any, str], Any]) -> None:
     socket.socket.connect = connect  # type: ignore[method-assign]
     socket.socket.connect_ex = connect_ex  # type: ignore[method-assign]
     socket.socket.sendto = sendto  # type: ignore[method-assign]
+
+
+def _patch_proactor(originals: MutableMapping[tuple[Any, str], Any], proactor_cls: Any = None) -> None:
+    """Check asyncio's Windows overlapped connects, which bypass ``socket.connect``.
+
+    ``ProactorEventLoop`` (the Windows default) connects through
+    ``IocpProactor.connect`` (ConnectEx/WSAConnect), so the socket patch above
+    never sees those connections.  The check mirrors ``socket.socket.connect``.
+    """
+    if proactor_cls is None:
+        if sys.platform != "win32":
+            return
+        # ``IocpProactor`` lives only in the Windows asyncio module, which mypy
+        # does not expose under the pinned non-Windows platform.
+        import asyncio.windows_events as _windows_events
+        proactor_cls = getattr(_windows_events, "IocpProactor")
+
+    original = proactor_cls.connect
+    originals[(proactor_cls, "connect")] = original
+
+    def connect(self: Any, conn: socket.socket, address: Any):
+        _check("tcp" if conn.type & socket.SOCK_STREAM else "udp", address)
+        return original(self, conn, address)
+
+    proactor_cls.connect = connect  # type: ignore[method-assign]
 
 
 def _patch_redirects(originals: Mapping[tuple[Any, str], Any]) -> None:
@@ -485,6 +511,7 @@ def install(policy: Mapping[str, Any], evidence_path: str | Path, *, admission: 
     _ADMISSION = dict(admission or {})
     originals: dict[tuple[Any, str], Any] = {}
     _patch_socket(originals)
+    _patch_proactor(originals)
     _patch_redirects(originals)
     _patch_native_descendants(originals)
     _broker_handshake()

@@ -400,7 +400,10 @@ def _process_start_identity(pid):
 
 def test_selected_observer_executes_original_facts_at_each_call_with_owned_pinned_helpers(tmp_path, monkeypatch):
     adapter, module, pins, calls, values, original = selected_observation_case(tmp_path, monkeypatch)
-    monkeypatch.setattr(adapter.sys, "platform", "linux")
+    # Model the existing generic non-Linux/non-Darwin pinned-helper branch.
+    # This is not a FreeBSD qualification; every original helper assertion
+    # below still executes against the real selected-function boundary.
+    monkeypatch.setattr(adapter.sys, "platform", "freebsd")
     observer = adapter.SelectedSourceObserver(module, pins)
     assert observer.observe("current_source_revision") == "actual-revision"
     values["git"] = "changed-revision"
@@ -410,6 +413,87 @@ def test_selected_observer_executes_original_facts_at_each_call_with_owned_pinne
     assert [args[0] for args, _ in calls] == [pins["helpers"]["git"]["path"]] * 3 + [pins["helpers"]["ps"]["path"]]
     assert calls[2][1]["timeout"] == 60 and calls[0][1]["cwd"] == tmp_path.resolve()
     assert module.subprocess is original
+
+
+@pytest.fixture
+def selected_linux_observation_case(tmp_path, monkeypatch):
+    from runtime_protocol import linux_process_binding as provider
+
+    adapter, module, pins, calls, values, original = selected_observation_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(adapter.sys, "platform", "linux")
+    proc = tmp_path / "proc"
+    folder = proc / "321"
+    folder.mkdir(parents=True)
+    # Execute the real Runtime registry reader, isolated from the host.
+    monkeypatch.setattr(provider, "_proc_root", lambda: proc)
+    (folder / "status").write_text("Uid:\t501\t501\t501\t501\n")
+
+    def write(ticks="1234", state="S"):
+        fields = [state, "1", "321", "321"] + ["0"] * 15 + [ticks]
+        (folder / "stat").write_text("321 (selected child) " + " ".join(fields))
+
+    write()
+    return adapter, module, pins, calls, values, original, folder, write
+
+
+def test_selected_observer_reads_linux_registry_at_each_call_without_ps(selected_linux_observation_case):
+    adapter, module, pins, calls, values, original, folder, write = selected_linux_observation_case
+    observer = adapter.SelectedSourceObserver(module, pins)
+    assert observer.observe("current_source_revision") == "actual-revision"
+    values["git"] = "changed-revision"
+    assert observer.observe("current_source_revision") == "changed-revision"
+    assert observer.observe("current_source_content_digest") == values["digest"]
+    assert observer.observe("_process_start_identity", 321) == "1234"
+    write("9999")
+    assert observer.observe("_process_start_identity", 321) == "9999"
+    write("9999", state="Z")
+    assert observer.observe("_process_start_identity", 321) is None
+    write("9999")
+    (folder / "status").write_text("Uid: unknown\n")
+    with pytest.raises(EngineAdapterError, match="registry birth observation unavailable"):
+        observer.observe("_process_start_identity", 321)
+    (folder / "status").unlink()
+    (folder / "stat").unlink()
+    folder.rmdir()
+    assert observer.observe("_process_start_identity", 321) is None
+    assert [args[0] for args, _ in calls] == [pins["helpers"]["git"]["path"]] * 3
+    assert calls[2][1]["timeout"] == 60 and calls[0][1]["cwd"] == folder.parent.parent.resolve()
+    assert module.subprocess is original
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+@pytest.mark.parametrize("changed", ["source", "git", "ps"])
+def test_selected_linux_registry_reader_revalidates_source_and_helper_pins(
+    selected_linux_observation_case, monkeypatch, phase, changed,
+):
+    from pathlib import Path
+    from runtime_protocol import process_binding
+
+    adapter, module, pins, calls, _, original, _, _ = selected_linux_observation_case
+    observer = adapter.SelectedSourceObserver(module, pins)
+    real_reader = process_binding.birth_ticks
+    reads = []
+    pin = pins["sources"]["runtime.session"] if changed == "source" else pins["helpers"][changed]
+
+    def drift():
+        path = Path(pin["path"])
+        path.write_bytes(path.read_bytes() + b"\n# changed after pin\n")
+
+    def read(pid):
+        reads.append(pid)
+        result = real_reader(pid)
+        assert result == "1234"
+        if phase == "after":
+            drift()
+        return result
+
+    monkeypatch.setattr(process_binding, "birth_ticks", read)
+    if phase == "before":
+        drift()
+    with pytest.raises(EngineAdapterError, match="selected observation"):
+        observer.observe("_process_start_identity", 321)
+    assert reads == ([321] if phase == "after" else [])
+    assert calls == [] and module.subprocess is original
 
 
 @pytest.mark.parametrize("change", ["root", "source", "commands", "utility", "function", "helper", "extra", "resolver"])

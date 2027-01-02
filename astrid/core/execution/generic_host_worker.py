@@ -88,9 +88,32 @@ def captured_pack_command(selected, argv: list[str]) -> str:
     """Encode a Runtime-selected Python command for the one ``--pack-command`` route."""
     from astrid.core.pack.identity import pack_digest
 
+    # The same canonical identity the importer re-checks: a non-canonical
+    # selection root still names its pack, never its path's last segment.
     root, pack_id = _selected_pack_identity(selected)
-    return json.dumps({"pack_id": pack_id, "root": str(root),
-                       "source_digest": pack_digest(root), "argv": list(argv)})
+    control: dict[str, Any] = {"pack_id": pack_id, "root": str(root),
+                               "source_digest": pack_digest(root), "argv": list(argv)}
+    if "snapshot_root" in selected:
+        # The private descriptor binds this copy to its installed owner. Carry
+        # that relationship to the existing digest/custody-checked importer.
+        entry = {"root": str(root), "source_digest": control["source_digest"]}
+        control["map"] = {pack_id: entry}
+        control["verified_relocations"] = {
+            pack_id: {"original_root": str(Path(selected["source"]["root"]).resolve()), **entry}}
+    return json.dumps(control)
+
+
+def external_pack_command(channel, argv: list[str]) -> str:
+    """Encode the descriptor the worker inherits for a folder executor's command.
+
+    A folder executor's source_root names its executor directory, not the pack
+    selected by Runtime, so the very descriptor inherited by the worker is
+    encoded, including any verified relocation. The channel is rewound for
+    the worker; the caller closes it when encoding fails.
+    """
+    control = captured_pack_command(json.load(channel), argv)
+    channel.seek(0)
+    return control
 
 
 def _captured_pack_relocation(record, pack_id: str, pack_root: Path, digest: str):

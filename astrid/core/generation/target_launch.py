@@ -8,7 +8,7 @@ the process alone and returns manual-start guidance, never inferred readiness.
 
 Direct Python/main.py launches are supported. Desktop/Pinokio wrappers without
 an independently observable exact child command require manual start. The
-default observer uses Linux procfs without helper processes or Runtime imports;
+default observer uses Linux procfs without helper processes, using Runtime birth observations;
 other platforms can supply the same read-only observer interface or fail closed.
 """
 from __future__ import annotations
@@ -28,6 +28,10 @@ from typing import Protocol
 from .backends.comfy_target import ComfyTarget, ComfyTargetClient, validate_attached_url
 from .preflight import readiness_envelope
 from .targets import TargetRecord, TargetSelection
+
+from astrid.core.execution.process_group import (
+    LinuxIdentityScopeUnavailable as LinuxIdentityScopeUnavailable,
+)
 
 
 class LaunchVerificationError(ValueError):
@@ -131,13 +135,13 @@ class ProcLaunchObserver:
         return value
 
     def _birth(self, folder):
-        fields = self._read(folder / "stat").decode().rsplit(")", 1)[1].split()
-        if fields[0] in {"Z", "X"}:
+        from astrid.core.execution.process_group import scoped_linux_identity
+
+        identity = scoped_linux_identity(int(folder.name))
+        if identity is None:
             return None
-        boot = self._read("/proc/sys/kernel/random/boot_id").decode().strip()
-        if not boot or not fields[19].isdigit():
-            raise LaunchVerificationError("process birth is unknown")
-        return boot + ":" + fields[19]
+        birth = identity["birth_id"]
+        return birth
 
     def process(self, pid, *, deadline):
         self._check(deadline)
@@ -189,11 +193,20 @@ class ProcLaunchObserver:
             if not folder.name.isdigit():
                 continue
             try:
+                entries = tuple((folder / "fd").iterdir())
+            except (FileNotFoundError, PermissionError):
+                # A pid whose descriptor table cannot be read cannot be a proven
+                # owner of this port, so it is skipped before any birth scope is
+                # demanded of it (another uid's process, ``/proc/1``, a pid that
+                # vanished mid-scan). Fail-closed is untouched: an unaccounted
+                # listening inode still trips ``found != inodes`` below.
+                continue
+            try:
                 before = self.process(int(folder.name), deadline=deadline)
                 if before is None:
                     continue
                 owned = set()
-                for fd_index, fd in enumerate((folder / "fd").iterdir()):
+                for fd_index, fd in enumerate(entries):
                     self._check(deadline)
                     if fd_index > 65536:
                         raise LaunchVerificationError("descriptor scan exceeds its bound")
@@ -210,6 +223,16 @@ class ProcLaunchObserver:
                     found.update(owned)
                     owners.append(before)
             except (FileNotFoundError, PermissionError):
+                # A row this observer cannot fully describe is not a proven
+                # owner of this port. Skipping it never weakens the answer: the
+                # ``found != inodes`` check below still refuses whenever any
+                # listening inode is unaccounted for.
+                continue
+            except LinuxIdentityScopeUnavailable:
+                # A live row whose namespace or ownership this host is denied
+                # cannot be attributed to this endpoint. Skipping it never
+                # proves the port unowned: the coverage check below still
+                # refuses when no attributed owner carries every inode.
                 continue
         if found != inodes or not owners:
             raise LaunchVerificationError("listener ownership is unknown")
@@ -389,6 +412,10 @@ def launch_target(target: TargetRecord | TargetSelection, *, consent=(),
         _revalidate(plan, record)
         if plan.previous_process:
             pid, birth = plan.previous_process
+            if isinstance(observer, ProcLaunchObserver):
+                from astrid.core.execution.process_group import linux_birth_scope
+                if linux_birth_scope(birth) is None:
+                    raise LaunchVerificationError("recorded process birth is legacy or unscoped")
             process = observer.process(pid, deadline=deadline)
             if process is not None:
                 if process.birth_id != birth:

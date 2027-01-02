@@ -4360,8 +4360,13 @@ def test_selected_host_fact_rejects_unbound_request_before_any_helper(change):
 
 
 @pytest.mark.parametrize("change", ["unknown-pid", "bool-pid", "different-birth", "changed-token", "changed-source"])
-def test_selected_host_fact_rejects_unknown_or_changed_retained_fact(change):
+def test_selected_host_fact_rejects_unknown_or_changed_retained_fact(change, monkeypatch):
     graph, frame, actor, calls, values, target, _ = _selected_source_fact_graph()
+    # The Linux bracket re-reads the retained listener's full birth around the
+    # helper; model it at the fixture's synthetic incarnation, not a real pid 202.
+    from astrid.core.execution import process_group
+    monkeypatch.setattr(process_group, "scoped_linux_identity",
+                        lambda pid: {"pid": pid, "birth_id": "listener-birth"} if pid == 202 else None)
     frame.update(fact="_process_start_identity", pid=202)
     if change == "unknown-pid": frame["pid"] = 203
     elif change == "bool-pid": frame["pid"] = True

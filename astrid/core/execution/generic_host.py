@@ -57,9 +57,19 @@ from runtime_protocol import platform
 from runtime_protocol.dirfd import filesystem as filesystem
 from runtime_protocol.errors import ConflictError
 
+from astrid.core.execution import (
+    attempt_reclaim,
+    managed_step_support,
+    measured_hivemind_custody,
+    rented_render,
+    retained_scratch,
+)
 from astrid.core.execution import execution_contract_helpers as _contract_helpers
 from astrid.core.execution import machine_host_custody as _machine_host_custody
 from astrid.core.execution import optional_packages as _optional_packages
+from astrid.core.execution import (
+    terminal_publication as _terminal_publication,
+)
 from astrid.core.execution.execution_contract_helpers import (
     _admitted_spec_envelope,
     _assert_verified_placement_binding,
@@ -69,12 +79,18 @@ from astrid.core.execution.generation_session import (
     GenerationSessionMixin,
     RuntimeTaskWaitMixin,
     _ManagedGenerationChildAdapter,
+)
+from astrid.core.execution.generation_session import (
     _generation_job_frame as _generation_job_frame,
 )
+from astrid.core.execution.generic_host_worker import external_pack_command, pack_command_control
+from astrid.core.execution.host_attempt_inputs import captured_command_env, spill_host_values
 from astrid.core.execution.host_errors import HostError
 from astrid.core.execution.host_matrix import load_matrix as _load_host_matrix
 from astrid.core.execution.host_pack_admission import (
     capture_render_packs as _capture_render_packs,
+)
+from astrid.core.execution.host_pack_admission import (
     selected_pack_map as _admission_selected_pack_map,
 )
 from astrid.core.execution.host_render_support import (
@@ -97,19 +113,14 @@ from astrid.core.execution.platform_helpers import (
     owned_by_current_user,
     process_control_support,
 )
-from astrid.core.execution import (
-    attempt_reclaim,
-    managed_step_support,
-    measured_hivemind_custody,
-    rented_render,
-    retained_scratch,
-    terminal_publication as _terminal_publication,
-)
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
 from astrid.core.execution.storage_envelope import (
     StorageEnvelopeError,
     assert_free_disk_floor,
     task_executed_remotely,
+)
+from astrid.core.execution.vibecomfy_engine_adapter import (
+    selected_birth_matches as _selected_birth_matches,
 )
 from astrid.core.execution.worker_admission import (
     _capability_digest,
@@ -258,6 +269,7 @@ from astrid.core.execution.process_group import (
     CLEANUP_LATCH_NAME,
     CleanupUncertainError,
     _process_snapshot,
+    _record_launch_ancestors,
     observe_tree,
     popen_owned_group,
     terminate_tree,
@@ -10208,7 +10220,6 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
         if command is None:
             raise HostError(f"capability {record.id!r} has no dispatchable command")
         pack_root = Path(str(record.definition.metadata.get("pack_root") or record.source_root)).resolve()
-        from .generic_host_worker import pack_command_control
         selected_command = _is_selected_command(record)
         if selected_command:
             from astrid.core.pack.imports import pack_command_args
@@ -10262,34 +10273,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
         )
         # Serialize the final host-owned mapping after binding, because the
         # binder may derive materialized objects from managed registries.
-        materialized_objects = values.get("materialized_objects")
-        if isinstance(materialized_objects, Mapping):
-            materialized_path = (attempt / "inputs" / "materialized-objects.json").resolve()
-            materialized_path.parent.mkdir(parents=True, exist_ok=True)
-            materialized_path.write_text(
-                json.dumps(materialized_objects, sort_keys=True, separators=(",", ":")),
-                encoding="utf-8",
-            )
-            values["materialized_objects"] = str(materialized_path)
-        filmstrip_authority = values.get("filmstrip_authority")
-        if isinstance(filmstrip_authority, str) and len(filmstrip_authority) > 8192:
-            authority_path = (attempt / "inputs" / "filmstrip-authority.json").resolve()
-            authority_path.parent.mkdir(parents=True, exist_ok=True)
-            authority_path.write_text(filmstrip_authority, encoding="utf-8")
-            values["filmstrip_authority"] = str(authority_path)
-        timeline_authority = values.get("timeline_authority")
-        if isinstance(timeline_authority, Mapping) or (
-            isinstance(timeline_authority, str) and len(timeline_authority) > 8192
-        ):
-            authority_path = (attempt / "inputs" / "timeline-authority.json").resolve()
-            authority_path.parent.mkdir(parents=True, exist_ok=True)
-            authority_path.write_text(
-                json.dumps(timeline_authority, sort_keys=True, separators=(",", ":"))
-                if isinstance(timeline_authority, Mapping)
-                else timeline_authority,
-                encoding="utf-8",
-            )
-            values["timeline_authority"] = str(authority_path)
+        spill_host_values(values, attempt)
         for output in record.definition.outputs:
             if output.name == "video" and "output_name" not in values:
                 values["output_name"] = "hype.mp4"
@@ -10416,6 +10400,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 flags = ["-X", "utf8", *flags]
             argv = [sys.executable, *flags, "-m", "astrid.core.execution.generic_host_worker",
                     "--child-command", str(inherited_fds[0]), json.dumps(arguments)]
+        captured_command_env(record, env)
         source_channel = _runtime_external_sources.descriptor(record) if _runtime_external_sources is not None else None
         if source_channel is not None:
             if Path(argv[0]).resolve() != Path(sys.executable).resolve():
@@ -10423,8 +10408,13 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 raise HostError("captured external commands require the admitted Python interpreter")
             inherited_fds += (source_channel.fileno(),)
             if child_bridge is None:
-                argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker", "--pack-command",
-                        json.dumps(name_child_capture_area(env, pack_command_control(record, pack_root, argv[1:])))]
+                control = None
+                try:
+                    control = external_pack_command(source_channel, argv[1:])
+                finally:
+                    if control is None:  # a half-read descriptor is never handed to the worker
+                        source_channel.close()
+                argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker", "--pack-command", control]
             worker_index = argv.index("astrid.core.execution.generic_host_worker") + 1
             argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
             # The descriptor proves Runtime selection/custody; execution reads raw source.
@@ -10580,7 +10570,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 process._astrid_process_birth = process_birth_identity(process.pid)
                 process._astrid_review_launch_nonce = review_nonce
             guards_due = 0.0
-            while _task_scope.poll(process) is None:
+            while not _task_scope.exited(process):
                 if render_scope:
                     observe_tree(process)
                 if review_session:
@@ -10623,10 +10613,9 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             if cancelled is not None and cancelled():
                 raise HostCancelled(f"capability {record.id!r} cancelled")
             returncode = process.returncode
-            process_id = process.pid
-            if render_scope and (type(returncode) is not int
-                                 or (hasattr(process, "wait") and process.wait(timeout=0) != returncode)):
+            if render_scope and (returncode := _task_scope.reap_exit_result(process)) is None:
                 raise HostError("render command lacks its original process exit result")
+            process_id = process.pid
             if returncode != 0:
                 detail = self._scrub_secret_text((stderr or stdout).strip(), secrets)
                 raise HostError(f"capability {record.id!r} exited {returncode}: {detail}")
@@ -10911,7 +10900,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             if remotion_lease is not None:
                 remotion_lease.launched()
             guards_due = 0.0
-            while _task_scope.poll(process) is None:
+            while not _task_scope.exited(process):
                 if render_scope:
                     observe_tree(process)
                 if time.monotonic() >= guards_due:
@@ -16408,7 +16397,11 @@ class LocalExecutionPreparation:
         peer = self._retained_relay_actor
         verified = peer.verify() if peer is not None else {}
         if peer is None or any(verified.get(k) != request["runtime_owner"].get(k) for k in ("pid", "uid", "birth_id")):
-            raise HostError("host-only preparation is not from original Runtime peer")
+            gate = ("retained peer is unavailable" if peer is None else
+                    "different fields: " + ", ".join(k for k in ("pid", "uid", "birth_id")
+                       if verified.get(k) != request["runtime_owner"].get(k)))
+            raise HostError("host-only preparation is not from original Runtime peer; peer identity gate: " + gate + ". Restart Runtime and start a fresh host.")
+
         for name in ("profile_digest", "release_digest", "session_config_digest", "host_artifact_digest"):
             if not isinstance(profile[name], str) or not _ACTIVATION_DIGEST.fullmatch(profile[name]):
                 raise HostError("host-only selected artifact identity is invalid")
@@ -16424,9 +16417,9 @@ class LocalExecutionPreparation:
             stamped_boot_hash = load_boot_manifest_hash(boot, support_root=profile["support_root"])
             selected_boot_hash = normalize_sha256_digest(launch["boot_manifest_hash"], label="host-only boot pin")
         except (OSError, RuntimeError) as exc:
-            raise HostError("host-only boot input differs") from exc
+            raise HostError("host-only boot input differs: boot manifest or selected stamp could not be verified. Rebuild the boot manifest and reselect the profile.") from exc
         if normalize_sha256_digest(stamped_boot_hash) != selected_boot_hash:
-            raise HostError("host-only boot input differs")
+            raise HostError("host-only boot input differs: boot manifest stamp does not match the selected stamp. Rebuild the boot manifest and reselect the profile.")
         # The existing verified import launcher has already bound the full
         # installed closure before executing this module. Recheck the selected
         # source closure and private profile rather than accepting a ready claim.
@@ -16435,7 +16428,7 @@ class LocalExecutionPreparation:
         if (not isinstance(protocol, Mapping) or set(protocol) != {"version", "module", "source_closure_digest"}
                 or protocol["version"] != CURRENT_ROLES_VERSION or protocol["module"] != "astrid.core.execution.generic_host"
                 or protocol["source_closure_digest"] != closure):
-            raise HostError("host-only admitted import closure differs")
+            raise HostError("host-only admitted import closure differs: host protocol or measured source closure does not match the selected profile. Repair the installed pair and reselect the profile.")
         scope = Path(str(request["custody_scope"]))
         if not scope.is_absolute() or scope.is_symlink() or not self._acquire_handoff_journal(scope):
             raise CleanupUncertainError("host-only custody scope is unresolved")
@@ -16905,14 +16898,16 @@ class LocalExecutionPreparation:
         def serve():
             from astrid.core.execution import custody_broker as custody_module
             control = socket.socket(fileno=descriptor)
+            actor = None
             try:
                 # This is the retained Runtime relay -> host channel. It does
                 # not authenticate B; it pins the real relay peer so protected
                 # relay designation/transition evidence can be checked later.
-                self._retained_relay_actor = custody_module.AuthenticatedCleanupActor.private_peer(control)
+                actor = custody_module.AuthenticatedCleanupActor.private_peer(control)
+                self._retained_relay_actor = actor
                 while True:
                     frame = _read_activation_frame(control, limit=1024 * 1024)
-                    custody_module.verify_control_peer(self._retained_relay_actor, frame)
+                    custody_module.verify_control_peer(actor, frame)
                     if frame.get("command") == "abort_local_execution":
                         # Every cleanup protocol owns the CLI exit barrier,
                         # including native cleanup before a claim host exists.
@@ -16947,25 +16942,23 @@ class LocalExecutionPreparation:
             except BaseException as exc:
                 self.control_error = exc
             finally:
-                self.control_error = custody_module.release_control_peer(self._retained_relay_actor,
-                                                                         self.control_error)
-                control.close()
+                try:
+                    if actor is not None and sys.platform.startswith("linux"):
+                        actor.close()
+                # Every BaseException subclass, enumerated so the catch is explicit.
+                except (Exception, KeyboardInterrupt, SystemExit, GeneratorExit) as exc:
+                    if self.control_error is None:
+                        self.control_error = exc
+                    else:
+                        self.control_error.add_note(f"native peer close also failed: {exc}")
+                finally:
+                    control.close()
         thread = threading.Thread(target=serve, name="astrid-host-control", daemon=True)
         thread.start()
         return thread
 
     def wait_for_shutdown_cleanup(self) -> None:
         self._control_cleanup_done.wait()
-
-
-
-def _selected_birth_matches(observed: Any, retained: Any) -> bool:
-    """Compare the selected Vibe representation to the same retained birth."""
-    if not isinstance(observed, str) or not observed or not isinstance(retained, str) or not retained:
-        return False
-    if observed == retained:
-        return True
-    return sys.platform == "darwin" and retained.startswith("ps-lstart:") and observed == retained[len("ps-lstart:"):]
 
 
 class _NativeEngineGraph:
@@ -17046,6 +17039,8 @@ class _NativeEngineGraph:
         argv = [profile["engine_executable"], str(adapter_path), json.dumps(payload, sort_keys=True, separators=(",", ":"))]
         env = {key: value for key, value in filesystem.environ.items() if key in {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "PYTHONPATH", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "COMFYUI_PATH"}}
         env.update(self.engine.child_environment(argv, start_new_session=True))
+        # Before the tree exists no orphan of it can exist: record who can adopt one.
+        launch_ancestors = _record_launch_ancestors()
         with (root / "daemon.log").open("xb") as log:
             self._engine_spawn_started = True
             self.process = platform.spawn_tree(
@@ -17054,6 +17049,7 @@ class _NativeEngineGraph:
                 stdout=subprocess.DEVNULL, stderr=log, close_fds=True,
             )
         self.process._astrid_custody = self.custody
+        self.process._astrid_launch_ancestors = launch_ancestors
         self.process._astrid_process_group_id = self.process.pid
         self.custody._launch_broker = self.engine
         self.custody.bind_launch(self.process)
@@ -17180,7 +17176,7 @@ class _NativeEngineGraph:
                 retained = self.listener.role_authority.reference()["target"]
             if retained is None or retained.get("pid") != pid or not isinstance(retained.get("birth_id"), str):
                 raise HostError("selected process observation differs from admitted custody")
-        value = self._source_observer.observe(fact, pid)
+        value = adapter.observe_retained_source_fact(self._source_observer, fact, pid, retained, HostError)
         if (actor.verify() != identity or self.engine.role_authority.reference()["target"] != target
                 or (retained is not None and not _selected_birth_matches(value, retained["birth_id"]))):
             raise HostError("selected source observation changed its retained incarnation")
@@ -17271,6 +17267,8 @@ class _NativeEngineGraph:
         marker = json.loads((root / "launch.json").read_text(encoding="utf-8"))
         launch = self.profile["engine_launch"]
         listener_identity = default_process_identity(listener_pid)
+        from astrid.core.execution.vibecomfy_engine_adapter import verify_registry_parent
+        verify_registry_parent(self.process, listener_pid, self.custody._handles[listener_pid][0])
         if (data["pid"] != str(self.process.pid) or data["comfy_pid"] != str(listener_pid)
                 or data["url"] != self.profile["engine_endpoint"] or marker.get("launch_token") != nonce
                 or marker.get("pid") != self.process.pid or marker.get("url") != data["url"]
@@ -17285,6 +17283,7 @@ class _NativeEngineGraph:
             observation = subprocess.run(["lsof", *(["-O"] if sys.platform == "darwin" else []), "-nP", "-a", "-p", str(listener_pid), "-iTCP:" + str(endpoint.port), "-sTCP:LISTEN"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False)
             if observation.returncode != 0 or f":{endpoint.port} (LISTEN)" not in observation.stdout:
                 raise HostError("selected listener socket ownership is uncertain")
+        verify_registry_parent(self.process, listener_pid, self.custody._handles[listener_pid][0])
         for broker in (self.engine, self.listener):
             if broker.state == "sealed":
                 broker.bind_ready_token(expected_pid=int(broker.registration["pid"]), expected_identity=broker.registration["identity"])

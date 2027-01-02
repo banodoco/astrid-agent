@@ -24,8 +24,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from . import attestation as _attestation
-from .failure_receipt import checkpoint_refusal, verification_observation
 from .failure_reason import installation_reason
+from .failure_receipt import checkpoint_refusal, verification_observation
 
 #: The modules that verify a money fact. A job-path module may not import or call
 #: one of them: the control plane verifies, and the job reads the result.
@@ -289,8 +289,8 @@ def acknowledge_job(owner: Any, placement: Any, run: Any,
 
     from .machine import CustodyChanged, InstallationUnverified, MachineError
     from .remote_placement import RemotePlacementError
-    from .worker_preparation import AcquisitionUnresolvedError
     from .worker_owner import RunPodWorkerOwnerError
+    from .worker_preparation import AcquisitionUnresolvedError
 
     state = run.lease.state
     with owner.lock:
@@ -412,8 +412,7 @@ def reset(machine: Any, lease: Any, *, verify_deadline: float | None = None,
     import shlex
     import uuid
 
-    from .machine import RESET_SECONDS, POLL_SECONDS, MachineError, parse_reset
-    from .machine import reset_command
+    from .machine import POLL_SECONDS, RESET_SECONDS, MachineError, parse_reset, reset_command
 
     ops = lease.claim.ops
     owner = machine._require().lease_owner

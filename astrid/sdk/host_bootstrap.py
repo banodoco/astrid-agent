@@ -133,6 +133,12 @@ def _host_pid_alive(pid: Any) -> bool:
         return False
     if value <= 0:
         return False
+    if sys.platform.startswith("linux"):
+        from astrid.core.execution.process_group import scoped_linux_identity
+        try:
+            return scoped_linux_identity(value) is not None
+        except OSError as exc:
+            raise PackHostBootstrapError("host native state observation unavailable") from exc
     if sys.platform == "win32":
         return platform.process_identity(value) is not None
     if sys.platform == "darwin":
@@ -300,6 +306,9 @@ def _host_birth_identity(pid: Any) -> str:
         return ""
     if value <= 0:
         return ""
+    if sys.platform.startswith("linux"):
+        from astrid.core.execution.process_group import process_birth_identity
+        return process_birth_identity(value)
     if sys.platform == "win32":
         identity = platform.process_identity(value)
         return str(identity["birth_id"]) if identity is not None else ""
@@ -337,6 +346,50 @@ def _runtime_service_launch_id(*, foreground: bool) -> str | None:
     if not re.fullmatch(r"[0-9a-f]{32}", launch_id):
         raise PackHostBootstrapError("Runtime pack-host service launch identity is malformed")
     return launch_id
+
+
+_LINUX_SERVICE_LAUNCH_FD = "ASTRID_RUNTIME_CUSTODY_SERVICE_LAUNCH_FD"
+_SERVICE_LAUNCH_KEYS = frozenset({
+    "version", "service_name", "support_root", "runtime_instance_id",
+    "runtime_service_launch_id", "pid", "process_birth_id", "clock", "pgid", "sid",
+})
+_SERVICE_LAUNCH_CLOCK_KEYS = frozenset({
+    "boot_id", "pidns_inode", "time_ns_inode", "clock_ticks_per_second", "boottime_offset_ns",
+})
+_SERVICE_LAUNCH: dict[str, Any] | None = None
+
+
+def _linux_pack_host_service() -> bool:
+    """Whether this process is the Runtime's Linux pack-host service attempt."""
+    return (sys.platform.startswith("linux")
+            and os.environ.get("ASTRID_RUNTIME_SERVICE_NAME") == "pack-host")
+
+
+def _service_launch_descriptor() -> int:
+    """Spend the transport's single-use launch descriptor, or name its absence."""
+    raw = os.environ.pop(_LINUX_SERVICE_LAUNCH_FD, "")
+    if not re.fullmatch(r"[0-9]{1,10}", raw) or int(raw) <= 2:
+        raise PackHostBootstrapError(
+            "Runtime service launch channel is missing or malformed; "
+            "a supervised pack host requires one owner handoff")
+    return int(raw)
+
+
+def _open_service_launch_channel(descriptor: int):
+    """Adopt the inherited launch channel; nothing else may share its descriptor."""
+    try:
+        channel = socket.socket(fileno=descriptor)
+    except OSError as exc:
+        raise PackHostBootstrapError(
+            "Runtime service launch channel descriptor is not a socket") from exc
+    try:
+        if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET:
+            raise PackHostBootstrapError(
+                "Runtime service launch channel is not a private sequence-packet channel")
+    except BaseException:
+        channel.close()
+        raise
+    return channel
 
 
 _DARWIN_SERVICE_LAUNCH_FD = "ASTRID_RUNTIME_CUSTODY_SERVICE_LAUNCH_FD"
@@ -380,6 +433,156 @@ def _darwin_custody_channel() -> socket.socket:
     return channel
 
 
+def _validate_service_launch_packet(packet: Any, *, support_root: Path,
+                                    runtime_instance_id: str) -> dict[str, Any]:
+    """Bind one launch packet to this live process, root, instance and attempt.
+
+    The packet is authority only when every field names the process that holds
+    it.  Nothing here trusts the ambient environment: the launch id is compared
+    to it only as a consistency check, never used as the receipt.
+    """
+    from runtime_protocol import process_binding
+
+    if not isinstance(packet, dict) or set(packet) != _SERVICE_LAUNCH_KEYS:
+        raise PackHostBootstrapError("Runtime service launch packet is malformed")
+    if type(packet["version"]) is not int or packet["version"] != 1:
+        raise PackHostBootstrapError("Runtime service launch packet version is unsupported")
+    if packet["service_name"] != "pack-host":
+        raise PackHostBootstrapError("Runtime service launch packet names another service")
+    attempt = packet["runtime_service_launch_id"]
+    instance = packet["runtime_instance_id"]
+    if not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt):
+        raise PackHostBootstrapError("Runtime service launch attempt is malformed")
+    if not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance):
+        raise PackHostBootstrapError("Runtime service launch instance is malformed")
+    if instance != runtime_instance_id:
+        raise PackHostBootstrapError("Runtime service launch packet names another Runtime instance")
+    if attempt != os.environ.get("ASTRID_RUNTIME_SERVICE_LAUNCH_ID"):
+        raise PackHostBootstrapError("Runtime service launch attempt differs from its transport")
+    packet_root = packet["support_root"]
+    if not isinstance(packet_root, str) or not packet_root or not Path(packet_root).is_absolute():
+        raise PackHostBootstrapError("Runtime service launch packet has no absolute support root")
+    try:
+        same_root = (Path(packet_root).resolve(strict=True)
+                     == Path(support_root).resolve(strict=True))
+    except OSError:
+        same_root = False
+    if not same_root:
+        raise PackHostBootstrapError("Runtime service launch packet names another support root")
+    pid = packet["pid"]
+    if type(pid) is not int or pid != os.getpid():
+        raise PackHostBootstrapError("Runtime service launch packet names another process")
+    if packet["pgid"] != pid or packet["sid"] != pid:
+        raise PackHostBootstrapError("Runtime service launch packet is not a private session leader")
+    birth = packet["process_birth_id"]
+    if not isinstance(birth, str) or not birth or birth != _host_birth_identity(os.getpid()):
+        raise PackHostBootstrapError("Runtime service launch packet names another process birth")
+    identity = process_binding.identity(os.getpid())
+    if (not isinstance(identity, Mapping) or identity.get("pid") != pid
+            or identity.get("birth_id") != birth
+            or identity.get("process_group") != pid or identity.get("session_id") != pid
+            or identity.get("uid") != os.geteuid()
+            or identity.get("parent_pid") != os.getppid()):
+        raise PackHostBootstrapError(
+            "Runtime service launch packet does not match this live private session")
+    clock = packet["clock"]
+    if not isinstance(clock, Mapping) or set(clock) != _SERVICE_LAUNCH_CLOCK_KEYS:
+        raise PackHostBootstrapError("Runtime service launch clock is malformed")
+    observed_clock = process_binding.observation_clock()
+    if dict(clock) != dict(observed_clock):
+        raise PackHostBootstrapError(
+            "Runtime service launch clock is stale or from another boot namespace")
+    if (type(clock["boottime_offset_ns"]) is not int or clock["boottime_offset_ns"] != 0
+            or any(type(clock[key]) is not int or clock[key] <= 0
+                   for key in ("pidns_inode", "time_ns_inode", "clock_ticks_per_second"))):
+        raise PackHostBootstrapError("Runtime service launch clock is not a zero-offset clock")
+    return {"pid": pid, "process_birth_id": birth, "runtime_service_launch_id": attempt,
+            "runtime_instance_id": instance, "support_root": str(support_root),
+            "pgid": pid, "sid": pid, "clock": dict(observed_clock)}
+
+
+def _read_service_launch_packet(channel: Any, *, support_root: Path,
+                                runtime_instance_id: str) -> dict[str, Any]:
+    """Read the one owner packet and prove its kernel sender and single use."""
+    import struct
+
+    from runtime_protocol.errors import ConflictError
+
+    try:
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)  # type: ignore[attr-defined]  # Linux-only socket option
+        peer_pid = int(platform.handoff_peer_pid(channel))
+        peer_uid = int(platform.handoff_peer_uid(channel))
+    except (OSError, ValueError, TypeError, ConflictError) as exc:
+        raise PackHostBootstrapError(
+            "Runtime service launch channel has no kernel peer credentials") from exc
+    if peer_pid != os.getppid() or peer_uid != os.geteuid():
+        raise PackHostBootstrapError(
+            "Runtime service launch channel peer is not this process's Runtime owner")
+    channel.settimeout(10.0)
+    try:
+        data, ancillary, flags, _address = channel.recvmsg(16384, socket.CMSG_SPACE(12))
+    except OSError as exc:
+        raise PackHostBootstrapError(
+            "Runtime service launch packet was not delivered") from exc
+    credentials = [item for item in ancillary
+                   if item[0] == socket.SOL_SOCKET and item[1] == socket.SCM_CREDENTIALS]  # type: ignore[attr-defined]  # Linux-only socket option
+    if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(credentials) != 1:
+        raise PackHostBootstrapError(
+            "Runtime service launch packet is truncated or lacks kernel credentials")
+    sender_pid, sender_uid, _sender_gid = struct.unpack("3i", credentials[0][2])
+    if sender_pid != os.getppid() or sender_uid != os.geteuid():
+        raise PackHostBootstrapError(
+            "Runtime service launch packet was not sent by this process's Runtime owner")
+    try:
+        packet = json.loads(bytes(data).decode("ascii"))
+        canonical = json.dumps(packet, sort_keys=True, separators=(",", ":")).encode("ascii")
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise PackHostBootstrapError(
+            "Runtime service launch packet is not canonical JSON") from exc
+    if canonical != bytes(data):
+        raise PackHostBootstrapError(
+            "Runtime service launch packet is not canonical JSON")
+    receipt = _validate_service_launch_packet(
+        packet, support_root=support_root, runtime_instance_id=runtime_instance_id)
+    channel.settimeout(0.0)
+    try:
+        extra = channel.recvmsg(16384, socket.CMSG_SPACE(12))
+    except (BlockingIOError, TimeoutError):
+        extra = None
+    except OSError as exc:
+        raise PackHostBootstrapError(
+            "Runtime service launch channel closed without a single-use proof") from exc
+    if extra is not None and bytes(extra[0]):
+        raise PackHostBootstrapError(
+            "Runtime service launch channel delivered more than one packet")
+    return receipt
+
+
+def _consume_linux_service_launch(*, support_root: Path,
+                                  runtime_instance_id: str) -> dict[str, Any]:
+    """Consume the single-use packet binding this attempt to the landed Runtime."""
+    global _SERVICE_LAUNCH
+
+    _SERVICE_LAUNCH = None
+    descriptor = _service_launch_descriptor()
+    channel = _open_service_launch_channel(descriptor)
+    try:
+        receipt = _read_service_launch_packet(
+            channel, support_root=support_root, runtime_instance_id=runtime_instance_id)
+    finally:
+        channel.close()
+    _SERVICE_LAUNCH = receipt
+    return dict(receipt)
+
+
+def _current_service_launch_receipt() -> dict[str, Any] | None:
+    """The receipt this live process consumed, never one inherited or reconstructed."""
+    receipt = _SERVICE_LAUNCH
+    if not receipt or receipt.get("pid") != os.getpid():
+        return None
+    if receipt.get("process_birth_id") != _host_birth_identity(os.getpid()):
+        return None
+    return dict(receipt)
 class _DarwinCustodyPeer:
     """Serve the Runtime's Darwin foreground custody exchange.
 
@@ -749,7 +952,8 @@ def _parked_host_identity_matches(state: Mapping[str, Any]) -> bool:
         str(state.get("boot_manifest_path") or ""),
         str(state.get("boot_manifest_hash") or ""),
     )
-    return all(value and value in command for value in required)
+    return (all(value and value in command for value in required)
+            and _host_birth_identity(pid) == expected_birth)
 
 
 def _host_failure_cause(log_path: Path, *, max_chars: int = 400) -> str:
@@ -931,8 +1135,12 @@ def _descendant_snapshot(pid: int) -> dict[int, tuple[str, int]]:
     """Descendant birth/PGID pairs of *pid*; empty when it has no children."""
     try:
         snapshot = _process_snapshot()
-    except (CleanupUncertainError, OSError, ValueError):
-        return {}
+    except (CleanupUncertainError, OSError, ValueError) as exc:
+        raise PackHostBootstrapError("host descendant census unavailable") from exc
+    if sys.platform.startswith("linux"):
+        from astrid.core.execution.process_group import _census_complete_for
+        if not _census_complete_for(snapshot, anchor_birth=None, descendants_of=pid):
+            raise PackHostBootstrapError("host descendant census incomplete")
     descendants: dict[int, tuple[str, int]] = {}
     frontier = [pid]
     while frontier:
@@ -944,6 +1152,12 @@ def _descendant_snapshot(pid: int) -> dict[int, tuple[str, int]]:
     return descendants
 
 
+def _release17_hint(state: Mapping[str, Any], birth: Any, pid: Any) -> str:
+    """Name the registration marker in an unadoptable Release 14-17 refusal."""
+    from astrid.core.execution.process_group import release17_refusal_hint
+    root = state.get("support_root")
+    marker = Path(root) / "generic-host.json" if isinstance(root, str) and root else "generic-host.json"
+    return release17_refusal_hint(birth, pid, marker)
 class _WindowsCimError(OSError):
     """Only a fixed reason code may cross the command-line observation boundary."""
 
@@ -982,6 +1196,15 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
     birth = str(state.get("process_birth_id") or "")
     if pid <= 1 or not birth:
         return "reused"
+    if sys.platform.startswith("linux"):
+        from astrid.core.execution.process_group import adopt_release17_linux_birth
+        outcome, adopted = adopt_release17_linux_birth(pid, birth)
+        if outcome == "ended":
+            return "gone"  # registered under another boot
+        if adopted is None:
+            raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only; retirement blocked"
+                                         + _release17_hint(state, birth, pid))
+        birth = adopted
     if sys.platform == "win32":
         # Windows has no POSIX process-group census. Runtime binds identity to
         # a kernel process handle (including the creation FILETIME), so use
@@ -1064,12 +1287,24 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
             return "foreign"
         return "ours"
     try:
-        info = _process_snapshot().get(pid)
+        snapshot = _process_snapshot()
+        info = snapshot.get(pid)
+        if sys.platform.startswith("linux") and info is None:
+            from astrid.core.execution.process_group import _census_complete_for
+            if (not _census_complete_for(snapshot, anchor_birth=birth, pid=pid)
+                    and getattr(snapshot, "exited", {}).get(pid) != birth):
+                raise PackHostBootstrapError("host absence unproved by incomplete census")
     except CleanupUncertainError as exc:
         raise PackHostBootstrapError("process census unavailable; field=registered_host") from exc
     if info is None:
         return "gone"
-    if str(info.birth) != birth:
+    if sys.platform.startswith("linux"):
+        match = platform.process_birth_matches(birth, info.birth)
+        if match is None:
+            raise PackHostBootstrapError("registered host birth scopes are incomparable; retirement blocked")
+        if not match:
+            return "reused"
+    elif str(info.birth) != birth:
         return "reused"
     if not _host_pid_alive(pid):
         return "gone"  # our registered leader, already dead and awaiting its parent
@@ -1077,6 +1312,8 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
     if info.pgid != pid or not support_root:
         return "foreign"
     command = _ps_command(pid)
+    if sys.platform.startswith("linux") and _host_birth_identity(pid) != birth:
+        raise PackHostBootstrapError("host birth changed during command observation")
     return "ours" if f" -m {_HOST_MODULE} " in f"{command} " and support_root in command else "foreign"
 
 
@@ -1209,12 +1446,28 @@ def _ps_command(pid: int) -> str:
     return probe.stdout.strip()
 
 
-def _group_survivors(pgid: int, *, leader_birth: str | None = None) -> list[int]:
+def _group_survivors(pgid: int, *, leader_birth: str | None = None,
+                     deadline: float | None = None) -> list[int]:
     """Live members of *pgid* (this process excluded)."""
     try:
         census = _process_snapshot()
     except CleanupUncertainError as exc:
         raise PackHostBootstrapError("process census unavailable; field=process_group") from exc
+    if sys.platform.startswith("linux"):
+        from astrid.core.execution.process_group import _census_complete, linux_birth_scope
+        if leader_birth is not None and linux_birth_scope(leader_birth) is None:
+            raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
+        from astrid.core.execution.process_group import _census_complete_for, _resampled
+
+        def answered(sample) -> bool:
+            return _census_complete(sample) or _census_complete_for(sample, anchor_birth=leader_birth, group=pgid)
+
+        try:  # A raced row (e.g. a member appearing mid-census) gets a bounded re-sample.
+            census = _resampled(census, answered, deadline)
+        except CleanupUncertainError as exc:
+            raise PackHostBootstrapError("process census unavailable; field=process_group") from exc
+        if not answered(census):
+            raise PackHostBootstrapError("process group census incomplete")
     leader = census.get(pgid)
     observed_leader_birth = (str(leader.birth) if leader is not None else
                              getattr(census, "exited", {}).get(pgid))
@@ -1243,6 +1496,18 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
     """
     if pgid <= 1 or pgid == platform.process_group(os.getpid()):
         raise PackHostBootstrapError("refusing to signal an unsafe process group")
+    if sys.platform.startswith("linux"):
+        from astrid.core.execution.process_group import (
+            adopt_release17_linux_birth,
+            release17_refusal_hint,
+        )
+        outcome, adopted = adopt_release17_linux_birth(pgid, leader_birth)
+        if outcome == "ended":
+            return False  # registered under another boot: nothing to stop
+        if adopted is None:
+            raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only"
+                                         + release17_refusal_hint(leader_birth, pgid, "generic-host.json"))
+        leader_birth = adopted
     grace = _GROUP_GRACE_SECONDS if grace is None else grace
     forced = False
     for sig, wait in ((platform.TERM, grace), (platform.KILL, 3.0)):
@@ -1256,12 +1521,13 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
                 forced = True
         except ProcessLookupError:
             pass
-        except PermissionError as exc:
-            raise PackHostBootstrapError("prior host group cannot be signalled") from exc
+        except OSError as exc:
+            raise PackHostBootstrapError(f"prior host group cannot be signalled safely: {exc}") from exc
         deadline = time.monotonic() + wait
-        while time.monotonic() < deadline and _group_survivors(pgid):
+        while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth,
+                                                               deadline=deadline):
             time.sleep(0.05)
-    if _group_survivors(pgid):
+    if _group_survivors(pgid, leader_birth=leader_birth):
         raise PackHostBootstrapError("prior host group survived SIGKILL; replacement blocked")
     return forced
 
@@ -1367,6 +1633,14 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
                         current_runtime_instance_id: str | None = None,
                         attach_reason: str | None = None) -> bool:
     """Stop the registered host group and return whether shutdown sent SIGKILL."""
+    if sys.platform.startswith("linux"):
+        from astrid.core.execution.process_group import adopt_release17_linux_birth
+        outcome, _ = adopt_release17_linux_birth(state.get("pid"), state.get("process_birth_id"))
+        if outcome == "ended":
+            return False  # registered under another boot: never signalled
+        if outcome != "scoped":
+            raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only; retirement blocked"
+                                         + _release17_hint(state, state.get("process_birth_id"), state.get("pid")))
     status = _registered_host_status(state) if status is None else status
     if status == "foreign":
         raise PackHostBootstrapError("registered pid is not this Astrid pack host; not signalled")
@@ -1451,6 +1725,42 @@ def _check_locked_host_registration(state: Mapping[str, Any], support: Path) -> 
         )
 
 
+def _registration_superseded_by_live_owner(state: Mapping[str, Any], support: Path) -> bool:
+    """True when this root's live Runtime owner has replaced the one that registered.
+
+    A managed registration records its owner's Runtime instance but no owner
+    process, so its own bytes cannot show that the supervisor which would reap
+    it is gone.  Runtime publishes that owner as a pair -- ``discovery.json``
+    and ``instance.lock`` naming one pid, birth and instance -- so a pair that
+    agrees with the kernel identity of a live process, and whose instance
+    differs from the registration's, proves the recorded supervisor belonged to
+    a Runtime this support root has already replaced.
+    """
+    recorded = state.get("runtime_instance_id")
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    discovery = _read_object(support / "discovery.json")
+    owner_lock = _read_object(support / "instance.lock")
+    if discovery is None or owner_lock is None:
+        return False
+    pid, birth = discovery.get("pid"), discovery.get("process_birth_id")
+    instance = discovery.get("runtime_instance_id")
+    if (type(pid) is not int or pid <= 1 or not isinstance(birth, str) or not birth
+            or not isinstance(instance, str) or not instance or instance == recorded
+            or owner_lock.get("pid") != pid
+            or owner_lock.get("process_birth_id") != birth
+            or owner_lock.get("runtime_instance_id") != instance):
+        return False
+    ready = _read_object(support / "generic-host.ready.json")
+    if (ready is None or ready.get("runtime_instance_id") != recorded
+            or str(ready.get("pid")) != str(state.get("pid"))
+            or str(ready.get("process_birth_id")) != str(state.get("process_birth_id"))):
+        return False
+    observed = platform.process_identity(pid)
+    return bool(observed and observed.get("birth_id")
+                and platform.process_birth_matches(birth, str(observed["birth_id"])) is True)
+
+
 def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: bool = False,
                         current_runtime_instance_id: str | None = None,
                         attach_reason: str | None = None) -> None:
@@ -1460,6 +1770,24 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
     refusal text so the receipt names why the live host was not attached.
     """
     _check_locked_host_registration(state, support)
+    if (sys.platform.startswith("linux")
+            and state.get("runtime_service_launch_id") is not None
+            and not _registration_superseded_by_live_owner(state, support)):
+        # The registration's attempt, not the caller's environment or claimed
+        # mode, decides that a current receipt is required. A Linux foreground
+        # caller without the service environment may not retire a supervised
+        # host, and neither may a lifecycle-lock helper. A registration this
+        # root's live owner has already replaced is the one exception: its
+        # supervisor left with the Runtime it belonged to, so no attempt of it
+        # can ever hold a receipt and waiting for one only strands the markers.
+        receipt = _current_service_launch_receipt()
+        if (receipt is None or not _same_support_root(receipt, support)
+                or receipt.get("runtime_service_launch_id")
+                == state.get("runtime_service_launch_id")):
+            raise PackHostBootstrapError(
+                "Runtime-supervised host retirement requires its own current launch receipt; "
+                "restart the Runtime pack-host service, or remove generic-host.json "
+                "to drop the stale registration")
     status = _registered_host_status(state)
     used_receipt = (
         sys.platform == "win32" and status in {"gone", "reused"}
@@ -1482,7 +1810,11 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
 
 
 def _stop_registered_host(state: Mapping[str, Any]) -> None:
-    """Retire a registered host under its lifecycle lock (any Astrid process may)."""
+    """Retire a registered host under its lifecycle lock (any Astrid process may).
+
+    A Runtime-supervised registration still requires this process's own current
+    launch receipt; the lifecycle lock alone does not confer it.
+    """
     try:
         lock_path = Path(str(state.get("support_root") or "")) / "generic-host.lock"
         with lock_path.open("a+") as lock:
@@ -1524,7 +1856,10 @@ def _host_idle(pid: int, support_root: Path | None = None) -> bool:
     for check in range(_IDLE_CHECKS):
         if check:
             time.sleep(_IDLE_CHECK_INTERVAL_SECONDS)
-        if any(pgid != pid for _birth, pgid in _descendant_snapshot(pid).values()):
+        try:
+            if any(pgid != pid for _birth, pgid in _descendant_snapshot(pid).values()):
+                return False
+        except PackHostBootstrapError:
             return False
     return True
 
@@ -2252,6 +2587,10 @@ def _attach_static_mismatches(current: Mapping[str, Any], ready: Mapping[str, An
     ]
     pairs += [(f"current.{key}", expected.get(key), current.get(key)) for key in _ATTACHABLE_KEYS]
     pairs += [(f"ready.{key}", current.get(key), ready.get(key)) for key in _ATTACH_READY_KEYS]
+    # Only a ready record that carries an attempt can contradict the registration.
+    if "runtime_service_launch_id" in ready:
+        pairs.append(("ready.runtime_service_launch_id",
+                      current.get("runtime_service_launch_id"), ready.get("runtime_service_launch_id")))
     return [_attach_mismatch(key, want, got) for key, want, got in pairs if want != got]
 
 
@@ -2651,9 +2990,17 @@ def ensure_pack_host(
             raise PackHostBootstrapError(f"{exc}; {reconfigure_action}") from exc
         except (ImportError, OSError) as exc:
             raise PackHostBootstrapError(f"generic Astrid pack host lock is unavailable; {reconfigure_action}") from exc
+        service_launch = None
+        if _foreground and _linux_pack_host_service():
+            # The Runtime's single-use channel is the only launch receipt. Spend
+            # it before any registration or retirement decision is made.
+            service_launch = _consume_linux_service_launch(
+                support_root=runtime_support, runtime_instance_id=str(runtime_instance_id))
         current = _read_object(state_path)
         ready = _read_object(ready_path)
-        if current and not _same_support_root(current, runtime_support):
+        # Foreground retirement must validate the locked registration before
+        # touching either marker, even if it names a different support root.
+        if current and not _foreground and not _same_support_root(current, runtime_support):
             # A registration copied from another root (e.g. the R0->R1 workspace adoption) is not
             # this root's host: never signal its pid. Drop only the stale markers inside our own
             # support dir and launch a fresh host.
@@ -2661,6 +3008,11 @@ def ensure_pack_host(
             current, ready = None, None
         if current:
             _check_locked_host_registration(current, runtime_support)
+            if (service_launch is not None
+                    and current.get("runtime_service_launch_id")
+                    == service_launch["runtime_service_launch_id"]):
+                raise PackHostBootstrapError(
+                    "Runtime service launch attempt is already registered; replay refused")
         status = _registered_host_status(current) if current else None
         attach_rejections: list[str] = []
         if not _foreground and attach_healthy and current and ready and status == "ours":
@@ -2822,7 +3174,9 @@ def ensure_pack_host(
                 "pid": os.getpid(),
                 "process_birth_id": _host_birth_identity(os.getpid()),
             }
-            if service_launch_id := _runtime_service_launch_id(foreground=True):
+            if service_launch is not None:
+                process_state["runtime_service_launch_id"] = service_launch["runtime_service_launch_id"]
+            elif service_launch_id := _runtime_service_launch_id(foreground=True):
                 process_state["runtime_service_launch_id"] = service_launch_id
             if not process_state["process_birth_id"]:
                 raise PackHostBootstrapError("foreground pack host identity could not be captured")

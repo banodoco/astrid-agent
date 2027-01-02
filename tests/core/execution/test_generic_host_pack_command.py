@@ -31,7 +31,15 @@ def test_installed_folder_command_matches_runtime_selection(tmp_path, monkeypatc
     record = next(item for item in host.discover() if item.id == "granted.echo")
     assert record.source_root == executor and record.captured_from is None
     selected = {"source": {"root": str(root)}, "definition": {"capability_id": record.id}}
-    custody = SimpleNamespace(descriptor=lambda record: tempfile.TemporaryFile())
+
+    def descriptor(record):
+        # The folder command is encoded from the Runtime selection the worker inherits.
+        channel = tempfile.TemporaryFile()
+        channel.write(json.dumps(selected).encode())
+        channel.seek(0)
+        return channel
+
+    custody = SimpleNamespace(descriptor=descriptor)
     monkeypatch.setattr(host_module, "_runtime_external_sources", custody)
     monkeypatch.setattr(host, "_child_environment", lambda *args, **kwargs: ({}, {}))
 
@@ -109,7 +117,11 @@ def test_runtime_snapshot_command_carries_its_verified_relocation(tmp_path, monk
                     "definition": {"capability_id": "granted.echo"}}
         control = json.loads(worker.captured_pack_command(selected, ["-c", "pass"]))
         assert control["root"] == str(snapshot)
-        assert "map" not in control
+        # The control itself carries the relocation: a --pack-command child may not be
+        # given the inherited descriptor that would otherwise prove it.
+        entry = {"root": str(snapshot), "source_digest": control["source_digest"]}
+        assert control["map"] == {"granted": entry}
+        assert control["verified_relocations"] == {"granted": {"original_root": str(installed), **entry}}
         assert worker._run_pack_command(json.dumps(control), selected=selected) == 0
         # The snapshot is a relocation of the installed pack, never a second collection:
         # without the relocation this names the capture directory instead, so discovery

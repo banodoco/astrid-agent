@@ -722,8 +722,9 @@ class ManagedEnginePreparation:
         self._warm_attestation = self._attestation_context = None
         if self.placement_class != "runpod":
             return None
-        from astrid.packs.runpod import control_plane
         from vibecomfy.runtime.dependencies import runtime_requirements_from_workflow
+
+        from astrid.packs.runpod import control_plane
 
         from .settings import model_trust_unchanged
 

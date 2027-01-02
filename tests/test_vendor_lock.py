@@ -61,6 +61,7 @@ def _replace_manifest(producer: Path, manifest: dict) -> None:
 
 def test_one_root_lock_covers_all_known_runtime_paths() -> None:
     expected = {
+        "astrid/core/execution/host-source-closure-v1.json",
         "astrid_runtime_client/__init__.py",
         "astrid_runtime_client/contract_metadata.py",
         "astrid_runtime_client/generated.py",
@@ -80,7 +81,7 @@ def test_one_root_lock_covers_all_known_runtime_paths() -> None:
     assert "tests/fixtures/runtime-responses/publish_conflict_409.json" not in bundle["files"]
     # Preserve the historical publication fixture for legacy conformance assertions.
     assert (ROOT / "tests/fixtures/runtime-responses/publish_conflict_409.json").is_file()
-    assert len(bundle["files"]) == 16
+    assert len(bundle["files"]) == 17
     assert re.fullmatch(r"[0-9a-f]{40}", bundle["source_commit"])
     assert not any((ROOT / path).exists() for path in (
         "astrid_runtime_client/vendor.lock.json", "astrid/core/timeline/schema/vendor.lock.json",
