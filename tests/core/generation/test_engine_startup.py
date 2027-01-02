@@ -190,12 +190,25 @@ def test_hung_cli_is_stopped_with_bounded_failure_and_logs(tmp_path):
 def test_cancellation_is_bounded_and_does_not_rerun(tmp_path):
     kwargs, events = _fixture(tmp_path, 'timeout')
     stop = threading.Event()
-    timer = threading.Timer(.2, stop.set)
-    timer.start()
+
+    def cancel_once_the_installer_ran_the_first_step():
+        # A fixed .2s timer raced the pre-step check on a loaded runner (shard 1, run
+        # 52813830276): the loop saw an already-set event, started no step, recorded no
+        # step, and the assertion below read no steps at all. Wait for the installer's
+        # own first event instead, so the cancellation always lands inside the step.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if events.exists() and 'install' in events.read_text():
+                break
+            time.sleep(.01)
+        stop.set()
+
+    watchdog = threading.Thread(target=cancel_once_the_installer_ran_the_first_step, daemon=True)
+    watchdog.start()
     try:
         result = startup.run_sequence(**kwargs, stop_event=stop)
     finally:
-        timer.join()
+        watchdog.join()
     assert result['state'] == 'failed' and result['steps'][0]['cancelled']
     assert events.read_text().splitlines() == ['install']
 

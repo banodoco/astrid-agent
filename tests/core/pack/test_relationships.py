@@ -164,8 +164,10 @@ def test_undeclared_point_owner_is_rejected(world):
 
 def test_no_active_entry_from_unadmitted_metadata(world):
     packs = _packs(_view(world))
+    # The admitted-entry projection reports why an entry is not active (8d697c40a).
     assert packs["caller"]["installed"] is False
-    assert packs["caller"]["public_entries"] == [{"id": "caller.run", "active": False}]
+    assert packs["caller"]["public_entries"] == [
+        {"id": "caller.run", "active": False, "status": "not_installed"}]
     assert packs["caller"]["origin"] is None
 
     group = GroupSnapshot(
@@ -177,7 +179,12 @@ def test_no_active_entry_from_unadmitted_metadata(world):
     )
     packs = _packs(build_relationship_view(group=group, registry=world.registry, index=world.index))
     assert packs["caller"]["installed"] is True
-    assert packs["caller"]["public_entries"] == [{"id": "caller.run", "active": True}]
+    # Installed is necessary, not sufficient: the entrypoint must resolve to exactly one
+    # admitted public workflow entry of that pack. This caller's contributions sit under
+    # host_two.gadget and publish no workflow entry, so its index metadata alone never
+    # makes an entry active ("no active entry from unadmitted metadata").
+    assert packs["caller"]["public_entries"] == [
+        {"id": "caller.run", "active": False, "status": "not_admitted"}]
     assert packs["caller"]["origin"] == "user"
     assert packs["caller"]["digest"] == "2" * 64
     assert packs["host_two"]["installed"] is False
@@ -229,7 +236,9 @@ def test_real_generation_engine_example_projects_without_loading_entries():
     assert packs["vibecomfy"]["extends"] == [{
         "pack_id": "vibecomfy", "point": "generation.engine", "owner": "generation",
         "contribution": "vibecomfy.comfyui", "key": "comfyui", "state": "active"}]
+    # cloud_tools registers a real generation.machine contribution
+    # (astrid/packs/cloud_tools/extensions/generation.machine/modal.yaml, e4577a5bd).
     assert [edge["pack_id"] for edge in packs["generation"]["extended_by"]] == [
-        "generation", "runpod", "vibecomfy", "wan2gp"]
+        "cloud_tools", "generation", "runpod", "vibecomfy", "wan2gp"]
     assert not [row for row in view["problems"] if row["kind"] == "undeclared_owner"]
     assert view["revision"] == 0 and view["transaction_id"] is None

@@ -98,6 +98,15 @@ jobs:
           git cat-file -e "${release0_agent}:astrid/installer/core.py"
           git archive --format=tar "$release0_agent" astrid >/dev/null
           echo "- Release-0 Agent archive: $release0_agent (tree and archive available)" >> "$GITHUB_STEP_SUMMARY"
+          # The audited predecessor whose reader the release-delivery rollback test runs
+          # against a live collection (tests/core/pack/test_release_delivery_transactions.py):
+          # it extracts this commit's astrid package and its pyproject.toml.
+          predecessor=20a90665a9f9c14fa14efca9e54fde4ef38cec4a
+          git fetch --no-tags --depth=1 origin "$predecessor"
+          test "$(git rev-parse "${predecessor}^{commit}")" = "$predecessor"
+          git cat-file -e "${predecessor}:pyproject.toml"
+          git archive --format=tar "$predecessor" astrid pyproject.toml >/dev/null
+          echo "- Audited predecessor: $predecessor (tree and metadata available)" >> "$GITHUB_STEP_SUMMARY"
 
       # The steps below call python3, which Windows hosted Python does not provide; macOS has a system python3.
       - name: Set up Python before the pin readers (Windows)

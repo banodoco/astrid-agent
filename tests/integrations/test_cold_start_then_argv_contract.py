@@ -20,6 +20,21 @@ from tests.core.generation.test_spend_bearing_api_refusal import _refuse, _workf
 from vibecomfy.node_packs import SPEND_BEARING_API_CLASSES
 
 
+def forget_profile_bound_machine_modules() -> None:
+    """Drop every machine module the registry cached, so the next case imports its own.
+
+    ``ExtensionRegistry.entry`` keeps one module per verified driver in ``sys.modules`` for
+    the whole process, and that module snapshots the deployment profile it was imported
+    under. A module imported while this file selected a profile refuses every later test in
+    the process ("the deployment changed since this machine loaded"), so the eviction cannot
+    be registered with ``monkeypatch``: its teardown would put the evicted module back.
+    """
+    for name, module in list(sys.modules.items()):
+        if (name.startswith("_astrid_machine_")
+                and getattr(module, "__file__", None) == str(cloud.MACHINE)):
+            del sys.modules[name]
+
+
 @pytest.fixture(autouse=True)
 def offline(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
@@ -42,15 +57,13 @@ def offline(tmp_path, monkeypatch):
     # Separate CLI invocations do not share an imported machine singleton.
     # Isolate this one verified file module across test profiles, retaining
     # the real registry admission, digest and source checks in each case.
-    for name, module in list(sys.modules.items()):
-        if (name.startswith("_astrid_machine_")
-                and getattr(module, "__file__", None) == str(cloud.MACHINE)):
-            monkeypatch.delitem(sys.modules, name)
+    forget_profile_bound_machine_modules()
     cloud._machine.cache_clear()
     consume.reset_cache()
     yield
     consume.reset_cache()
     cloud._machine.cache_clear()
+    forget_profile_bound_machine_modules()
 
 
 def test_partner_node_refuses_even_when_the_operator_offered_code_consent():

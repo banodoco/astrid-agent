@@ -675,20 +675,30 @@ def select_clip(config: Mapping[str, Any], clip_id: str) -> Mapping[str, Any]:
     return clip
 
 
-def clip_renders_in_pack_runner(config: Mapping[str, Any], clip: Mapping[str, Any]) -> bool:
+def clip_renders_in_pack_runner(config: Mapping[str, Any], clip: Mapping[str, Any],
+                                project_root: str | Path | None = None) -> bool:
     """Whether the clip's resolved renderer is a pack runner, the only kind that draws a copy.
 
     A browser-rendered (Remotion) element names a pack but has no renderer
     here, so its elementRef alone does not make it eligible. An element or
     renderer that cannot be resolved raises rather than answering.
+
+    ``project_root`` is the root the caller admitted the recreation against. A
+    project-local pack is not in the installed corpus, and the project's own
+    ``astrid/packs`` layer is the only place its elements are discovered, so the
+    lookup is built from that root instead of the installed registry alone.
     """
     from astrid.core.rendering.project_elements import selections, stage_project_elements
     from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
 
     with tempfile.TemporaryDirectory(prefix=".clip-eligibility-") as scratch:
-        registry = None
+        from astrid.core.element.registry import load_default_registry
+        from astrid.core.foundation.paths import REPO_ROOT
+
+        registry = load_default_registry(
+            project_root=Path(project_root or REPO_ROOT).expanduser().resolve())
         if selections(config):
-            registry, _ = stage_project_elements(config, Path(scratch) / "project-elements")
+            registry, _ = stage_project_elements(config, Path(scratch) / "project-elements", registry=registry)
         lookup = elements._ElementLookup(None, registry=registry)
         definition, _ = lookup.find(clip)
         return lookup.renderers.renderer_for(clip, definition).runner == "pack"

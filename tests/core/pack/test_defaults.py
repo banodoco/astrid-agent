@@ -31,7 +31,9 @@ ROOT = Path(__file__).resolve().parents[3]
 #: metadata-only fixture because the pinned flat ``nkd`` snapshot is not yet
 #: installable through the group transaction.
 HOST_SNAPSHOT = ROOT / "tests/fixtures/steerable_motion/steerable_motion"
-NKD_FIXTURE = ROOT / "tests/fixtures/nkd_package/nkd"
+#: The committed R19 companion snapshot (id ``nkd``). ``tests/fixtures/nkd_package/nkd``
+#: never existed in this repository; the h3_nkd_package fixture is the released H3 id.
+NKD_FIXTURE = ROOT / "tests/fixtures/steerable_motion/nkd"
 HOST_PACKAGES = host_packages()
 #: Named by the host's ``default_addons``; only ``nkd`` has an approved pin here.
 UNPINNED_ADDONS = ("context_smashing", "dials", "ramp")
@@ -320,8 +322,12 @@ def test_install_defaults_selects_only_reachable_approved_companions(repo, packs
     assert result is not None
     assert set(result.paths) == {"default_one", "default_two"}
     assert result.default_addons.pack_ids == ("default_one", "default_two")
+    # The bundled h3_av host still declares its NKD companion and this release approves no
+    # pin for it, so the installer reports it skipped rather than installing it. The base
+    # run produced exactly this entry; the merge dropped the expectation, not the skip.
     assert result.default_addons.skipped == (
         ("default_one", "absent", "missing_approved_pin"),
+        ("h3_av", "h3_nkd_steering", "missing_approved_pin"),
     )
     assert len(previews) == 1
     assert set(previews[0]["packs"]) == {"default_one", "default_two"}
@@ -349,8 +355,11 @@ def test_auto_companion_does_not_take_over_user_owned_different_source(repo, pac
     data["requested_packs"] = ["default_one"]
     result = install_defaults(data, packs_root=packs_root, python_packages={})
     assert result.default_addons.pack_ids == ("default_one",)
+    # Retaining the user-owned default_two must not hide the other companion this release
+    # approves no pin for; the base run reported both.
     assert result.default_addons.skipped == (
         ("default_one", "default_two", "retained_origin"),
+        ("h3_av", "h3_nkd_steering", "missing_approved_pin"),
     )
     assert set(result.paths) == {"default_one", "default_two"}
     assert read_pin(result.paths["default_two"] / "PIN") == old_pin
@@ -366,8 +375,10 @@ def test_h3_nkd_default_selection_and_opt_out():
     assert host["id"] == "steerable_motion"
     assert sorted(host["default_addons"]) == sorted(["nkd", "ramp", "dials", "context_smashing"])
     assert host["dependencies"]["packs"] == ["vibecomfy"]
-    assert nkd["dependencies"]["packs"] == ["steerable_motion"]
-    assert not nkd.get("permissions")
+    # The committed R19 companion snapshot itself: it names its python requirement's pack
+    # as well as the host, and it declares the one permission it uses (FFmpeg for audio).
+    assert nkd["dependencies"]["packs"] == ["steerable_motion", "vibecomfy"]
+    assert [row["id"] for row in nkd["permissions"]] == ["subprocess"]
     pin = {
         "repo": "https://github.com/banodoco/poms_packs",
         "commit": "601ae1a2ea19079191c410085f6b4fa1af403a9e",
@@ -418,6 +429,7 @@ def _empty_registry(tmp_path: Path, monkeypatch):
 
 
 def test_relationship_view_projects_the_admitted_group(repo, packs_root, tmp_path, monkeypatch):
+    from astrid.core.pack import capabilities
     from astrid.core.pack.relationships import build_relationship_view
 
     manifest_path = repo.work / "default_one" / "pack.yaml"
@@ -429,6 +441,14 @@ def test_relationship_view_projects_the_admitted_group(repo, packs_root, tmp_pat
     data["requested_packs"] = ["default_one"]
     install_defaults(data, packs_root=packs_root, python_packages={})
 
+    # The registry the view reads is the one that publishes the admitted workflow entries.
+    # The bundled point schema is closed, so a fixture manifest cannot declare one: stand in
+    # for the projection with the single row an installed pack's entry resolves to.
+    owner = (packs_root / "default_one").resolve()
+    monkeypatch.setattr(capabilities, "_workflow_entries", lambda registry=None: [
+        {"id": "run", "contribution": "default_one.run", "pack_root": str(owner),
+         "needs": [], "binds": {}, "defaults": {}},
+    ])
     view = build_relationship_view(
         packs_root=packs_root, registry=_empty_registry(tmp_path, monkeypatch),
         index=_index_from(repo.work, "default_one", "default_two"))
@@ -438,7 +458,10 @@ def test_relationship_view_projects_the_admitted_group(repo, packs_root, tmp_pat
     assert {pid for pid, row in packs.items() if row["installed"]} == {"default_one", "default_two"}
     assert packs["default_one"]["recommends"] == ["default_two"]
     assert packs["default_two"]["recommended_by"] == ["default_one"]
-    assert packs["default_one"]["public_entries"] == [{"id": "default_one.run", "active": True}]
+    # An installed pack whose declared entrypoint resolves to exactly one admitted entry is
+    # active and says why; the status key is the admitted-entry projection (8d697c40a).
+    assert packs["default_one"]["public_entries"] == [
+        {"id": "default_one.run", "active": True, "status": "admitted"}]
     assert packs["default_two"]["public_entries"] == []
     for pack_id in ("default_one", "default_two"):
         pin = read_pin(packs_root / pack_id / "PIN")

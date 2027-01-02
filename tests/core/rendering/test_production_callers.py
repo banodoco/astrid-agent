@@ -166,6 +166,14 @@ _ALLOWED_STATEMENTS: dict[str, dict[str, str]] = {
             "prepares that owner's window; Plan 128 CR-10 replaces this "
             "coupling with one internal runner interface"
         ),
+        "from astrid.packs.rendering.rendering.renderers.ffmpeg import elements": (
+            "resolved renderer eligibility (Plan 125 R1.9-agent): before any "
+            "clip task is admitted, the clip task adapter asks the FFmpeg "
+            "backend's element lookup whether the element's resolved renderer "
+            "is a pack runner, so a browser-rendered element is refused "
+            "instead of admitted and failed later inside the render; Plan 128 "
+            "CR-10 replaces this coupling with one internal runner interface"
+        ),
     },
 }
 
