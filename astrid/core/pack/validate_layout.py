@@ -166,6 +166,24 @@ def is_canonical_pack_path(relpath: str) -> bool:
     return False
 
 
+def _nested_pack_roots(pack_root: Path) -> tuple[Path, ...]:
+    """Return directories strictly below *pack_root* that carry their own ``pack.yaml``.
+
+    A bundled subpack is its own pack: it validates its own ``docs/SKILL.md``
+    as a pack root, so the parent pack's skill-authority check must not judge
+    the subpack's files as undeclared parent-pack skills.
+    """
+    return tuple(
+        sorted(
+            {
+                manifest.parent
+                for manifest in pack_root.rglob("pack.yaml")
+                if not manifest.is_symlink() and manifest.parent != pack_root
+            }
+        )
+    )
+
+
 def validate_pack_layout(
     pack_root: Path,
     pack_data: dict[str, Any],
@@ -181,10 +199,12 @@ def validate_pack_layout(
         return []
 
     issues: list[LayoutValidationIssue] = []
+    nested_pack_roots = _nested_pack_roots(pack_root)
     skill_paths = sorted(
         path.relative_to(pack_root).as_posix()
         for path in pack_root.rglob("SKILL.md")
         if not path.is_symlink()
+        and not any(path.is_relative_to(root) for root in nested_pack_roots)
     )
     documentation = pack_data.get("documentation")
     declared_skill = (
