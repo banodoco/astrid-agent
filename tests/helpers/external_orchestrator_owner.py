@@ -172,31 +172,40 @@ def admit_external_orchestrator_source(
 
     owner_fixture = _runtime_fixture("test_external_pack_sources")
     authority_fixture = _runtime_fixture("test_verified_host_launch")
-    from tests.core.execution.test_runtime_source_custody_d40 import _repository
+    from tests.core.execution.test_runtime_source_custody_d40 import _install_pack, _repository
 
     monkeypatch.setattr(host_module, "_runtime_external_sources", None)
-    revision, tree = _repository(pack_root)
     definition_digest = _orchestrator_digest(pack_root)
-    files = {
-        path.relative_to(pack_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in pack_root.rglob("*")
-        if path.is_file()
-    }
-    grant = {
-        "repository": "https://example.test/owner/tool.git",
-        "checkout": str(pack_root.parent),
-        "revision": revision,
-        "subpath": pack_root.name,
-        "tree": tree,
-        "root": str(pack_root),
-        "files": files,
-        "definitions": [{
-            "path": "orchestrators/demo/orchestrator.yaml",
-            "capability_kind": "orchestrator",
-            "capability_id": "external_pack.demo",
-            "definition_digest": definition_digest,
-        }],
-    }
+    collection = pack_root.parent
+    definitions = [{
+        "path": "orchestrators/demo/orchestrator.yaml",
+        "capability_kind": "orchestrator",
+        "capability_id": "external_pack.demo",
+        "definition_digest": definition_digest,
+    }]
+    writer = getattr(producer, "_write_owner_grants", None)
+    if writer is None:
+        # The Runtime derives a grant from the selected installed collection.
+        grant = _install_pack(collection, pack_root, definitions)
+    else:
+        # The f320 installed Runtime still publishes the owner-only writer and
+        # reads grants from its own state, so its pack must be a real checkout.
+        revision, tree = _repository(pack_root)
+        grant = {
+            "repository": "https://example.test/owner/tool.git",
+            "checkout": str(pack_root.parent),
+            "revision": revision,
+            "subpath": pack_root.name,
+            "tree": tree,
+            "root": str(pack_root),
+            "files": {
+                path.relative_to(pack_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in pack_root.rglob("*")
+                if path.is_file()
+            },
+            "definitions": definitions,
+        }
+    files = grant["files"]
 
     authority = authority_fixture.fixture_authority(tmp_path / "authority")
     realm = tmp_path / "realm"
@@ -204,7 +213,8 @@ def admit_external_orchestrator_source(
     service = RuntimeService(realm, support_root=tmp_path / "support")
     try:
         preparation = authority.args["preparation"]
-        authority.args["config"]["support_root"] = str(service.support_root)
+        config = authority.args["config"]
+        config["support_root"] = str(service.support_root)
         preparation["profile"].update(
             workspace_uuid=service.realm["id"],
             support_root=str(service.support_root),
@@ -212,7 +222,10 @@ def admit_external_orchestrator_source(
         )
         authority.record["selected_profile_digest"] = gate.raw_digest(preparation["profile"])
         authority.record["import_binding"]["mode"] = gate.TRUSTED_LOCAL_MODE
-        producer._write_owner_grants(service, [grant], identity=owner_fixture.OWNER)
+        if writer is not None:
+            writer(service, [grant], identity=owner_fixture.OWNER)
+        else:
+            config["installed_pack_root"] = str(collection)
 
         capture = producer.OwnerSourceCapture(
             preparation=preparation,
