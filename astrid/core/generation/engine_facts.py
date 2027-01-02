@@ -46,6 +46,17 @@ class EngineFacts:
     extension_metadata: Mapping[str, Mapping[str, Any]] = field(
         default_factory=lambda: MappingProxyType({}))
     read_extension_member: Callable[..., bytes] | None = None
+    bind_deployment_seal: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None
+
+
+def _bind_deployment_seal(proposal: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve the image seal at proposal or verification time, never at engine setup."""
+    from astrid.core.generation.baked_object_info import bind_object_info, sealed_object_info_sha256
+
+    seal = sealed_object_info_sha256()
+    if seal is None:
+        return dict(proposal)
+    return bind_object_info(proposal, object_info_sha256=seal)
 
 
 def _freeze_extension_metadata(value: Any) -> Any:
@@ -387,4 +398,5 @@ def comfyui_facts(registry: Any = None) -> EngineFacts:
                        invocation_error=CapabilityInvocationError, build_transport=BuildTransport,
                        remote_build_transport=RemoteBuildTransport, extension_facts=extension_facts,
                        extension_metadata=extension_metadata,
-                       read_extension_member=partial(_read_extension_member, registry))
+                       read_extension_member=partial(_read_extension_member, registry),
+                       bind_deployment_seal=_bind_deployment_seal)
