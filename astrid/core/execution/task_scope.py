@@ -276,6 +276,21 @@ def poll(process: subprocess.Popen) -> int | None:
         return owner.code
 
 
+def exited(process: subprocess.Popen) -> bool:
+    """Whether the leader has exited, without reaping the scope's anchor.
+
+    A Linux scope proves a surviving member belongs to the journalled leader
+    only through the leader's own unreaped zombie (see
+    ``platform_helpers._linux_leaderless_walk_refusal``). Reaping the leader
+    while the command still owns a live group destroys the only witness that
+    the group's id is still the leader's, so ``poll`` must not run before
+    ``stop`` has signalled the group and reaped it.
+    """
+    if sys.platform.startswith("linux"):
+        return bool(platform.tree_exited(process))
+    return poll(process) is not None
+
+
 def wait(process: subprocess.Popen, timeout: float) -> int:
     if not isinstance(getattr(process, "_astrid_foreground_wait", None), _ForegroundWait):
         return process.wait(timeout=timeout)
