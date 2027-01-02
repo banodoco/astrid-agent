@@ -23,7 +23,7 @@ import {
   type LiveScenePublicationCapture,
   type PreparedScenePlacement,
   type PreparedMaplePlacement,
-} from '../../../astrid/packs/rendering/ui/threejs-live-editor/authoring';
+} from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/authoring';
 import type { LiveSceneRequest, LiveSceneExecution } from '@astrid/editor-sdk';
 
 describe('pack-owned ACP source authoring', () => {

@@ -143,3 +143,194 @@ def test_composition_clip_admission_does_not_weaken_standard_remotion(tmp_path):
     config['clips'].append({'id':'unknown','clipType':'not-an-effect'})
     with pytest.raises(ValueError, match='not-an-effect'):
         _stage_effect_assets_for_timeline(config, **options, composition_clip_types=frozenset({'haus.astrid.liveScene'}))
+
+
+# -- ref-only scenes: readers, renderer and archive accept them before any writer emits one ------------
+
+from types import SimpleNamespace
+
+from astrid.packs.rendering.actions.render.managed_timeline import (
+    ManagedRenderValidationError,
+    _resolve_ref_only_worlds,
+)
+from astrid.packs.rendering.shared.live_scenes.package import is_ref_scene
+from astrid.packs.rendering.shared.live_scenes.ref import SceneRefusal, resolve_ref_scene, resolve_ref_scenes
+
+
+def _ref_fixture(html: str = '<html>ref</html>'):
+    """A ref-only scene, the bytes it names, and the inline package those bytes make."""
+    html_bytes = html.encode('utf-8')
+    entry_id = _digest(html_bytes)
+    body = {
+        'manifest': {'formatVersion': 1, 'entry': 'scene.html', 'duration': 100, 'authoredFps': 30},
+        'entry': {'object_id': entry_id, 'digest': entry_id, 'media_type': 'text/html',
+                  'size': len(html_bytes), 'filename': 'scene.html'},
+        'assets': [],
+    }
+    package_body = json.dumps(body, separators=(',', ':'), ensure_ascii=False)
+    package_bytes = package_body.encode('utf-8')
+    revision = _digest(package_bytes)
+    scene = {
+        'revision': revision,
+        'source': {'objectId': revision, 'revision': revision},
+        'package': {'object_id': revision, 'digest': revision, 'size': len(package_bytes)},
+        'entry': {'object_id': entry_id, 'digest': entry_id, 'size': len(html_bytes),
+                  'media_type': 'text/html', 'filename': 'scene.html'},
+        'params': {'duration': 100, 'authoredFps': 30},
+    }
+    inline = {'revision': revision, 'source': dict(scene['source']), 'packageBody': package_body, 'html': html}
+    return scene, {revision: package_bytes, entry_id: html_bytes}, inline
+
+
+class _Store:
+    """Project-scoped objects, as the Runtime lists them, plus a realm-wide byte read."""
+
+    def __init__(self, objects, *, project='project', elsewhere=None):
+        self.objects, self.project, self.elsewhere = dict(objects), project, dict(elsewhere or {})
+        self.reads = []
+        store = self
+
+        class Media:
+            def show(self, project, ref):
+                row = store.objects.get(ref) if project == store.project else None
+                if row is None:
+                    return SimpleNamespace(ok=False, data=None)
+                return SimpleNamespace(ok=True, data={'object_id': ref, 'digest': ref, 'size': len(row)})
+
+            def read_bytes(self, object_id):
+                store.reads.append(object_id)
+                if object_id in store.objects:
+                    return store.objects[object_id]
+                return store.elsewhere[object_id]
+
+        self.media = Media()
+
+
+def test_ref_scene_resolves_to_the_inline_package_the_renderer_executes():
+    scene, objects, inline = _ref_fixture()
+    assert is_ref_scene(scene) and not is_ref_scene(inline)
+    resolved = resolve_ref_scene(scene, project='project', client=_Store(objects))
+    assert resolved == inline
+    validate_package(resolved)
+
+
+def test_unresolved_ref_scene_is_refused_by_the_package_boundary_not_accepted_blind():
+    scene, _objects, _inline = _ref_fixture()
+    with pytest.raises(ValueError, match='ref-only scene has not been resolved'):
+        validate_package(scene)
+    clip = {'id': 'c', 'clipType': 'haus.astrid.liveScene', 'at': 0, 'hold': 1, 'track': 'v', 'app': {'liveScene': scene}}
+    reasons = _support_reasons({'tracks': [{'id': 'v', 'kind': 'visual'}], 'clips': [clip],
+                                'theme_overrides': {'visual': {'canvas': {'width': 320, 'height': 180, 'fps': 30}}}})
+    assert any('invalid live scene' in reason and 'not been resolved' in reason for reason in reasons)
+
+
+def test_ref_scene_survives_window_slicing_untouched():
+    scene, _objects, _inline = _ref_fixture()
+    clip = {'id': 'c', 'clipType': 'haus.astrid.liveScene', 'at': 2, 'from': 55, 'to': 75, 'speed': 2,
+            'track': 'v', 'app': {'liveScene': scene}}
+    sliced = RenderService._window_timeline({'tracks': [{'id': 'v', 'kind': 'visual'}], 'clips': [clip]},
+                                            FrameWindow(start_frame=180, end_frame=195, fps_rational=(30, 1)))
+    assert sliced['clips'][0]['app']['liveScene'] is scene
+    assert (sliced['clips'][0]['from'], sliced['clips'][0]['to']) == (63, 64)
+
+
+def test_missing_object_is_an_explicit_refusal_not_an_empty_scene():
+    scene, objects, _inline = _ref_fixture()
+    for victim in (scene['package']['object_id'], scene['entry']['object_id']):
+        store = _Store({key: value for key, value in objects.items() if key != victim})
+        with pytest.raises(SceneRefusal, match='does not exist') as error:
+            resolve_ref_scene(scene, project='project', client=store)
+        assert error.value.reason == 'missing' and victim in str(error.value)
+
+
+@pytest.mark.parametrize('which', ['package', 'entry'])
+def test_corrupt_object_is_an_explicit_refusal_not_a_fallback(which):
+    scene, objects, _inline = _ref_fixture()
+    victim = scene[which]['object_id']
+    objects[victim] = objects[victim][:-1] + b'!'  # same size, wrong bytes
+    with pytest.raises(SceneRefusal, match='declared digest') as error:
+        resolve_ref_scene(scene, project='project', client=_Store(objects))
+    assert error.value.reason == 'corrupt'
+
+
+def test_object_of_another_project_is_an_explicit_refusal():
+    scene, objects, _inline = _ref_fixture()
+    other = _Store({}, project='other-project', elsewhere=objects)
+    with pytest.raises(SceneRefusal, match='another project') as error:
+        resolve_ref_scene(scene, project='project', client=other)
+    assert error.value.reason == 'foreign_project'
+    # The same bytes held by the wrong project's listing never render for this one.
+    holder = _Store(objects, project='other-project')
+    with pytest.raises(SceneRefusal) as error:
+        resolve_ref_scene(scene, project='project', client=holder)
+    assert error.value.reason == 'foreign_project'
+
+
+def test_declared_params_must_match_the_package_they_reference():
+    scene, objects, _inline = _ref_fixture()
+    scene['params'] = {'duration': 99, 'authoredFps': 30}
+    with pytest.raises(SceneRefusal) as error:
+        resolve_ref_scene(scene, project='project', client=_Store(objects))
+    assert error.value.reason == 'mismatch'
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda s: s.update(extra=1),
+    lambda s: s.pop('params'),
+    lambda s: s['params'].update(duration=math.nan),
+    lambda s: s['params'].update(authoredFps=True),
+    lambda s: s['entry'].update(media_type='text/plain'),
+    lambda s: s['entry'].update(object_id='sha256:' + '0' * 64),
+    lambda s: s['package'].update(size=-1),
+    lambda s: s['source'].update(objectId='elsewhere'),
+    lambda s: s.update(revision='sha256:' + '0' * 64),
+])
+def test_malformed_ref_scene_is_refused_before_any_object_is_read(mutate):
+    scene, objects, _inline = _ref_fixture()
+    mutate(scene)
+    store = _Store(objects)
+    with pytest.raises(SceneRefusal) as error:
+        resolve_ref_scene(scene, project='project', client=store)
+    assert error.value.reason == 'malformed' and store.reads == []
+
+
+def test_legacy_inline_world_passes_the_managed_render_boundary_as_the_same_object():
+    clip = {'id': 'legacy', 'clipType': 'haus.astrid.liveScene', 'at': 0, 'hold': 1, 'track': 'v',
+            'app': {'liveScene': PACKAGE}}
+    config = {'tracks': [{'id': 'v', 'kind': 'visual'}], 'clips': [clip]}
+
+    class Untouchable:
+        def __getattr__(self, name):
+            raise AssertionError('a legacy inline world must not read any project object')
+
+    assert resolve_ref_scenes(config, project='project', client=Untouchable()) is config
+    assert _resolve_ref_only_worlds(config, project_id='project', client=Untouchable()) is config
+    assert json.dumps(config, sort_keys=True) == json.dumps({'tracks': config['tracks'], 'clips': [clip]}, sort_keys=True)
+
+
+def test_managed_render_expands_only_ref_only_worlds_and_keeps_authored_config_intact():
+    scene, objects, inline = _ref_fixture()
+    legacy = {'id': 'legacy', 'clipType': 'haus.astrid.liveScene', 'track': 'v', 'at': 0, 'hold': 1, 'app': {'liveScene': PACKAGE}}
+    ref = {'id': 'ref', 'clipType': 'haus.astrid.liveScene', 'track': 'v', 'at': 1, 'hold': 1, 'app': {'liveScene': scene}}
+    config = {'tracks': [{'id': 'v', 'kind': 'visual'}], 'clips': [legacy, ref]}
+    before = json.dumps(config, sort_keys=True)
+    expanded = _resolve_ref_only_worlds(config, project_id='project', client=_Store(objects))
+    assert expanded['clips'][0] is legacy
+    assert expanded['clips'][1]['app']['liveScene'] == inline
+    assert json.dumps(config, sort_keys=True) == before
+    for clip in expanded['clips']:
+        validate_package(clip['app']['liveScene'])
+
+
+@pytest.mark.parametrize('reason,drop', [('missing', True), ('corrupt', False)])
+def test_managed_render_refuses_a_bad_world_by_clip_and_never_renders_a_substitute(reason, drop):
+    scene, objects, _inline = _ref_fixture()
+    victim = scene['entry']['object_id']
+    if drop:
+        del objects[victim]
+    else:
+        objects[victim] = b'<html>other</html>'
+    clip = {'id': 'ref', 'clipType': 'haus.astrid.liveScene', 'track': 'v', 'at': 0, 'hold': 1, 'app': {'liveScene': scene}}
+    with pytest.raises(ManagedRenderValidationError, match="clip 'ref'") as error:
+        _resolve_ref_only_worlds({'clips': [clip]}, project_id='project', client=_Store(objects))
+    assert error.value.details['validator'] == 'prepared_live_scene_ref'

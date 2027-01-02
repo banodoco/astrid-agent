@@ -427,23 +427,38 @@ def _render_registry_cache_inputs(config: Mapping[str, Any] | None) -> tuple[lis
     # Read bytes on every identity calculation. File timestamps alone do not
     # establish that the shared executable closure is unchanged.
     digest = hashlib.sha256()
-    for index, root in enumerate(rendering_roots):
-        for name in ("shared", "ui/threejs-live-editor"):
-            source = root / name
-            digest.update(f"{index}/{name}\0".encode())
-            if not source.is_dir():
-                digest.update(b"missing\0")
-                continue
-            for path in sorted(p for p in source.rglob("*") if p.is_file()):
-                if not path.resolve().is_relative_to(source.resolve()):
-                    raise ValueError(f"shared renderer source escapes its selected root: {path}")
-                if (path.name == ".env" or path.name.endswith(".env")
-                        or "credential" in path.name.lower() or ".codex" in path.parts):
-                    raise ValueError(f"shared renderer source contains a private file: {path}")
-                digest.update(path.relative_to(source).as_posix().encode())
-                digest.update(b"\0")
-                digest.update(path.read_bytes())
-                digest.update(b"\0")
+    sources: list[tuple[str, Path]] = [
+        (f"{index}/{name}", root / name)
+        for index, root in enumerate(rendering_roots)
+        for name in ("shared", "ui/threejs-live-editor")
+    ]
+    # The Three.js Live Editor is owned by the threejs_worlds pack rather than
+    # the rendering pack. The bundle imports it beside the selected Remotion
+    # project, so bind that source (not the executing checkout's) and the
+    # admitted producer's own surface to the frame cache too.
+    from astrid.core.rendering.worlds import BUNDLE_SURFACE_SOURCE, worlds_owner
+
+    sources.append(("threejs-worlds/ui/threejs-live-editor",
+                    project.resolve().parent / BUNDLE_SURFACE_SOURCE))
+    owner = worlds_owner()
+    digest.update(f"worlds-owner:{owner.pack_id if owner else 'none'}\0".encode())
+    if owner is not None:
+        sources.append((f"worlds-owner/{owner.runner}", owner.root / Path(owner.surface).parent))
+    for label, source in sources:
+        digest.update(f"{label}\0".encode())
+        if not source.is_dir():
+            digest.update(b"missing\0")
+            continue
+        for path in sorted(p for p in source.rglob("*") if p.is_file()):
+            if not path.resolve().is_relative_to(source.resolve()):
+                raise ValueError(f"shared renderer source escapes its selected root: {path}")
+            if (path.name == ".env" or path.name.endswith(".env")
+                    or "credential" in path.name.lower() or ".codex" in path.parts):
+                raise ValueError(f"shared renderer source contains a private file: {path}")
+            digest.update(path.relative_to(source).as_posix().encode())
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
+            digest.update(b"\0")
     return roots, digest.hexdigest()
 
 

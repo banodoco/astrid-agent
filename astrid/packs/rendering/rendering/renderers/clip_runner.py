@@ -135,7 +135,7 @@ class RemotionRunner(ClipRunner):
 
 
 class ThreeJsRunner(ClipRunner):
-    """The built-in three.js world capture; FFmpeg assembles its alpha windows."""
+    """The three.js world capture its declaring pack selects; FFmpeg assembles its alpha windows."""
 
     id = "threejs"
     requirements = frozenset({CAPTURE_RUNTIME})
@@ -148,12 +148,20 @@ class ThreeJsRunner(ClipRunner):
     def prepare(self, window: ClipWindow) -> AbstractContextManager[PreparedWindow]:
         from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
 
+        # Withdrawn capture is refused here too, before any cache identity or capture.
+        owners = []
+        for clip in window.window.clips:
+            window.lookup.world_claim(clip)
+            owners.append(window.lookup.world_owner(clip))
+
         def capture(workspace: Path) -> Path:
             backend = window.render_window or threejs.render_window
             return backend(window.request, window.sub_timeline, workspace=workspace, config=window.config)
 
         return nullcontext(
-            _CapturedWindow(_cache_identity(window, self.id, threejs.renderer_digest), capture)
+            _CapturedWindow(
+                _cache_identity(window, self.id, lambda: threejs.cache_identity(owners[0])), capture,
+            )
         )
 
 

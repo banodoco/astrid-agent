@@ -2,12 +2,12 @@
 import { createElement } from 'react';
 import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { WorldExplorerPanel } from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/WorldExplorerPanel';
-import { libraryDocumentId } from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/library';
+import { WorldExplorerPanel } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/explorer/WorldExplorerPanel';
+import { libraryDocumentId } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/explorer/library';
 import { fakeDocuments, storedWorlds, type FakeDocuments } from './world_explorer_documents';
-import { ingestPreparedPackage, parsePreparedScenePackage } from '../../../astrid/packs/rendering/ui/threejs-live-editor/authoring';
-import { SAMPLE_WORLD } from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/worlds/sample';
-import { LIVE_SCENE_CLIP_TYPE_ID } from '../../../astrid/packs/rendering/ui/threejs-live-editor/identity';
+import { ingestPreparedPackage, parsePreparedScenePackage } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/authoring';
+import { SAMPLE_WORLD } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/explorer/worlds/sample';
+import { LIVE_SCENE_CLIP_TYPE_ID } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/identity';
 
 // Module-level handle on the scene surface: the mock records every render (all the props the panel passes) and keeps the latest callbacks.
 const scene = vi.hoisted(() => ({
@@ -17,9 +17,9 @@ const scene = vi.hoisted(() => ({
 }));
 
 // The hidden still renderer draws through its own SceneSurface; keep it out of the viewer's recorded renders.
-vi.mock('../../../astrid/packs/rendering/ui/threejs-live-editor/shotStillRenderer', () => ({ ShotStillRenderer: () => null }));
+vi.mock('../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/shotStillRenderer', () => ({ ShotStillRenderer: () => null }));
 
-vi.mock('../../../astrid/packs/rendering/ui/threejs-live-editor/SceneSurface', () => ({
+vi.mock('../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/SceneSurface', () => ({
   SceneSurface: (props: {
     sourceTime: number; worldTime?: number; view?: { position: [number, number, number] }; width: number; height: number;
     onStatus: (status: unknown) => void; onReady: (info: unknown) => void;

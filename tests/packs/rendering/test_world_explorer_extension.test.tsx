@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ExtensionContext, PanelRenderProps } from '@astrid/editor-sdk';
 import threejsLiveEditorExtension, {
   WORLD_EXPLORER_PANEL_RENDER_ID,
-} from '../../../astrid/packs/rendering/ui/threejs-live-editor/extension';
+} from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/extension';
 
 function fakeContext(options: { ui?: boolean; clipTypeDispose?: () => void; rendererDispose?: () => void } = {}) {
   const clipTypeRegistration = { dispose: vi.fn(options.clipTypeDispose ?? (() => {})) };

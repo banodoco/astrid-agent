@@ -15,11 +15,15 @@ LIVE_SCENE = 'haus.astrid.liveScene'
 
 
 def live_scene_duration(app: Any) -> int | float | None:
-    """The ``manifest.duration`` of a clip's ``app.liveScene`` package, or None when unknown."""
+    """The scene duration of a clip's ``app.liveScene`` (inline manifest or ref-only params), or None when unknown."""
     scene = app.get('liveScene') if isinstance(app, Mapping) else None
     body = scene.get('packageBody') if isinstance(scene, Mapping) else None
     try:
-        value = json.loads(body)['manifest']['duration'] if isinstance(body, str) else None
+        if isinstance(scene, Mapping) and 'package' in scene and 'packageBody' not in scene and 'html' not in scene:
+            # Ref-only scene: the duration is declared on the clip, never fetched.
+            value = scene['params']['duration']
+        else:
+            value = json.loads(body)['manifest']['duration'] if isinstance(body, str) else None
     except (ValueError, KeyError, TypeError):
         return None
     ok = type(value) in (int, float) and math.isfinite(value) and value > 0

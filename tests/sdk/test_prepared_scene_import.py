@@ -412,3 +412,138 @@ def test_cli_reports_clip_id_collision_cleanly(monkeypatch, tmp_path, capsys):
         ['import-scene', '--project', 'p1', str(path), '--clip-id', 'hero', '--json'])
     assert parsed.handler(parsed) != 0
     assert 'ID collision: hero' in capsys.readouterr().out
+
+
+# -- ref-only scenes: SDK readers, the clip byte cap and the archive closure ---------------------------
+
+import copy
+
+from astrid.sdk.timeline._command_state import CommandError
+from astrid.sdk.timeline.commands import execute
+from astrid.sdk.timeline.prepared_scene import check_clip_byte_cap, resolve_scene
+from astrid.sdk.timeline.units import live_scene_duration
+from tests.packs.rendering.test_live_scene_boundary import PACKAGE, _ref_fixture, _Store
+
+WORLD = 'haus.astrid.liveScene'
+
+
+def world_row(**changes):
+    return {'id': 'world', 'track': 'picture', 'at': 1, 'clipType': WORLD, 'hold': 4, **changes}
+
+
+def add(original, row):
+    return execute(original, [{'schema_version': 1, 'op': 'clip.add', 'version': '1',
+                               'select': 'parent', 'args': {'row': row}, 'intent': {}}])
+
+
+def added(row):
+    from tests.editing_conformance.test_recipe_m2_clip_trim import bundle
+    return next(item for item in add(bundle(), row).bundle['parent']['clips'] if item['id'] == 'world')
+
+
+def _ref_row(**changes):
+    scene, _objects, _inline = _ref_fixture()
+    return world_row(app={'liveScene': scene}, hold=4, **changes)
+
+
+def test_sdk_readers_take_a_ref_only_scenes_duration_from_its_declared_params():
+    scene, _objects, _inline = _ref_fixture()
+    assert live_scene_duration({'liveScene': scene}) == 100
+    assert live_scene_duration({'liveScene': PACKAGE}) == 100
+    broken = {**scene, 'params': {'duration': 'long', 'authoredFps': 30}}
+    assert live_scene_duration({'liveScene': broken}) is None
+
+
+def test_clip_add_accepts_a_ref_only_world_and_bounds_its_window_by_declared_duration():
+    row = added(_ref_row(**{'from': 2, 'to': 6}))
+    assert row['app']['liveScene']['params'] == {'duration': 100, 'authoredFps': 30}
+    assert (row['from'], row['to']) == (2, 6)
+    from tests.editing_conformance.test_recipe_m2_clip_trim import bundle
+    with pytest.raises(CommandError, match='beyond the scene duration'):
+        add(bundle(), _ref_row(**{'from': 2, 'to': 101}))
+
+
+def test_resolve_scene_reads_a_ref_only_scene_and_leaves_a_legacy_scene_alone():
+    scene, objects, inline = _ref_fixture()
+    assert resolve_scene(_Store(objects), 'project', scene) == inline
+    assert resolve_scene(_Store({}), 'project', PACKAGE) is PACKAGE
+
+
+def _oversize_scene():
+    html = '<html>' + 'x' * 1_200_000 + '</html>'
+    return {'revision': 'sha256:' + '0' * 64, 'source': {'objectId': 'o', 'revision': 'sha256:' + '0' * 64},
+            'packageBody': json.dumps({'manifest': {'formatVersion': 1, 'entry': 'index.html', 'duration': 10,
+                                                    'authoredFps': 30}, 'entry': {}, 'assets': []}),
+            'html': html}
+
+
+def test_clip_byte_cap_refuses_a_newly_authored_oversize_clip():
+    row = world_row(app={'liveScene': _oversize_scene()})
+    with pytest.raises(ValueError, match='too large to add.*limited to 1,048,576'):
+        check_clip_byte_cap(row)
+    from tests.editing_conformance.test_recipe_m2_clip_trim import bundle
+    with pytest.raises(CommandError, match='too large to add') as error:
+        add(bundle(), row)
+    assert error.value.kind == 'unsupported_size'
+    # The same clip as a reference is a few hundred bytes and adds.
+    assert check_clip_byte_cap(_ref_row()) < 2_000
+    assert added(_ref_row())['id'] == 'world'
+
+
+def _legacy_oversize_document():
+    from astrid.sdk.timeline.commit import _digest
+    from tests.sdk.test_timeline_commit_provider_document import document_fixture
+
+    document = document_fixture()
+    parent = document['parent_revision']['payload']
+    for rows in (parent['clips'], parent['config']['clips']):
+        rows[0].pop('asset', None)
+        rows[0].update({'clipType': WORLD, 'hold': 4, 'app': {'liveScene': _oversize_scene()}})
+    document['parent_revision']['content_digest'] = _digest(parent)
+    return document
+
+
+def test_legacy_oversize_inline_clip_stays_movable_deletable_and_undoable():
+    from tests.editing_conformance.test_doc_patch_v2 import submit
+    from tests.editing_conformance.test_provider_step_undo_v2 import undo
+    from tests.sdk.test_timeline_commit_provider import DetachedRealm
+
+    document = _legacy_oversize_document()
+    legacy = copy.deepcopy(document['parent_revision']['payload']['clips'][0])
+    realm = DetachedRealm(document)
+    move = {'schema_version': 1, 'op': 'clip.move', 'version': '1', 'select': 'parent/clip:clip-a',
+            'args': {'on': 2.25}}
+    moved = submit(realm, move, reads=[])
+    row = next(item for item in moved['data']['canonical_document']['parent_revision']['payload']['clips']
+               if item['id'] == 'clip-a')
+    assert row['at'] != legacy['at'] and row['app']['liveScene'] == legacy['app']['liveScene']
+    delete = {'schema_version': 1, 'op': 'clip.delete', 'version': '1', 'select': 'parent/clip:clip-a', 'args': {}}
+    deleted = submit(realm, delete, reads=[])
+    assert all(item['id'] != 'clip-a' for item in
+               deleted['data']['canonical_document']['parent_revision']['payload']['clips'])
+    restored = submit(realm, undo(deleted['receipt']['receipt_id']), reads=[])
+    back = next(item for item in restored['data']['canonical_document']['parent_revision']['payload']['clips']
+                if item['id'] == 'clip-a')
+    assert back['app']['liveScene'] == legacy['app']['liveScene'] and back['at'] == row['at']
+
+
+def _closure_media(*clips):
+    from astrid.core.timeline.authoring_bundle import compile_authoring_candidate, open_authoring_bundle
+    from tests.timeline.test_authoring_bundle import _closure, _digest
+
+    parent, shots, internals = _closure(shared=True)
+    for rows in (parent['payload']['clips'], parent['payload']['config']['clips']):
+        rows.extend(copy.deepcopy(list(clips)))
+    parent['content_digest'] = _digest(parent['payload'])
+    bundle = open_authoring_bundle(parent, shot_revisions=shots, internal_timeline_revisions=internals)
+    return {row['media_id'] for row in compile_authoring_candidate(bundle).publication['dependency_manifest']['media']}
+
+
+def test_archive_closure_carries_a_ref_only_scenes_objects_and_not_a_legacy_scenes():
+    scene, _objects, _inline = _ref_fixture()
+    base = _closure_media()
+    legacy = {'id': 'legacy', 'track': 'picture', 'clipType': WORLD, 'at': 5, 'hold': 1,
+              'app': {'liveScene': PACKAGE}}
+    ref = {'id': 'ref', 'track': 'picture', 'clipType': WORLD, 'at': 6, 'hold': 1, 'app': {'liveScene': scene}}
+    assert _closure_media(legacy) == base
+    assert _closure_media(legacy, ref) == base | {scene['package']['object_id'], scene['entry']['object_id']}

@@ -17,6 +17,7 @@ from runtime_protocol.service import RuntimeService
 from runtime_protocol.store import RealmStore
 
 from astrid.packs.rendering.actions.render.task_adapter import (
+    CLIP_CHECK_CAPABILITY,
     CLIP_COPY_CAPABILITY,
     RenderExportRefused,
     select_clip,
@@ -129,6 +130,124 @@ def test_newer_identity_fences_late_result_and_preserves_prior_copy_on_failure(l
     _settle(service, attempt, "newest")
     assert lookup("c" * 64)["task"]["task_id"] == newest
     assert lookup("c" * 64)["current"] is True
+
+
+#: The film route's own capability: a clip request registers none of its jobs.
+FILM_CAPABILITY = "rendering.render"
+
+
+def _jobs(service, project, capability=None):
+    """The ledger's own jobs for the project, read back per capability."""
+    rows = service.list_project_tasks(project, limit=50)["items"]
+    return [row for row in rows if capability is None or row.get("capability_id") == capability]
+
+
+def _observed(lookup, identity="a" * 64):
+    """The job one lookup of this identity settles on, as its task and attempt."""
+    found = lookup(identity)
+    return None if found is None else (found["task"]["task_id"], found["task"]["attempt_id"])
+
+
+def _admit_check_job(service, project, key, identity):
+    """The request's own check stage, admitted and settled as the Runtime admits it."""
+    service.register_capability({"capability_id": CLIP_CHECK_CAPABILITY,
+                                 "definition_digest": _digest(CLIP_CHECK_CAPABILITY.encode())})
+    service.register_executor({"executor_id": "checker", "capabilities": [CLIP_CHECK_CAPABILITY]},
+                              idempotency_key="checker")
+    service.create_task({"project": project, "capability_id": CLIP_CHECK_CAPABILITY,
+                         "capability_digest": _digest(CLIP_CHECK_CAPABILITY.encode()), "input_object_ids": [],
+                         "idempotency_key": key,
+                         "spec": {"inputs": {"clip": "clip-1", "quality": "full",
+                                             "timeline_authority": {"timeline_id": "timeline-1",
+                                                                    "config_version": 1}}}})
+    attempt = service.claim_next({"executor_id": "checker", "capability_ids": [CLIP_CHECK_CAPABILITY],
+                                  "runtime_epoch": service.health()["runtime_epoch"]},
+                                 idempotency_key=key + "-claim")
+    service.settle_attempt(attempt["attempt_id"], {**_lease(attempt), "outputs": [
+        _output("clip_identity", json.dumps({"identity": identity, "quality": "full"}).encode(),
+                "clip-identity.json", "application/json", 0)]}, idempotency_key=key + "-settle")
+    return attempt["task_id"]
+
+
+def test_one_request_counts_one_copy_job_apart_from_its_check_and_no_film_job(ledger):
+    """One press is one copy job, counted from the ledger's own rows per capability.
+
+    The request's check stage is a real settled job of another kind beside it, so a check can
+    never be counted as the copy, and a clip request registers no film job at all.
+    """
+    service, admit, lookup = ledger
+    copy_job, copy_attempt = admit("request-copy", "a" * 64, 1)
+    project = copy_attempt["project_id"]
+    _settle(service, copy_attempt, "first")
+    _admit_check_job(service, project, "request-check", "a" * 64)
+
+    assert sorted(row["capability_id"] for row in _jobs(service, project)) == [
+        CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY]
+    assert _jobs(service, project, FILM_CAPABILITY) == []
+    # The check settled a result of its own kind; the one copy job is still the job the request
+    # registered, so a settled check is never read back as that copy.
+    assert [row["state"] for row in _jobs(service, project, CLIP_CHECK_CAPABILITY)] == ["succeeded"]
+    assert _observed(lookup) == (copy_job, copy_attempt["attempt_id"])
+
+    # The repeat press and the reconnect observe that one job again, and register nothing: the
+    # Runtime answers a repeated admission key with the job it already has.
+    assert {_observed(lookup) for _ in range(3)} == {(copy_job, copy_attempt["attempt_id"])}
+    replay = service.create_task({"project": project, "capability_id": CLIP_COPY_CAPABILITY,
+                                  "capability_digest": _digest(CLIP_COPY_CAPABILITY.encode()),
+                                  "input_object_ids": [], "idempotency_key": "request-copy",
+                                  "spec": {"inputs": {"clip": "clip-1", "expected_identity": "a" * 64,
+                                                      "timeline_authority": {"timeline_id": "timeline-1",
+                                                                             "config_version": 1}}}})
+    assert replay["task"]["id"] == copy_job
+    assert sorted(row["capability_id"] for row in _jobs(service, project)) == [
+        CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY]
+
+    # A film job of the same timeline is the film route's job: it is no copy of this clip, so it
+    # is neither counted as one nor ever the job a lookup settles on.
+    service.register_capability({"capability_id": FILM_CAPABILITY,
+                                 "definition_digest": _digest(FILM_CAPABILITY.encode())})
+    service.create_task({"project": project, "capability_id": FILM_CAPABILITY,
+                         "capability_digest": _digest(FILM_CAPABILITY.encode()), "input_object_ids": [],
+                         "idempotency_key": "film", "spec": {"inputs": {"timeline_ref": "timeline-1"}}})
+    assert _observed(lookup) == (copy_job, copy_attempt["attempt_id"])
+    assert [row["capability_id"] for row in _jobs(service, project, CLIP_COPY_CAPABILITY)] == [
+        CLIP_COPY_CAPABILITY]
+
+
+def test_same_producer_returning_on_one_unchanged_revision_settles_a_distinct_fresh_result(ledger):
+    """The same producer returning on one unchanged revision settles a distinct fresh result.
+
+    A second job of the same identity, saved revision and quality is not a settled result while
+    it runs, and its own settlement — a new task, attempt and bytes — is what the lookup returns
+    for that revision afterwards, never the earlier row it succeeded.
+    """
+    service, admit, lookup = ledger
+    first, first_attempt = admit("first", "a" * 64, 1)
+    project = first_attempt["project_id"]
+    _settle(service, first_attempt, "first")
+    settled = lookup("a" * 64)
+    assert settled["task"]["task_id"] == first and settled["current"] is True
+    assert settled["outputs"]["clip_copy"][1] == b"first-video"
+
+    # The producer returns on the unchanged revision: one more job of the same identity under the
+    # revision's own version, admitted later as the ledger orders admissions. While it runs, the
+    # settled copy is still what the request observes — a pending job is not a result.
+    time.sleep(0.02)
+    returned, returned_attempt = admit("returned", "a" * 64, 1)
+    assert returned != first
+    assert _observed(lookup) == (first, first_attempt["attempt_id"])
+
+    _settle(service, returned_attempt, "second")
+    fresh = lookup("a" * 64)
+    assert fresh["task"]["task_id"] == returned
+    assert fresh["task"]["attempt_id"] == returned_attempt["attempt_id"]
+    assert fresh["task"]["attempt_id"] != first_attempt["attempt_id"]
+    assert fresh["current"] is True and fresh["render_identity"] == "a" * 64
+    assert fresh["outputs"]["clip_copy"][1] == b"second-video"
+    assert fresh["outputs"]["contact_sheet"][1] == b"second-sheet"
+    # Two presses, one copy job each, no film job, and the lookups themselves registered nothing.
+    assert [row["capability_id"] for row in _jobs(service, project)] == [
+        CLIP_COPY_CAPABILITY, CLIP_COPY_CAPABILITY]
 
 
 @pytest.mark.parametrize("kind", ["video", "image", "audio", "text", "shot"])

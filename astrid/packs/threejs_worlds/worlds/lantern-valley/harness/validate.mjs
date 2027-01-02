@@ -9,7 +9,7 @@ import { build, REPO } from '../deps.mjs';
 
 const execFileAsync = promisify(execFile);
 const SW = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const RUNTIME_DIR = path.join(REPO, 'astrid/packs/rendering/ui/threejs-live-editor');
+const RUNTIME_DIR = path.join(REPO, 'astrid/packs/threejs_worlds/ui/threejs-live-editor');
 const PY_SHARED = path.join(REPO, 'astrid/packs/rendering/shared');
 const PACKAGE = path.join(SW, 'prepared/lantern-valley.scene.json');
 const CACHE = path.join(SW, '.cache');

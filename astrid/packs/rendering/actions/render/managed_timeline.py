@@ -536,6 +536,29 @@ def _runtime_media_admissions(client: Any, project_ref: str) -> dict[str, str]:
     return admitted
 
 
+def _resolve_ref_only_worlds(config: Mapping[str, Any], *, project_id: str, client: Any) -> Mapping[str, Any]:
+    """Expand ref-only live scenes for the renderer, or refuse the render by clip.
+
+    Legacy inline scenes pass through untouched, so their bytes are identical.
+    """
+    from astrid.packs.rendering.shared.live_scenes.ref import SceneRefusal, resolve_ref_scenes
+
+    try:
+        return resolve_ref_scenes(config, project=project_id, client=client)
+    except SceneRefusal as exc:
+        raise ManagedRenderValidationError(
+            f"timeline is not renderable: {exc}",
+            path="$.clips[*].app.liveScene",
+            reason=str(exc),
+            recovery={
+                "missing": "Restore the missing scene object into this project or remove the world clip, then retry.",
+                "foreign_project": "Import the scene into this project; a scene cannot render from another project's object.",
+                "corrupt": "Re-import the scene; its stored object no longer matches the digest the clip declares.",
+            }.get(exc.reason, "Repair the ref-only scene declaration, then retry."),
+            validator="prepared_live_scene_ref",
+        ) from exc
+
+
 def _clips_using_asset(config: Mapping[str, Any] | None, key: str) -> list[str]:
     clips = config.get("clips") if isinstance(config, Mapping) else None
     if not isinstance(clips, list):
@@ -1194,7 +1217,10 @@ def resolve_managed_render_snapshot(
         client=client,
         config=config,
     )
+    # The hash stays over the authored form; a ref-only world is expanded to its
+    # inline package only for the renderer, from this project's own objects.
     config_hash = _digest(config)
+    config = _resolve_ref_only_worlds(config, project_id=project_id, client=client)
     registry_hash = _digest(raw_registry)
     head_event_id = str(exact_parent["revision_id"])
     head_hash = str(exact_parent["content_digest"]).removeprefix("sha256:")

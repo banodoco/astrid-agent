@@ -15,7 +15,7 @@ const args = Object.fromEntries(
 );
 const RUNTIME =
   process.env.ASTRID_RUNTIME_TS ??
-  join(REPO, 'astrid/packs/rendering/ui/threejs-live-editor/runtime.ts');
+  join(REPO, 'astrid/packs/threejs_worlds/ui/threejs-live-editor/runtime.ts');
 const [w, h] = (args.size ?? '1920x1080').split('x').map(Number);
 const groups = (args.groups ?? 'shots,events,free').split(',');
 const shots = JSON.parse(readFileSync(join(root, 'harness/shots.json'), 'utf8'));

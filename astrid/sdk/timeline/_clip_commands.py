@@ -35,6 +35,16 @@ def _check_world_window(row):
                            kind='unsupported_timing')
 
 
+def _check_new_clip_size(row):
+    """The byte cap is for newly authored clips; clip.move/set/trim/split/delete never apply it."""
+    from .prepared_scene import check_clip_byte_cap
+
+    try:
+        check_clip_byte_cap(row)
+    except ValueError as exc:
+        raise CommandError(str(exc), kind='unsupported_size') from exc
+
+
 def clip_add(ctx, command):
     if command['select'] != 'parent':
         raise CommandError('clip.add v1 requires parent ownership; occurrence creation is unsupported')
@@ -53,6 +63,7 @@ def clip_add(ctx, command):
     world = row['clipType'] == LIVE_SCENE
     if world:
         _check_world_window(row)
+        _check_new_clip_size(row)
     for key in ('sourceURL', 'sourceUrl', 'source_url', 'src', 'source_uuid', 'source',
                 *(() if world else ('from', 'to')), 'from_ms', 'to_ms', 'at_ms', 'duration', 'duration_ms',
                 'time_map', 'timeMap', 'clips', 'children', 'clip_type', 'anchor'):

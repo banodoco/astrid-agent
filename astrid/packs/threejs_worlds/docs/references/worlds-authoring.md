@@ -30,16 +30,17 @@ Use this guide whenever you create, convert or edit a world (a
 [timeline editing guide](../../../../../docs/timeline-editing-guide.md) for
 clip placement, trim, playback rate and publication; a world does not add a
 second timeline or retiming system. Start from the
-[world template](../templates/world-template.ts).
+[world template](../../../rendering/docs/templates/world-template.ts).
 
-The loader, explorer and renderer belong to the `rendering` pack: the declared
-editor entry is
+The loader, explorer and editor belong to this `threejs_worlds` pack: the
+declared editor entry is
 [`ui/threejs-live-editor/extension.tsx`](../../ui/threejs-live-editor/extension.tsx)
 ("Three.js Live Editor", which also contributes the World Explorer panel), and
-the pack's `pack.yaml` remains the discovery authority. A project world's HTML,
-data, immutable objects and revisions belong to Runtime project storage.
-Editing a world does not rebuild the editor. Do not edit a checkout database,
-generated catalog, private store or mutable dev URL.
+this pack's `pack.yaml` is the discovery authority, while the renderer backend
+stays with the `rendering` pack. A project world's HTML, data, immutable
+objects and revisions belong to Runtime project storage. Editing a world does
+not rebuild the editor. Do not edit a checkout database, generated catalog,
+private store or mutable dev URL.
 
 ## World, shots, view
 
@@ -156,7 +157,7 @@ world, so the explorer and the timeline read the same truth.
 
 ## Write a world in four layers
 
-The [world template](../templates/world-template.ts) is a small pond world
+The [world template](../../../rendering/docs/templates/world-template.ts) is a small pond world
 with two events and two shots. It shows every layer below, and its frames
 hold up from any viewpoint inside its bounds.
 
@@ -392,7 +393,7 @@ object does not create a browser URL for the entry. Bundle code, fonts,
 textures and models into the HTML. The implementation is in
 [`ui/threejs-live-editor/authoring.ts`](../../ui/threejs-live-editor/authoring.ts),
 [`ui/threejs-live-editor/runtime.ts`](../../ui/threejs-live-editor/runtime.ts)
-and [`shared/live_scenes/package.py`](../../shared/live_scenes/package.py).
+and [`shared/live_scenes/package.py`](../../../rendering/shared/live_scenes/package.py).
 
 ## Bring a world into a project
 
@@ -410,7 +411,7 @@ remotion/node_modules/.bin/tsc --noEmit --strict --skipLibCheck \
   astrid/packs/rendering/docs/templates/world-template.ts
 
 mkdir -p output/worlds
-node astrid/packs/rendering/worlds/lantern-valley/build.mjs \
+node astrid/packs/threejs_worlds/worlds/lantern-valley/build.mjs \
   --src astrid/packs/rendering/docs/templates/world-template.ts \
   --out output/worlds/world-template.scene.json
 ```
@@ -541,7 +542,7 @@ A hosted world is silent. It must not start `Audio` or WebAudio, or use audio
 as its clock. Audible content uses ordinary timeline audio clips, which own
 placement, trim, rate, mute and gain. There is no automatic audio extraction,
 procedural capture or scene-audio synchronisation. See the
-[render capability contract](../../actions/render/STAGE.md) for the render
+[render capability contract](../../../rendering/actions/render/STAGE.md) for the render
 facade and audio ownership.
 
 The preview document is an iframe with `sandbox="allow-scripts"` and an
@@ -570,7 +571,7 @@ Explorer opens them in Shots mode only, and their timeline preview and video
 are unchanged. Make them explorable when you next edit them.
 
 Maple Hollow, prepared by
-[`shared/live_scenes/maple.py`](../../shared/live_scenes/maple.py), is one
+[`shared/live_scenes/maple.py`](../../../rendering/shared/live_scenes/maple.py), is one
 such world: a continuous take whose Journey evaluates the world and the camera
 together from source time. Its native camera and feedback controls are removed
 in hosted mode. To make it explorable, change the adapter, not the world.

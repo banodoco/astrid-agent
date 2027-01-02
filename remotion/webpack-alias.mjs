@@ -655,6 +655,21 @@ const hostResourcePlugin = (remotionRoot) => {
   return hostResourcePlugins.get(remotionRoot);
 };
 
+// The delivery renderer resolves the Three.js Worlds scene surface through
+// remotion/src/selected-world-surface.tsx, which names the pack by relative path
+// (a pack gets no alias of its own; only the rendering pack does). When the pack
+// is absent those imports have no file, so map them to an empty module: the
+// bundle still builds and selected-world-surface reports the absence as an error.
+const worldSurfaceRequests = [
+  '../../astrid/packs/threejs_worlds/ui/threejs-live-editor/SceneSurface',
+  '../../astrid/packs/threejs_worlds/ui/threejs-live-editor/runtime',
+];
+const worldSurfaceFallbackAliases = (repoRoot) => {
+  const surface = path.resolve(repoRoot, 'astrid/packs/threejs_worlds/ui/threejs-live-editor/SceneSurface.tsx');
+  if (fs.existsSync(surface)) return {};
+  return Object.fromEntries(worldSurfaceRequests.map((request) => [`${request}$`, false]));
+};
+
 const applyAliasesForRoot = (currentConfiguration, remotionRoot) => {
   const repoRoot = projectDirOf(remotionRoot);
   const packAliases = packElementAliases({astridDir: repoRoot, remotionRoot});
@@ -689,6 +704,7 @@ const applyAliasesForRoot = (currentConfiguration, remotionRoot) => {
       alias: {
         ...currentConfiguration.resolve?.alias,
         ...packAliases,
+        ...worldSurfaceFallbackAliases(repoRoot),
         ...selectedRegistries,
         ...primitiveAliases(repoRoot),
       },

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +12,7 @@ import pytest
 
 from astrid.core.execution.host_render_support import _remotion_selected, _route_omitted_selector
 from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
+from astrid.core.rendering.worlds import BUNDLE_SURFACE_SOURCE
 from astrid.core.rendering.routing import choose_renderer, remotion_requirements
 from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
 from astrid.packs.rendering.rendering.renderers.ffmpeg import run as ffmpeg
@@ -263,6 +265,88 @@ def test_world_capture_digest_covers_composition_and_threejs_tree(tmp_path, monk
     assert worlds.renderer_digest() != initial
 
 
+def _surface_tree(root: Path, relative: str, *, surface="surface one", runtime="runtime one") -> Path:
+    source = root / relative
+    source.mkdir(parents=True, exist_ok=True)
+    (source / "SceneSurface.tsx").write_text(surface)
+    (source / "runtime.ts").write_text(runtime)
+    return source
+
+
+def test_world_frames_follow_selected_surface_runtime_and_admitted_producer(tmp_path, monkeypatch):
+    from astrid.core.rendering import worlds as ownership
+
+    timeline = _timeline()
+    calls = []
+    projects = {name: tmp_path / name / "remotion" for name in ("a", "b")}
+    for name, project in projects.items():
+        (project / "src").mkdir(parents=True)
+        _surface_tree(project.parent, BUNDLE_SURFACE_SOURCE)
+    selected = ["a"]
+    producer = tmp_path / "producer"
+    producer_surface = _surface_tree(producer, "ui/threejs-live-editor", surface="owner surface")
+    owners = [ownership.WorldsOwner("threejs_worlds", producer, "threejs",
+                                    "ui/threejs-live-editor/SceneSurface.tsx")]
+    monkeypatch.setattr(elements, "cache_root", lambda: tmp_path / "cache")
+    monkeypatch.setattr(elements, "worlds_owner", lambda: owners[0])
+    monkeypatch.setattr(threejs, "resolve_remotion_project_dir", lambda: projects[selected[0]])
+
+    def capture(request, sub, *, workspace, config):
+        calls.append(sub)
+        workspace.mkdir(parents=True, exist_ok=True)
+        output = workspace / "window.mov"
+        output.write_bytes(b"world")
+        return output
+
+    monkeypatch.setattr(worlds, "render_window", capture)
+
+    def resolve():
+        request = _request(tmp_path, timeline)
+        return elements.resolve_element_clips(request, workspace=tmp_path / "work", timeline_data=timeline,
+                                              assets={"assets": {}}, config={})[-1][0]
+
+    first = resolve()
+    assert not first["cache_hit"]
+    warm = resolve()
+    assert warm["cache_hit"] and warm["cache_key"] == first["cache_key"] and len(calls) == 1
+
+    def changed(edit):
+        edit()
+        row = resolve()
+        assert not row["cache_hit"] and row["cache_key"] != first["cache_key"], "changed input reused a frame"
+        return row
+
+    def restore(path, text):
+        path.write_text(text)
+        row = resolve()
+        assert row["cache_hit"] and row["cache_key"] == first["cache_key"]
+
+    imported = projects["a"].parent / BUNDLE_SURFACE_SOURCE
+    changed(lambda: (imported / "runtime.ts").write_text("runtime two"))
+    restore(imported / "runtime.ts", "runtime one")
+    changed(lambda: (imported / "SceneSurface.tsx").write_text("surface two"))
+    restore(imported / "SceneSurface.tsx", "surface one")
+    changed(lambda: (producer_surface / "runtime.ts").write_text("runtime two"))
+    restore(producer_surface / "runtime.ts", "runtime one")
+    # A second root with identical bytes shares frames; different bytes do not.
+    selected[0] = "b"
+    row = resolve()
+    assert row["cache_hit"] and row["cache_key"] == first["cache_key"]
+    (projects["b"].parent / BUNDLE_SURFACE_SOURCE / "runtime.ts").write_text("other")
+    assert resolve()["cache_key"] != first["cache_key"]
+    selected[0] = "a"
+    assert resolve()["cache_hit"]
+    captured = len(calls)
+    # The imported surface vanishing from the project changes the frame identity too.
+    changed(lambda: shutil.rmtree(imported))
+    assert len(calls) == captured + 1
+    # Without an admitted producer nothing is looked up or captured.
+    owners[0] = None
+    with pytest.raises(ValueError, match=r"no capture owner.*Restore"):
+        resolve()
+    assert len(calls) == captured + 1
+
+
 def test_python_only_film_renders_without_remotion(tmp_path, monkeypatch, pack):
     from tests.packs.rendering.test_python_element_adapter import _clip
 
@@ -419,3 +503,330 @@ def test_assembled_world_pixel_cut_and_audio_parity(tmp_path, monkeypatch, remot
     print(json.dumps({"psnr_db": psnr, "audio_speed": audio_speed,
                       "audio_offset_frames": abs(actual_onset - expected_onset) * 30,
                       "world_revision": package["revision"]}, sort_keys=True))
+
+
+# --- TH-4: stage both packs through the approved bundled path ---------------
+
+@pytest.fixture
+def owner(monkeypatch, tmp_path):
+    """Move the admitted state of the pack that declares live-scene capture.
+
+    Real discovery runs once; each state only changes what the host is told is
+    admitted or disabled, so every lookup below is a fresh resolution.
+    """
+    from astrid.core.pack import source_setup
+    from astrid.core.rendering import worlds as ownership
+
+    admitted = list(ownership.discover_pack_metadata())
+    declared = next(row for row in admitted if row.id == "threejs_worlds")
+    state_file = tmp_path / "pack-sources.json"
+    monkeypatch.setenv(source_setup.SOURCE_STATE_ENV, str(state_file))
+
+    def set_state(state):
+        disabled = ["threejs_worlds"] if state == "disabled" else []
+        state_file.write_text(json.dumps({"version": source_setup.SOURCE_STATE_VERSION,
+                                          "active": {}, "cached": {}, "disabled": disabled}))
+        rows = [row for row in admitted if state != "removed" or row.id != "threejs_worlds"]
+        if state == "files-missing":
+            hollow = tmp_path / "hollow"
+            hollow.mkdir(exist_ok=True)
+            rows = [SimpleNamespace(id=declared.id, pack=declared.pack, pack_dir=hollow)
+                    if row is declared else row for row in rows]
+        monkeypatch.setattr(ownership, "discover_pack_metadata", lambda: rows)
+
+    set_state("selected")
+    return set_state
+
+
+def test_world_claim_resolves_only_while_its_selected_pack_is_active(owner):
+    from astrid.core.rendering import worlds as ownership
+
+    clip = _world()
+    timeline = _timeline()
+
+    def refused():
+        with pytest.raises(ValueError, match=r"no capture owner.*threejs_worlds.*Restore.*saved world"):
+            elements.clip_adapter(clip)
+        lookup = elements._ElementLookup(None)
+        assert "no capture owner" in elements.clip_resolution_problem(clip, lookup=lookup)
+        with pytest.raises(ownership.WorldsUnavailable, match="Restore"):
+            elements.renderer_for(clip)
+        with pytest.raises(ValueError, match=r"No renderer.*'world'.*Restore"):
+            choose_renderer(timeline, remotion_ok=True)
+        with pytest.raises(ValueError, match=r"No renderer.*Restore"):
+            remotion_requirements(timeline, "rendering.ffmpeg")
+
+    assert elements.renderer_for(clip) == worlds.CLAIM
+    assert elements.clip_adapter(clip) == worlds.CLAIM.id
+    assert choose_renderer(timeline, remotion_ok=True) == ("rendering.ffmpeg", None)
+
+    for state in ("disabled", "removed", "files-missing"):
+        owner(state)
+        refused()
+        owner("selected")
+        assert elements.renderer_for(clip) == worlds.CLAIM  # restored
+
+    owner("removed")
+    refused()
+    owner("selected")
+    assert choose_renderer(timeline, remotion_ok=True) == ("rendering.ffmpeg", None)
+
+
+def test_legacy_threejs_selector_follows_the_same_owner(owner):
+    timeline = _timeline()
+    plain = _timeline()
+    plain["clips"] = [{"id": "title", "track": "titles", "clipType": "text", "at": 0, "hold": 1,
+                       "text": {"content": "Plain"}}]
+    selected = remotion_requirements(timeline, "rendering.threejs")
+    assert selected
+    plain_requirements = remotion_requirements(plain, "rendering.threejs")
+    for state in ("disabled", "removed"):
+        owner(state)
+        with pytest.raises(ValueError, match=r"No renderer.*'world'.*Restore"):
+            remotion_requirements(timeline, "rendering.threejs")
+        # The alias still serves films that carry no world.
+        assert remotion_requirements(plain, "rendering.threejs") == plain_requirements
+    owner("selected")
+    assert remotion_requirements(timeline, "rendering.threejs") == selected
+
+
+def test_missing_world_is_refused_before_cache_lookup_or_capture_even_when_warm(tmp_path, monkeypatch, owner):
+    timeline = _timeline()
+    calls = []
+    monkeypatch.setattr(elements, "cache_root", lambda: tmp_path / "cache")
+    monkeypatch.setattr(worlds, "renderer_digest", lambda: "capture-v1")
+
+    def capture(request, sub, *, workspace, config):
+        calls.append(sub)
+        workspace.mkdir(parents=True, exist_ok=True)
+        output = workspace / "window.mov"
+        output.write_bytes(b"world")
+        return output
+
+    monkeypatch.setattr(worlds, "render_window", capture)
+
+    def resolve():
+        request = _request(tmp_path, timeline)
+        return elements.resolve_element_clips(request, workspace=tmp_path / "work", timeline_data=timeline,
+                                              assets={"assets": {}}, config={})[-1][0]
+
+    assert not resolve()["cache_hit"]
+    assert resolve()["cache_hit"]  # the cache is warm for this exact world
+    assert len(calls) == 1
+
+    touched = []
+    cached_window = elements.cached_window
+    monkeypatch.setattr(elements, "cached_window", lambda *a, **k: touched.append("cache"))
+    for state in ("disabled", "removed"):
+        owner(state)
+        with pytest.raises(ValueError, match=r"no capture owner.*Restore"):
+            resolve()
+    assert touched == [] and len(calls) == 1
+
+    # Restoring the owner serves the same warm window without a new capture.
+    owner("selected")
+    monkeypatch.setattr(elements, "cached_window", cached_window)
+    assert resolve()["cache_hit"] and len(calls) == 1
+
+
+def test_plain_two_d_film_exports_without_the_worlds_pack(tmp_path, monkeypatch, owner):
+    from astrid.core.rendering import worlds as ownership
+
+    owner("removed")
+
+    def inventory_read():
+        raise AssertionError("a film without worlds must not read pack inventory for capture")
+
+    monkeypatch.setattr(ownership, "discover_pack_metadata", inventory_read)
+    timeline = _timeline()
+    timeline["clips"] = []
+    assert choose_renderer(timeline, remotion_ok=False) == ("rendering.ffmpeg", None)
+    assert remotion_requirements(timeline, "rendering.ffmpeg") == []
+    result = ffmpeg._protocol_render(_request(tmp_path, timeline), workspace=tmp_path)
+    assert (tmp_path / result.video.path).is_file()
+    assert result.video.duration_frames == 1
+
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+JOURNEY = REPO_ROOT / "tests" / "fixtures" / "renderer_packs" / "renderer_example_journey.py"
+
+
+def _rev(argument: str) -> str:
+    """One Git identity of this checkout, recomputed here for the frozen host."""
+    import subprocess
+
+    return subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", argument],
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE,
+    ).stdout.strip()
+
+
+@pytest.mark.timeout(600)
+def test_both_packs_stage_through_the_approved_bundle_and_selection(tmp_path):
+    """TH-4: both owners staged on one frozen host, each withheld independently.
+
+    The host is one disposable installation of this checkout, built by the journey
+    fixture: its own bundled packs root carries the world owner (``threejs_worlds``)
+    and the example (``hello_renderer``) is added to that host's collection through
+    the approved one-level bundle (PK-10) and the release manifest's selection
+    (PK-8b) as pack files plus the transaction's own generated records. Every
+    identity, diff and refusal below is measured from those trees inside the
+    fixture; the digests, pins and roots are recomputed here from what is on disk.
+    """
+    import importlib.metadata
+    import subprocess
+    import sys
+
+    from astrid.core.pack.identity import pack_digest, read_pin
+
+    work = tmp_path / "th4"
+    completed = subprocess.run(
+        [sys.executable, str(JOURNEY), "stage", str(work)],
+        capture_output=True,
+        text=True,
+        timeout=560,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    receipt = json.loads(completed.stdout)
+
+    host = receipt["host"]
+    world = receipt["owners"]["threejs_worlds"]
+    example = receipt["owners"]["hello_renderer"]
+    release = receipt["release"]
+    world_root = Path(world["root"])
+    example_root = Path(example["root"])
+
+    # The frozen host is identified: one installation of this checkout, built from
+    # the commit under test, with its bundled packs measured rather than assumed.
+    assert host["source"] == {"commit": _rev("HEAD"), "tree": _rev("HEAD^{tree}")}
+    assert host["distribution"] == "astrid" and host["version"]
+    assert Path(host["root"]) == work / "agent" and Path(host["packs_root"]).is_dir()
+    assert host["files"] > 0 and len(host["packs_identity"]) == 64
+    assert receipt["selected_roots"] == {"distribution": host["packs_root"],
+                                         "collection": str(work / "home" / "Astrid" / "packs")}
+
+    # Neither owner is the distribution this test runs from: the world is the
+    # frozen host's own bundled pack, the example its collection's installed pack.
+    assert world_root == work / "agent" / "astrid" / "packs" / "threejs_worlds"
+    assert world_root != REPO_ROOT / "astrid" / "packs" / "threejs_worlds"
+    assert example_root.is_relative_to(work / "home")
+
+    # The host diff: the whole exercise left the installed host byte-for-byte
+    # alone, so the added owner comes from pack files and generation, not edits.
+    assert host["untouched"] is True
+    assert host["diff"] == {"added": [], "removed": [], "changed": []}
+
+    # Two owners, identified by their pins and by digests recomputed here.
+    assert release["pack_ids"] == ["threejs_worlds", "hello_renderer"]
+    assert pack_digest(world_root) == world["digest"] == release["digests"]["threejs_worlds"]
+    assert pack_digest(example_root) == example["digest"] == release["digests"]["hello_renderer"]
+    assert world["pin"] == release["pins"]["threejs_worlds"] and world["matches_approved_pin"] is True
+    assert read_pin(example_root / "PIN") == example["pin"]
+    assert example["pin"]["commit"] == release["pins"]["hello_renderer"]["commit"] == release["commit"]
+    assert example["pin"]["digest"] == release["pins"]["hello_renderer"]["digest"]
+    assert example["pin"]["digest_rule"] == release["pins"]["hello_renderer"]["digest_rule"]
+    assert example["pin"]["origin"] == "default"
+    assert example["pin"]["source"] == f"{release['repository']}#hello_renderer"
+    assert example["source_match"] is True
+
+    # The world owner is part of the installation, not a collection pack: the
+    # approved selection cannot install it over itself and writes nothing.
+    assert world["kind"] == "bundled-default" and example["kind"] == "installed"
+    assert world["install_refusal"]["error"] == "PackInstallError"
+    assert world["install_refusal"]["code"] in {"duplicate_id", "reserved_id"}
+    assert "threejs_worlds" in world["install_refusal"]["message"]
+
+    # Added by pack files and normal generation alone: the transaction's own records
+    # are the only files the installation wrote for the example.
+    assert example["pack_only_addition"]["added"] == [".build/definitions.json", "PIN"]
+    assert example["pack_only_addition"]["removed"] == []
+    assert example["pack_only_addition"]["changed"] == []
+    assert example["install"]["changed_ids"] == ["hello_renderer"]
+    assert example["install"]["paths"] == ["hello_renderer"]
+    assert example["install"]["revision"] == 1 and len(example["install"]["transaction"]) == 32
+    assert example["install"]["transaction"] == example["build"]["admission"]["transactionId"]
+    assert example["build"]["admission"]["sourceDigest"] == example["digest"]
+    assert example["build"]["definitions_digest"] == example["build"]["admission"]["definitionsDigest"]
+    assert example["build"]["source"] == {"kind": "git", "repository": release["repository"],
+                                          "revision": release["commit"],
+                                          "tree": example["build"]["source"]["tree"]}
+    assert example["build"]["subpath"] == "hello_renderer"
+    assert example["install"]["python_packages"] == {"pillow": importlib.metadata.version("Pillow")}
+
+    # Admitted lookup: both owners are admitted from their own roots, and the
+    # world clip's claim, route and requirement resolve from the frozen host.
+    admitted = receipt["admitted"]
+    assert admitted["discovery"]["threejs_worlds"] == {"source_kind": "source", "root": str(world_root)}
+    assert admitted["discovery"]["hello_renderer"]["root"] == str(example_root)
+    assert admitted["discovery"]["hello_renderer"]["source_kind"] != "source"
+    assert admitted["world"]["owner"] == {"pack_id": "threejs_worlds", "root": str(world_root),
+                                         "runner": "threejs", "surface": world["surface"]}
+    assert admitted["world"]["claim"] == admitted["world"]["adapter"] == "threejs"
+    assert admitted["world"]["chooser"] == ["rendering.ffmpeg", None]
+    assert admitted["world"]["requirements"] == [
+        "Clip 'world-1' ('haus.astrid.liveScene') uses 'threejs' and needs the Remotion capture runtime"
+    ]
+    assert [row["id"] for row in admitted["example"]["descriptors"]] == ["hello-square"]
+    descriptor = admitted["example"]["descriptors"][0]
+    assert descriptor["packId"] == "hello_renderer" and descriptor["source"] == "pack:hello_renderer"
+    assert descriptor["runtime"] == {"adapter": "hello_renderer.square"}
+    assert admitted["example"]["adapter"] == "hello_renderer.square"
+    assert admitted["example"]["problem"] is None
+
+    # Withholding the example on its own refuses its lookup, while the bytes this
+    # publication retired stay restorable at exactly the approved digest.
+    withheld_example = receipt["withheld"]["hello_renderer"]
+    assert withheld_example["paths"] == [] and withheld_example["changed_ids"] == ["hello_renderer"]
+    assert withheld_example["retired"]["digest"] == example["digest"]
+    assert withheld_example["retired"]["matches_approved_pin"] is True
+    assert Path(withheld_example["retired"]["root"]).is_dir()
+    assert withheld_example["retired"]["root"] != str(example_root)
+    assert withheld_example["lookup"]["descriptors"] == []
+    assert withheld_example["lookup"]["adapter"] is None
+    assert withheld_example["lookup"]["stale_reference"]["error"] == "ValueError"
+    assert "hello_renderer" in withheld_example["lookup"]["stale_reference"]["message"]
+    assert withheld_example["world_still_admitted"] == "threejs"
+
+    # Withholding the world on its own takes it out of the host build and refuses
+    # every world entry point, while its bytes stay beside the installation.
+    withheld_world = receipt["withheld"]["threejs_worlds"]
+    assert withheld_world["host_bundled_before"] == host["bundled_packs"]
+    assert withheld_world["removed_from_host"] == ["threejs_worlds"]
+    assert "threejs_worlds" not in withheld_world["host_bundled_after"]
+    assert withheld_world["retained_digest"] == world["digest"]
+    assert withheld_world["matches_approved_pin"] is True
+    assert pack_digest(Path(withheld_world["retained"])) == world["digest"]
+    assert withheld_world["lookup"]["owner"] is None
+    for entry in ("renderer_for", "clip_adapter", "chooser", "requirements"):
+        refusal = withheld_world["lookup"][entry]
+        assert refusal["error"] is not None, entry
+        assert "threejs_worlds" in refusal["message"] and "Restore" in refusal["message"], entry
+    assert withheld_world["example_still_admitted"]["adapter"] == "hello_renderer.square"
+
+    # Restoring each withheld owner restores exactly the lookup it refused.
+    restored = receipt["restored"]
+    assert restored["threejs_worlds"]["bundled_packs"] == host["bundled_packs"]
+    assert restored["threejs_worlds"]["lookup"]["claim"] == "threejs"
+    assert restored["threejs_worlds"]["restored_from"] == withheld_world["retained"]
+    assert restored["threejs_worlds"]["restored_digest"] == pack_digest(world_root) == world["digest"]
+    assert restored["hello_renderer"]["paths"] == ["hello_renderer"]
+    assert restored["hello_renderer"]["revision"] == example["install"]["revision"] + 2
+    assert restored["hello_renderer"]["lookup"]["adapter"] == "hello_renderer.square"
+
+    print(json.dumps({
+        "host": {"root": host["root"], "identity": host["packs_identity"], "diff": host["diff"]},
+        "owners": {name: {"kind": owner["kind"], "root": owner["root"], "digest": owner["digest"],
+                          "pin": owner["pin"]}
+                   for name, owner in receipt["owners"].items()},
+        "selected_roots": receipt["selected_roots"],
+        "lookup": {"world": admitted["world"]["claim"], "example": admitted["example"]["adapter"],
+                   "requirements": admitted["world"]["requirements"]},
+        "withheld": {name: {"paths": entry.get("paths") or entry.get("removed_from_host"),
+                            "retained": entry["retired"]["root"] if "retired" in entry
+                                        else entry["retained"],
+                            "refusal": entry["lookup"]["owner"] if name == "threejs_worlds"
+                                       else entry["lookup"]["stale_reference"]["error"]}
+                     for name, entry in receipt["withheld"].items()},
+    }, sort_keys=True))

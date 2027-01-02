@@ -74,11 +74,11 @@ def test_every_pack_yaml_resource_is_in_package_data() -> None:
 
 def test_lantern_valley_world_build_tooling_is_in_package_data() -> None:
     # The worlds guide sends installed-package users to
-    # packs/rendering/worlds/lantern-valley/build.mjs (with deps.mjs/compress.mjs
+    # packs/threejs_worlds/worlds/lantern-valley/build.mjs (with deps.mjs/compress.mjs
     # and the harness). Those .mjs files must ship in the wheel, or the
     # documented build route is absent from an installed Astrid.
     packaged = _packaged_files()
-    world = ASTRID / "packs" / "rendering" / "worlds" / "lantern-valley"
+    world = ASTRID / "packs" / "threejs_worlds" / "worlds" / "lantern-valley"
     tooling = sorted(world.rglob("*.mjs"))
     assert tooling, "no lantern-valley .mjs tooling found; the test is not seeing the world folder"
     missing = [

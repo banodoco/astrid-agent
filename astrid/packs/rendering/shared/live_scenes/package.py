@@ -42,10 +42,25 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"invalid JSON constant {value}")
 
 
+def is_ref_scene(package: object) -> bool:
+    """True for a ref-only scene: object references with no inline package body or HTML."""
+    return (
+        isinstance(package, Mapping)
+        and "package" in package
+        and "packageBody" not in package
+        and "html" not in package
+    )
+
+
 def validate_package(package: object) -> None:
     """Validate only bytes and metadata; never unpack or execute package content."""
     if not isinstance(package, Mapping):
         raise ValueError("missing prepared scene package")
+    if is_ref_scene(package):
+        raise ValueError(
+            "ref-only scene has not been resolved from its project objects; "
+            "resolve it with resolve_ref_scene before validating or rendering it"
+        )
 
     revision = package.get("revision")
     source = package.get("source")

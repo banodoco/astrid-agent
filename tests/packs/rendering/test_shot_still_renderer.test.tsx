@@ -3,7 +3,7 @@ import {act,cleanup,render} from '@testing-library/react';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 
 const surface=vi.hoisted(()=>({props:null as null|Record<string,any>,mounts:0}));
-vi.mock('../../../astrid/packs/rendering/ui/threejs-live-editor/SceneSurface',async()=>{
+vi.mock('../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/SceneSurface',async()=>{
   const {createElement,useEffect}=await import('react');
   return {SceneSurface:(props:Record<string,any>)=>{
     surface.props=props;
@@ -11,8 +11,8 @@ vi.mock('../../../astrid/packs/rendering/ui/threejs-live-editor/SceneSurface',as
     return createElement('div',{'data-testid':'surface'});
   }};
 });
-import {ShotStillRenderer} from '../../../astrid/packs/rendering/ui/threejs-live-editor/shotStillRenderer';
-import {createShotStillStore} from '../../../astrid/packs/rendering/ui/threejs-live-editor/shotStills';
+import {ShotStillRenderer} from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/shotStillRenderer';
+import {createShotStillStore} from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/shotStills';
 
 const flush=async(ms=200)=>{await act(async()=>{await vi.advanceTimersByTimeAsync(ms);});};
 beforeEach(()=>{vi.useFakeTimers();surface.props=null;surface.mounts=0;});

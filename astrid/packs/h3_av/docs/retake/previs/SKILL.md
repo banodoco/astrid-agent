@@ -13,7 +13,7 @@ sound placement; it is not the final look. See the parent's
 
 ## One world for the scene
 
-Follow the [world authoring guide](../../../../rendering/docs/references/worlds-authoring.md)
+Follow the [world authoring guide](../../../../threejs_worlds/docs/references/worlds-authoring.md)
 to build **one** Three.js world of the real room at real scale: furniture,
 practical lights, people, props and their positions. Every new shot is rendered
 from this world, including points of view and reflections, so all of them agree

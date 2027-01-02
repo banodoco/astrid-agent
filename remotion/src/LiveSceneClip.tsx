@@ -1,7 +1,10 @@
 import {useCallback, useEffect, useMemo} from 'react';
 import {cancelRender, continueRender, delayRender} from 'remotion';
-import {SceneSurface} from '@astrid-rendering/ui/threejs-live-editor/SceneSurface';
-import type {SceneStatus} from '@astrid-rendering/ui/threejs-live-editor/runtime';
+// The Three.js Worlds pack owns the live scene surface. This module resolves it
+// through selected-world-surface, which degrades to a surface that reports an
+// error at once when the pack is absent: the bundle still builds, and this gate
+// fails the render immediately instead of waiting out its 35-second timeout.
+import {SceneSurface, type SceneStatus} from './selected-world-surface';
 
 /** Uses the existing Remotion frame gate and capture; no second export clock. */
 export function LiveSceneClip({source, sourceTime, width, height, alpha = false}: {

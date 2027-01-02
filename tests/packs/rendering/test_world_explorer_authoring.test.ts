@@ -17,8 +17,8 @@ import {
   updateLiveSceneClip,
   type LiveScenePackageInput,
   type PreparedScenePlacement,
-} from '../../../astrid/packs/rendering/ui/threejs-live-editor/authoring';
-import { freeVisualTrack, newClipId, stretchDuration } from '../../../astrid/packs/rendering/ui/threejs-live-editor/explorer/model';
+} from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/authoring';
+import { freeVisualTrack, newClipId, stretchDuration } from '../../../astrid/packs/threejs_worlds/ui/threejs-live-editor/explorer/model';
 
 // Harness helpers below mirror tests/packs/rendering/test_live_scene_authoring.test.ts (not exported there).
 
