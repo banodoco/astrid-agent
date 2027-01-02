@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 import astrid.sdk.storage_root as storage_root
+from astrid.sdk.storage_root import DATA_ROOT_ENV as STORAGE_ROOT_ENV
 from astrid.core.execution.build_commitment import validate_proposal
 from astrid.core.execution.host_errors import HostError
 from astrid.core.execution.machine_run import MachineJob
@@ -384,6 +385,48 @@ def test_a_re_pinned_deployment_moves_the_h3_paid_request_and_stales_the_approva
                                      {"spec": {"authority_context": rebuilt.authority}}, METADATA)
 
 
+def test_a_worker_inside_the_baked_image_recomputes_the_admitted_commitment(
+        admitted_build, tmp_path, monkeypatch):  # noqa: F811 - fixture: an honest H3 build
+    """The worker must reach the digest the submitting host admitted, from its own image.
+
+    The two sides read different things: the host has the operator's profile and no
+    ``/astrid-baked``, the worker has the manifest its own image sealed and no profile at all.
+    ``build_commitment_proposal`` keeps image metadata out of ``digest``, so the single fact that
+    has to agree is the sealed projection: the host binds the pinned deployment's, the worker the
+    one its own image carries. A pinned deployment whose seal the host cannot speak for admits a
+    digest no worker reaches, and the paid call dies inside the container.
+    """
+    from astrid.core.execution.build_commitment import freeze_proposal_authority, retain_context
+    from astrid.core.generation import baked_object_info
+    from astrid.packs.h3_av.shared import stages
+    from tests.packs.cloud_tools.test_modal_worker import _baked_dir, _engine_seal
+    from tests.packs.cloud_tools.test_sealed_object_info import FIRST_PROJECTION
+
+    _, state = admitted_build
+    image = _baked_dir(tmp_path / "deployment-image", FIRST_PROJECTION)
+    seal = baked_object_info.read_baked_manifest(image / MANIFEST_NAME)["object_info_sha256"]
+
+    # The submitting host: the profile an operator approved this deployment under, and no baked
+    # directory of its own, exactly as on any host that submits to Modal.
+    monkeypatch.setattr(baked_object_info, "BAKED_DIR", tmp_path / "submit-host" / "astrid-baked")
+    monkeypatch.setenv(STORAGE_ROOT_ENV, str(tmp_path / "data"))
+    monkeypatch.setenv(PROFILE_ENV, "h3")
+    _write_profile(tmp_path / "data", "h3", _document("h3", entries=[_record(
+        identity=_identity(), image_id="im-deployed", baked_manifest_sha256=_engine_seal(image),
+        object_info_sha256=seal)]))
+    proposal = stages.build_commitment_proposal(state)
+    assert proposal["object_info_sha256"] == seal
+    context = retain_context(freeze_proposal_authority(None, proposal),
+                             task_id="t", attempt_id="a").for_role("vibecomfy_run:0")
+
+    # The worker: the deployed image's own manifest, and neither the profile nor its data root.
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    monkeypatch.setenv(STORAGE_ROOT_ENV, str(tmp_path / "worker-data"))
+    monkeypatch.setattr(baked_object_info, "BAKED_DIR", image)
+    verified = stages.verify_build_execution_context(state, context)
+    assert verified["computed_digest"] == proposal["digest"]
+
+
 @pytest.mark.parametrize("identity", [
     {"base_engine_revision": "r", "recipe": "p", "overlay_code_digest": _seal("x")},              # no gpu
     {"base_engine_revision": "r", "recipe": "p", "overlay_code_digest": _seal("x"), "gpu": ""},   # empty gpu
@@ -518,8 +561,11 @@ def test_run_job_attests_the_deployment_before_staging_the_bundle_or_any_gpu_wor
 
     monkeypatch.setattr(modal_worker, "stage_worker_bundle", no_work)
     monkeypatch.setattr(modal_worker.subprocess, "Popen", no_work)
-    with pytest.raises(modal_worker.WorkerRefusal, match="baked engine manifest"):
-        modal_worker.run_job(payload)
+    # The refusal crosses as the versioned envelope: ``run_job`` is the boundary Modal resolves.
+    assert json.loads(modal_worker.run_job(payload)) == {
+        "schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_refusal",
+        "message": (f"the running image's baked engine manifest is {image_b['baked_manifest_sha256']}, "
+                    f"not the approved {pin_a['baked_manifest_sha256']}; refusing before any GPU work")}
 
 
 def test_a_gpu_device_name_is_normalised_to_the_pin_and_none_is_a_real_value():
@@ -618,11 +664,15 @@ def test_deploy_never_auto_pins(tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["dry_run"] is True
     assert not (tmp_path / "deployments").exists()
 
+    monkeypatch.setenv("MODAL_TOKEN_ID", "tok-id")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "tok-secret")
     monkeypatch.setattr(cli, "run_deploy", lambda command, environment: 0)
     monkeypatch.setattr(cli, "_modal", lambda: object())
-    monkeypatch.setattr(cli, "_client", lambda modal: object())
+    monkeypatch.setattr(cli, "_client", lambda modal, credentials=None: object())
     monkeypatch.setattr(cli, "_function_report", lambda *a, **k: {"image_id": "im-deployed"})
     monkeypatch.setattr(cli, "_autoscaler_report", lambda *a, **k: {})
+    monkeypatch.setattr(cli, "deployed_seals", lambda app, environment, *, client=None: {
+        "baked_manifest_sha256": "sha256:" + "a" * 64, "object_info_sha256": "sha256:" + "b" * 64})
     assert cli.main(["deploy", "--json"]) == cli.EXIT_OK
     assert json.loads(capsys.readouterr().out)["image_id"] == "im-deployed"
     assert not (tmp_path / "deployments").exists()

@@ -17,6 +17,7 @@ from typing import Any, Iterator, Mapping
 
 from runtime_protocol import platform
 
+from astrid.runtime_cli import path_shadowing
 from astrid.sdk.command_timing import stage
 from astrid.sdk.lock_wait import thread_lock
 from astrid.sdk.pinokio_start import is_pinokio_owned, pinokio_start_action
@@ -91,16 +92,35 @@ def _manifest_from_environment() -> Path | None:
     return path
 
 
-def _result(stdout: str) -> Mapping[str, Any]:
+def _launcher_failure(problem: str, *, selected: str | None, code: str | None = None) -> AutoBootstrapError:
+    """Build a launcher failure, noting a PATH-shadowed ``astrid-runtime``.
+
+    Diagnosis only: the selected launcher is never replaced or retried.
+    """
+    shadowing = (
+        path_shadowing(selected, override_env="ASTRID_RUNTIME_LAUNCHER") if selected else None
+    )
+    kwargs: dict[str, Any] = {} if code is None else {"code": code}
+    if not shadowing:
+        return AutoBootstrapError(f"{problem}; {RECONFIGURE_ACTION}", **kwargs)
+    return AutoBootstrapError(
+        f"{problem} ({shadowing['note']}); {RECONFIGURE_ACTION}",
+        details={key: value for key, value in shadowing.items() if key != "note"},
+        **kwargs,
+    )
+
+
+def _result(stdout: str, *, selected: str | None = None) -> Mapping[str, Any]:
+    """Parse launcher output; ``selected`` is the executable that produced it."""
     try:
         value = json.loads(stdout)
     except json.JSONDecodeError as exc:
-        raise AutoBootstrapError(
-            f"neutral runtime bootstrap returned invalid JSON; {RECONFIGURE_ACTION}"
+        raise _launcher_failure(
+            "neutral runtime bootstrap returned invalid JSON", selected=selected
         ) from exc
     if not isinstance(value, Mapping):
-        raise AutoBootstrapError(
-            f"neutral runtime bootstrap returned an invalid result; {RECONFIGURE_ACTION}"
+        raise _launcher_failure(
+            "neutral runtime bootstrap returned an invalid result", selected=selected
         )
     return value
 
@@ -407,11 +427,12 @@ def _invoke_launcher(
             code="runtime_startup_interrupted",
         ) from exc
     except OSError as exc:
-        raise AutoBootstrapError(
-            f"neutral runtime {action} could not be started; {RECONFIGURE_ACTION}",
+        raise _launcher_failure(
+            f"neutral runtime {action} could not be started",
+            selected=command[0],
             code="runtime_launcher_unavailable",
         ) from exc
-    value = _result(completed.stdout.strip())
+    value = _result(completed.stdout.strip(), selected=command[0])
     if completed.returncode != 0 and value.get("ok") is not False:
         raise AutoBootstrapError(
             f"neutral runtime {action} exited with status {completed.returncode}; {RECONFIGURE_ACTION}",

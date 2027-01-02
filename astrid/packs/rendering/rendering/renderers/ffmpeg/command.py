@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +71,11 @@ class RenderCommandInputs:
     # The lossless container of a picture-less bounce of the mix (``wav`` or
     # ``flac``); ``None`` is a picture render.
     audio_container: str | None = None
+    # The original clip behind each clip the host cut out of a longer one, by the
+    # cut clip's id (``RenderService._window_origins``), retained by the caller
+    # that sliced the timeline. It is the only authority for a fade's phase and
+    # a cut's source offset; ``app`` data on a clip is never read for either.
+    slice_origins: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 def timeline_canvas(timeline_data: Mapping[str, Any]) -> tuple[int, int, int]:
@@ -194,8 +199,15 @@ def _coerce_request(request: RenderRequest | Mapping[str, Any]) -> RenderRequest
 def resolve_render_command_inputs(
     request: RenderRequest | Mapping[str, Any],
     workspace: Path,
+    *,
+    slice_origins: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> RenderCommandInputs:
-    """Resolve the request's existing input files without mutating anything."""
+    """Resolve the request's existing input files without mutating anything.
+
+    ``slice_origins`` is the host's record of the clips it cut the request's
+    timeline from (see ``RenderCommandInputs.slice_origins``); ``None`` means
+    the timeline was not sliced.
+    """
 
     normalized = _coerce_request(request)
     root = Path(workspace).resolve()
@@ -235,6 +247,7 @@ def resolve_render_command_inputs(
                    or _alpha_timeline(timeline_data)),
         window=normalized.window,
         audio_container=audio_container,
+        slice_origins=dict(slice_origins or {}),
     )
 
 
@@ -396,9 +409,37 @@ def _curve_expression(name: str, progress: str) -> str:
     raise ValueError(f"Unsupported audio curve kind {kind!r}")
 
 
+def _slice_phase(clip: Mapping[str, Any], original: Mapping[str, Any] | None, fps: int) -> tuple[float, float] | None:
+    """Where a host-sliced clip sits in the clip it was cut from.
+
+    ``original`` is the clip the host retained when it cut ``clip`` out of a
+    longer one, so a fade keeps its phase across the cut. Returns ``(seconds
+    already played, original duration in seconds)`` on the timeline clock, or
+    ``None`` for a clip that was not sliced (or that its original cannot
+    describe), which never moves a fade.
+    """
+
+    if original is None:
+        return None
+
+    def number(value: Any) -> float | None:
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        return float(value) if ok else None
+
+    origin_from = number(original.get("from", 0))
+    sliced_from, speed = number(clip.get("from", 0)), number(clip.get("speed", 1))
+    if origin_from is None or sliced_from is None or speed is None or speed <= 0 or origin_from > sliced_from:
+        return None
+    try:
+        total = (clip_end_frame(original, fps) - clip_start_frame(original, fps)) / fps
+    except ValueError:
+        return None
+    return (sliced_from - origin_from) / speed, total
+
+
 def _audio_filter(
     clip: Mapping[str, Any], track: Mapping[str, Any], inp: int, fps: int, rate: int,
-    label: str,
+    label: str, original: Mapping[str, Any] | None = None,
 ) -> str:
     """One clip on the picture clock, with the envelope on its source clock."""
     from astrid.packs.rendering.rendering.renderers.ffmpeg.support import (
@@ -406,7 +447,12 @@ def _audio_filter(
         effective_gain,
     )
 
-    def frame_sample(frame: int) -> int:
+    def frame_sample(frame: float) -> int:
+        """The sample one frame index maps to.
+
+        A host-sliced clip advances by whole timeline frames at its own speed, so its
+        source index can land between source frames; the index is a number, not a count.
+        """
         return math.floor(frame * rate / fps + 0.5)
 
     at = clip_start_frame(clip, fps)
@@ -416,9 +462,32 @@ def _audio_filter(
     # Composition computeMediaTrim rounds the authored source endpoints to
     # frames independently of the timeline position and duration.
     source_from = float(clip.get("from", 0))
-    source_to = source_from + clip_source_duration(clip)
-    start_sample = frame_sample(math.floor(source_from * fps + 0.5))
-    stop_sample = frame_sample(math.floor(source_to * fps + 0.5))
+    source_span = clip_source_duration(clip)
+    # A clip cut out of a longer one resumes the original fade phase: the
+    # envelope's clock starts where the cut did, and fade-out counts down to the
+    # original clip's end rather than the slice's.
+    phase = _slice_phase(clip, original, fps)
+    lead = 0  # source samples read before the cut, to be dropped after the tempo stage
+    if phase is None or original is None:
+        start_sample = frame_sample(math.floor(source_from * fps + 0.5))
+        stop_sample = frame_sample(math.floor((source_from + source_span) * fps + 0.5))
+    else:
+        # The original's own endpoint rounding fixes where its source starts; the
+        # cut advances from that by whole timeline frames at the clip's speed,
+        # which can land between source frames. Round only at the sample, so a
+        # span shorter than a source frame keeps its samples.
+        origin_from = float(original.get("from", 0))
+        first_frame = math.floor(origin_from * fps + 0.5) + (source_from - origin_from) * fps
+        start_sample = frame_sample(first_frame)
+        stop_sample = max(start_sample + 1, frame_sample(first_frame + source_span * fps))
+        if speed != 1:
+            # A tempo stage needs context around a short span or it emits nothing.
+            # Take it from the original clip's own source, never from outside it.
+            origin_first = frame_sample(math.floor(origin_from * fps + 0.5))
+            origin_stop = frame_sample(math.floor((origin_from + clip_source_duration(original)) * fps + 0.5))
+            lead = min(rate // 10, start_sample - origin_first)
+            start_sample -= lead
+            stop_sample += max(0, min(rate // 10, origin_stop - stop_sample))
     steps = [
         f"[{inp}:a:0]aformat=sample_fmts=fltp:sample_rates={rate}:channel_layouts=stereo",
         f"atrim=start_sample={start_sample}:end_sample={stop_sample}",
@@ -429,6 +498,9 @@ def _audio_filter(
     # playback rate is applied. Mirror its rounded fade lengths and multiply
     # simultaneous ramps; n is the sample index after the source trim.
     clock = f"(n/{rate}/{speed:.17g})"
+    if phase is not None:
+        played, duration = phase
+        clock = f"({played - lead / rate / speed:.17g}+{clock})"
     envelopes = []
     for name, length, curve in audio_fades(clip):
         length = math.floor(length * fps + 0.5) / fps
@@ -444,6 +516,8 @@ def _audio_filter(
         steps.append(f"aeval=exprs='val(0)*{envelope}|val(1)*{envelope}':c=stereo")
 
     steps.extend(_tempo_filters(speed))
+    if lead:
+        steps.append(f"atrim=start_sample={round(lead / speed)}")
     steps.extend([
         "asetpts=N/SR/TB",
         f"atrim=end_sample={frame_sample(end_frame) - frame_sample(at)}",
@@ -716,39 +790,9 @@ def build_filter_graph(
         filters.append("[vreview]" + ",".join(steps) + "[vout]")
 
     if audio_clips or inputs.mux_audio:
-        # Audio clips are mixed at their timeline positions, not joined end to
-        # end (Plan 136 SWN-9): a silent bed as long as the render, then each
-        # clip delayed to its start sample and summed with it (amix without
-        # normalization, so every clip keeps its own gain). Clips may overlap,
-        # and the mix lasts until the picture or the last clip ends, whichever
-        # is later (SWN-10). Each clip carries its source-clock envelope and
-        # pitch-preserving tempo on the way (Plan 128 CR-7).
-        rate = inputs.audio_sample_rate
-        filters.append(
-            f"anullsrc=r={rate}:cl=stereo,"
-            f"atrim=end_sample={round(render_end * rate / fps)}[abed]"
-        )
-        audio_labels = ["[abed]"]
-        for index, clip in enumerate(audio_clips):
-            label = f"a{index}"
-            filters.append(_audio_filter(
-                clip, tracks[str(clip["track"])], asset_index[str(clip["asset"])],
-                fps, rate, label,
-            ))
-            audio_labels.append(f"[{label}]")
-        filters.append(
-            "".join(audio_labels)
-            + f"amix=inputs={len(audio_labels)}:duration=longest:normalize=0[aout]"
-        )
-    if inputs.window is not None and (audio_clips or inputs.mux_audio):
-        rate = inputs.audio_sample_rate
-        window = inputs.window
-        _retag_graph_output(filters, "aout", "afull")
-        filters.append(
-            f"[afull]atrim=start_sample={round(window.start_frame * rate / fps)}:"
-            f"end_sample={round(window.end_frame * rate / fps)},"
-            "asetpts=PTS-STARTPTS[aout]"
-        )
+        filters.extend(_mix_graph(
+            inputs, fps=fps, tracks=tracks, asset_index=asset_index, render_end=render_end,
+        ))
     return filters, copy_video_input
 
 
@@ -770,8 +814,6 @@ def _mix_graph(
     is later (SWN-10). A window then cuts it to ``[start_frame, end_frame)``.
     """
 
-    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import effective_gain
-
     rate = inputs.audio_sample_rate
     filters = [
         f"anullsrc=r={rate}:cl=stereo,"
@@ -779,21 +821,11 @@ def _mix_graph(
     ]
     audio_labels = ["[abed]"]
     for audio_index, clip in enumerate(_media_clip_groups(inputs.timeline_data)[2]):
-        at = clip_start_frame(clip, fps)
-        inp = asset_index[str(clip["asset"])]
-        end_frame = clip_end_frame(clip, fps)
-        start = float(clip.get("from", 0))
-        end = start + (end_frame - at) / fps
-        track = tracks[str(clip["track"])]
-        volume = effective_gain(track, clip)
         label = f"a{audio_index}"
-        filters.append(
-            f"[{inp}:a]atrim=start={start:.6f}:end={end:.6f},"
-            "asetpts=PTS-STARTPTS,"
-            f"aformat=sample_rates={rate}:channel_layouts=stereo,"
-            f"volume={volume:.6f},"
-            f"adelay=delays={round(at * rate / fps)}S:all=1[{label}]"
-        )
+        filters.append(_audio_filter(
+            clip, tracks[str(clip["track"])], asset_index[str(clip["asset"])], fps, rate, label,
+            inputs.slice_origins.get(str(clip.get("id"))),
+        ))
         audio_labels.append(f"[{label}]")
     filters.append(
         "".join(audio_labels)
@@ -1020,6 +1052,7 @@ def build_render_command(
     text_overlays: tuple[TextOverlaySpec, ...] = (),
     scratch_dir: Path | None = None,
     support_report=None,
+    slice_origins: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[str]:
     """Build FFmpeg argv for ``workspace/outputs/<request.output_name>``.
 
@@ -1031,7 +1064,7 @@ def build_render_command(
     the ffconcat list is written there (the one file this builder creates)
     and the picture is copied, not re-encoded.
     """
-    inputs = resolve_render_command_inputs(request, workspace)
+    inputs = resolve_render_command_inputs(request, workspace, slice_origins=slice_origins)
     normalized_request = request if isinstance(request, RenderRequest) else RenderRequest.from_dict(request)
     if "review" in normalized_request.metadata:
         if scratch_dir is None:

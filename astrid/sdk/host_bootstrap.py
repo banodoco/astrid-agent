@@ -341,6 +341,8 @@ def _runtime_service_launch_id(*, foreground: bool) -> str | None:
 
 _DARWIN_SERVICE_LAUNCH_FD = "ASTRID_RUNTIME_CUSTODY_SERVICE_LAUNCH_FD"
 _CUSTODY_EXCHANGE_TIMEOUT_SECONDS = 60.0
+# One frame is its JSON payload; the newline delimiter is not counted. The cap
+# judges each frame alone, never the bytes buffered across several.
 _CUSTODY_MAX_FRAME_BYTES = 65536
 
 # The foreground pack host serves at most one Runtime custody exchange; the host
@@ -380,6 +382,35 @@ def _darwin_custody_channel() -> socket.socket:
     return channel
 
 
+# A frame still waiting for its newline. Never None: `null` is a complete (invalid) frame.
+_INCOMPLETE: Any = object()
+
+
+# Custody work is best-effort: a launch-scope refusal, a peer exchange, a runtime module that is
+# not installed, a missing identity field and a failing log sink are each reported, and none may
+# stop the launch, the wait or the cleanup that owns the process. These are the failures those
+# steps hand back.
+_CUSTODY_FAILURES: tuple[type[BaseException], ...] = (
+    ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError,
+)
+
+
+def _report_custody(message: str, *args: Any, exc_info: bool = False) -> None:
+    """Log a custody diagnostic; a failing log sink must never stop a rejection or cleanup."""
+    try:
+        logging.getLogger(__name__).warning(message, *args, exc_info=exc_info)
+    except _CUSTODY_FAILURES:
+        pass
+
+
+class _CustodyRefusal(PackHostBootstrapError):
+    """A custody refusal carrying a fixed reason code for diagnostics."""
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 class _DarwinCustodyPeer:
     """Serve the Runtime's Darwin foreground custody exchange.
 
@@ -413,6 +444,37 @@ class _DarwinCustodyPeer:
         with self._lock:
             self.channel.sendall(json.dumps(command, separators=(",", ":")).encode() + b"\n")
 
+    def _refuse(self, reason: str, message: str) -> _CustodyRefusal:
+        """Report a refusal before it propagates, from a fixed code and counts only.
+
+        Peer bytes, paths and exception text never reach the log. The Runtime
+        folds this process's stderr into its pack-host service log.
+        """
+        _report_custody("Darwin custody refused: side=agent reason=%s phase=%s buffered=%d",
+                        reason, self.phase, len(self.pending))
+        return _CustodyRefusal(message, reason=reason)
+
+    def _frame(self) -> Any:
+        """Consume exactly one complete frame, or ``_INCOMPLETE`` while one is partial.
+
+        Every protocol frame is a JSON array, so any other complete frame (``null``
+        included) is refused at once and can never be skipped to reach a later one.
+        """
+        end = self.pending.find(b"\n")
+        if (len(self.pending) if end < 0 else end) > _CUSTODY_MAX_FRAME_BYTES:
+            raise self._refuse("oversize", "Runtime custody frame is oversized")
+        if end < 0:
+            return _INCOMPLETE
+        line = bytes(self.pending[:end])
+        del self.pending[:end + 1]
+        try:
+            frame = json.loads(line)
+        except ValueError as exc:
+            raise self._refuse("malformed_json", "Runtime custody exchange is not JSON") from exc
+        if not isinstance(frame, list):
+            raise self._refuse("invalid_frame", "Runtime custody frame is not a message")
+        return frame
+
     def receive(self, *, deadline: float | None = None) -> Any:
         """Read one framed message, serialized against every other exchange.
 
@@ -425,23 +487,28 @@ class _DarwinCustodyPeer:
         """
         while True:
             with self._lock:
-                if b"\n" in self.pending:
-                    line, _, self.pending = self.pending.partition(b"\n")
-                    try:
-                        return json.loads(line)
-                    except ValueError as exc:
-                        raise PackHostBootstrapError("Runtime custody exchange is not JSON") from exc
+                if (message := self._frame()) is not _INCOMPLETE:
+                    return message
                 if deadline is not None and time.monotonic() >= deadline:
-                    raise PackHostBootstrapError("Runtime custody acknowledgement timed out")
-                if select.select([self.channel], [], [], 0)[0]:
-                    block = self.channel.recv(1)
-                    if not block or len(self.pending) + len(block) > _CUSTODY_MAX_FRAME_BYTES:
-                        raise PackHostBootstrapError("Runtime custody exchange lost or oversized")
-                    self.pending.extend(block)
-                    continue
+                    raise self._refuse("timeout", "Runtime custody acknowledgement timed out")
+                try:
+                    if select.select([self.channel], [], [], 0)[0]:
+                        block = self.channel.recv(1)
+                        if not block:
+                            raise self._refuse(
+                                *(("partial_eof", "Runtime custody exchange closed mid-frame")
+                                  if self.pending else ("eof", "Runtime custody exchange closed")))
+                        self.pending.extend(block)
+                        continue
+                except OSError as exc:
+                    raise self._refuse("io_error", "Runtime custody exchange failed") from exc
             remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-            if not select.select([self.channel], [], [], remaining)[0]:
-                raise PackHostBootstrapError("Runtime custody acknowledgement timed out")
+            try:
+                ready = select.select([self.channel], [], [], remaining)[0]
+            except OSError as exc:
+                raise self._refuse("io_error", "Runtime custody exchange failed") from exc
+            if not ready:
+                raise self._refuse("timeout", "Runtime custody acknowledgement timed out")
 
     def _await_ack(self, kind: str) -> str | None:
         deadline = time.monotonic() + _CUSTODY_EXCHANGE_TIMEOUT_SECONDS
@@ -458,7 +525,7 @@ class _DarwinCustodyPeer:
                 crossed = message[2]
                 message = self.receive(deadline=deadline)
             if message != ["ack", self.attempt, kind]:
-                raise PackHostBootstrapError(f"Runtime refused the custody {kind}")
+                raise self._refuse("wrong_ack", f"Runtime refused the custody {kind}")
             return crossed
         except (OSError, PackHostBootstrapError):
             # A late acknowledgement has no request ID. Never reuse this
@@ -478,16 +545,16 @@ class _DarwinCustodyPeer:
         """Bind the original child before allowing a gated task to execute."""
         with self._lock:
             if self.phase != "running":
-                raise PackHostBootstrapError("Runtime custody admission outside the running phase")
+                raise self._refuse("admission_refused", "Runtime custody admission outside the running phase")
             value = [int(pid), int(parent_pid), int(start_sec), int(start_usec)]
             # pid and parent_pid are pinned below; only pid, parent_pid and
             # start_sec must be positive — a legitimate start_usec may be zero.
             if value[0] <= 1 or value[1] != os.getpid() or value[0] in self.admissions \
                     or value[2] <= 0 or not 0 <= value[3] < 1_000_000:
-                raise PackHostBootstrapError("Runtime custody admission is not this process's own child")
+                raise self._refuse("admission_refused", "Runtime custody admission is not this process's own child")
             if ((process is not None and process.pid != pid)
                     or (scope and not getattr(process, "_astrid_task_scope", False))):
-                raise PackHostBootstrapError("Runtime custody admission has no matching scope owner")
+                raise self._refuse("admission_refused", "Runtime custody admission has no matching scope owner")
             kind = "admit_scope" if scope else "admit"
             self.send([kind, self.attempt, value])
             self._await_ack(kind)
@@ -502,11 +569,11 @@ class _DarwinCustodyPeer:
             pid = process.pid
             if (self.phase not in ("running", "sealing") or self._children.get(pid) is not process
                     or type(process.returncode) is not int):
-                raise PackHostBootstrapError("Runtime custody requires an original child wait")
+                raise self._refuse("wait_refused", "Runtime custody requires an original child wait")
             if getattr(process, "_astrid_scope_gated", False):
                 owner = getattr(process, "_astrid_foreground_wait")
                 if not owner.settled or owner.pid != pid or owner.code != process.returncode:
-                    raise PackHostBootstrapError("Runtime custody requires a settled original task wait")
+                    raise self._refuse("wait_refused", "Runtime custody requires a settled original task wait")
             self.send(["wait", self.attempt, [*self.admissions[pid], process.returncode]])
             crossed = self._await_ack("wait")
             self._waited.add(pid)
@@ -529,9 +596,9 @@ class _DarwinCustodyPeer:
         """Seal the running exchange, report every admitted helper, then settle."""
         with self._lock:
             if self.phase != "running":
-                raise PackHostBootstrapError("Runtime custody exchange is out of order")
+                raise self._refuse("out_of_order", "Runtime custody exchange is out of order")
             if digest != self.digest:
-                raise PackHostBootstrapError("Runtime custody freeze names another registration")
+                raise self._refuse("freeze_refused", "Runtime custody freeze names another registration")
             self.nonce, self.phase = nonce, "sealing"
             self.send(["sealed", self.attempt, nonce, "ack"])
             self._await_ack("sealed")
@@ -540,7 +607,7 @@ class _DarwinCustodyPeer:
             # real wait. Never manufacture an exit status for a live child.
             if not self._drained.wait_for(lambda: self.admissions.keys() == self._waited,
                                           _CUSTODY_EXCHANGE_TIMEOUT_SECONDS):
-                raise PackHostBootstrapError("Runtime custody has incomplete child waits")
+                raise self._refuse("incomplete_waits", "Runtime custody has incomplete child waits")
             self.send(["settled", self.attempt, self.nonce, self.digest, self._remove_registration()])
             self.phase = "settled"
 
@@ -558,7 +625,7 @@ class _DarwinCustodyPeer:
                     self.phase = "released"
                     self._drained.notify_all()
                 return 0
-            raise PackHostBootstrapError("Runtime custody exchange is out of order")
+            raise self._refuse("out_of_order", "Runtime custody exchange is out of order")
 
     def finish_foreground_drain(self) -> None:
         """Keep the main thread alive if stdin EOF raced the daemon peer."""
@@ -601,8 +668,9 @@ def spawn_foreground_scope(launch, argv, **kwargs):
                            process=process, scope=True)
                 setattr(process, "_astrid_darwin_peer", peer)
                 os.write(writer, b"G")
-            except Exception:
-                logging.getLogger(__name__).exception("Darwin task scope gate refused for pid %s", process.pid)
+            except _CUSTODY_FAILURES as exc:
+                _report_custody("Darwin task scope gate refused for pid %s (reason=%s)", process.pid,
+                                exc.reason if isinstance(exc, _CustodyRefusal) else type(exc).__name__, exc_info=True)
             return process
         finally:
             os.close(writer)
@@ -644,8 +712,9 @@ def track_owned_helper(process: subprocess.Popen, tracked: set[subprocess.Popen]
     """
     try:
         admit_darwin_custody_helper(process)
-    except Exception:
-        logging.getLogger(__name__).exception("Darwin custody admission refused for pid %s", process.pid)
+    except _CUSTODY_FAILURES as exc:
+        _report_custody("Darwin custody admission refused for pid %s (reason=%s)", process.pid,
+                        exc.reason if isinstance(exc, _CustodyRefusal) else type(exc).__name__, exc_info=True)
     finally:
         with lock:
             tracked.add(process)
@@ -687,7 +756,11 @@ def _serve_darwin_custody(peer: _DarwinCustodyPeer) -> None:
     status = 1
     try:
         status = peer.serve()
-    except (OSError, PackHostBootstrapError):
+    except (OSError, PackHostBootstrapError) as exc:
+        # Refusals were reported where they arose; name any other cause here.
+        if not isinstance(exc, _CustodyRefusal):
+            _report_custody("Darwin custody refused: side=agent reason=%s phase=%s",
+                            "io_error" if isinstance(exc, OSError) else "bootstrap", peer.phase)
         traceback.print_exc()
     except BaseException:
         logging.getLogger(__name__).exception("Unexpected Darwin custody failure")

@@ -11,7 +11,7 @@ closed enum. Only retained providers can accept a machine selector or a warm hol
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from time import time
@@ -19,6 +19,7 @@ from typing import Any
 
 from astrid.core.contracts.errors import AstridError
 from astrid.core.execution.warm_hold import DEFAULT_IDLE_SECONDS
+from astrid.core.foundation.hash import canonical_json_digest, validate_digest
 
 BUILTIN_KINDS = ("local", "attached")
 MACHINE_POINT = "generation.machine"
@@ -528,6 +529,58 @@ def paid_request_sha256(*, policy, metadata, files, execution, build_commitment)
     return MachineJob.worker_digest({
         "policy": {k: v for k, v in policy.items() if k != "approval_ref"},
         "metadata": metadata, "files": files, "execution": execution, "build_commitment": build_commitment,
+    })
+
+
+_SCRIPT_MODALITIES = frozenset({"image", "video", "audio"})
+
+
+def script_code_consent_token(script_sha256: str) -> str:
+    """The consent token that names exactly this script's bytes: ``code=<12-hex>``."""
+    return f"code={validate_digest(script_sha256)[:12]}"
+
+
+def require_script_code_consent(consent: Iterable[str], script_sha256: str) -> str:
+    """Require the person's consent to run this exact script, apart from any paid approval.
+
+    A bare ``code`` or a token for other bytes grants nothing.
+    """
+    required = script_code_consent_token(script_sha256)
+    given = (consent,) if isinstance(consent, str) else tuple(consent)
+    if required not in given:
+        raise ValueError(f"running this script requires explicit code consent: {required}")
+    return required
+
+
+def script_request_sha256(*, script_sha256: str, provider: str, model: str, destination: str,
+                          vertex_project: str, location: str = "global",
+                          operation: str = "v1beta1:generateContent",
+                          estimated_cost_usd_micros: int, max_calls: int = 1, prompt: str = "",
+                          params: Mapping[str, Any] | None = None, placement: str = "machine",
+                          modality: str = "image") -> str:
+    """Bind a paid script run to its exact bytes, provider, model, destination, project, price and request.
+
+    One approval funds exactly one call, so ``max_calls`` must be 1 and the estimated cost
+    is a mandatory positive integer the approval's ceiling must cover.
+    """
+    validate_digest(script_sha256)
+    for name, value in (("provider", provider), ("model", model), ("destination", destination),
+                        ("vertex_project", vertex_project), ("location", location),
+                        ("operation", operation), ("placement", placement)):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"paid script request requires a {name}")
+    if type(max_calls) is not int or max_calls != 1:
+        raise ValueError("paid script request funds exactly one call (max_calls=1)")
+    if type(estimated_cost_usd_micros) is not int or estimated_cost_usd_micros <= 0:
+        raise ValueError("paid script request requires a positive integer estimated cost in USD micros")
+    if modality not in _SCRIPT_MODALITIES:
+        raise ValueError(f"paid script modality must be one of {', '.join(sorted(_SCRIPT_MODALITIES))}")
+    return canonical_json_digest({
+        "kind": "generate_script", "version": 2, "script_sha256": script_sha256,
+        "provider": provider, "model": model, "destination": destination,
+        "vertex_project": vertex_project, "location": location, "operation": operation,
+        "estimated_cost_usd_micros": estimated_cost_usd_micros, "max_calls": max_calls,
+        "modality": modality, "placement": placement, "prompt": prompt, "params": dict(params or {}),
     })
 
 

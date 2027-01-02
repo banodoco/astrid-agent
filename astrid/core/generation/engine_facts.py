@@ -97,6 +97,25 @@ def _stat_marker(path: Path, *, recursive: bool) -> tuple:
     return tuple(out)
 
 
+def _discovery_scope(registry: Any) -> tuple:
+    """Name the pack inventory a registry reads, not only the roots it was handed.
+
+    A root list only *scopes* discovery: two registries can be given the same roots and still
+    read different packs, because the default walk above them also reads the user's personal
+    collection, managed sources, the project root and ``ASTRID_PACKS_PATH``, while a
+    deployment-scoped registry reads the built-in tree its worker image baked
+    (:func:`astrid.core.extensions.registry.built_in_pack_registry`). Cache identity therefore
+    has to name the discovery as well, or one admission result could be served for the other's
+    inventory in the same process.
+    """
+    discover = getattr(registry, "_discover", None)
+    roots = getattr(registry, "_roots_arg", None)
+    return (f"{getattr(discover, '__module__', type(discover).__module__)}."
+            f"{getattr(discover, '__qualname__', type(discover).__qualname__)}",
+            None if roots is None
+            else tuple((root.scope, str(root.path), root.origin) for root in roots))
+
+
 def _facts_cache_key(registry: Any) -> Any:
     """A key naming the registry's inputs, or None when they cannot be named cheaply."""
     try:
@@ -104,7 +123,7 @@ def _facts_cache_key(registry: Any) -> Any:
         packs_path = os.environ.get("ASTRID_PACKS_PATH", "")
         from astrid.core.pack.personal import resolve_personal_packs_root
         disabled, problems = registry._disabled_now()
-        parts: list[Any] = [str(registry._sdk_root),
+        parts: list[Any] = [str(registry._sdk_root), _discovery_scope(registry),
                             tuple(id(v) for _, v in sorted(vars(registry).items()) if callable(v)),
                             tuple(sorted(registry._runtime_failed)), str(Path.cwd()),
                             packs_path, os.environ.get("ASTRID_USER_PACKS", ""),

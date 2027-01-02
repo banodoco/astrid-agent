@@ -7,6 +7,7 @@ import hashlib
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from PIL import Image
@@ -394,3 +395,119 @@ def test_rs1_candidate_payload_checks_actual_bytes(admitted_build, artifact):
     Path(row["path"]).write_bytes(b"substituted bytes")
     with pytest.raises(ValueError, match="artifact bytes"):
         build_payload(state, manifest)
+
+
+def _plain_reference_image(directory: Path, color: str = "seagreen") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "look.png"
+    Image.new("RGB", (64, 64), color).save(path)
+    return path
+
+
+def _plain_i2v_build(base: Path, image: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Admit the plain ``--input image_ref=...`` request the way its adapter does.
+
+    Nothing here is a library receipt: the reference image is an ordinary job
+    input, which is exactly the case the payload projection must bind too.
+    """
+    from astrid.packs.h3_av.shared.custody_payload import build_payload
+
+    document = {"version": 2, "prompt": "a kite", "duration": "5/24",
+                "media": [{"id": "look", "asset": "image_ref", "role": "reference", "modality": "image"}]}
+    request = normalize_request(document)
+    preparation = prepare_request(request, asset_map={"image_ref": str(image)}, out_dir=base / "prepare")
+    compilation = compile_preparation(preparation, out_dir=base / "compile")
+    prepared = next(row["path"] for row in preparation["assets"]
+                    if row.get("sha256") == preparation["occurrence_bindings"][0]["prepared_sha256"])
+    root = base / "build"
+    stages.save_build_state(root, request=request, document=document, preparation=preparation,
+                            source=prepared, plan=stages._sealed_plan(compilation, preparation=preparation))
+    state = json.loads((root / stages.STATE_NAME).read_text())
+    manifest = json.loads((base / "compile" / "compilation.json").read_text())
+    build_payload(state, manifest)
+    return state, manifest
+
+
+def _paid_request_sha(build_commitment: dict[str, Any]) -> str:
+    from astrid.core.generation.placement import paid_request_sha256
+
+    return paid_request_sha256(policy={"paid": True, "lifecycle": "per_call"}, metadata={"entry": "h3"},
+                               files={"python": "engine.py", "companion": "companion.py", "source": "run.py"},
+                               execution={"kind": "modal"}, build_commitment=build_commitment)
+
+
+def test_rs120_plain_reference_image_commitment_ignores_its_preparing_directory(tmp_path):
+    """The same plain input bytes bind the same commitment in controller and worker scratch."""
+    import shutil
+    from astrid.packs.h3_av.shared.custody_payload import build_payload, canonical_bytes, payload_digest
+
+    controller, worker = tmp_path / "controller", tmp_path / "worker"
+    look = _plain_reference_image(controller)
+    worker.mkdir(parents=True)
+    shutil.copyfile(look, worker / "look.png")
+    controller_state, controller_manifest = _plain_i2v_build(controller, controller / "look.png")
+    worker_state, worker_manifest = _plain_i2v_build(worker, worker / "look.png")
+    controller_payload = build_payload(controller_state, controller_manifest)
+    worker_payload = build_payload(worker_state, worker_manifest)
+
+    assert canonical_bytes(controller_payload) == canonical_bytes(worker_payload)
+    assert payload_digest(controller_payload) == payload_digest(worker_payload)
+    measurement, = controller_payload["resolved_job"]["preparation"]["conditioning_measurements"]
+    asset, = controller_state["preparation"]["assets"]
+    assert measurement["bound_file"] == {key: asset[key] for key in ("asset", "sha256", "size")}
+    assert measurement["bound_file"]["asset"] == "image_ref"
+    assert measurement["bound_file"]["sha256"] == hashlib.sha256((controller / "look.png").read_bytes()).hexdigest()
+    assert set(measurement) == {"occurrence", "modality", "trim", "bound_file", "tracks", "retained_picture_frames",
+                                "audio_duration_seconds", "slot", "tag", "effective_size", "resource_estimate"}
+    serialized = json.dumps(controller_payload)
+    assert str(controller) not in serialized and str(worker) not in serialized
+    assert (controller_payload["request_relationship"]["original_request_digest"]
+            == controller_state["request_digest"] == worker_state["request_digest"])
+    controller_commitment = stages.build_commitment_proposal(controller_state)
+    worker_commitment = stages.build_commitment_proposal(worker_state)
+    assert controller_commitment == worker_commitment
+    assert _paid_request_sha(controller_commitment) == _paid_request_sha(worker_commitment)
+
+
+@pytest.mark.parametrize("mutation, error", [
+    ("unmapped_occurrence", "differs from its admitted prepared file"),
+    ("unresolved_prepared_asset", "differs from its admitted prepared file"),
+    ("wrong_bound_path", "differs from its admitted prepared file"),
+    ("mismatched_prepared_sha", "prepared bytes do not match"),
+    ("tampered_bytes", "artifact bytes"),
+])
+def test_rs120_plain_reference_image_binding_is_never_stripped_or_retrusted(tmp_path, mutation, error):
+    from astrid.packs.h3_av.shared.custody_payload import build_payload
+
+    base = tmp_path / "job"
+    look = _plain_reference_image(base)
+    state, manifest = _plain_i2v_build(base, look)
+    preparation = state["preparation"]
+    if mutation == "unmapped_occurrence":
+        preparation["conditioning_measurements"][0]["occurrence"] = "occurrence-9"
+    elif mutation == "unresolved_prepared_asset":
+        # An unverifiable prepared file is never silently kept as a bare locator.
+        preparation["assets"][0]["status"] = "unresolved"
+    elif mutation == "wrong_bound_path":
+        duplicate = base / "elsewhere.png"
+        duplicate.write_bytes(look.read_bytes())
+        preparation["conditioning_measurements"][0]["bound_file"] = str(duplicate)
+    elif mutation == "mismatched_prepared_sha":
+        preparation["assets"][0]["sha256"] = "0" * 64
+    else:
+        look.write_bytes(look.read_bytes() + b"\x00")
+    with pytest.raises(ValueError, match=error):
+        build_payload(state, manifest)
+
+
+def test_rs120_changed_plain_reference_content_changes_the_commitment(tmp_path):
+    """Directory independence never makes different admitted bytes interchangeable."""
+    from astrid.packs.h3_av.shared.custody_payload import build_payload, payload_digest
+
+    original, changed = tmp_path / "original", tmp_path / "changed"
+    _plain_reference_image(original)
+    _plain_reference_image(changed, "crimson")
+    original_state, original_manifest = _plain_i2v_build(original, original / "look.png")
+    changed_state, changed_manifest = _plain_i2v_build(changed, changed / "look.png")
+    assert payload_digest(build_payload(original_state, original_manifest)) != payload_digest(
+        build_payload(changed_state, changed_manifest))

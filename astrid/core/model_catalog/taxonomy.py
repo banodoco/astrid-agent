@@ -26,6 +26,7 @@ LOCAL_BACKEND_ID = "local"
 CLOUD_BACKEND_ID = "cloud"
 CODEX_BACKEND_ID = "codex"
 WAVESPEED_BACKEND_ID = "wavespeed"
+VERTEX_BACKEND_ID = "vertex"
 
 IMAGE_FEATURES: tuple[Feature, ...] = (
     "prompt",

@@ -16,6 +16,8 @@ import { LIVE_SCENE_CLIP_TYPE_ID, THREEJS_LIVE_EDITOR_EXTENSION_ID } from './ide
 
 const SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/;
 const ENTRY_NAME = /^[\w./-]+\.html$/;
+/** Runtime's ``[\w./-]+\.html`` for a package it already admitted: Python's ``\w`` is any Unicode letter or number plus ``_``. */
+const PERSISTED_ENTRY_NAME = /^[\p{L}\p{N}_./-]+\.html$/u;
 const PACKAGE_FILENAME = 'scene.package.json';
 const PACKAGE_MEDIA_TYPE = 'application/json';
 
@@ -184,11 +186,16 @@ export async function importPreparedSceneFile(
   }
 }
 
-function validateManifest(value: unknown): SceneManifest {
+/**
+ * Validate a scene manifest. Prepared packages entering authoring must carry exactly the four
+ * known fields; a package already persisted in the project was admitted by Runtime, which does not
+ * restrict extra manifest fields, so reading one back tolerates them (and never copies them).
+ */
+function validateManifest(value: unknown, persisted = false): SceneManifest {
   if (!isRecord(value)
     || value.formatVersion !== 1
     || typeof value.entry !== 'string'
-    || !ENTRY_NAME.test(value.entry)
+    || !(persisted ? PERSISTED_ENTRY_NAME : ENTRY_NAME).test(value.entry)
     || value.entry.split('/').includes('..')
     || typeof value.duration !== 'number'
     || !Number.isFinite(value.duration)
@@ -199,7 +206,7 @@ function validateManifest(value: unknown): SceneManifest {
     return fail('Invalid prepared scene manifest or timing');
   }
   const keys = Object.keys(value).sort();
-  if (keys.join(',') !== 'authoredFps,duration,entry,formatVersion') {
+  if (!persisted && keys.join(',') !== 'authoredFps,duration,entry,formatVersion') {
     return fail('Prepared scene manifest has unsupported fields');
   }
   return Object.freeze({
@@ -208,6 +215,11 @@ function validateManifest(value: unknown): SceneManifest {
     duration: value.duration,
     authoredFps: value.authoredFps,
   });
+}
+
+/** The exact text of persisted bytes: a leading UTF-8 BOM stays, so what is hashed and rendered is what is stored. */
+function decodeExact(bytes: Uint8Array): string {
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 }
 
 function metadata(value: unknown, label: string): Omit<ProjectObjectMetadata, 'object_id'> {
@@ -257,6 +269,34 @@ function persistedMetadata(value: unknown, label: string): ProjectObjectMetadata
     media_type: value.media_type,
     size: value.size,
     filename: value.filename,
+  });
+}
+
+/**
+ * The HTML entry of a package Runtime already admitted. Runtime requires the entry's object id to be
+ * its digest and its type to be text/html, but allows the filename to be absent or null and, when
+ * present, to differ from ``manifest.entry`` (for example ``index.html`` for ``src/index.html``).
+ */
+function persistedEntry(value: unknown): Omit<ProjectObjectMetadata, 'filename'> & { readonly filename?: string } {
+  if (!isRecord(value)
+    || typeof value.object_id !== 'string'
+    || !value.object_id
+    || value.object_id !== value.digest
+    || typeof value.digest !== 'string'
+    || !SHA256_DIGEST.test(value.digest)
+    || value.media_type !== 'text/html'
+    || typeof value.size !== 'number'
+    || !Number.isSafeInteger(value.size)
+    || value.size < 1
+    || (value.filename != null && (typeof value.filename !== 'string' || !value.filename))) {
+    return fail('Invalid entry persisted metadata');
+  }
+  return Object.freeze({
+    object_id: value.object_id,
+    digest: value.digest,
+    media_type: value.media_type,
+    size: value.size,
+    ...(typeof value.filename === 'string' ? { filename: value.filename } : {}),
   });
 }
 
@@ -362,7 +402,7 @@ async function ingestVerified(
 
 async function readVerified(
   storage: ProjectObjectStorage,
-  object: ProjectObjectMetadata,
+  object: Pick<ProjectObjectMetadata, 'object_id' | 'digest' | 'size'>,
 ): Promise<Uint8Array> {
   const value = await storage.read(object.object_id);
   if (await digestBytes(value) !== object.digest || value.byteLength !== object.size) {
@@ -400,7 +440,7 @@ async function ingestPackage(
       revision: packageObject.digest,
       source: { objectId: packageObject.object_id, revision: packageObject.digest },
       packageBody: body,
-      html: new TextDecoder().decode(input.entry.bytes),
+      html: decodeExact(input.entry.bytes),
     },
   };
 }
@@ -424,7 +464,7 @@ export async function loadLiveSceneSource(
   if (await digestBytes(bytes) !== revision) fail('Stored world failed integrity verification');
   let packageBody: string;
   try {
-    packageBody = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    packageBody = decodeExact(bytes);
   } catch {
     return fail('Stored world package is not valid UTF-8');
   }
@@ -432,12 +472,10 @@ export async function loadLiveSceneSource(
   try { body = JSON.parse(packageBody); }
   catch { return fail('Stored world package is not valid JSON'); }
   if (!isRecord(body)) fail('Stored world package must be an object');
-  const manifest = validateManifest(body.manifest);
-  const entry = persistedMetadata(body.entry, 'entry');
-  if (entry.media_type !== 'text/html' || entry.filename !== manifest.entry) {
-    fail('Stored world entry does not match the manifest');
-  }
-  const html = new TextDecoder('utf-8', { fatal: true }).decode(await readVerified(storage, entry));
+  if (!Array.isArray(body.assets) || body.assets.length !== 0) fail('Stored world package must contain assets: []');
+  const manifest = validateManifest(body.manifest, true);
+  const entry = persistedEntry(body.entry);
+  const html = decodeExact(await readVerified(storage, entry));
   return {
     liveScene: {
       revision,
@@ -578,7 +616,7 @@ function mapleKnotSpans(payload: string): readonly MapleKnotSpan[] {
 
 function prepareMapleCameraEdit(input: LiveScenePackageInput): LiveScenePackageInput {
   validatePackageInput(input);
-  const html = new TextDecoder('utf-8', { fatal: true }).decode(input.entry.bytes);
+  const html = decodeExact(input.entry.bytes);
   const script = mapleJourneyScript(html);
   let journey: unknown;
   try { journey = JSON.parse(script.payload); }

@@ -79,9 +79,27 @@ def open_worker_runtime_client():
     endpoint and worker credential into command children. Do not invoke
     the neutral launcher here: it selects an owner workspace, which is a
     different authority from the Runtime task this action is serving.
+
+    Runtime refuses the timeline enumeration the export planner needs unless the
+    read carries ``expected_authority``, which only a verified health and
+    handshake on this same connection can supply. The worker negotiates exactly
+    the ``worker:execute`` scope its credential holds; a connection that cannot
+    prove its identity fails here rather than falling back to an unbound read.
     """
+    from astrid.sdk.client import SCHEMA_DIGEST
     from astrid.sdk.remote import RemoteAstridClient
     from astrid.sdk.workspace_client import WorkspaceClient, resolve_runtime_connection
 
     endpoint, token = resolve_runtime_connection()
-    return RemoteAstridClient(WorkspaceClient(endpoint, token))
+    workspace = WorkspaceClient(endpoint, token)
+    health = workspace.health()
+    if not isinstance(health, Mapping) or health.get("schema_digest") != SCHEMA_DIGEST:
+        raise ValueError("the worker's Runtime does not speak this Astrid client's protocol; run the Astrid install line again")
+    handshake = workspace.handshake("astrid-timeline-transfer", "1", ["worker:execute"])
+    if (not isinstance(handshake, Mapping) or handshake.get("protocol") != "workspace.v1"
+            or handshake.get("schema_digest") != SCHEMA_DIGEST
+            or tuple(handshake.get("scopes") or ()) != ("worker:execute",)):
+        raise ValueError("the worker's Runtime connection did not negotiate the worker scope")
+    if workspace.expected_authority() is None:
+        raise ValueError("the worker's Runtime connection did not report a verifiable identity")
+    return RemoteAstridClient(workspace)

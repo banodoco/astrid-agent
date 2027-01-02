@@ -1,4 +1,4 @@
-"""94-F: Release 18's unavailable install offer and manual setup route."""
+"""94-F: the unavailable install offer and the manual setup route."""
 import copy
 import json
 import sys
@@ -15,13 +15,21 @@ from tests.core.generation.test_desktop_rungs import installation_for
 from tests.core.generation.test_generate_targets_desktop import OTHER, URL, scenario
 
 
-UNAVAILABLE = "Managed ComfyUI install is not available in Release 18."
+UNAVAILABLE = "Astrid has no managed ComfyUI install for this route."
 MANUAL = "manually install and start your own ComfyUI"
 RECHECK = ["astrid", "generate", "targets", "--placement", "auto"]
 
 
 def _snapshot(path, store):
     return snapshot(path), copy.deepcopy(store.documents), copy.deepcopy(store.receipts)
+
+
+def _assert_no_release_claim(action):
+    """A6/C10: the refusal states the limitation, never the release number."""
+    assert "Release" not in action["step"]
+    alternative = action.get("alternative")
+    if alternative is not None:
+        assert "Release" not in alternative["step"]
 
 
 @pytest.fixture
@@ -59,6 +67,7 @@ def test_linux_no_target_names_unavailable_and_manual_setup(
         "required_operations": ["matmul_fp32"],
     }
     payload = facade.targets(**kwargs)
+    _assert_no_release_claim(payload["next_action"])
     assert payload["status"] == "blocked"
     assert payload["ladder"]["through"] == through
     assert payload["ladder"]["stopped_at"] == "installed"
@@ -73,6 +82,7 @@ def test_linux_no_target_names_unavailable_and_manual_setup(
     assert "requires_consent" not in action
     assert UNAVAILABLE in action["step"] and MANUAL in action["step"]
     assert "CPU mode" in action["step"]
+    assert "Release" not in action["step"]
     alternative = action["alternative"]
     assert set(alternative) == {"kind", "owner", "available", "step"}
     assert alternative["kind"] == "separate_copy"

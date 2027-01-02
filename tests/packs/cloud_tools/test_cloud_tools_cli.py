@@ -20,7 +20,7 @@ import modal.exception
 import modal_proto.api_pb2 as pb
 import pytest
 
-from astrid.packs.cloud_tools import cli, transport
+from astrid.packs.cloud_tools import cli, modal_worker, transport
 from astrid.packs.cloud_tools.overlay import (
     load_overlay,
     overlay_code_digest,
@@ -32,6 +32,12 @@ from tests.packs.cloud_tools.test_overlay import requirements_plan
 TOKEN_ID = "tok-id-0123456789"
 TOKEN_SECRET = "tok-secret-abcdef"
 DEPLOY_ARGV = ["modal", "deploy", "-e", "main", str(cli.WORKER)]
+#: The pack directory, the ``astrid`` package it lives in, and the recipe it builds from.
+PACK = Path(cli.__file__).resolve().parent
+ASTRID = PACK.parents[1]
+RECIPE = ASTRID / "packs" / "runpod" / "recipe.linux-cu130.json"
+#: The two seals a deployment reports about itself: never derived here, only relayed.
+SEALS = {"baked_manifest_sha256": "sha256:" + "b" * 64, "object_info_sha256": "sha256:" + "c" * 64}
 
 
 # -- the stand-in for the SDK's control plane --------------------------------------------------------
@@ -122,6 +128,8 @@ def stub(monkeypatch: pytest.MonkeyPatch) -> Stub:
                         classmethod(lambda cls, token_id, token_secret: client))
     monkeypatch.setenv("MODAL_TOKEN_ID", TOKEN_ID)
     monkeypatch.setenv("MODAL_TOKEN_SECRET", TOKEN_SECRET)
+    # The operator's own ``~/.modal.toml`` is never a source here: only the pair under test is.
+    monkeypatch.setenv(transport.MODAL_CONFIG_ENV, "/nonexistent/astrid-modal.toml")
     return stand_in
 
 
@@ -396,6 +404,7 @@ def test_deploy_runs_the_command_and_reads_the_deployed_function(stub, monkeypat
     runs: list = []
     monkeypatch.setattr(cli, "run_deploy",
                         lambda command, environment: runs.append((command, environment)) or 0)
+    monkeypatch.setattr(cli, "deployed_seals", lambda app, environment, *, client=None: SEALS)
 
     status, payload, _, _ = run(capsys, ["deploy", "--overlay", "mozart-exp1", "--json"])
 
@@ -407,8 +416,223 @@ def test_deploy_runs_the_command_and_reads_the_deployed_function(stub, monkeypat
                        "environment": "main", "image_id": "im-approved",
                        "overlay_name": "mozart-exp1", "code_digest": overlay_code_digest(profile),
                        "full_digest": overlay_full_digest(profile),
+                       "build_identity": payload["build_identity"], "seals": SEALS,
+                       "credentials": {"token_id": "present", "token_secret": "present",
+                                       "provider_account_ref": transport.provider_account_ref(TOKEN_ID)},
                        "autoscaler": {"min_containers": 0, "max_containers": 1,
                                       "scaledown_window": 2, "buffer_containers": None}}
+    # The identity the deploy seals is the one a pin is filed under, and it is not the overlay's
+    # name: it is the revision, the platform, the overlay's code digest and the GPU.
+    assert payload["build_identity"]["overlay_code_digest"] == "sha256:" + overlay_code_digest(profile)
+    recipe = RECIPE.read_text(encoding="utf-8")
+    pins = json.loads((ASTRID / json.loads(recipe)["pins"]["path"]).read_text(encoding="utf-8"))
+    assert payload["build_identity"]["base_engine_revision"] == pins["sources"]["comfyui"]["revision"]
+    assert "tok-secret" not in json.dumps(payload)
+
+
+def test_deploy_resolves_the_sdk_and_the_pair_before_it_runs_anything(capsys, monkeypatch):
+    """M5: a machine with no pair is told before ``modal deploy`` runs — nothing is built or spent."""
+    monkeypatch.setattr(cli, "run_deploy", lambda *args, **kwargs: pytest.fail("no deploy"))
+    monkeypatch.setenv(transport.MODAL_CONFIG_ENV, "/nonexistent/astrid-modal.toml")
+    monkeypatch.setenv("ASTRID_ENV_FILE", "/nonexistent/astrid.env")
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+
+    status, payload, _, _ = run(capsys, ["deploy", "--json"])
+
+    assert status == cli.EXIT_FAILED and payload["error"]["code"] == "credentials_missing"
+    assert "MODAL_TOKEN_ID" in payload["error"]["message"]
+
+
+def test_deploy_hands_the_one_resolved_pair_to_the_subprocess_and_the_client(stub, monkeypatch, capsys):
+    """M5: the deploy and the inspection that follows it target the same account, or neither runs."""
+    runs: list = []
+    used: list = []
+    monkeypatch.setattr(cli, "run_deploy",
+                        lambda command, environment: runs.append(environment) or 0)
+    monkeypatch.setattr(cli, "_client", lambda modal, credentials=None: (
+        used.append(credentials),
+        modal.Client.from_credentials(*(credentials or cli._credentials())))[1])
+    monkeypatch.setattr(cli, "deployed_seals", lambda app, environment, *, client=None: SEALS)
+
+    status, _, _, _ = run(capsys, ["deploy", "--json"])
+
+    assert status == 0
+    assert (runs[0]["MODAL_TOKEN_ID"], runs[0]["MODAL_TOKEN_SECRET"]) == (TOKEN_ID, TOKEN_SECRET)
+    assert used == [(TOKEN_ID, TOKEN_SECRET)]
+    # Nothing about the pair is ever printed, in the envelope or in the human block.
+    status, _, out, err = run(capsys, ["deploy"])
+    assert status == 0 and TOKEN_ID not in out + err and TOKEN_SECRET not in out + err
+
+
+def test_deploy_reads_the_deployed_images_own_seals_or_says_why_it_cannot(stub, monkeypatch, capsys):
+    """M5: a deployment is pinned by what its image reports, never by a seal this host invented."""
+    monkeypatch.setattr(cli, "run_deploy", lambda command, environment: 0)
+    monkeypatch.setattr(cli, "deployed_seals", lambda app, environment, *, client=None: SEALS)
+    status, payload, _, _ = run(capsys, ["deploy", "--json"])
+    assert status == 0 and payload["seals"] == SEALS
+    # The human block states the two seals too: a successful deploy that cannot name them is not one.
+    status, _, out, _ = run(capsys, ["deploy"])
+    assert status == 0 and SEALS["baked_manifest_sha256"] in out
+
+    def unreadable(app, environment, *, client=None):
+        raise modal.exception.NotFoundError("Lookup failed for Function")
+
+    monkeypatch.setattr(cli, "deployed_seals", unreadable)
+    status, payload, _, _ = run(capsys, ["deploy", "--json"])
+    assert status == cli.EXIT_FAILED
+    assert payload["error"]["code"] == "seals_unavailable"
+    # The refusal is about *this* deployment, says what to do, and never claims a rollback: the
+    # deploy happened, and the image it left behind is still there and running.
+    message = payload["error"]["message"]
+    assert cli.DEFAULT_APP in message and "main" in message and "im-approved" in message
+    assert "deployed but unverified; do not pin" in message
+    assert "NotFoundError" in message and "roll" not in message.lower()
+
+
+@pytest.mark.parametrize("seals", [
+    {"baked_manifest_sha256": None, "object_info_sha256": SEALS["object_info_sha256"]},
+    {"baked_manifest_sha256": SEALS["baked_manifest_sha256"], "object_info_sha256": None},
+    {"baked_manifest_sha256": None, "object_info_sha256": None},
+])
+def test_deploy_refuses_a_deployment_whose_own_report_states_no_seal(stub, monkeypatch, capsys, seals):
+    """A receipt with a missing seal is not a receipt: no pin is filed from it."""
+    monkeypatch.setattr(cli, "run_deploy", lambda command, environment: 0)
+    monkeypatch.setattr(cli, "deployed_seals", lambda app, environment, *, client=None: dict(seals))
+
+    status, payload, _, _ = run(capsys, ["deploy", "--json"])
+
+    assert status == cli.EXIT_FAILED and payload["error"]["code"] == "seals_unavailable"
+    assert "do not pin" in payload["error"]["message"]
+    # No receipt is published at all — not a seals block full of ``None``, and not the autoscaler
+    # read that follows it: nothing downstream of the seals runs for a deployment nobody may pin.
+    assert "seals" not in payload and "autoscaler" not in payload
+
+
+def test_deploy_spawns_calls_under_the_hosts_own_deadline_and_reports_a_call_that_never_answers(
+        stub, monkeypatch):
+    """#6726: a crash-looping deployment is reported in ``CHECK_DEADLINE_S``, not waited on.
+
+    Both the preflight and the sync are spawned and then read back under the host's deadline, so a
+    container that never answers — a broken ``protobuf`` import, say — ends in a refusal instead of
+    a shell that waits as long as the provider keeps the call alive.
+    """
+    spawned: list = []
+
+    class Call:
+        def __init__(self, result):
+            self.result = result
+
+        def get(self, timeout=None):
+            spawned.append(("get", timeout))
+            if isinstance(self.result, BaseException):
+                raise self.result
+            return self.result
+
+    class Function:
+        def __init__(self, result):
+            self.result = result
+
+        def spawn(self, payload):
+            spawned.append(("spawn", payload))
+            return Call(self.result)
+
+    assert cli.CHECK_DEADLINE_S == modal_worker.CHECK_DEADLINE_S == 600
+
+    def sdk(result):
+        return lambda: SimpleNamespace(Function=SimpleNamespace(
+            from_name=lambda *args, **kwargs: Function(result)))
+
+    monkeypatch.setattr(cli, "_client", lambda modal, credentials=None: "the-client")
+    monkeypatch.setattr(cli, "_modal", sdk(json.dumps(dict(SEALS)).encode("utf-8")))
+    assert cli.deployed_seals("astrid-cloud-tools", "main") == SEALS
+    assert spawned == [("spawn", b"{}"), ("get", cli.CHECK_DEADLINE_S)]
+    spawned.clear()
+
+    # A call that runs out of time is a refusal naming the deployment, and it never suggests the
+    # work stopped: the client stopped waiting, and nothing else.
+    monkeypatch.setattr(cli, "_modal", sdk(TimeoutError("too slow")))
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli.deployed_seals("astrid-cloud-tools", "main")
+    assert caught.value.code == "check_timeout" and f"{cli.CHECK_DEADLINE_S:.0f}s" in str(caught.value)
+    assert spawned == [("spawn", b"{}"), ("get", cli.CHECK_DEADLINE_S)]
+    spawned.clear()
+
+    # The SDK's own expiry is the same answer, and the sync's refusal says what is still true: the
+    # container may be fetching and publishing right now, so its report — not the client — decides.
+    monkeypatch.setattr(cli, "_modal", sdk(modal.exception.OutputExpiredError("the call expired")))
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli.sync_models_remote("astrid-cloud-tools", "main", '{"name": "mozart-exp1"}')
+    assert caught.value.code == "sync_timeout"
+    assert "may still be fetching" in str(caught.value)
+    assert spawned == [("spawn", '{"name": "mozart-exp1"}'), ("get", cli.CHECK_DEADLINE_S)]
+
+
+def test_deploy_fails_closed_when_the_reading_call_itself_never_answers(stub, monkeypatch, capsys):
+    """The whole path, not a seam: a preflight that never answers leaves a deployment nobody pins.
+
+    Every other step runs for real against the recorded stand-in, so what fails here is exactly the
+    one call that never comes back — not a stubbed-out deploy.
+    """
+    class Stalled:
+        def get(self, timeout=None):
+            assert timeout == cli.CHECK_DEADLINE_S
+            raise TimeoutError("the container never answered")
+
+    monkeypatch.setattr(cli, "run_deploy", lambda command, environment: 0)
+    monkeypatch.setattr(modal.Function, "spawn", lambda self, *args, **kwargs: Stalled())
+
+    status, payload, _, _ = run(capsys, ["deploy", "--json"])
+
+    assert status == cli.EXIT_FAILED and payload["error"]["code"] == "seals_unavailable"
+    message = payload["error"]["message"]
+    assert "did not answer within" in message and "deployed but unverified; do not pin" in message
+    assert cli.DEFAULT_APP in message and "im-approved" in message
+
+
+def test_the_seals_are_read_back_through_the_deployed_cpu_preflight(monkeypatch):
+    """M5: reading them is one ``check_job`` call with an empty payload — no GPU, no derivation."""
+    asked: list = []
+    payloads: list = []
+    deadlines: list = []
+
+    class Report:
+        def spawn(self, payload):
+            payloads.append(payload)
+            return SimpleNamespace(
+                get=lambda timeout=None: deadlines.append(timeout) or json.dumps(
+                    {"schema": "astrid.cloud_tools.check/v1", **SEALS}).encode("utf-8"))
+
+    monkeypatch.setattr(cli, "_modal", lambda: SimpleNamespace(
+        Function=SimpleNamespace(from_name=lambda *args, **kwargs: asked.append((args, kwargs)) or Report())))
+
+    assert cli.deployed_seals("astrid-cloud-tools", "main", client="the-client") == SEALS
+    assert payloads == [b"{}"]  # an empty job: no graph is shipped and no GPU is requested
+    # The call is spawned, then read back under the host's own deadline: never ``remote``'s wait.
+    assert deadlines == [cli.CHECK_DEADLINE_S]
+    assert asked == [(("astrid-cloud-tools", "check_job"),
+                      {"environment_name": "main", "client": "the-client"})]
+    # A report that is not JSON, or that omits a seal, is refused rather than filled in.
+    monkeypatch.setattr(cli, "_modal", lambda: SimpleNamespace(Function=SimpleNamespace(
+        from_name=lambda *args, **kwargs: SimpleNamespace(
+            spawn=lambda payload: SimpleNamespace(get=lambda timeout=None: b"not json")))))
+    with pytest.raises(cli.CliRefusal, match="not JSON"):
+        cli.deployed_seals("astrid-cloud-tools", "main", client="the-client")
+
+
+def test_status_reads_the_seals_back_only_when_asked(stub, monkeypatch, capsys):
+    """``status`` stays one read of the deployment unless ``--seals`` asks for the receipt too."""
+    asked: list = []
+    monkeypatch.setattr(cli, "deployed_seals",
+                        lambda app, environment, *, client=None: asked.append(app) or SEALS)
+
+    status, payload, _, _ = run(capsys, ["status", "--json"])
+    assert status == 0 and "seals" not in payload and asked == []
+
+    status, payload, _, out = run(capsys, ["status", "--seals", "--json"])
+    assert status == 0 and payload["seals"] == SEALS and asked == [cli.DEFAULT_APP]
+    status, _, out, _ = run(capsys, ["status", "--seals"])
+    assert status == 0 and f"seals: manifest {SEALS['baked_manifest_sha256']}" in out
 
 
 def test_deploy_reports_a_failed_command_without_inspecting(stub, monkeypatch, capsys):
@@ -610,6 +834,7 @@ class _BlockModal(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, _BlockModal())
 
 from astrid.packs.cloud_tools import cli  # noqa: E402
+from astrid.packs.cloud_tools import transport  # noqa: E402
 
 sink = io.StringIO()
 with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
@@ -624,6 +849,9 @@ with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
 envelope = json.loads([line for line in transcript.splitlines() if line.startswith("{")][-1])
 print(json.dumps({"help_code": help_code, "status_code": status_code,
                   "status_error": envelope["error"]["code"],
+                  "status_message": envelope["error"]["message"],
+                  "status_pricing": envelope["pricing"],
+                  "install_hint": transport.install_hint(),
                   "modal_imported": "modal" in sys.modules}))
 '''
 
@@ -639,6 +867,12 @@ def test_the_cli_parses_and_refuses_in_words_without_the_pinned_modal_sdk():
     assert result["status_code"] == cli.EXIT_FAILED
     assert result["status_error"] == "sdk_unavailable"
     assert result["modal_imported"] is False
+    # M1: the refusal names the one install line, and the offline answer still carries the pin the
+    # cold-start path asks about first.
+    assert result["status_message"] == f"the Modal SDK is not installed; run {result['install_hint']}"
+    assert result["install_hint"] == transport.install_hint()
+    assert result["status_pricing"] == {"priced": False, "conservative_ceiling_usd_micros": None,
+                                        "conservative_ceiling_usd": None, "max_run_seconds": 600}
 
 
 def test_the_sdk_free_fallback_table_mirrors_the_worker_module():
@@ -676,6 +910,7 @@ def test_credentials_fall_back_to_the_process_environment(monkeypatch, tmp_path)
 
 def test_credentials_refuse_in_words_when_neither_source_has_the_pair(monkeypatch, tmp_path):
     monkeypatch.setenv("ASTRID_ENV_FILE", str(tmp_path / "absent.env"))
+    monkeypatch.setenv(transport.MODAL_CONFIG_ENV, str(tmp_path / "absent-modal.toml"))
     monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
     monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
 
@@ -684,3 +919,134 @@ def test_credentials_refuse_in_words_when_neither_source_has_the_pair(monkeypatc
 
     assert caught.value.code == "credentials_missing"
     assert "shared astrid.env" in str(caught.value)
+    assert "MODAL_TOKEN_ID" in str(caught.value) and "MODAL_TOKEN_SECRET" in str(caught.value)
+
+
+@pytest.mark.parametrize("half", ["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"])
+def test_a_lone_half_of_the_pair_is_refused_rather_than_completed_from_another_source(monkeypatch,
+                                                                                      tmp_path, half):
+    """M5: half a pair from here and none from there targets an account nobody configured."""
+    env_file = tmp_path / "astrid.env"
+    env_file.write_text(f"{half}=a-lone-half\n", encoding="utf-8")
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(env_file))
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+    monkeypatch.setenv(transport.MODAL_CONFIG_ENV, str(tmp_path / "absent-modal.toml"))
+
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli._credentials()
+
+    other = "MODAL_TOKEN_SECRET" if half == "MODAL_TOKEN_ID" else "MODAL_TOKEN_ID"
+    assert caught.value.code == "credentials_partial"
+    assert half in str(caught.value) and other in str(caught.value)
+    assert "a-lone-half" not in str(caught.value)
+
+    # Naming the other half in the environment does not complete it: that is a mixture of two
+    # sources, and half a pair from here and half from there names an account neither source has.
+    monkeypatch.setenv(other, "the-other-half")
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli._credentials()
+    assert caught.value.code == "credentials_partial"
+    assert "different sources" in str(caught.value)
+    assert "the-other-half" not in str(caught.value)
+
+    # One source holding both halves is the only thing that resolves, in either order.
+    env_file.write_text(f"{half}=a-lone-half\n{other}=the-other-half\n", encoding="utf-8")
+    monkeypatch.delenv(other, raising=False)
+    assert cli._credentials() == (("a-lone-half", "the-other-half") if half == "MODAL_TOKEN_ID"
+                                  else ("the-other-half", "a-lone-half"))
+
+
+@pytest.mark.parametrize("first,second", [("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"),
+                                          ("MODAL_TOKEN_SECRET", "MODAL_TOKEN_ID")])
+def test_the_two_halves_of_the_pair_are_never_taken_from_different_sources(monkeypatch, tmp_path,
+                                                                          first, second):
+    """M5: one half in the shared file and the other in the environment is refused, not completed."""
+    env_file = tmp_path / "astrid.env"
+    env_file.write_text(f"{first}=from-the-shared-file\n", encoding="utf-8")
+    config = tmp_path / "modal.toml"
+    config.write_text('[peteromallet]\ntoken_id = "profile-id"\ntoken_secret = "profile-secret"\n'
+                      'active = true\n', encoding="utf-8")
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(env_file))
+    monkeypatch.setenv(transport.MODAL_CONFIG_ENV, str(config))
+    monkeypatch.setenv(transport.MODAL_PROFILE_ENV, "peteromallet")
+    monkeypatch.setenv(second, "from-the-environment")
+
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli._credentials()
+
+    assert caught.value.code == "credentials_partial"
+    assert "different sources" in str(caught.value)
+    assert first in str(caught.value) and second in str(caught.value)
+    assert "shared astrid.env" in str(caught.value) and "environment" in str(caught.value)
+    for value in ("from-the-shared-file", "from-the-environment", "profile-secret"):
+        assert value not in str(caught.value)
+    # Neither a profile nor any other source completes the pair: only one source holding both does.
+    assert cli._provider_binding() == {"token_id": "missing", "token_secret": "missing",
+                                       "provider_account_ref": None}
+
+
+@pytest.mark.parametrize("half", ["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"])
+def test_a_half_in_the_environment_is_never_completed_from_a_modal_profile(monkeypatch, tmp_path,
+                                                                          half):
+    """M5: a complete profile never fills in half a pair that a higher-precedence source started."""
+    config = tmp_path / "modal.toml"
+    config.write_text('[peteromallet]\ntoken_id = "profile-id"\ntoken_secret = "profile-secret"\n'
+                      'active = true\n', encoding="utf-8")
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(tmp_path / "absent.env"))
+    monkeypatch.setenv(transport.MODAL_CONFIG_ENV, str(config))
+    monkeypatch.setenv(transport.MODAL_PROFILE_ENV, "peteromallet")
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+    monkeypatch.setenv(half, "from-the-environment")
+
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli._credentials()
+
+    other = "MODAL_TOKEN_SECRET" if half == "MODAL_TOKEN_ID" else "MODAL_TOKEN_ID"
+    assert caught.value.code == "credentials_partial"
+    assert f"only {half} in the environment is set" in str(caught.value)
+    assert f"{other} is set nowhere" in str(caught.value)
+    assert "from-the-environment" not in str(caught.value)
+    # The profile is still the machine's own when no shared source names any half of the pair.
+    monkeypatch.delenv(half, raising=False)
+    assert cli._credentials() == ("profile-id", "profile-secret")
+
+
+def test_a_complete_modal_profile_supplies_the_pair_when_no_shared_source_does(monkeypatch, tmp_path):
+    """M5: a machine whose tokens live only in ``.modal.toml`` can still deploy and inspect."""
+    config = tmp_path / "modal.toml"
+    config.write_text('[peteromallet]\ntoken_id = "profile-id"\ntoken_secret = "profile-secret"\n'
+                      'active = true\n', encoding="utf-8")
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(tmp_path / "absent.env"))
+    monkeypatch.setenv(transport.MODAL_CONFIG_ENV, str(config))
+    monkeypatch.setenv(transport.MODAL_PROFILE_ENV, "peteromallet")
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+
+    assert cli._credentials() == ("profile-id", "profile-secret")
+    assert transport.profile_name() == "peteromallet"
+    binding = cli._provider_binding()
+    assert binding["token_id"] == "present" and binding["token_secret"] == "present"
+    assert "profile-secret" not in json.dumps(binding)
+
+    # A profile that names only one half is refused, and a profile name that is not there is too.
+    config.write_text('[peteromallet]\ntoken_id = "profile-id"\nactive = true\n', encoding="utf-8")
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli._credentials()
+    assert caught.value.code == "credentials_config" and "complete token pair" in str(caught.value)
+
+    monkeypatch.setenv(transport.MODAL_PROFILE_ENV, "no-such-profile")
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli._credentials()
+    assert caught.value.code == "credentials_config" and "no-such-profile" in str(caught.value)
+
+
+def test_the_one_install_line_names_the_requirement_the_dev_extra_pins():
+    """M1: the hint an operator is given, and the pin ``pyproject.toml`` installs, cannot drift."""
+    assert transport.MODAL_REQUIREMENT == "modal[api-proxy-support]==1.7.0"
+    assert transport.install_hint() == (f"pip install '{transport.MODAL_REQUIREMENT}'"
+                                       f" (see {transport.SKILL})")
+    pyproject = (PACK.parents[2] / "pyproject.toml").read_text(encoding="utf-8")
+    dev = pyproject.split("[project.optional-dependencies]", 1)[1]
+    assert f'"{transport.MODAL_REQUIREMENT}"' in dev.split("]", 1)[1]

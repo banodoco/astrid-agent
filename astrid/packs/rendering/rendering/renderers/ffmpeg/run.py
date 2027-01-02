@@ -354,6 +354,7 @@ def _protocol_render(request: RenderRequest, *, workspace: Path) -> RenderResult
 
     with pack_discovery_scope(), ExitStack() as lifecycle:
         source_window = request.window
+        slice_origins: dict[str, Mapping[str, Any]] = {}
         if source_window is not None or request.assets_registry_path is None or request.materialized_root is not None:
             # Validate the original request before writing invocation-private
             # inputs. A missing registry means an empty registry, never a
@@ -369,6 +370,10 @@ def _protocol_render(request: RenderRequest, *, workspace: Path) -> RenderResult
             if source_window is not None:
                 timeline = json.loads(_input_path(request.timeline_path, workspace).read_text(encoding="utf-8"))
                 write_json_atomic(private / "timeline.json", _window_for_assembly(timeline, request))
+                # The clips this slice cut are known here and only here.
+                from astrid.core.rendering.service import RenderService
+
+                slice_origins = RenderService._window_origins(timeline, source_window)
                 request = replace(request, timeline_path=str(private / "timeline.json"), window=None)
             if request.assets_registry_path is None:
                 write_json_atomic(private / "assets.json", {"assets": {}})
@@ -383,7 +388,7 @@ def _protocol_render(request: RenderRequest, *, workspace: Path) -> RenderResult
                 write_json_atomic(private / "assets.json", _file_registry(materializer))
                 request = replace(request, assets_registry_path=str(private / "assets.json"),
                                   materialized_root=str(materializer.staging_dir), materialized_objects={})
-        result = _render_in_discovery_scope(request, workspace=workspace)
+        result = _render_in_discovery_scope(request, workspace=workspace, slice_origins=slice_origins)
         if source_window is not None:
             result.backend_fragments[BACKEND_ID]["source_window"] = source_window.to_dict()
         return result
@@ -393,6 +398,7 @@ def _render_in_discovery_scope(
     request: RenderRequest,
     *,
     workspace: Path,
+    slice_origins: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> RenderResult:
     # Probe evidence is scoped to this render. File identity includes resolved
     # path and stat metadata so edits between renders cannot reuse stale data.
@@ -525,6 +531,7 @@ def _render_in_discovery_scope(
                     text_overlays=text_overlays,
                     scratch_dir=Path(overlay_tmp),
                     support_report=report,
+                    slice_origins=slice_origins,
                 )
                 if not audio_only:
                     if "concat" in argv[: argv.index("-i") + 1]:

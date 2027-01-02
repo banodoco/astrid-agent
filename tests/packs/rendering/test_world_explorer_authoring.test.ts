@@ -264,6 +264,78 @@ describe('world explorer authoring: ingest and load', () => {
   });
 });
 
+describe('world explorer authoring: reopening a package Runtime admitted', () => {
+  async function stored(entryOverrides: Record<string, unknown>, manifestExtra: Record<string, unknown> = {}, manifestEntry = 'src/index.html') {
+    const h = harness();
+    const html = bytes(SCENE_HTML);
+    const htmlDigest = await digest(html);
+    h.objects.set(htmlDigest, html);
+    const entry: Record<string, unknown> = {
+      object_id: htmlDigest, digest: htmlDigest, media_type: 'text/html', size: html.byteLength, ...entryOverrides,
+    };
+    for (const key of Object.keys(entry)) if (entry[key] === undefined) delete entry[key];
+    // written with spacing Runtime would accept: the reader must not re-serialize what it was given
+    const packageBody = JSON.stringify({
+      manifest: { formatVersion: 1, entry: manifestEntry, duration: 90, authoredFps: 30, ...manifestExtra },
+      entry,
+      assets: [],
+    }, null, 1);
+    const packageBytes = bytes(packageBody);
+    const packageDigest = await digest(packageBytes);
+    h.objects.set(packageDigest, packageBytes);
+    return { h, packageBody, packageDigest, htmlDigest };
+  }
+
+  it.each([
+    ['an absent filename', { filename: undefined }],
+    ['a null filename', { filename: null }],
+    ['a filename that differs from the manifest entry path', { filename: 'index.html' }],
+    ['a filename equal to the manifest entry path', { filename: 'src/index.html' }],
+  ])('loads a package with %s and returns its exact immutable bytes', async (_label, entryOverrides) => {
+    const { h, packageBody, packageDigest, htmlDigest } = await stored(entryOverrides);
+
+    const loaded = await loadLiveSceneSource(storageOf(h), packageDigest, packageDigest);
+
+    expect(loaded.liveScene).toEqual({
+      revision: packageDigest,
+      source: { objectId: packageDigest, revision: packageDigest },
+      packageBody,
+      html: SCENE_HTML,
+    });
+    expect(loaded.manifest).toEqual({ formatVersion: 1, entry: 'src/index.html', duration: 90, authoredFps: 30 });
+    expect(JSON.parse(loaded.liveScene.packageBody as string).entry.object_id).toBe(htmlDigest);
+  });
+
+  it('tolerates manifest fields Runtime does not restrict, without carrying them into the manifest', async () => {
+    const { h, packageDigest } = await stored({ filename: 'index.html' }, { label: 'extra' });
+
+    const loaded = await loadLiveSceneSource(storageOf(h), packageDigest, packageDigest);
+
+    expect(Object.keys(loaded.manifest).sort()).toEqual(['authoredFps', 'duration', 'entry', 'formatVersion']);
+  });
+
+  it.each([
+    ['an entry whose object id is not its digest', { object_id: 'sha256:' + 'a'.repeat(64) }],
+    ['an empty filename', { filename: '' }],
+    ['a non-html entry', { media_type: 'text/plain' }],
+    ['a non-integer size', { size: 1.5 }],
+  ])('still rejects %s', async (_label, entryOverrides) => {
+    const { h, packageDigest } = await stored(entryOverrides);
+
+    await expect(loadLiveSceneSource(storageOf(h), packageDigest, packageDigest)).rejects.toThrow(/entry|Invalid/);
+  });
+
+  it('keeps authoring strict: a prepared package still needs a filename equal to its manifest entry', async () => {
+    const entry = bytes(SCENE_HTML);
+    const raw = JSON.parse(new TextDecoder().decode(await preparedBytes()));
+    raw.entry.filename = 'index.html';
+    raw.manifest.entry = 'src/index.html';
+    expect(raw.entry.size).toBe(entry.byteLength);
+
+    await expect(parsePreparedMaplePackage(bytes(JSON.stringify(raw)))).rejects.toThrow(/does not match the manifest/);
+  });
+});
+
 describe('world explorer authoring: placementOperations', () => {
   const liveScene = { revision: 'sha256:r', source: { objectId: 'o', revision: 'sha256:r' }, packageBody: '{}', html: '<html/>' };
 

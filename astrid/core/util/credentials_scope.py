@@ -33,6 +33,7 @@ giphy      → ``GIPHY_API_KEY``
 huggingface → ``HF_TOKEN``
 modal      → ``MODAL_TOKEN_ID``
 runpod     → ``RUNPOD_API_KEY``
+vertex     → ``GOOGLE_CLOUD_ACCESS_TOKEN``
 """
 
 from __future__ import annotations
@@ -71,6 +72,7 @@ _PROVIDER_ENV: dict[str, str] = {
     "huggingface": "HF_TOKEN",
     "modal": "MODAL_TOKEN_ID",
     "runpod": "RUNPOD_API_KEY",
+    "vertex": "GOOGLE_CLOUD_ACCESS_TOKEN",
 }
 
 _LOG = logging.getLogger("astrid.credentials")
@@ -245,7 +247,7 @@ class CredentialsScope(ScopedConfig):
             valid = ", ".join(sorted(_PROVIDER_ENV))
             raise AstridError(
                 f"Unknown credentials provider: {provider!r} (valid: {valid})",
-                recovery_command="use a canonical provider name (fal, openai, anthropic, deepseek, fireworks, gemini, giphy, huggingface, modal, runpod)",
+                recovery_command="use a canonical provider name (fal, openai, anthropic, deepseek, fireworks, gemini, giphy, huggingface, modal, runpod, vertex)",
             )
         resolved_env_var = env_var or canonical_env_var
         in_worker, injected = _injected_worker_credential(resolved_env_var, os.environ)

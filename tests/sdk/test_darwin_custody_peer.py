@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -372,6 +373,8 @@ def test_serve_maps_the_exchange_status_to_the_process_exit(monkeypatch, capsys)
     monkeypatch.setattr(host_bootstrap.os, "_exit", exits.append)
 
     class _Peer:
+        phase = "running"
+
         def __init__(self, outcome):
             self.outcome = outcome
 
@@ -1005,3 +1008,319 @@ def test_foreground_drain_only_waits_during_settlement_and_is_bounded(tmp_path, 
         peer.phase = "settled"
         with pytest.raises(host_bootstrap.PackHostBootstrapError, match="did not release"):
             peer.finish_foreground_drain()
+
+
+# --- Frames, EOF, deadlines and refusal diagnostics over a real socketpair ---------------
+
+LIMIT = host_bootstrap._CUSTODY_MAX_FRAME_BYTES
+
+
+def _frame_of(size: int, *, fill: str = "x") -> bytes:
+    """One JSON frame whose payload (without the newline) is exactly ``size`` bytes."""
+    overhead = len(json.dumps(["a", ""], separators=(",", ":")))
+    frame = json.dumps(["a", fill * (size - overhead)], separators=(",", ":")).encode()
+    assert len(frame) == size
+    return frame
+
+
+def _feed(sock: socket.socket, data: bytes) -> threading.Thread:
+    """Send without blocking the reader: a socketpair buffers far less than a frame."""
+    def run() -> None:
+        try:
+            sock.sendall(data)
+        except OSError:
+            pass  # The pair was closed after the peer refused the stream.
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    return worker
+
+
+def _soon() -> float:
+    return time.monotonic() + 3
+
+
+@pytest.fixture
+def wire(tmp_path):
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    peer = host_bootstrap._DarwinCustodyPeer(client, attempt=ATTEMPT, registration=path, digest=digest)
+    yield peer, server
+    server.close()
+    client.close()
+
+
+def _reasons(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if "custody refused" in record.getMessage()]
+
+
+def _nothing_sent(server: socket.socket) -> None:
+    server.setblocking(False)
+    with pytest.raises(BlockingIOError):
+        server.recv(1)
+
+
+def test_cap_is_judged_per_frame_over_coalesced_frames(wire):
+    peer, server = wire
+    first, second = _frame_of(LIMIT), _frame_of(LIMIT, fill="y")
+    _feed(server, first + b"\n" + second + b"\n")
+    assert peer.receive(deadline=_soon()) == json.loads(first)
+    # One frame consumed; the next is still unread on the wire, not in a buffer.
+    assert not peer.pending
+    assert peer.receive(deadline=_soon()) == json.loads(second)
+
+
+def test_fragmented_frame_is_reassembled_with_one_frame_consumed(wire):
+    peer, server = wire
+    frame = _frame_of(20000)
+
+    def trickle() -> None:
+        for start in range(0, len(frame), 5000):
+            server.sendall(frame[start:start + 5000])
+            time.sleep(0.01)
+        server.sendall(b"\n" + json.dumps(["next"]).encode() + b"\n")
+
+    sender = threading.Thread(target=trickle)
+    sender.start()
+    assert peer.receive(deadline=_soon()) == json.loads(frame)
+    sender.join(5)
+    assert peer.receive(deadline=_soon()) == ["next"]
+
+
+def test_frame_one_byte_over_the_cap_is_refused_before_any_ack(wire, caplog):
+    peer, server = wire
+    caplog.set_level(logging.WARNING)
+    _feed(server, _frame_of(LIMIT + 1) + b"\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer.receive(deadline=_soon())
+    assert caught.value.reason == "oversize"
+    assert _reasons(caplog) == ["Darwin custody refused: side=agent reason=oversize phase=starting buffered=%d" % (LIMIT + 1)]
+    # The reader never answered a refused stream.
+    server.settimeout(0.05)
+    with pytest.raises(socket.timeout):
+        server.recv(1)
+
+
+def test_unterminated_oversized_stream_is_refused_before_a_newline(wire):
+    peer, server = wire
+    _feed(server, b"[" + b"1," * LIMIT)
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer.receive(deadline=_soon())
+    assert caught.value.reason == "oversize"
+
+
+@pytest.mark.parametrize("tail,reason", [(b"", "eof"), (b'["ack","', "partial_eof")])
+def test_clean_and_truncated_eof_are_distinguished(wire, caplog, tail, reason):
+    peer, server = wire
+    caplog.set_level(logging.WARNING)
+    server.sendall(tail)
+    server.shutdown(socket.SHUT_WR)
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer.receive(deadline=_soon())
+    assert caught.value.reason == reason
+    assert f"reason={reason} " in _reasons(caplog)[0]
+
+
+def test_malformed_json_is_reported_without_echoing_it(wire, caplog):
+    peer, server = wire
+    caplog.set_level(logging.WARNING)
+    server.sendall(b'{"token": "tok-secret-123"\n' + json.dumps(["ok"]).encode() + b"\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer.receive(deadline=_soon())
+    assert caught.value.reason == "malformed_json"
+    assert "tok-secret-123" not in caplog.text and "tok-secret-123" not in str(caught.value)
+    assert peer.receive(deadline=_soon()) == ["ok"]
+
+
+def test_exchange_deadline_is_bounded_and_keeps_the_partial_frame(wire, caplog):
+    peer, server = wire
+    caplog.set_level(logging.WARNING)
+    server.sendall(b'["a",')
+    started = time.monotonic()
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer.receive(deadline=started + 0.1)
+    assert caught.value.reason == "timeout" and time.monotonic() - started < 2
+    assert bytes(peer.pending) == b'["a",'
+    assert "reason=timeout phase=starting buffered=5" in _reasons(caplog)[0]
+
+
+def test_wrong_ack_is_reported_ends_the_exchange_and_sends_nothing_more(wire, caplog):
+    peer, server = wire
+    caplog.set_level(logging.WARNING)
+    peer.phase = "running"
+    server.sendall(json.dumps(["ack", ATTEMPT, "wait"]).encode() + b"\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer._await_ack("admit")
+    assert caught.value.reason == "wrong_ack" and peer.phase == "failed"
+    assert "reason=wrong_ack phase=running" in _reasons(caplog)[0]
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as late:
+        peer.admit(4242, os.getpid(), 17, 0)
+    assert late.value.reason == "admission_refused"
+    _nothing_sent(server)
+
+
+@pytest.mark.parametrize("ack", [["ack", "f" * 32, "admit"], ["nack", ATTEMPT, "admit"], {"ack": 1}, "ack"])
+def test_foreign_or_misshapen_ack_never_settles_an_admission(wire, ack):
+    peer, server = wire
+    peer.phase = "running"
+    server.sendall(json.dumps(ack).encode() + b"\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="refused the custody admit|is not a message"):
+        peer._await_ack("admit")
+    assert not peer.admissions
+
+
+def test_admission_and_wait_refusals_are_classified(wire, caplog):
+    peer, server = wire
+    caplog.set_level(logging.WARNING)
+    peer.phase = "running"
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as foreign:
+        peer.admit(4242, os.getpid() + 1, 17, 0)
+    assert foreign.value.reason == "admission_refused"
+    stray = SimpleNamespace(pid=4242, returncode=0)
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as unknown:
+        peer.report_wait(stray)
+    assert unknown.value.reason == "wait_refused"
+    assert [line.split("reason=")[1].split()[0] for line in _reasons(caplog)] == [
+        "admission_refused", "wait_refused"]
+    _nothing_sent(server)
+
+
+def test_serve_reports_an_out_of_order_frame_and_never_acks(wire, caplog):
+    peer, server = wire
+    caplog.set_level(logging.WARNING)
+    peer.phase = "running"
+    server.sendall(json.dumps(["exit", ATTEMPT, NONCE]).encode() + b"\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer.serve()
+    assert caught.value.reason == "out_of_order"
+    assert "reason=out_of_order phase=running" in _reasons(caplog)[0]
+    _nothing_sent(server)
+
+
+def test_serve_thread_names_a_non_custody_failure_once(monkeypatch, caplog, capsys):
+    caplog.set_level(logging.WARNING)
+    exits: list[int] = []
+    monkeypatch.setattr(host_bootstrap.os, "_exit", exits.append)
+
+    class _Peer:
+        phase = "running"
+
+        def serve(self) -> int:
+            raise BrokenPipeError("peer went away")
+
+    host_bootstrap._serve_darwin_custody(_Peer())
+    assert exits == [1]
+    assert _reasons(caplog) == ["Darwin custody refused: side=agent reason=io_error phase=running"]
+
+    caplog.clear()
+    refusal = host_bootstrap._CustodyRefusal("already reported", reason="eof")
+    _Peer.serve = lambda self: (_ for _ in ()).throw(refusal)
+    host_bootstrap._serve_darwin_custody(_Peer())
+    assert not _reasons(caplog)  # It was reported where it arose.
+
+
+def test_track_owned_helper_names_the_refusal_reason_and_still_tracks(monkeypatch, caplog):
+    caplog.set_level(logging.WARNING)
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait(timeout=10)
+
+    def refuse(_process):
+        raise host_bootstrap._CustodyRefusal("secret detail", reason="wrong_ack")
+
+    monkeypatch.setattr(host_bootstrap, "admit_darwin_custody_helper", refuse)
+    tracked: set = set()
+    host_bootstrap.track_owned_helper(process, tracked, threading.Lock())
+    assert process in tracked
+    message = next(r.getMessage() for r in caplog.records if "admission refused" in r.getMessage())
+    assert message.endswith("(reason=wrong_ack)") and "secret detail" not in message
+
+
+@pytest.mark.parametrize("junk", [b"null", b"0", b'"text"', b"{}", b"true"])
+def test_a_complete_non_message_frame_is_refused_not_skipped_to_a_valid_ack(wire, junk):
+    peer, server = wire
+    peer.phase = "running"
+    ack = json.dumps(["ack", ATTEMPT, "admit"]).encode()
+    server.sendall(junk + b"\n" + ack + b"\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer._await_ack("admit")
+    assert caught.value.reason == "invalid_frame"
+    # The exchange ended; the valid ACK behind the invalid frame settled nothing.
+    assert peer.phase == "failed" and not peer.admissions
+    assert peer.receive(deadline=_soon()) == json.loads(ack)
+    _nothing_sent(server)
+
+
+def test_admission_is_not_settled_by_a_valid_ack_behind_a_null_frame(wire):
+    peer, server = wire
+    peer.phase = "running"
+    server.sendall(b"null\n" + json.dumps(["ack", ATTEMPT, "admit"]).encode() + b"\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer.admit(4242, os.getpid(), 17, 0, process=SimpleNamespace(pid=4242, returncode=None))
+    assert caught.value.reason == "invalid_frame"
+    assert not peer.admissions and not peer._children and peer.phase == "failed"
+
+
+def test_serve_refuses_a_null_frame_before_a_valid_freeze(wire):
+    peer, server = wire
+    peer.phase = "running"
+    server.sendall(b"null\n" + json.dumps(["freeze", ATTEMPT, NONCE, peer.digest]).encode() + b"\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer.serve()
+    assert caught.value.reason == "invalid_frame"
+    assert peer.phase == "running" and peer.nonce is None
+    _nothing_sent(server)
+
+
+class _ExplodingHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        raise RuntimeError("sink exploded")
+
+
+@pytest.fixture
+def failing_log_sink():
+    logger = logging.getLogger(host_bootstrap.__name__)
+    handler = _ExplodingHandler(level=logging.DEBUG)
+    logger.addHandler(handler)
+    previous, logger.level = logger.level, logging.DEBUG
+    yield
+    logger.removeHandler(handler)
+    logger.level = previous
+
+
+def test_a_failing_log_sink_cannot_prevent_a_refusal(wire, failing_log_sink):
+    peer, server = wire
+    server.sendall(b"null\n")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        peer.receive(deadline=_soon())
+    assert caught.value.reason == "invalid_frame"
+    server.sendall(json.dumps(["ack", ATTEMPT, "bind"]).encode() + b"\n")
+    peer.phase = "running"
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as late:
+        peer._await_ack("admit")
+    assert late.value.reason == "wrong_ack" and peer.phase == "failed"
+    _nothing_sent(server)
+
+
+def test_a_failing_log_sink_still_tracks_the_helper_and_ends_the_serve_thread(monkeypatch, failing_log_sink):
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait(timeout=10)
+
+    def refuse(_process):
+        raise host_bootstrap._CustodyRefusal("refused", reason="wrong_ack")
+
+    monkeypatch.setattr(host_bootstrap, "admit_darwin_custody_helper", refuse)
+    tracked: set = set()
+    host_bootstrap.track_owned_helper(process, tracked, threading.Lock())
+    assert process in tracked
+
+    exits: list[int] = []
+    monkeypatch.setattr(host_bootstrap.os, "_exit", exits.append)
+
+    class _Peer:
+        phase = "running"
+
+        def serve(self) -> int:
+            raise BrokenPipeError("gone")
+
+    host_bootstrap._serve_darwin_custody(_Peer())
+    assert exits == [1]

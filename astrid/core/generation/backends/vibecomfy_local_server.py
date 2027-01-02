@@ -73,8 +73,14 @@ class TargetRuntimeClient:
 
     async def _post_prompt(self, prompt: dict[str, Any]) -> Any:
         self._subscribe_before_submit()
+        payload: dict[str, Any] = {"prompt": prompt}
+        # The engine routes a prompt's events to the client id its POST names:
+        # a subscription the submitted body does not name never hears its own
+        # prompt, and the wait for its terminal event runs to the deadline.
+        if self.events is not None:
+            payload["client_id"] = self.events.client_id
         try:
-            result = await asyncio.to_thread(self.client.submit_prompt, {"prompt": prompt})
+            result = await asyncio.to_thread(self.client.submit_prompt, payload)
         except HTTPError as exc:
             self.rejection = _comfy_rejection_body(exc)
             raise

@@ -409,10 +409,18 @@ def test_missing_sdk_and_credentials_are_reported(setup, monkeypatch):
     monkeypatch.undo()
     with pytest.raises(ValueError, match="MODAL_TOKEN_ID"):
         s.selected.binding(pack_roots=(), holds={}, environ={}, credentials=lambda name: None)
-    half = s.selected.binding(pack_roots=(), holds={}, environ={},
-                              credentials=lambda name: "id" if name == "MODAL_TOKEN_ID" else None)
+    # A source that names only one half never has the other completed from somewhere else: the
+    # binding refuses the pair outright, so no paid call is ever attempted against a mixed account.
     with pytest.raises(ValueError, match="MODAL_TOKEN_SECRET"):
-        half.get(kind="modal", engine="comfyui", preferences={}, job=None)
+        s.selected.binding(pack_roots=(), holds={}, environ={},
+                           credentials=lambda name: "id" if name == "MODAL_TOKEN_ID" else None)
+    with pytest.raises(ValueError, match="MODAL_TOKEN_ID"):
+        s.selected.binding(pack_roots=(), holds={}, environ={},
+                           credentials=lambda name: "secret" if name == "MODAL_TOKEN_SECRET" else "")
+    whole = s.selected.binding(pack_roots=(), holds={}, environ={},
+                               credentials=lambda name: "id" if name == "MODAL_TOKEN_ID" else "secret")
+    assert whole.get(kind="modal", engine="comfyui", preferences={}, job=None) is whole
+    assert whole.provider_account_ref == transport.provider_account_ref("id")
 
 
 def test_the_shipped_unpinned_deployment_refuses_and_names_the_missing_pin():

@@ -220,7 +220,7 @@ LOOPBACK_HTTP_OPENINGS = {
     # literal IPv4 loopback only, sealed with its caller-side URL validation.
     ("astrid/packs/cloud_tools/bake.py", "capture_object_info", "urllib.request.urlopen"): (
         1,
-        "303721e969338c7a03bb7a41a2348248b0b0ab6ab0d95e47789cb8a2afbf0190",
+        "0c3514038711591527e4538b5280196494d3439d4e91053535ea94e330e7dac6",
     ),
 }
 

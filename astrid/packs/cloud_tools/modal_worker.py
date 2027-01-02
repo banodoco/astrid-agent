@@ -36,7 +36,6 @@ import functools
 import hashlib
 import json
 import os
-import re
 import shlex
 import shutil
 import stat
@@ -57,6 +56,12 @@ from astrid.core.foundation.paths import PACKAGE_ROOT
 from astrid.core.generation.engine_preparation import BAKED, BAKED_MANIFEST_ENV, PREPARATION_ENV
 from astrid.core.generation.engine_recipe import load_recipe
 from astrid.core.generation.progress import PROGRESS_PATH_ENV
+from astrid.packs.cloud_tools.pinning import (
+    CONSTRAINTS_PATH,
+    lock_pins,
+    protected_pins,
+    requirements_filter_command,
+)
 from astrid.packs.cloud_tools.transfer import DEFAULT_LIMITS, LimitError, safe_join
 from astrid.packs.cloud_tools.worker import build_worker_bundle, load_worker_manifest
 from astrid.packs.runpod.machine import SELECTION_NAME, build_selection, selection_env
@@ -116,6 +121,16 @@ JOB_NAME = "job.json"
 COMFY_ROOT = "/comfy"
 VIBECOMFY_ROOT = "/vibecomfy"
 RUNTIME_ROOT = "/astrid-runtime"
+#: The engine's own interpreter. ``modal.Image.pip_install`` renders ``python -m pip install``:
+#: Modal's *base* interpreter, the one the SDK's ``modal_proto`` modules are generated for. The
+#: recipe's engine — torch, ComfyUI and the lock's ``protobuf==3.19.6`` — is installed into this
+#: venv and nowhere else, so no engine install can move a package Modal imports at container start.
+#:
+#: The venv is created *without* ``--system-site-packages``, and ``PATH``/``VIRTUAL_ENV`` are never
+#: rewritten: a command that wants the engine names :data:`ENGINE_PYTHON`, and every other process
+#: in the container keeps the base interpreter and its own packages.
+ENGINE_VENV = "/opt/astrid-engine-venv"
+ENGINE_PYTHON = f"{ENGINE_VENV}/bin/python"
 #: Where the image puts the mounted package and the checkout-root files the container imports with it.
 SITE_ROOT = "/root"
 PROJECT_METADATA = "pyproject.toml"
@@ -127,8 +142,58 @@ REPO_INPUTS = (PROJECT_METADATA, "runtime.lock.json")
 
 
 def bake_command() -> str:
-    """The image-build step that writes ``/astrid-baked`` inside the built image."""
-    return f"{sys.executable} -m astrid.packs.cloud_tools.bake"
+    """The image-build step that writes ``/astrid-baked`` inside the built image.
+
+    The interpreter is named literally, never as ``sys.executable``: this string is a Dockerfile
+    ``RUN`` inside a Linux build layer, while ``sys.executable`` is the *host's* interpreter (on
+    macOS, a virtualenv path that does not exist in the image). Every other use of
+    ``sys.executable`` in this module is evaluated inside the container, where it is the right
+    answer; this one is evaluated on the host that renders the build.
+
+    It is :data:`ENGINE_PYTHON`, so ``bake``'s own ``sys.executable`` — the interpreter it boots
+    ComfyUI with — is the engine's too.
+    """
+    return f"{ENGINE_PYTHON} -m astrid.packs.cloud_tools.bake"
+
+
+def engine_venv_command() -> str:
+    """The one build step that creates the engine's own interpreter.
+
+    The official ``python`` base carries ``ensurepip``, so the venv starts with its own ``pip`` and
+    — deliberately — with no ``--system-site-packages``: the engine's ``protobuf==3.19.6`` is in
+    the venv and never in the base interpreter Modal imports ``modal_proto.api_pb2`` with.
+    """
+    return f"python -m venv {ENGINE_VENV}"
+
+
+def engine_pip_command(*requirements: str, index_url: str | None = None,
+                       constraints: str | None = None) -> str:
+    """One install layer, rendered for the engine's own interpreter.
+
+    ``modal.Image.pip_install`` renders ``python -m pip install`` — Modal's base interpreter. The
+    recipe's wheels belong in :data:`ENGINE_VENV`, so its layers are rendered here with the same
+    requirements, the same index and the same constraints ``pip_install`` would have emitted, in
+    the same (sorted) order, against :data:`ENGINE_PYTHON` instead.
+
+    One line: ``modal.Image.run_commands`` renders each step as a Dockerfile ``RUN``, and a newline
+    inside one would end the instruction early.
+    """
+    options = [f"--index-url {shlex.quote(index_url)}"] if index_url is not None else []
+    if constraints is not None:
+        options.append(f"-c {constraints}")
+    return " ".join([ENGINE_PYTHON, "-m", "pip", "install", shlex.join(sorted(requirements)),
+                     *options])
+
+
+def engine_install(command: str) -> str:
+    """One rendered install step, with its ``pip`` run by the engine's own interpreter.
+
+    ``pinning.requirements_filter_command`` renders the filter-and-install step for the pod path,
+    where the ``pip`` on ``PATH`` *is* the engine's. In this image the engine is the venv, so the
+    rendered step is re-pointed at :data:`ENGINE_PYTHON` rather than re-rendered: the filter that
+    keeps a node's requirements from moving the engine's own packages stays in one place.
+    """
+    return command.replace("pip install", f"{ENGINE_PYTHON} -m pip install")
 
 #: The one platform this pack builds and runs: ``recipe.linux-cu130.json`` owns the engine image.
 PLATFORM = "linux-x86_64-cu130"
@@ -171,7 +236,6 @@ START_TRANSPORT_FLAGS = ("--listen", "--host", "--port", "--models-directory")
 CHECK_STARTUP_TIMEOUT_S = STARTUP_TIMEOUT_S
 CHECK_BOUND_SECONDS = CHECK_STARTUP_TIMEOUT_S + CHECK_TIMEOUT_S
 CHECK_DEADLINE_SECONDS = CHECK_BOUND_SECONDS + 60
-_PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s\\]+)", re.MULTILINE)
 
 
 class WorkerRefusal(ValueError):
@@ -238,11 +302,26 @@ def _torch_recipe(environment: Any) -> dict[str, Any]:
 
 def _comfy_packages(lock: str) -> list[str]:
     """The ComfyUI packages the engine's nodes import, at the versions its packaged lock pins."""
-    pins = dict(_PIN.findall(lock))
+    pins = lock_pins(lock)
     missing = [name for name in COMFY_PACKAGES if name not in pins]
     if missing:
         raise WorkerRefusal("the recipe's packaged lock does not pin " + ", ".join(missing))
     return [f"{name}=={pins[name]}" for name in COMFY_PACKAGES]
+
+
+def _source_patch(patch: Any, roots: Mapping[str, str]) -> dict[str, str]:
+    """One recipe ``source_patches`` entry, as the image applies it, and nothing invented.
+
+    The five fields are the recipe's own; ``replacement`` stays the package-relative path the
+    recipe declares, because the image reads it from the mounted package exactly as the pod-side
+    applier does. A patch naming a source this image does not install is refused here, on the host
+    that renders the build, rather than inside a paid deploy.
+    """
+    if patch.source not in roots:
+        raise WorkerRefusal(
+            f"the {PLATFORM} recipe patches {patch.source!r}, which the image does not install")
+    return {"source": patch.source, "path": patch.path, "sha256_before": patch.sha256_before,
+            "sha256_after": patch.sha256_after, "replacement": patch.replacement}
 
 
 def _start_flags(start: Any) -> list[str]:
@@ -281,48 +360,125 @@ def image_recipe() -> dict[str, Any]:
     nodes = [source for source in recipe.sources
              if PurePosixPath(source.relative_path).parent.name == "custom_nodes"]
     lock = (PACKAGE_ROOT / environment.requirements.packaged_lock.path).read_text(encoding="utf-8")
+    wheels = {wheel.name: wheel.version for wheel in environment.final_wheels}
+    # Where each patched source lives in this image: ComfyUI at its own root, every custom node in
+    # the directory its pin names, exactly where ``engine_commands`` clones them.
+    roots = {engine.name: COMFY_ROOT}
+    roots.update({source.name: f"{COMFY_ROOT}/custom_nodes/{PurePosixPath(source.relative_path).name}"
+                  for source in nodes})
     return {
         "base_python": ".".join(environment.python_version.split(".")[:2]),
         "apt": list(APT_PACKAGES),
         "torch": _torch_recipe(environment),
         "comfy_packages": _comfy_packages(lock),
+        # The recipe's own lock, as the packages no install in this image may replace or move.
+        "protected_packages": protected_pins(lock, wheels),
         "comfyui": {"repository": engine.pin.repository, "revision": engine.pin.revision},
         "custom_nodes": [{"name": PurePosixPath(source.relative_path).name,
                           "repository": source.pin.repository, "revision": source.pin.revision}
                          for source in nodes],
         "start_flags": _start_flags(recipe.start),
+        "source_roots": roots,
+        "source_patches": [_source_patch(patch, roots) for patch in recipe.source_patches],
     }
 
 
 def engine_commands(recipe: Mapping[str, Any]) -> list[str]:
-    """The shell steps that build the pinned engine: ComfyUI and its custom nodes."""
+    """The shell steps that build the pinned engine: ComfyUI and its custom nodes.
+
+    Every step runs the *engine's* interpreter (``ENGINE_PYTHON``), never Modal's base one: the
+    engine and its nodes are installed into the engine's venv, and the base interpreter keeps the
+    ``protobuf`` the SDK's own ``modal_proto`` is generated for.
+
+    Every ``pip install`` is constrained to the recipe's own lock (``constraints_command`` writes
+    it first). A node's ``requirements.txt`` is a request, not a decision: the engine image holds
+    the lock's ``numpy``, ``protobuf``, ``transformers``, ComfyUI and torch versions, and a node
+    that lists one of them — or whose transitive dependency wants another — must not move it.
+    """
     comfy = recipe["comfyui"]
     commands = [
         f"git clone {comfy['repository']} {COMFY_ROOT} && git -C {COMFY_ROOT} checkout {comfy['revision']}",
-        f"pip install -r {COMFY_ROOT}/requirements.txt",
+        f"{ENGINE_PYTHON} -m pip install -c {CONSTRAINTS_PATH} -r {COMFY_ROOT}/requirements.txt",
     ]
     for node in recipe["custom_nodes"]:
         target = f"{COMFY_ROOT}/custom_nodes/{node['name']}"
         commands.append(f"git clone {node['repository']} {target} && git -C {target} checkout {node['revision']}")
-        commands.append(
-            f"if [ -f {target}/requirements.txt ]; then "
-            f"grep -viE '^[[:space:]]*uuid([[:space:]]|$|[=<>!~])' {target}/requirements.txt > /tmp/node-reqs.txt || true; "
-            f"if [ -s /tmp/node-reqs.txt ]; then pip install -r /tmp/node-reqs.txt; fi; fi"
-        )
+        commands.append(engine_install(
+            requirements_filter_command(target, destination="/tmp/node-reqs.txt")))
     return commands
 
 
+def constraints_command(recipe: Mapping[str, Any]) -> str:
+    """The one build step that writes the recipe lock's pins as the image's pip constraints.
+
+    It runs before the first install, so the engine, its nodes, the Agent and any overlay are all
+    resolved against the versions ``recipe.linux-cu130.json`` actually ships.
+
+    It is also the image's *first* step, which runs before ``add_local_python_source`` copies the
+    Agent in: the script is therefore standard-library-only and imports nothing of ``astrid``. The
+    pins are written as literal data in the recipe's own order, exactly as ``pinning``'s
+    ``write_constraints`` would write them, and the version gate later reads them back from the
+    ``astrid`` source the image then holds.
+    """
+    text = "".join(f"{pin.strip()}\n" for pin in recipe["protected_packages"] if str(pin).strip())
+    script = ("from pathlib import Path; "
+              f"Path({CONSTRAINTS_PATH!r}).write_text({text!r}, encoding='utf-8')")
+    return f"python -c {shlex.quote(script)}"
+
+
+def source_patch_command(recipe: Mapping[str, Any]) -> str:
+    """The one build step that applies the recipe's declared source patches, in the recipe's order.
+
+    It runs after the engine's sources and packages are installed and before anything is sealed or
+    baked, so the baked engine is the patched one. A target that does not hold its pinned pre-patch
+    digest fails the build: a patch written for another revision must never leave an engine that
+    merely looks patched.
+    """
+    patches = json.dumps(list(recipe["source_patches"]), sort_keys=True)
+    roots = json.dumps(dict(recipe["source_roots"]), sort_keys=True)
+    script = ("from astrid.packs.cloud_tools.pinning import apply_source_patches; "
+              f"apply_source_patches({patches}, {roots})")
+    return f"python -c {shlex.quote(script)}"
+
+
+def verify_pins_command(recipe: Mapping[str, Any]) -> str:
+    """The one build step that refuses an image whose engine is not its recipe lock's versions.
+
+    It runs after every install the image makes — the engine's, its nodes', the Agent's and any
+    overlay's — and before the image is sealed, so a layer that moved a pinned package is a failed
+    build rather than a deployment nobody can reason about.
+
+    It reads the versions the *engine's* interpreter holds (``ENGINE_PYTHON``), because that is the
+    interpreter the engine's packages were installed into and the one a run starts ComfyUI with.
+    """
+    script = ("from astrid.packs.cloud_tools.pinning import verify_versions; "
+              f"verify_versions({list(recipe['protected_packages'])!r})")
+    return f"{ENGINE_PYTHON} -c {shlex.quote(script)}"
+
+
 def astrid_commands() -> list[str]:
-    """The shell steps that install the Agent's pinned Runtime and VibeComfy sources."""
+    """The shell steps that install the Agent's pinned Runtime and VibeComfy sources.
+
+    The Runtime sources are installed for *both* interpreters, always ``--no-deps``. Modal imports
+    this very module with the base interpreter before any container starts, and ``astrid.core``
+    imports ``runtime_protocol`` from these sources at module scope, so the base interpreter is not
+    free to go without them; the engine runs the Agent itself and needs them too. ``--no-deps`` is
+    what makes either install safe: it adds these two source trees and can never move a package the
+    base image already ships — which is exactly how the recipe lock's ``protobuf`` broke the boot.
+    """
     from astrid.core.foundation.paths import REPO_ROOT
 
     runtime = json.loads((REPO_ROOT / "runtime.lock.json").read_text(encoding="utf-8"))["source_commit"]
     vibecomfy = json.loads(
         (REPO_ROOT / "astrid/packs/vibecomfy/pins.json").read_text(encoding="utf-8")
     )["sources"]["vibecomfy"]["revision"]
+    sources = f"{RUNTIME_ROOT} {RUNTIME_ROOT}/packages/python"
     return [
         f"git clone https://github.com/banodoco/astrid-runtime {RUNTIME_ROOT} && git -C {RUNTIME_ROOT} checkout {runtime}"
-        f" && pip install --no-deps {RUNTIME_ROOT} {RUNTIME_ROOT}/packages/python",
+        # The base interpreter first: it is the one that imports this module, so a build that
+        # installed the Agent for the engine alone would not even start a container to fail in.
+        f" && python -m pip install --no-deps {sources}"
+        f" && {ENGINE_PYTHON} -m pip install --no-deps {sources}",
         f"git clone https://github.com/banodoco/VibeComfy {VIBECOMFY_ROOT}"
         f" && git -C {VIBECOMFY_ROOT} checkout {vibecomfy}",
     ]
@@ -334,6 +490,12 @@ def baked_manifest_command(recipe: Mapping[str, Any]) -> str:
     It runs after the engine, its packages and the Agent are installed, so the seal records
     what the image really holds: the interpreter that starts ComfyUI, the engine's own flags
     and the mount its models come from. A run reads that seal back and never re-derives it.
+
+    It is :data:`ENGINE_PYTHON`, so the ``sys.executable`` it records is the engine's own: a
+    bare ``python`` in a ``RUN`` is Modal's base interpreter, which holds none of the engine's
+    packages, and preparation starts ComfyUI with whatever this step recorded. A container
+    booted from such a seal dies on the first import (``sqlalchemy``, ``alembic``) before it
+    ever answers on its loopback port, for every job, however valid the call.
     """
     script = (
         "import sys; from pathlib import Path; "
@@ -343,7 +505,7 @@ def baked_manifest_command(recipe: Mapping[str, Any]) -> str:
         f"argv=[sys.executable, 'main.py', *{list(recipe['start_flags'])!r}])"
     )
     return (f"mkdir -p {MODELS_MOUNT} {PurePosixPath(BAKED_MANIFEST_PATH).parent} && "
-            f"python -c {shlex.quote(script)}")
+            f"{ENGINE_PYTHON} -c {shlex.quote(script)}")
 
 
 def overlay_marker_command(overlay: Mapping[str, Any]) -> str:
@@ -411,23 +573,58 @@ def worker_image(recipe: Mapping[str, Any] | None = None,
     image holds everything a run imports. An ``overlay`` layers its own custom nodes *after* the
     recipe's engine and pip layers and before the Agent's sources are copied in, so naming an
     overlay never rebuilds — or re-resolves — the engine ``recipe.linux-cu130.json`` owns.
+
+    The engine lives in its own venv (``ENGINE_VENV``): every layer ``pip_install`` used to render
+    against Modal's base interpreter is rendered against ``ENGINE_PYTHON`` instead, and the base
+    interpreter is given the Agent's runtime requirements unconstrained. That separation is what
+    keeps Modal's own ``protobuf`` — the one ``modal_proto.api_pb2`` is imported with when the
+    container starts — out of reach of the recipe lock's ``protobuf==3.19.6``.
+
+    Three steps run after every install and before the seal: the recipe's declared source patches
+    are applied in its own order, the recipe lock's versions are verified against the engine's
+    interpreter, and the bake captures the patched engine. A build whose engine is not the recipe's
+    fails there, closed, rather than deploying an environment nobody can reason about.
     """
     from importlib.metadata import requires
+
+    from packaging.requirements import Requirement
 
     from astrid.core.foundation.paths import REPO_ROOT
 
     recipe = image_recipe() if recipe is None else recipe
     torch = recipe["torch"]
     checkout = Path(REPO_ROOT)
-    dependencies = [requirement for requirement in requires("astrid") or [] if "extra ==" not in requirement]
+    # ``fastapi[all]`` and ``runpod`` are the host's own dependencies: the container reaches the
+    # engine's HTTP surface from outside and never runs the host, so installing them here would only
+    # re-resolve the engine's own pins. Every other runtime requirement of the project's metadata is
+    # installed, ``extra ==`` markers excluded because an extra is not part of a runtime image.
+    dependencies = [
+        requirement for requirement in requires("astrid") or []
+        if "extra ==" not in requirement
+        and Requirement(requirement).name.lower() not in {"fastapi", "runpod"}
+    ]
     image = (
         modal.Image.debian_slim(python_version=recipe["base_python"])
         .env({"VIBECOMFY_HEADLESS": "1", "PYTHONPATH": f"{AGENT_MOUNT}:{VIBECOMFY_ROOT}",
               "ASTRID_VIBECOMFY_CHECKOUT": VIBECOMFY_ROOT})
         .apt_install(*recipe["apt"])
-        .pip_install(f"torch=={torch['version']}", *torch["packages"], index_url=torch["index_url"])
-        .pip_install(*recipe["comfy_packages"])
-        .run_commands(*engine_commands(recipe), *astrid_commands())
+        # The engine's own interpreter, then the recipe's wheel layers: the same order and the same
+        # three layers ``pip_install`` used to render, but run by ``ENGINE_PYTHON``. Nothing here
+        # touches the base interpreter, whose ``protobuf`` the container's first import needs.
+        .run_commands(engine_venv_command())
+        .run_commands(engine_pip_command(f"torch=={torch['version']}", *torch["packages"],
+                                         index_url=torch["index_url"]))
+        .run_commands(engine_pip_command(*recipe["comfy_packages"]))
+        # The recipe's own lock is written as constraints before the first constrained install, so
+        # nothing the engine, its nodes or an overlay installs can move a package the recipe pins.
+        .run_commands(constraints_command(recipe), *engine_commands(recipe), *astrid_commands())
+        # The Agent's runtime requirements, into the engine's interpreter too — the run subprocess
+        # is ``ENGINE_PYTHON -m astrid``, so it imports them — and still ``-c``: they resolve
+        # against the versions the engine is pinned to and can never move one.
+        .run_commands(engine_pip_command(*dependencies, constraints=CONSTRAINTS_PATH))
+        # The base interpreter — the one Modal imports this module, ``modal_proto`` and the SDK
+        # with — gets the same requirements *unconstrained*: ``-c`` here would install the engine
+        # lock's ``protobuf==3.19.6`` over Modal's own and crash the container at import.
         .pip_install(*dependencies)
     )
     if overlay is not None:
@@ -435,9 +632,19 @@ def worker_image(recipe: Mapping[str, Any] | None = None,
 
         image = image.run_commands(*overlay_commands(overlay))
     image = (
-        image.add_local_python_source("astrid", ignore=[], copy=True)
+        # Ignoring bytecode and caches keeps the mount to the package's own files: the default
+        # matcher would drop every non-``.py`` resource the pack reads at run time.
+        image.add_local_python_source(
+            "astrid",
+            ignore=["**/__pycache__/**", "**/*.pyc", "**/*.pyo", "**/.pytest_cache/**"],
+            copy=True,
+        )
         .add_local_file(str(checkout / "pyproject.toml"), f"{AGENT_MOUNT}/pyproject.toml", copy=True)
         .add_local_file(str(checkout / "runtime.lock.json"), f"{AGENT_MOUNT}/runtime.lock.json", copy=True)
+        # The recipe's patches are applied, and the lock's versions verified, once every install
+        # above has run and before anything is sealed or baked: the engine the image bakes is the
+        # patched one, and a layer that moved a pinned package fails the build here.
+        .run_commands(source_patch_command(recipe), verify_pins_command(recipe))
         .run_commands(baked_manifest_command(recipe), bake_command())
     )
     if overlay is not None:
@@ -649,9 +856,31 @@ def unpack_selection(staged: Mapping[str, Any], root: Path) -> dict[str, str]:
     return environment
 
 
+def generation_env(staged: Mapping[str, Any], *, root: Path) -> dict[str, str]:
+    """The environment one run subprocess is given: engine-first, and never Modal's own paths.
+
+    ``PATH`` names the engine venv's ``bin`` first, so ``python``, ``pip`` and every tool a custom
+    node shells out to are the engine's. ``PYTHONPATH`` is written out rather than inherited: the
+    interpreter Modal starts this module with carries its own package paths (``/pkg/...``, the
+    SDK's dependencies), and a node must never import its dependencies from the base interpreter's
+    site-packages — the engine's ``protobuf==3.19.6`` is the one the run is pinned to.
+    """
+    return {**os.environ, **unpack_selection(staged, root),
+            "PATH": f"{ENGINE_VENV}/bin:{os.environ.get('PATH', '')}",
+            "PYTHONPATH": f"{AGENT_MOUNT}:{VIBECOMFY_ROOT}",
+            PREPARATION_ENV: BAKED, BAKED_MANIFEST_ENV: BAKED_MANIFEST_PATH,
+            PROGRESS_PATH_ENV: str(root / PROGRESS_NAME),
+            MachineJob.WORKER_DIGEST_ENV: staged["worker_sha256"]}
+
+
 def generation_argv(job: Mapping[str, Any], *, root: Path) -> list[str]:
-    """The one container-side invocation: the same local run the controller would do."""
-    argv = [sys.executable, "-m", "astrid", "generate", job.get("entry") or WORKFLOW_FILE_ENTRY,
+    """The one container-side invocation: the same local run the controller would do.
+
+    The interpreter is the engine's (``ENGINE_PYTHON``), never ``sys.executable``: the module
+    running here is the base interpreter Modal started, and the run must be the engine's — its
+    torch, its ComfyUI and the recipe lock's ``protobuf``.
+    """
+    argv = [ENGINE_PYTHON, "-m", "astrid", "generate", job.get("entry") or WORKFLOW_FILE_ENTRY,
             "--placement", "local", "--job", str(root / JOB_NAME), "--out", str(root / "out"), "--json"]
     if job.get("mode"):
         argv += ["--mode", job["mode"]]
@@ -674,8 +903,15 @@ def result_document(out: Path, *, process_id: int, returncode: int) -> dict[str,
             "process_id": process_id, "returncode": returncode}
 
 
+@_refusals
 def run_job(payload: bytes) -> bytes:
-    """One approved generation job as a single call."""
+    """One approved generation job as a single call.
+
+    The refusal boundary is this function itself, not an alias published beside it: Modal resolves
+    a deployed function by module and name, so the container imports ``run_job`` from this module
+    and nothing else. A wrapper registered under an alias would be resolved away inside the
+    container, and the refusal it is meant to carry would never cross.
+    """
     home = Path(JOB_ROOT)
     shutil.rmtree(home, ignore_errors=True)
     home.mkdir(parents=True)
@@ -686,11 +922,7 @@ def run_job(payload: bytes) -> bytes:
     stage_worker_bundle(home / BUNDLE_SRC_NAME, home / BUNDLE_NAME)
     process = subprocess.Popen(
         generation_argv(staged["job"], root=home), cwd=home, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True,
-        env={**os.environ, **unpack_selection(staged, home),
-             PREPARATION_ENV: BAKED, BAKED_MANIFEST_ENV: BAKED_MANIFEST_PATH,
-             PROGRESS_PATH_ENV: str(home / PROGRESS_NAME),
-             MachineJob.WORKER_DIGEST_ENV: staged["worker_sha256"]},
+        text=True, env=generation_env(staged, root=home),
     )
     try:
         stdout, stderr = process.communicate(timeout=TIMEOUT_S - JOB_GRACE_S)
@@ -711,6 +943,13 @@ def run_job(payload: bytes) -> bytes:
 _GPU_NAMES = ("L40S", "A100", "H100", "A10G", "A6000", "L40", "RTX 4090", "T4", "L4")
 #: The default for ``gpu_device``: detect the real device. ``None`` is a real value (no device).
 _DETECT_GPU = object()
+#: The driver's own name query: the device the container was really given, as CUDA sees it.
+GPU_NAME_PROBE = ("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
+#: The engine interpreter's query, the fallback when the driver carries no usable ``nvidia-smi``.
+GPU_TORCH_PROBE = "import torch; print(torch.cuda.get_device_name(0))"
+#: Each probe is bounded, so a hung one can never outlive the call it was meant to gate.
+GPU_NAME_PROBE_TIMEOUT_S = 15
+GPU_TORCH_PROBE_TIMEOUT_S = 30
 
 
 def _normalize_gpu(value: Any) -> str | None:
@@ -724,29 +963,42 @@ def _normalize_gpu(value: Any) -> str | None:
     return text
 
 
+def one_probe_line(output: Any) -> str | None:
+    """The single nonempty line of a probe's output, or ``None`` when it is empty or ambiguous."""
+    text = output.decode("utf-8", "replace") if isinstance(output, bytes) else str(output or "")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[0] if len(lines) == 1 else None
+
+
+def probe_gpu_name(argv: Iterable[str], timeout: float) -> str | None:
+    """One bounded probe's own answer, or ``None`` for every way a probe can fail to give one."""
+    try:
+        completed = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):  # no binary, a hang, a kill: none of these is a name
+        return None
+    if completed.returncode != 0:
+        return None
+    return one_probe_line(completed.stdout)
+
+
 def runtime_gpu_device() -> str | None:
     """The GPU device this container was really given, as the runtime reports it, or ``None``.
 
     The attestation compares this to the pin's ``build_identity.gpu``: a call placed on any other
-    device is priced by a card the pin does not carry and must not run. The CUDA runtime is asked
-    first (the driver's own answer); a container without it falls back to what the scheduler
-    exposed, which is still evidence the device is not the pinned one.
+    device is priced by a card the pin does not carry and must not run. The driver is asked first
+    (``nvidia-smi``), then the engine interpreter's torch, and each is bounded: a probe that
+    cannot answer promptly is a probe that failed, and ``None`` is a real value the pin must
+    attest, never a skipped check.
+
+    What the scheduler *exposed* is deliberately never read back. ``NVIDIA_VISIBLE_DEVICES`` and
+    ``CUDA_VISIBLE_DEVICES`` name a device by UUID or by index, and this value is compared to a
+    marketing name: an environment variable read as a name would let a container on the wrong card
+    attest the pin it was not placed on, which is the one failure this check exists to prevent.
     """
-    try:
-        import torch
-    except Exception:  # noqa: BLE001 - no torch: fall back to what the scheduler exposed
-        torch = None
-    if torch is not None:
-        try:
-            if torch.cuda.is_available():
-                return str(torch.cuda.get_device_name(0))
-        except Exception:  # noqa: BLE001 - an unusable runtime is no attestation; fall back
-            pass
-    for name in ("NVIDIA_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
-        value = os.environ.get(name, "").strip()
-        if value and value not in {"all", "void", "none"}:
-            return value.split(",")[0].strip()
-    return None
+    name = probe_gpu_name(GPU_NAME_PROBE, GPU_NAME_PROBE_TIMEOUT_S)
+    if name is not None:
+        return name
+    return probe_gpu_name([ENGINE_PYTHON, "-c", GPU_TORCH_PROBE], GPU_TORCH_PROBE_TIMEOUT_S)
 
 
 def read_deployment_manifest(baked_dir: str | Path = BAKED_DIR) -> dict[str, Any]:
@@ -780,10 +1032,9 @@ def attest_deployment(job: Mapping[str, Any], *, baked_dir: str | Path = BAKED_D
         raise WorkerRefusal("the job's pinned deployment names no build identity; refusing")
     # (1) The engine manifest this image holds is the one the pin approved.
     manifest_path = Path(baked_dir) / PurePosixPath(BAKED_MANIFEST_PATH).name
-    try:
-        observed = "sha256:" + _sha256(manifest_path)
-    except OSError as exc:
-        raise WorkerRefusal(f"the image holds no baked engine manifest at {manifest_path}") from exc
+    observed = baked_manifest_seal(baked_dir=baked_dir)
+    if observed is None:
+        raise WorkerRefusal(f"the image holds no baked engine manifest at {manifest_path}")
     if observed != pin.get("baked_manifest_sha256"):
         raise WorkerRefusal(
             f"the running image's baked engine manifest is {observed}, not the approved "
@@ -1000,6 +1251,32 @@ def import_refusals(graph: Any, sealed: Mapping[str, Any]) -> list[dict[str, Any
     return refusals
 
 
+def baked_manifest_seal(*, baked_dir: str | Path = BAKED_DIR) -> str | None:
+    """The digest of the image's own baked engine manifest, or ``None`` when it holds none.
+
+    This is the seal a worker attests before any GPU work and the one a deployment pin records: the
+    image's own bytes, read back from ``/astrid-baked``. It is never derived from a host file and
+    never substituted with an app or function id.
+    """
+    path = Path(baked_dir) / PurePosixPath(BAKED_MANIFEST_PATH).name
+    try:
+        payload = path.read_bytes()
+    except OSError:
+        return None
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+def report_seals(report: Any) -> dict[str, str | None]:
+    """The two authentic seals a check report carries, ``None`` for each it does not state.
+
+    A caller reads a deployment's build receipts from here rather than deriving them: the report is
+    the deployed image's own answer about itself, and only a well-formed seal is read back.
+    """
+    manifest = report.get("baked_manifest_sha256") if isinstance(report, Mapping) else None
+    return {"baked_manifest_sha256": manifest if is_seal(manifest) else None,
+            "object_info_sha256": report_seal(report)}
+
+
 def sealed_projection(*, baked_dir: str | Path | None = None,
                       object_info: Mapping[str, Any] | None = None) -> str:
     """The deployment's own sealed projection digest: what its image manifest sealed at build.
@@ -1045,14 +1322,17 @@ def check_report(payload: bytes, *, baked_dir: str | Path = BAKED_DIR,
     its own image manifest: it is what the host binds an H3 build commitment to.
     """
     seal = sealed_projection(baked_dir=baked_dir, object_info=object_info)
+    # Both seals travel with every report: the projection the H3 build commitment binds to, and the
+    # digest of the image's own manifest, which is what an operator records in a deployment pin.
+    manifest_seal = baked_manifest_seal(baked_dir=baked_dir)
     try:
         graphs = envelope_graphs(payload)
     except GraphDecodeError as exc:
         return {"schema": CHECK_SCHEMA, "checked": True, "problems": [str(exc)], "refusals": [],
-                "object_info_sha256": seal}
+                "object_info_sha256": seal, "baked_manifest_sha256": manifest_seal}
     if not graphs:
         return {"schema": CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
-                "object_info_sha256": seal}
+                "object_info_sha256": seal, "baked_manifest_sha256": manifest_seal}
     sealed = object_info if object_info is not None else read_sealed_object_info(baked_dir)[1]
     files = set(inventory) if inventory is not None else list_models(Path(models_root or MODELS_MOUNT))
     problems, refusals = [], []
@@ -1062,9 +1342,10 @@ def check_report(payload: bytes, *, baked_dir: str | Path = BAKED_DIR,
         problems.extend(f"{name}: {problem}" for problem in graph_problems(graph, sealed, files))
         refusals.extend(import_refusals(graph, sealed))
     return {"schema": CHECK_SCHEMA, "checked": True, "problems": problems, "refusals": refusals,
-            "object_info_sha256": seal}
+            "object_info_sha256": seal, "baked_manifest_sha256": manifest_seal}
 
 
+@_refusals
 def check_job(payload: bytes) -> bytes:
     """The CPU-only preflight: read the sealed projection and report its seal; never boot ComfyUI or reach a GPU."""
     return json.dumps(check_report(payload)).encode("utf-8")
@@ -1073,6 +1354,7 @@ def check_job(payload: bytes) -> bytes:
 # -- CPU-only model sync -------------------------------------------------------------------------
 
 
+@_refusals
 def sync_models(overlay_json: str) -> bytes:
     """The CPU-only sync of one overlay's models into the mounted models Volume.
 
@@ -1086,25 +1368,26 @@ def sync_models(overlay_json: str) -> bytes:
 
 
 #: The deployed entrypoints. See ``_refusals``: a refusal leaves the container as the versioned
-#: ``REFUSAL_SCHEMA`` JSON envelope, never as a class only this module could rebuild.
-run_job_entrypoint = _refusals(run_job)
-check_job_entrypoint = _refusals(check_job)
-sync_models_entrypoint = _refusals(sync_models)
+#: ``REFUSAL_SCHEMA`` JSON envelope, never as a class only this module could rebuild. Each is
+#: decorated where it is defined, so the name Modal resolves in this module is the boundary itself.
+run_job_entrypoint = run_job
+check_job_entrypoint = check_job
+sync_models_entrypoint = sync_models
 
 #: The check carries its own startup budget, so its whole call is bounded by ``CHECK_BOUND_SECONDS``.
 app.function(image=image, volumes={MODELS_MOUNT: weights}, cpu=2.0, memory=8192, timeout=CHECK_TIMEOUT_S,
              startup_timeout=CHECK_STARTUP_TIMEOUT_S, retries=RETRIES, min_containers=MIN_CONTAINERS,
-             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(check_job_entrypoint)
+             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(check_job)
 
 app.function(image=image, volumes={MODELS_MOUNT: weights}, gpu=GPU, cpu=CPU, memory=MEMORY_MIB,
              timeout=TIMEOUT_S, startup_timeout=STARTUP_TIMEOUT_S, retries=RETRIES,
              min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS,
-             scaledown_window=SCALEDOWN_WINDOW_S)(run_job_entrypoint)
+             scaledown_window=SCALEDOWN_WINDOW_S)(run_job)
 
 #: The model sync never needs a GPU: one container, two CPUs, and a call long enough for one file.
 app.function(image=image, volumes={MODELS_MOUNT: weights}, cpu=SYNC_CPU, memory=SYNC_MEMORY_MIB,
              timeout=SYNC_TIMEOUT_S, retries=RETRIES, min_containers=MIN_CONTAINERS,
-             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(sync_models_entrypoint)
+             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(sync_models)
 
 
 # -- host-side approval issuer --------------------------------------------------------------------

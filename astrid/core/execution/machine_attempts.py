@@ -23,6 +23,8 @@ from astrid.core._shared.result_manifest import RESULT_MANIFEST_NAME, validate_r
 from astrid.core.execution.machine_run import MachineAttempt, MachineJob, MachineRunCancelled, MachineRunError
 from astrid.core.foundation.hash import canonical_json_digest, sha256_file, validate_digest
 
+from .host_errors import HostError
+
 _NO_CALL = object()
 
 
@@ -184,17 +186,53 @@ class SQLiteMachineAttemptJournal:
             raise MachineRunError("machine attempt owner, approval, fence or call ID mismatch")
         return row
 
+    @classmethod
+    def _insert_submit(cls, db, attempt: MachineAttempt) -> bool:
+        result = db.execute(
+            """INSERT INTO attempts(identity,runtime_attempt,approval,fence) VALUES(?,?,?,?)
+               ON CONFLICT DO NOTHING""",
+            (attempt.idempotency_key, canonical_json_digest([attempt.task_id, attempt.attempt_id]),
+             attempt.approval_sha256, attempt.fence))
+        if result.rowcount:
+            return True
+        cls._row(db, attempt)
+        return False
+
     def reserve_submit(self, attempt: MachineAttempt) -> bool:
         with self._transaction(attempt) as db:
-            result = db.execute(
-                """INSERT INTO attempts(identity,runtime_attempt,approval,fence) VALUES(?,?,?,?)
-                   ON CONFLICT DO NOTHING""",
-                (attempt.idempotency_key, canonical_json_digest([attempt.task_id, attempt.attempt_id]),
-                 attempt.approval_sha256, attempt.fence))
-            if result.rowcount:
-                return True
-            self._row(db, attempt)
-            return False
+            return self._insert_submit(db, attempt)
+
+    @staticmethod
+    def _bind_paid_call(db, attempt: MachineAttempt, approval_ref: str) -> None:
+        """Bind one host-issued paid approval to one attempt, request and fence for good."""
+        db.execute("""CREATE TABLE IF NOT EXISTS paid_calls (
+            reference TEXT PRIMARY KEY, identity TEXT UNIQUE NOT NULL,
+            approval TEXT NOT NULL, fence INTEGER NOT NULL
+        )""")
+        binding = (attempt.idempotency_key, attempt.approval_sha256, attempt.fence)
+        db.execute("INSERT INTO paid_calls VALUES(?,?,?,?) ON CONFLICT DO NOTHING", (approval_ref, *binding))
+        row = db.execute("SELECT identity,approval,fence FROM paid_calls WHERE reference=?",
+                         (approval_ref,)).fetchone()
+        if row is None or tuple(row) != binding:
+            raise HostError("paid approval is already bound to another attempt, request or fence")
+
+    def reserve_paid_script_call(self, attempt: MachineAttempt, *, approval_ref: str) -> bool:
+        """Bind the approval and take the one submit slot in a single transaction.
+
+        True only for the unique winner; a replay of the same attempt gets False
+        and any other attempt on the same approval is refused.
+        """
+        with self._transaction(attempt) as db:
+            self._bind_paid_call(db, attempt, approval_ref)
+            return self._insert_submit(db, attempt)
+
+    def mark_paid_script_transport(self, attempt: MachineAttempt) -> None:
+        """Record, durably, that the paid boundary is about to be crossed."""
+        _mark_paid_transport(self, attempt)
+
+    def commit_paid_script_call(self, attempt: MachineAttempt, call_id: str) -> None:
+        """Record the durable provider call ID of a completed paid script call."""
+        _commit_submission(self, attempt, call_id)
 
     def call_id(self, attempt: MachineAttempt) -> str | None:
         with self._transaction(attempt) as db:
@@ -521,7 +559,6 @@ def paid_submission_pending(reference, *, attempt=None):
     from astrid.core.foundation.paths import REPO_ROOT
 
     from .generic_host import GenericPackHost
-    from .host_errors import HostError
 
     try:
         validate_digest(reference)
@@ -603,8 +640,6 @@ def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds,
                 # admitted binding and request are reread here, once, immediately
                 # before the provider is entered.
                 from astrid.core.generation.placement import PaidCallApproval
-
-                from .host_errors import HostError
 
                 try:
                     approval = PaidCallApproval.read(getattr(journal, "_approval_ref", None))

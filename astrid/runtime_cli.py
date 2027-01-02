@@ -17,7 +17,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from astrid.sdk.pinokio_start import is_pinokio_owned, pinokio_start_action
 from astrid.sdk.storage_root import ensure_no_unmigrated_runtime, resolve_runtime_data_root
@@ -97,7 +97,54 @@ def _runtime_command(env: Mapping[str, str] | None = None, *, windows: bool | No
     return (sys.executable, "-m", "astrid_runtime")
 
 
-def _json_payload(stdout: str, stderr: str) -> Mapping[str, Any]:
+def path_shadowing(
+    selected: str,
+    *,
+    override_env: str,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Describe a PATH-selected ``astrid-runtime`` that may shadow the venv one.
+
+    Diagnosis only: callers never switch executables or retry.  Returns
+    ``None`` unless the executable was chosen by PATH (no ``override_env``
+    override) and a distinct runnable ``astrid-runtime`` sits beside the
+    current interpreter.
+    """
+    target = os.environ if env is None else env
+    if target.get(override_env, "").strip() or shutil.which("astrid-runtime") != selected:
+        return None
+    for name in ("astrid-runtime", "astrid-runtime.exe"):
+        sibling = Path(sys.executable).parent / name
+        if not (sibling.is_file() and os.access(sibling, os.X_OK)):
+            continue
+        try:
+            if os.path.samefile(selected, sibling):
+                return None
+        except OSError:
+            pass
+        sibling_path = str(sibling)
+        if sibling_path == selected:
+            return None
+        value = sibling_path if os.name == "nt" else shlex.quote(sibling_path)
+        return {
+            "selected_executable": selected,
+            "shadowed_sibling": sibling_path,
+            "override_env": override_env,
+            "note": (
+                f"PATH selected {selected}, which may be shadowing the runnable "
+                f"{sibling_path} beside the current interpreter; "
+                f"set {override_env}={value} to use it explicitly"
+            ),
+        }
+    return None
+
+
+def _json_payload(
+    stdout: str,
+    stderr: str,
+    *,
+    diagnose: Callable[[], Mapping[str, str] | None] | None = None,
+) -> Mapping[str, Any]:
     for text in (stdout, stderr):
         text = text.strip()
         if not text:
@@ -108,11 +155,16 @@ def _json_payload(stdout: str, stderr: str) -> Mapping[str, Any]:
             continue
         if isinstance(value, Mapping):
             return dict(value)
-    return {
+    payload: dict[str, Any] = {
         "ok": False,
         "problem_code": "runtime_unavailable",
         "error": (stderr or stdout or "Runtime returned no JSON result").strip(),
     }
+    shadowing = diagnose() if diagnose else None
+    if shadowing:
+        payload["error"] = f"{payload['error']}; {shadowing['note']}"
+        payload.update({key: value for key, value in shadowing.items() if key != "note"})
+    return payload
 
 
 class RuntimeCLI:
@@ -125,7 +177,13 @@ class RuntimeCLI:
         runner: Any = subprocess.run,
     ) -> None:
         self.command = tuple(command or _runtime_command())
+        self._default_command = not command
         self._runner = runner
+
+    def _path_shadowing(self) -> dict[str, str] | None:
+        if not self._default_command or len(self.command) != 1:
+            return None
+        return path_shadowing(self.command[0], override_env=RUNTIME_COMMAND_ENV)
 
     def invoke(self, args: Sequence[str], *, timeout: float = 120.0) -> RuntimeResult:
         argv = (*self.command, *map(str, args))
@@ -146,8 +204,12 @@ class RuntimeCLI:
                 returncode=124,
             ) from exc
         except (OSError, subprocess.SubprocessError) as exc:
-            raise RuntimeCLIError(f"could not run the Astrid Runtime CLI: {exc}") from exc
-        data = _json_payload(completed.stdout, completed.stderr)
+            message = f"could not run the Astrid Runtime CLI: {exc}"
+            shadowing = self._path_shadowing()
+            if shadowing:
+                message = f"{message}; {shadowing['note']}"
+            raise RuntimeCLIError(message) from exc
+        data = _json_payload(completed.stdout, completed.stderr, diagnose=self._path_shadowing)
         return RuntimeResult(argv, int(completed.returncode), data, completed.stderr.strip())
 
     def inspect(

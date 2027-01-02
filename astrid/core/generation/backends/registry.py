@@ -21,6 +21,7 @@ from astrid.core.model_catalog.taxonomy import (
     CLOUD_BACKEND_ID,
     CODEX_BACKEND_ID,
     LOCAL_BACKEND_ID,
+    VERTEX_BACKEND_ID,
     WAVESPEED_BACKEND_ID,
 )
 from astrid.core.pack import PackDefinition, discover_packs
@@ -36,6 +37,9 @@ FAL_DESTINATIONS: tuple[str, ...] = (
     "storage.fal.run:443",
 )
 WAVESPEED_DESTINATIONS: tuple[str, ...] = ("api.wavespeed.ai:443",)
+#: The global Vertex AI REST host; a regional location adds only its own
+#: ``<location>-aiplatform.googleapis.com`` host, bound per request by a script.
+VERTEX_DESTINATIONS: tuple[str, ...] = ("aiplatform.googleapis.com:443",)
 
 
 @dataclass(frozen=True)
@@ -348,6 +352,17 @@ def _builtin_generation_backend_descriptors() -> tuple[GenerationBackendDescript
                 provider="wavespeed",
                 credential="WAVESPEED_API_KEY",
                 destinations=WAVESPEED_DESTINATIONS,
+            ),
+        ),
+        GenerationBackendDescriptor(
+            backend_id=VERTEX_BACKEND_ID,
+            module="astrid.core.generation.backends.vertex",
+            class_name="VertexBackend",
+            label="Cloud (vertex)",
+            operations=BackendOperationPolicy(
+                provider="vertex",
+                credential="GOOGLE_CLOUD_ACCESS_TOKEN",
+                destinations=VERTEX_DESTINATIONS,
             ),
         ),
     )

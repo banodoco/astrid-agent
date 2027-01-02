@@ -13,6 +13,7 @@
 | `generation.generate_image_edit` | One bounded typed cloud edit task with source/mask CAS custody. |
 | `generation.generate_image_openai` | Generate or edit up to 32 GPT Image outputs through authenticated expanded jobs and ordered managed references. |
 | `generation.generate_image_upscale` | One bounded SeedVR2 image upscale task. |
+| `generation.generate_script` | Run an isolated ad-hoc generation script through a brokered provider. |
 | `generation.generate_speech` | Generate WAV speech from exact text with configurable Edge TTS voice settings. |
 | `generation.generate_video` | Generate videos from text prompts via local or cloud backends. v2: model→mode→backend with t2v/i2v/flf/v2v modes. |
 | `rendering.assemble_timeline` | Author a canonical two-child timeline from runtime-resolved visual outputs. |
@@ -132,6 +133,7 @@ Attached readiness means the selected target advertises every exact catalog mode
 | generation.generate_image_edit | image | — | — | available | — |
 | generation.generate_image_openai | image | — | — | available | — |
 | generation.generate_image_upscale | image | — | — | available | — |
+| generation.generate_script | generation | — | — | available | — |
 | generation.generate_speech | audio | — | — | available | — |
 | generation.generate_video | video | — | — | available | — |
 | gpt-image-1 | image | edit | openai | available | — |

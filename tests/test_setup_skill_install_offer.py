@@ -1,4 +1,4 @@
-"""94-H: setup consumes the Release 18 manual route, not an installer."""
+"""94-H: setup consumes the manual route, not an installer."""
 import copy
 import shlex
 from pathlib import Path
@@ -21,13 +21,13 @@ def guide(request):
 
 
 def test_no_target_guide_is_not_an_installer(guide):
-    branch = guide.split("**No target in Release 18 (Linux/CPU).**", 1)[1]
+    branch = guide.split("**No target and no managed installer (Linux/CPU).**", 1)[1]
     branch = " ".join(branch.split("For a closed Desktop", 1)[0].split())
     for phrase in (
         "`ladder.stopped_at` is `installed`",
         "`no_install_found`",
         "`next_action.who=person`",
-        "Managed ComfyUI install is not available in Release 18.",
+        "Astrid has no managed ComfyUI install for this route.",
         "manually install and start their own ComfyUI",
         "CPU mode on Linux without a GPU",
         "`available=false`",
@@ -47,8 +47,35 @@ def test_no_target_guide_is_not_an_installer(guide):
     assert "Lack of a GPU alone is not absence." in tail
     assert "for confirmed absence use the manual Linux/CPU route" in tail
     assert "not the managed engine instructions" in tail
-    assert "not a Release 18 setup fallback" in tail
+    assert "not a setup fallback and not an automatic fallback to an earlier release" in tail
     assert "Never rent a RunPod GPU automatically." in tail
+    # A6/C10: the shipped guidance carries no release-number claim at all.
+    assert "Release" not in guide
+
+
+def test_unavailable_managed_install_step_and_guide_carry_no_release_claim(
+    guide, request, monkeypatch,
+):
+    """A6/C10: the refusal names the limitation, and the guide repeats it verbatim."""
+    state, _ = request.getfixturevalue("scenario")
+    state["installations"] = []
+    state["servers"] = []
+    monkeypatch.setattr(preflight, "_platform", lambda: "linux")
+    payload = GenerationFacade().targets()
+    assert payload["status"] == "blocked"
+    action = payload["next_action"]
+    alternative = action["alternative"]
+    assert alternative["available"] is False and alternative["kind"] == "separate_copy"
+    limitation = "Astrid has no managed ComfyUI install for this route."
+    assert alternative["step"].startswith(limitation)
+    assert limitation in action["step"]
+    assert "Release" not in action["step"] and "Release" not in alternative["step"]
+    # The shipped guide both quotes the emitted limitation and names the same
+    # recovery the code emits, so the two cannot drift apart.
+    flat = " ".join(guide.split())
+    assert limitation in flat
+    assert "manually install and start your own ComfyUI" in alternative["step"]
+    assert "manually install and start their own ComfyUI" in flat
 
 
 def test_guide_matches_emitted_manual_action_and_recheck(
@@ -68,7 +95,7 @@ def test_guide_matches_emitted_manual_action_and_recheck(
     assert action["who"] == "person" and action["argv"] is None
     assert action["alternative"]["available"] is False
     assert "requires_consent" not in action
-    assert "Managed ComfyUI install is not available in Release 18." in action["step"]
+    assert "Astrid has no managed ComfyUI install for this route." in action["step"]
     assert "CPU mode" in action["step"]
     assert " ".join(action["then_argv"][1:]) in guide
     parser = cli._parser()

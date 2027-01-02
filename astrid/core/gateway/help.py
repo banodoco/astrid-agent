@@ -49,6 +49,7 @@ Generation:
   python3 -m astrid generate image "a dog eating an ice cream" --project PROJECT
       [--model ENTRY] [--placement auto|managed|LOOPBACK_URL|runpod] [--dry-run]
   python3 -m astrid generate video PROMPT --project PROJECT [--placement TARGET]
+  python3 -m astrid generate script SCRIPT --project PROJECT --model MODEL --approval-ref DIGEST
 
 Timeline evidence:
   python3 -m astrid timelines visualize --project PROJECT [--timeline-slug REF]
@@ -136,7 +137,7 @@ Contributor authentication (reserved):
   auth        [hivemind] login/status/logout/revoke; contribution-only access
 
 Generation:
-  generate    [SDK facade] image/video through a selected Comfy target
+  generate    [SDK facade] image/video/script through a selected Comfy target or a brokered provider
 
 External tools:
   hivemind    [managed pack] search current messages and resources; fetch full items

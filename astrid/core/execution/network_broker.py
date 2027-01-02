@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import hashlib
 import hmac
+import re
 import socketserver
 import select
 import socket
@@ -24,6 +25,21 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 
+#: Upper bound for one forwarded absolute-form request body.
+_MAX_FORWARDED_BODY_BYTES = 16 * 1024 * 1024
+#: Request head bounds: header count and total header bytes.
+_MAX_HEADER_COUNT = 64
+_MAX_HEADER_BYTES = 32_768
+_HEADER_LINE_LIMIT = 8192
+_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+#: Headers that must appear at most once: duplicates are a framing-smuggling vector.
+_SINGLETON_HEADERS = frozenset({"content-length", "transfer-encoding", "host", "proxy-authorization"})
+#: Never forwarded upstream: hop-by-hop framing/upgrade headers and the proxy credential.
+_UNFORWARDED_HEADERS = frozenset(
+    {"proxy-connection", "proxy-authorization", "connection", "host", "keep-alive", "upgrade", "te", "trailer"}
+)
+
+
 @dataclass
 class BrokerEvent:
     kind: str
@@ -33,13 +49,15 @@ class BrokerEvent:
 class _BrokerHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         broker: "ObservableNetworkBroker" = self.server.broker  # type: ignore[attr-defined]
-        first = self.rfile.readline(8192)
+        first = self.rfile.readline(_HEADER_LINE_LIMIT)
         if first.startswith(b"ASTRID-BROKER/1 HELLO "):
             parts = first.decode("utf-8", "replace").strip().split()
             digest = parts[2] if len(parts) > 2 else ""
             nonce = parts[3] if len(parts) > 3 else ""
             auth_token = parts[4] if len(parts) > 4 else ""
             allowed = len(parts) == 5 and broker._admission_allowed(digest, nonce, auth_token)
+            if allowed:
+                broker._handshake_verified = True
             broker._record("handshake", f"{digest}:{nonce}", allowed=allowed)
             self.wfile.write(("ASTRID-BROKER/1 OK\n" if allowed else "ASTRID-BROKER/1 REJECT\n").encode("ascii"))
             self.wfile.flush()
@@ -47,16 +65,34 @@ class _BrokerHandler(socketserver.StreamRequestHandler):
         if not first:
             return
         # urllib's proxy request is absolute-form: ``GET http://host/path``.
+        if not first.endswith(b"\n") or any(b < 32 and b not in (9, 13, 10) or b == 127 for b in first):
+            self._reject("malformed-request-line")
+            return
         line = first.decode("iso-8859-1", "replace").strip()
-        headers: dict[str, str] = {}
-        while True:
-            raw = self.rfile.readline(8192)
-            if not raw or raw in {b"\r\n", b"\n"}:
-                break
-            name, separator, value = raw.decode("iso-8859-1", "replace").partition(":")
-            if separator:
-                headers[name.lower()] = value.strip()
+        headers = self._read_headers()
+        if headers is None:
+            return
+        if broker._strict and broker.require_route_auth:
+            # Every CONNECT and HTTP request must carry the per-route credential.
+            presented = headers.get("proxy-authorization")
+            if presented is None or not broker._proxy_authorized(presented):
+                broker.events.append(BrokerEvent("rejected", "missing-proxy-auth"))
+                self._response(
+                    HTTPStatus.PROXY_AUTHENTICATION_REQUIRED, b"broker proxy credential was not accepted"
+                )
+                return
+        elif "proxy-authorization" in headers and not broker._proxy_authorized(headers["proxy-authorization"]):
+            broker.events.append(BrokerEvent("rejected", "proxy-authorization"))
+            self._response(
+                HTTPStatus.PROXY_AUTHENTICATION_REQUIRED, b"broker proxy credential was not accepted"
+            )
+            return
+        if not self._framing_ok(headers):
+            return
         if line.startswith("CONNECT "):
+            if int(headers.get("content-length", "0")):  # a tunnel request carries no body
+                self._reject("connect-body")
+                return
             target = line.split(" ", 2)[1] if len(line.split(" ", 2)) > 1 else ""
             # CONNECT is an explicit raw TCP route.  Keep that distinction in
             # evidence instead of disguising SSH as an HTTPS request.
@@ -97,6 +133,55 @@ class _BrokerHandler(socketserver.StreamRequestHandler):
         except (OSError, ValueError):
             self._response(HTTPStatus.BAD_GATEWAY, b"broker could not connect upstream")
 
+    def _reject(self, detail: str, status: HTTPStatus = HTTPStatus.BAD_REQUEST) -> None:
+        self.server.broker.events.append(BrokerEvent("rejected", detail))  # type: ignore[attr-defined]
+        self._response(status, b"broker rejected the request")
+
+    def _read_headers(self) -> dict[str, str] | None:
+        """Read a bounded, unambiguous header block; answer and return ``None`` on a violation."""
+        headers: dict[str, str] = {}
+        count = total = 0
+        while True:
+            raw = self.rfile.readline(_HEADER_LINE_LIMIT)
+            if not raw:
+                self._reject("truncated-headers")
+                return None
+            if raw in {b"\r\n", b"\n"}:
+                return headers
+            count += 1
+            total += len(raw)
+            if count > _MAX_HEADER_COUNT or total > _MAX_HEADER_BYTES or not raw.endswith(b"\n"):
+                self._reject("headers-too-large", HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE)
+                return None
+            if any(b < 32 and b != 9 and b not in (10, 13) or b == 127 for b in raw) or raw.rstrip(b"\r\n").count(b"\r"):
+                self._reject("malformed-header")
+                return None
+            name, separator, value = raw.decode("iso-8859-1").partition(":")
+            if not separator or not _TOKEN.fullmatch(name):
+                # Also refuses obs-fold continuations and ``Name : value`` spellings
+                # that a lenient upstream might read as a smuggled header.
+                self._reject("malformed-header")
+                return None
+            key = name.lower()
+            if key in headers and key in _SINGLETON_HEADERS:
+                self._reject("duplicate-header")
+                return None
+            headers[key] = value.strip()
+
+    def _framing_ok(self, headers: Mapping[str, str]) -> bool:
+        """Accept only a bodyless request or one with a single valid ``Content-Length``."""
+        if "transfer-encoding" in headers:
+            self._reject("transfer-encoding")
+            return False
+        raw_length = headers.get("content-length", "0")
+        if not (raw_length.isascii() and raw_length.isdigit()):
+            self._reject("invalid-content-length")
+            return False
+        if int(raw_length) > _MAX_FORWARDED_BODY_BYTES:
+            self._reject("request-body-too-large", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return False
+        return True
+
     def _forward_http(self, line: str, headers: Mapping[str, str]) -> None:
         """Forward an absolute-form HTTP request when no fixture body exists."""
         parts = line.split(" ", 2)
@@ -107,6 +192,7 @@ class _BrokerHandler(socketserver.StreamRequestHandler):
         if parsed.scheme != "http" or not parsed.hostname:
             raise ValueError("absolute HTTP target required")
         port = parsed.port or 80
+        body = self._read_body(headers)
         upstream = socket.create_connection((parsed.hostname, port), timeout=10)
         try:
             path = parsed.path or "/"
@@ -114,13 +200,52 @@ class _BrokerHandler(socketserver.StreamRequestHandler):
                 path += "?" + parsed.query
             request = f"{method} {path} HTTP/1.1\r\n"
             for name, value in headers.items():
-                if name not in {"proxy-connection", "connection", "host"}:
+                if name not in _UNFORWARDED_HEADERS:
                     request += f"{name}: {value}\r\n"
             request += f"Host: {parsed.hostname}:{port}\r\nConnection: close\r\n\r\n"
-            upstream.sendall(request.encode("iso-8859-1"))
-            self._tunnel(upstream)
+            upstream.sendall(request.encode("iso-8859-1") + body)
+            self._relay_response(upstream)
         finally:
             upstream.close()
+
+    def _relay_response(self, upstream: socket.socket) -> None:
+        """Copy upstream -> client until upstream EOF.
+
+        Deliberately one-way: once the request has been sent, nothing the
+        client writes is relayed, so an ordinary HTTP request can never turn
+        into a raw tunnel to the upstream.
+        """
+        broker = self.server.broker  # type: ignore[attr-defined]
+        client = self.connection
+        idle = min(600.0, broker.tunnel_idle_seconds)
+        deadline = time.monotonic() + idle
+        upstream.settimeout(0.25)
+        while not broker._stopping.is_set() and time.monotonic() < deadline:
+            try:
+                chunk = upstream.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if not chunk:
+                return
+            try:
+                client.sendall(chunk)
+            except OSError:
+                return
+            deadline = time.monotonic() + idle
+
+    def _read_body(self, headers: Mapping[str, str]) -> bytes:
+        """Read exactly the declared request body from the buffered client stream.
+
+        ``rfile`` already holds any body bytes that arrived with the headers, so
+        the raw connection must not be relayed before they are consumed.
+        """
+        length = int(headers.get("content-length", "0"))  # validated by ``_framing_ok``
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise ValueError("truncated request body")
+        return body
 
     def _tunnel(self, upstream: socket.socket) -> None:
         """Relay a CONNECT stream until either side closes it."""
@@ -181,10 +306,12 @@ class ObservableNetworkBroker:
     evidence_path: Path | None = None
     evidence_key: str = ""
     auth_token: str = ""
+    require_route_auth: bool = False
     defer_evidence: bool = False
     tunnel_idle_seconds: float = 15.0
     _stopping: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _strict: bool = field(default=False, init=False, repr=False)
+    _handshake_verified: bool = field(default=False, init=False, repr=False)
     _admission: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _server: _BrokerServer | None = field(default=None, init=False, repr=False)
     _thread: threading.Thread | None = field(default=None, init=False, repr=False)
@@ -197,8 +324,15 @@ class ObservableNetworkBroker:
         evidence_path: str | Path | None = None,
         evidence_key: str = "",
         auth_token: str = "",
+        require_route_auth: bool = False,
     ) -> "ObservableNetworkBroker":
-        """Pre-register the host's immutable admission and route allowlist."""
+        """Pre-register the host's immutable admission and route allowlist.
+
+        ``require_route_auth`` additionally demands the per-route
+        ``Proxy-Authorization: Bearer`` credential on every CONNECT and HTTP request.
+        """
+        if require_route_auth and not auth_token:
+            raise ValueError("require_route_auth needs a broker auth token")
         self._admission = dict(admission)
         self.expected_admission_digest = hashlib.sha256(
             json.dumps(self._admission, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
@@ -208,6 +342,7 @@ class ObservableNetworkBroker:
         self.evidence_path = Path(evidence_path) if evidence_path is not None else None
         self.evidence_key = str(evidence_key)
         self.auth_token = str(auth_token)
+        self.require_route_auth = bool(require_route_auth)
         self._strict = True
         return self
 
@@ -231,6 +366,13 @@ class ObservableNetworkBroker:
             and hmac.compare_digest(auth_token, self.auth_token)
         )
 
+    def _proxy_authorized(self, presented: str) -> bool:
+        """Verify an optional ``Proxy-Authorization: Bearer <token>`` credential."""
+        if not (self._strict and self.auth_token):
+            return True
+        scheme, _, token = presented.partition(" ")
+        return scheme.lower() == "bearer" and hmac.compare_digest(token.strip().encode(), self.auth_token.encode())
+
     def _route_allowed(self, target: str) -> bool:
         if not self._strict:
             return True
@@ -245,33 +387,40 @@ class ObservableNetworkBroker:
         default_port = 443 if parsed.scheme == "https" else 80
         if parsed.scheme == "tcp":
             default_port = None
-        normalized = f"{parsed.scheme}://{parsed.hostname.lower()}:{parsed_port or default_port}"
-        if parsed.scheme != "tcp":
-            normalized += parsed.path or "/"
+        actual_port = parsed_port or default_port
         for route in self.allowed_routes:
             candidate = str(route).strip()
-            if candidate == target or candidate == normalized:
-                return True
-            # A declared host:port destination is allowed for any path, but
-            # never a different host or port.
+            has_scheme = "://" in candidate
             try:
-                has_scheme = "://" in candidate
                 declared = urlsplit(candidate if has_scheme else f"https://{candidate}")
-                # A bare host declaration intentionally covers its resolved
-                # HTTP/HTTPS port range; an explicit URL keeps its port fence.
-                declared_port = declared.port if has_scheme or ":" in candidate.rsplit("/", 1)[-1] else None
+                declared_port = declared.port
             except ValueError:
                 continue
-            # CONNECT exposes only an authority, not the encrypted protocol.
-            # Admit its TCP transport for an HTTPS declaration at the same
-            # host and port, while recording the actual tcp route as evidence.
-            https_tunnel = parsed.scheme == "tcp" and has_scheme and declared.scheme == "https"
-            if has_scheme and declared.scheme != parsed.scheme and not https_tunnel:
+            if not declared.hostname or declared.hostname.lower() != parsed.hostname.lower():
                 continue
-            if https_tunnel and declared_port is None:
-                declared_port = 443
-            actual_port = parsed_port or default_port
-            if declared.hostname and declared.hostname.lower() == parsed.hostname.lower() and (declared_port is None or declared_port == actual_port):
+            authority_only = declared.path in ("", "/") and not declared.query
+            if parsed.scheme == "tcp" and not authority_only:
+                # CONNECT exposes only an authority; reject any declaration carrying
+                # a path or query restriction across every scheme/bare form.
+                continue
+            if has_scheme:
+                # An explicit URL is exact: scheme, host, effective port and, for
+                # HTTP(S) requests, path and query. It never widens to the host.
+                https_tunnel = parsed.scheme == "tcp" and declared.scheme == "https" and authority_only
+                if declared.scheme != parsed.scheme and not https_tunnel:
+                    continue
+                if declared_port is None:
+                    declared_port = {"https": 443, "http": 80}.get(declared.scheme)
+                if declared_port is None or declared_port != actual_port:
+                    continue
+                if parsed.scheme != "tcp" and (
+                    (parsed.path or "/") != (declared.path or "/") or parsed.query != declared.query
+                ):
+                    continue
+                return True
+            # A bare ``host`` covers its resolved HTTP/HTTPS ports; a bare
+            # ``host:port`` keeps its port fence.
+            if declared_port is None or declared_port == actual_port:
                 return True
         return False
 

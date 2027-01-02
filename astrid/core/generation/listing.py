@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import urllib.parse
 from typing import Any
 
+from astrid.core.contracts.errors import AstridError
 from astrid.core.generation.availability import (
     availability_declaration,
     availability_projection,
@@ -22,6 +22,7 @@ from astrid.core.generation.backends.comfy_target import (
     resolve_comfy_models,
 )
 from astrid.core.model_catalog.registry import ModelRegistry
+from astrid.core.util.secrets import load_api_key
 from astrid.packs.vibecomfy.direct_image.compiler import CANONICAL_CAPABILITIES
 from astrid.sdk.invocation import discover
 
@@ -390,6 +391,25 @@ def _local_readiness(row: dict[str, Any], registry: ModelRegistry,
             "model_roles": plan["roles"], "model_bytes": plan["model_bytes"]}
 
 
+def _key_present(name: str, cache: dict[str, bool]) -> bool:
+    """Whether Astrid's canonical credential policy resolves *name*.
+
+    Readiness follows the same policy the call itself uses — explicit value,
+    shared ``astrid.env``, process environment — so a key stored only in the
+    shared file is not reported missing. Only presence is observed: no
+    resolved value is returned, printed or logged. Each distinct name is
+    resolved once per listing.
+    """
+    if name not in cache:
+        try:
+            load_api_key(name)
+        except (AstridError, OSError):
+            cache[name] = False
+        else:
+            cache[name] = True
+    return cache[name]
+
+
 def generation_rows(kind: str | None = None) -> list[dict[str, Any]]:
     rows = [row for row in catalog_rows() if kind is None or row["kind"] == kind]
     targets = _targets() if any(row["backend"] == "local" for row in rows) else []
@@ -398,6 +418,7 @@ def generation_rows(kind: str | None = None) -> list[dict[str, Any]]:
     shared = [(target, schema, _InventoryClient(target, schema) if target is not None and schema is not None else None)
               for target, schema in (targets or [(None, None)])]
     output = []
+    keys: dict[str, bool] = {}
     for row in rows:
         base = dict(row)
         if row["availability"] != "available":
@@ -420,10 +441,8 @@ def generation_rows(kind: str | None = None) -> list[dict[str, Any]]:
                 output.append({**base, **_local_readiness(row, registry, target, schema, client)})
         elif row["backend"] in {"cloud", "wavespeed"}:
             key_name = "FAL_KEY" if row["backend"] == "cloud" else "WAVESPEED_API_KEY"
-            # os._Environ.__contains__ can fetch a value via __getitem__.
-            # Iteration inspects names only, including for an empty value.
-            has_key = any(name == key_name for name in os.environ)
-            output.append({**base, "target": row["backend"], "ready": has_key, "readiness_scope": "key_presence", "reason": "key present" if has_key else "no key", "fix": "" if has_key else f"Set {key_name} in the environment.", "models_present": []})
+            has_key = _key_present(key_name, keys)
+            output.append({**base, "target": row["backend"], "ready": has_key, "readiness_scope": "key_presence", "reason": "key present" if has_key else "no key", "fix": "" if has_key else f"Store {key_name} in the shared astrid.env file (astrid credential set {key_name}) or provide it through the process environment.", "models_present": []})
         elif row["backend"] == "codex":
             from astrid.core.generation.backends.codex import codex_unavailable_reason
             reason = codex_unavailable_reason()

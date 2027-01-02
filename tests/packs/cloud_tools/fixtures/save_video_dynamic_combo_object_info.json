@@ -1,0 +1,484 @@
+{
+  "SaveVideo": {
+    "input": {
+      "hidden": {
+        "extra_pnginfo": [
+          "EXTRA_PNGINFO"
+        ],
+        "prompt": [
+          "PROMPT"
+        ]
+      },
+      "optional": {
+        "codec": [
+          "COMFY_DYNAMICCOMBO_V3",
+          {
+            "hidden": true,
+            "options": [
+              {
+                "inputs": {
+                  "required": {}
+                },
+                "key": "auto"
+              },
+              {
+                "inputs": {
+                  "optional": {
+                    "encoding": [
+                      "COMFY_DYNAMICCOMBO_V3",
+                      {
+                        "options": [
+                          {
+                            "inputs": {
+                              "required": {}
+                            },
+                            "key": "auto"
+                          },
+                          {
+                            "inputs": {
+                              "required": {
+                                "crf": [
+                                  "FLOAT",
+                                  {
+                                    "default": 18.0,
+                                    "max": 51.0,
+                                    "min": 0.0,
+                                    "step": 1.0
+                                  }
+                                ]
+                              }
+                            },
+                            "key": "re-encode"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  "required": {}
+                },
+                "key": "h264"
+              },
+              {
+                "inputs": {
+                  "optional": {
+                    "encoding": [
+                      "COMFY_DYNAMICCOMBO_V3",
+                      {
+                        "options": [
+                          {
+                            "inputs": {
+                              "required": {}
+                            },
+                            "key": "auto"
+                          },
+                          {
+                            "inputs": {
+                              "required": {
+                                "crf": [
+                                  "FLOAT",
+                                  {
+                                    "default": 24.0,
+                                    "max": 63.0,
+                                    "min": 0.0,
+                                    "step": 1.0
+                                  }
+                                ]
+                              }
+                            },
+                            "key": "re-encode"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  "required": {}
+                },
+                "key": "av1"
+              }
+            ]
+          }
+        ]
+      },
+      "required": {
+        "filename_prefix": [
+          "STRING",
+          {
+            "default": "video/ComfyUI",
+            "multiline": false
+          }
+        ],
+        "format": [
+          "COMFY_DYNAMICCOMBO_V3",
+          {
+            "options": [
+              {
+                "inputs": {
+                  "required": {
+                    "codec": [
+                      "COMFY_DYNAMICCOMBO_V3",
+                      {
+                        "options": [
+                          {
+                            "inputs": {
+                              "required": {}
+                            },
+                            "key": "auto"
+                          },
+                          {
+                            "inputs": {
+                              "optional": {
+                                "encoding": [
+                                  "COMFY_DYNAMICCOMBO_V3",
+                                  {
+                                    "options": [
+                                      {
+                                        "inputs": {
+                                          "required": {}
+                                        },
+                                        "key": "auto"
+                                      },
+                                      {
+                                        "inputs": {
+                                          "required": {
+                                            "crf": [
+                                              "FLOAT",
+                                              {
+                                                "default": 18.0,
+                                                "max": 51.0,
+                                                "min": 0.0,
+                                                "step": 1.0
+                                              }
+                                            ]
+                                          }
+                                        },
+                                        "key": "re-encode"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              },
+                              "required": {}
+                            },
+                            "key": "h264"
+                          },
+                          {
+                            "inputs": {
+                              "optional": {
+                                "encoding": [
+                                  "COMFY_DYNAMICCOMBO_V3",
+                                  {
+                                    "options": [
+                                      {
+                                        "inputs": {
+                                          "required": {}
+                                        },
+                                        "key": "auto"
+                                      },
+                                      {
+                                        "inputs": {
+                                          "required": {
+                                            "crf": [
+                                              "FLOAT",
+                                              {
+                                                "default": 24.0,
+                                                "max": 63.0,
+                                                "min": 0.0,
+                                                "step": 1.0
+                                              }
+                                            ]
+                                          }
+                                        },
+                                        "key": "re-encode"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              },
+                              "required": {}
+                            },
+                            "key": "av1"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "key": "auto"
+              },
+              {
+                "inputs": {
+                  "required": {
+                    "codec": [
+                      "COMFY_DYNAMICCOMBO_V3",
+                      {
+                        "options": [
+                          {
+                            "inputs": {
+                              "required": {}
+                            },
+                            "key": "auto"
+                          },
+                          {
+                            "inputs": {
+                              "optional": {
+                                "encoding": [
+                                  "COMFY_DYNAMICCOMBO_V3",
+                                  {
+                                    "options": [
+                                      {
+                                        "inputs": {
+                                          "required": {}
+                                        },
+                                        "key": "auto"
+                                      },
+                                      {
+                                        "inputs": {
+                                          "required": {
+                                            "crf": [
+                                              "FLOAT",
+                                              {
+                                                "default": 18.0,
+                                                "max": 51.0,
+                                                "min": 0.0,
+                                                "step": 1.0
+                                              }
+                                            ]
+                                          }
+                                        },
+                                        "key": "re-encode"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              },
+                              "required": {}
+                            },
+                            "key": "h264"
+                          },
+                          {
+                            "inputs": {
+                              "optional": {
+                                "encoding": [
+                                  "COMFY_DYNAMICCOMBO_V3",
+                                  {
+                                    "options": [
+                                      {
+                                        "inputs": {
+                                          "required": {}
+                                        },
+                                        "key": "auto"
+                                      },
+                                      {
+                                        "inputs": {
+                                          "required": {
+                                            "crf": [
+                                              "FLOAT",
+                                              {
+                                                "default": 24.0,
+                                                "max": 63.0,
+                                                "min": 0.0,
+                                                "step": 1.0
+                                              }
+                                            ]
+                                          }
+                                        },
+                                        "key": "re-encode"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              },
+                              "required": {}
+                            },
+                            "key": "av1"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "key": "mp4"
+              },
+              {
+                "inputs": {
+                  "required": {
+                    "codec": [
+                      "COMFY_DYNAMICCOMBO_V3",
+                      {
+                        "options": [
+                          {
+                            "inputs": {
+                              "required": {}
+                            },
+                            "key": "auto"
+                          },
+                          {
+                            "inputs": {
+                              "optional": {
+                                "encoding": [
+                                  "COMFY_DYNAMICCOMBO_V3",
+                                  {
+                                    "options": [
+                                      {
+                                        "inputs": {
+                                          "required": {}
+                                        },
+                                        "key": "auto"
+                                      },
+                                      {
+                                        "inputs": {
+                                          "required": {
+                                            "crf": [
+                                              "FLOAT",
+                                              {
+                                                "default": 18.0,
+                                                "max": 51.0,
+                                                "min": 0.0,
+                                                "step": 1.0
+                                              }
+                                            ]
+                                          }
+                                        },
+                                        "key": "re-encode"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              },
+                              "required": {}
+                            },
+                            "key": "h264"
+                          },
+                          {
+                            "inputs": {
+                              "optional": {
+                                "encoding": [
+                                  "COMFY_DYNAMICCOMBO_V3",
+                                  {
+                                    "options": [
+                                      {
+                                        "inputs": {
+                                          "required": {}
+                                        },
+                                        "key": "auto"
+                                      },
+                                      {
+                                        "inputs": {
+                                          "required": {
+                                            "crf": [
+                                              "FLOAT",
+                                              {
+                                                "default": 24.0,
+                                                "max": 63.0,
+                                                "min": 0.0,
+                                                "step": 1.0
+                                              }
+                                            ]
+                                          }
+                                        },
+                                        "key": "re-encode"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              },
+                              "required": {}
+                            },
+                            "key": "av1"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "key": "mkv"
+              },
+              {
+                "inputs": {
+                  "required": {
+                    "codec": [
+                      "COMFY_DYNAMICCOMBO_V3",
+                      {
+                        "options": [
+                          {
+                            "inputs": {
+                              "required": {}
+                            },
+                            "key": "auto"
+                          },
+                          {
+                            "inputs": {
+                              "optional": {
+                                "encoding": [
+                                  "COMFY_DYNAMICCOMBO_V3",
+                                  {
+                                    "options": [
+                                      {
+                                        "inputs": {
+                                          "required": {}
+                                        },
+                                        "key": "auto"
+                                      },
+                                      {
+                                        "inputs": {
+                                          "required": {
+                                            "crf": [
+                                              "FLOAT",
+                                              {
+                                                "default": 24.0,
+                                                "max": 63.0,
+                                                "min": 0.0,
+                                                "step": 1.0
+                                              }
+                                            ]
+                                          }
+                                        },
+                                        "key": "re-encode"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              },
+                              "required": {}
+                            },
+                            "key": "av1"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "key": "webm"
+              }
+            ]
+          }
+        ],
+        "video": [
+          "VIDEO",
+          {}
+        ]
+      }
+    },
+    "input_order": {
+      "hidden": [
+        "prompt",
+        "extra_pnginfo"
+      ],
+      "optional": [
+        "codec"
+      ],
+      "required": [
+        "video",
+        "filename_prefix",
+        "format"
+      ]
+    },
+    "name": "SaveVideo",
+    "output": [
+      "VIDEO"
+    ],
+    "output_name": [
+      "video"
+    ]
+  }
+}

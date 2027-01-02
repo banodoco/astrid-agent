@@ -84,11 +84,14 @@ class _FakeEngine:
     def __init__(self, log: list[tuple[str, str]]) -> None:
         self.log = log
         self.history_reads = 0
+        # The exact body the attempt submitted to /prompt.
+        self.prompt_body: dict | None = None
 
     def open(self, request, *, timeout):
         path = urlsplit(request.full_url).path
         self.log.append(("http", path))
         if path == "/prompt":
+            self.prompt_body = json.loads(request.data)
             return _Response(json.dumps({"prompt_id": PROMPT_ID}).encode())
         if path.startswith("/history/"):
             self.history_reads += 1
@@ -133,9 +136,10 @@ def test_completion_by_push_subscribes_before_submit_and_reads_history_once(no_s
     engine = _FakeEngine(log)
     sockets: list[_PushedSocket] = []
     runtime = _attached_attempt(engine, sockets)
+    prompt = {"1": {"class_type": "Example", "inputs": {}}}
 
     async def drive():
-        acceptance = await runtime._post_prompt({"1": {"class_type": "Example", "inputs": {}}})
+        acceptance = await runtime._post_prompt(prompt)
         assert acceptance["prompt_id"] == PROMPT_ID
         socket = sockets[0]
         # Events that are not this prompt's end: status chatter, another
@@ -155,10 +159,41 @@ def test_completion_by_push_subscribes_before_submit_and_reads_history_once(no_s
     socket = asyncio.run(drive())
 
     assert socket.url == f"ws://127.0.0.1:8188/ws?clientId={runtime.events.client_id}"
+    # The engine routes a prompt's events to the client id the POST names: the
+    # submitted body must carry this attempt's own subscribed identity.
+    assert engine.prompt_body == {"prompt": prompt, "client_id": runtime.events.client_id}
     assert log.index(("socket", socket.url)) < log.index(("http", "/prompt"))
     assert len(socket.reads) == 5  # stops on this prompt's terminal event
     assert socket.closed  # the subscription ends with the prompt it was opened for
     assert engine.history_reads == 1
+
+
+def test_a_route_with_no_socket_submits_without_a_client_id_and_stays_on_the_poll(no_sleep):
+    from vibecomfy.runtime.client import PushUnavailable
+
+    log: list[tuple[str, str]] = []
+    engine = _FakeEngine(log)
+    prompt = {"1": {"class_type": "Example", "inputs": {}}}
+
+    def refused_transport(url: str, *, timeout: float):
+        raise OSError("no event socket on this route")
+
+    client = ComfyTargetClient(
+        ComfyTarget(ORIGIN, "attached"), opener=engine.open, event_transport=refused_transport,
+    )
+    runtime = TargetRuntimeClient(client)
+
+    async def drive():
+        await runtime._post_prompt(prompt)
+        with pytest.raises(PushUnavailable):
+            await runtime.await_prompt_completion(PROMPT_ID, deadline=time.monotonic() + 30)
+
+    asyncio.run(drive())
+
+    assert runtime.events is None
+    # No subscription, so no identity to route events to: the body is the prompt alone.
+    assert engine.prompt_body == {"prompt": prompt}
+    assert engine.history_reads == 0
 
 
 def test_history_wait_reads_the_pushed_event_and_the_final_history_once(no_sleep):

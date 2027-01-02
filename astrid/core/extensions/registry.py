@@ -100,6 +100,39 @@ def _scope_of(pack_dir: Path, roots: Sequence[Root]) -> str:
     return best[0] if best else "installed"
 
 
+def _built_in_pack_discovery(*, extra_pack_roots: Sequence[str] = ()) -> tuple[Any, ...]:
+    """Discovery over the built-in source tree alone (see :func:`built_in_pack_registry`).
+
+    ``discover_pack_metadata`` is the ambient walk: it also reads the user's personal
+    collection, validated managed sources, the project's ``local`` pack and
+    ``ASTRID_PACKS_PATH`` roots. A sealed worker image has none of those, so the only
+    records kept here are the ones that walk labels ``source`` — the built-in packs and the
+    runtime-owned ``hivemind`` core pack, admitted by the same scanner with the same
+    isolation and ordering. Caller-supplied roots are ignored: an image has no caller.
+    """
+    del extra_pack_roots
+    from astrid.core.pack.discovery import discover_pack_metadata
+
+    return tuple(record for record in discover_pack_metadata()
+                 if record.source_kind == "source")
+
+
+def built_in_pack_registry(*, sdk_root: Path | None = None) -> ExtensionRegistry:
+    """A registry whose whole pack inventory is the built-in source tree.
+
+    A sealed remote worker runs exactly one operator-pinned image, so the only packs it can
+    admit are the built-in ones that image baked. A host preparing a job for such a worker
+    must admit contributions from that same inventory: the approved build commitment names
+    every admitted provider, and a worker that never saw the host's personal collection,
+    managed sources, project root or ``ASTRID_PACKS_PATH`` roots can never recompute a
+    commitment that counted them. Nothing here filters contributions after the fact — the
+    inventory itself is the deployment's, so capabilities, libraries and requirements stay
+    consistent.
+    """
+    roots = tuple(root for root in contribution_roots() if root.scope == "built-in")
+    return ExtensionRegistry(roots=roots, sdk_root=sdk_root, discover=_built_in_pack_discovery).load()
+
+
 _MACHINE_IMPORT_LOCK = RLock()
 
 # One parse per process per manifest set: `load()` keys this by the manifest
@@ -611,4 +644,5 @@ __all__ = [
     "ExtensionUnavailable",
     "SCOPE_RANK",
     "Shadowed",
+    "built_in_pack_registry",
 ]

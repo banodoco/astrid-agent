@@ -26,7 +26,7 @@ def _timeline():
     }
 
 
-def test_slice_records_original_phase_that_the_cut_clip_cannot_recover():
+def test_slice_leaves_the_original_phase_with_the_host_not_the_cut_clip():
     first = _timeline()
     second = copy.deepcopy(first)
     second["clips"][0].update(at=0.5, **{"from": 0.5})
@@ -34,22 +34,23 @@ def test_slice_records_original_phase_that_the_cut_clip_cannot_recover():
     a = RenderService._window_timeline(first, WINDOW)["clips"][0]
     b = RenderService._window_timeline(second, WINDOW)["clips"][0]
     # Same cut clip; original gain at source .5 is 1 in first, 0 in second.
-    assert {k: v for k, v in a.items() if k != "app"} == {k: v for k, v in b.items() if k != "app"}
-    assert a["app"]["astrid_slice_origin"] == {"id": "sound", "at": 0, "from": 0, "to": 2}
-    assert b["app"]["astrid_slice_origin"] == {"id": "sound", "at": 0.5, "from": 0.5, "to": 2}
+    assert a == b
     assert a["at"] == 0 and a["from"] == 0.5
+    # What tells them apart is the host's own record of each original, keyed by the cut's id.
+    assert RenderService._window_origins(first, WINDOW) == {"sound_15_45": first["clips"][0]}
+    assert RenderService._window_origins(second, WINDOW)["sound_15_45"]["from"] == 0.5
     assert first == before
 
 
-def test_slice_origin_is_host_owned_and_only_for_fading_clips():
+def test_authored_slice_origin_is_ordinary_data_the_slice_neither_reads_nor_rewrites():
     timeline = _timeline()
     timeline["clips"][0]["app"] = {"astrid_slice_origin": {"at": 9}, "keep": 1}
     timeline["clips"].append({"id": "plain", "track": "A1", "asset": "x", "at": 0,
                               "from": 0, "to": 2,
                               "app": {"astrid_slice_origin": {"at": 9}}})
     fading, plain = RenderService._window_timeline(timeline, WINDOW, tracks=["A1"])["clips"]
-    assert fading["app"] == {"keep": 1, "astrid_slice_origin": {"id": "sound", "at": 0, "from": 0, "to": 2}}
-    assert plain["app"] == {}
+    assert fading["app"] == {"astrid_slice_origin": {"at": 9}, "keep": 1}
+    assert plain["app"] == {"astrid_slice_origin": {"at": 9}}
 
 
 @pytest.mark.parametrize("asset", ["sound", "other"])
@@ -81,9 +82,8 @@ def test_half_second_slice_pcm_equals_original_on_attempt_wav(stage, tracks, ass
     assert struct.unpack_from("<ff", slice_wav, 44 + 15000 * 8) == expected
     sliced_clip = sliced["timeline"]["clips"][0]
     assert sliced_clip["audio"]["render_source"]["source_from"] == 0.5
-    assert sliced_clip["app"]["astrid_slice_origin"] == {
-        "id": "sound", "at": 0, "from": 0, "to": 2,
-    }
+    # the forged claim is only data: it is carried, and nothing above used it
+    assert sliced_clip["app"]["astrid_slice_origin"] == {"id": "forged", "from": 99, "to": 100}
     assert sliced_clip["volume"] == 3
     assert sliced["timeline"]["tracks"][0]["volume"] == 0.5
     assert sliced["assets"] == props["assets"]

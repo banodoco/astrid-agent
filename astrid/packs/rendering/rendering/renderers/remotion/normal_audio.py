@@ -48,10 +48,7 @@ def prepare_normal_audio_sources(
             raise ValueError("window preparation requires the unsliced compiled input")
         # Match the disposable IDs emitted by the host slicer. Retain full
         # compiled occurrences; caller app.astrid_slice_origin is not authority.
-        original_clips = {
-            f"{clip.get('id', 'clip')}_{window.start_frame}_{window.end_frame}": copy.deepcopy(clip)
-            for clip in props["timeline"]["clips"]
-        }
+        original_clips = copy.deepcopy(RenderService._window_origins(props["timeline"], window))
         props = {**props, "timeline": RenderService._window_timeline(
             props["timeline"], window, tracks=tracks,
         )}

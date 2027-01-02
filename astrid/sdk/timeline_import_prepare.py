@@ -15,6 +15,7 @@ from astrid.core.timeline.authoring_bundle import compile_authoring_candidate
 from astrid.sdk.timeline._common import TimelineEditError
 from astrid.sdk.timeline.units import LIVE_SCENE
 from astrid.sdk.timeline_duplicate import _copy_source, copy_content, id_map
+from astrid.sdk.timeline_live_scenes import live_scene_objects, publication_scene_objects
 from astrid.sdk.timeline_restructure import STRUCTURE_KEY
 
 FORMAT = "astrid.timeline/1"
@@ -179,13 +180,14 @@ def _crosscheck_inventory(bundle: Mapping[str, Any], manifest: Mapping[str, Any]
     if matches(actual_rows, declared_rows):
         return actual
     # Legacy archives counted elements from opaque extension data
-    # (``extension_fields`` / URI-named ``extensions``) before export stopped:
+    # (``extension_fields`` / URI-named ``extensions``), stale baselines and
+    # unplaced shots before export stopped:
     # accept only an exact recount of that legacy inventory, and still
     # return the strict inventory above as the dependency list.
     from astrid.sdk.timeline_export import inventory_elements
 
     try:
-        legacy_rows = normalized(inventory_elements(bundle, elements=elements, include_opaque=True))
+        legacy_rows = normalized(inventory_elements(bundle, elements=elements, legacy_recount=True))
     except (TypeError, ValueError, TimelineEditError):
         legacy_rows = None
     if legacy_rows is None or not matches(legacy_rows, declared_rows):
@@ -448,6 +450,9 @@ def prepare_import(timeline: Mapping[str, Any] | str | Path, manifest: Mapping[s
     # Refuse bad/missing effects before building a candidate. Verify that the
     # manifest's list is derived from the actual bundle so pins cannot be hidden.
     differences = import_differences(source_bundle, manifest, elements=elements)
+    # The scenes the archive's reachable clips carry; the prepared publication
+    # must hold exactly these objects, byte for byte (checked below).
+    source_scenes = live_scene_objects(source_bundle)
     _normalize_legacy_internal_assets(source)
     _retarget_owned_descriptor_scopes(source, project)
     target_id = timeline_id or uuid.uuid4().hex
@@ -489,6 +494,15 @@ def prepare_import(timeline: Mapping[str, Any] | str | Path, manifest: Mapping[s
     for revision in publication.get("internal_timeline_revisions", []):
         if revision.get("timeline_id") != target_id:
             _fail("compiled import contains an internal timeline owned by another timeline")
+    # Copying remaps ids and rewrites references; an embedded scene is immutable
+    # content-addressed data, so the publication must reach the Runtime with
+    # exactly the scene objects the archive's reachable clips declared.
+    prepared_scenes = publication_scene_objects(publication)
+    if prepared_scenes != source_scenes:
+        changed = sorted(set(prepared_scenes) ^ set(source_scenes)
+                         | {digest for digest in set(prepared_scenes) & set(source_scenes)
+                            if prepared_scenes[digest] != source_scenes[digest]})
+        _fail("preparing the import changed the embedded live scenes (" + ", ".join("sha256:" + d for d in changed) + ")")
     return {
         "timeline_id": target_id,
         "name": name or str(manifest.get("name") or "Imported timeline"),

@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Protocol
 
 from astrid.sdk.command_timing import set_stage_detail, stage, timed_call
 
@@ -685,6 +685,27 @@ def _admit_generation_placement(selector, *, dry_run, client=None, project_root=
     return admitted
 
 
+def sealed_worker_pack_registry(admitted):
+    """The pack registry a sealed single-call worker can admit, or ``None`` for any other target.
+
+    A ``per_call`` machine runs exactly one operator-pinned image, so its Astrid pack inventory
+    is the built-in tree that image baked. Preparation must admit contributions from that same
+    inventory: the build commitment names every admitted provider, and a worker that never saw
+    the host's personal collection, managed sources, project root or ``ASTRID_PACKS_PATH``
+    roots cannot recompute a commitment that counted them — the paid call then dies inside the
+    container on a commitment mismatch after attestation. A lease-backed (``retained``) or
+    local target keeps the host's own inventory, which is what its machine really runs.
+    """
+    if admitted is None or admitted.contribution is None:
+        return None
+    identity = admitted.identity
+    if not isinstance(identity, Mapping) or identity.get('lifecycle') != 'per_call':
+        return None
+    from astrid.core.extensions.registry import built_in_pack_registry
+
+    return built_in_pack_registry()
+
+
 def _machine_policy(admitted, *, engine, consent, preview=False):
     from astrid.packs.generation.extensions.points.machine_protocol import (
         DEFAULT_MAX_LIFETIME_S,
@@ -851,6 +872,22 @@ def _modality_controls(*, engine, consent, align) -> dict[str, Any]:
     if align is not None:
         controls['align'] = _align_mode(align)
     return controls
+
+
+def build_script_settlement_effect(
+    capability: Any,
+    *,
+    project: str,
+    spec: Any,
+    variant_context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The ``generation.publish_v1`` effect admission predeclares for this script run."""
+    from astrid.core.generation.script import build_script_generation_intent
+    from astrid.sdk.invocation import _generation_publish_effect
+
+    return _generation_publish_effect(
+        capability, project=project, generation_intent=build_script_generation_intent(spec),
+        variant_context=variant_context)
 
 
 def _generation_boundary(method):
@@ -2222,6 +2259,177 @@ class GenerationFacade:
             python_exec=python_exec, verbose=verbose, argv=argv,
         )
 
+    @_generation_boundary
+    def script(
+        self,
+        script: str | Path,
+        *,
+        project: str | None = None,
+        provider: str = "vertex",
+        model: str,
+        prompt: str = "",
+        params: Mapping[str, Any] | None = None,
+        max_calls: int = 1,
+        placement: str = "machine",
+        approval_ref: str | None = None,
+        consent: Iterable[str] = (),
+        location: str | None = None,
+        vertex_project: str | None = None,
+        out: Path | str | None = None,
+        destination: Mapping[str, Any] | None = None,
+        dry_run: bool = False,
+        wait: bool = True,
+        client: Any | None = None,
+        stdin: Any = None,
+        project_root: str | Path | None = None,
+        extra_pack_roots: tuple[str, ...] = (),
+        recovery_path: str | None = None,
+    ) -> Any:
+        """Run one ad hoc generation script (``-`` reads stdin) under paid, consented admission.
+
+        The script is read once. Its digest drives the independent code consent
+        and the paid approval's request digest, and the runner receives a
+        private copy of exactly those bytes. Consent and approval are checked
+        before any Runtime task exists; ``dry_run`` previews the bindings only.
+        """
+        from astrid.core.execution.host_errors import HostError
+        from astrid.core.execution.machine_host import admit_paid_script_call
+        from astrid.core.generation import script as scripting
+        from astrid.core.generation.placement import require_script_code_consent
+
+        try:
+            spec = scripting.build_script_generation_spec(
+                script=script, provider=provider, model=model, prompt=prompt, params=params,
+                max_calls=max_calls, placement=placement, location=location,
+                vertex_project=vertex_project, approval_ref=approval_ref, consent=consent, stdin=stdin)
+        except ValueError as exc:
+            raise GenerationInputError(str(exc)) from exc
+        snapshot = spec.script_snapshot
+        intent = scripting.build_script_generation_intent(spec)
+        if dry_run:
+            from types import SimpleNamespace
+
+            effect = None
+            if isinstance(project, str) and project.strip():
+                # A preview opens no Runtime: the capability's publication contract is fixed.
+                capability = SimpleNamespace(
+                    id=scripting.SCRIPT_CAPABILITY_ID,
+                    outputs=(SimpleNamespace(name=scripting.SCRIPT_OUTPUT_PORT, type="file",
+                                             artifact_type=f"{spec.modality}/*"),),
+                    definition={"metadata": {"generation_publication": {
+                        "version": 1, "modality": spec.modality, "output_port": scripting.SCRIPT_OUTPUT_PORT}}})
+                effect = build_script_settlement_effect(capability, project=project, spec=spec)
+            return {
+                "dry_run": True, "capability": scripting.SCRIPT_CAPABILITY_ID,
+                "script_sha256": snapshot.script_sha256, "code_consent_token": snapshot.code_consent_token,
+                "request_sha256": spec.request_sha256, "provider_binding": spec.provider_binding,
+                "provider": spec.provider, "model": spec.model, "destination": spec.destination,
+                "location": spec.location, "vertex_project": spec.vertex_project,
+                "operation": spec.operation, "estimated_cost_usd_micros": spec.estimated_cost_usd_micros,
+                "max_calls": spec.max_calls, "placement": spec.placement,
+                "approval_ref": spec.approval_ref, "generation_intent": intent, "settlement_effect": effect,
+            }
+
+        try:
+            require_script_code_consent(spec.consent, snapshot.script_sha256)
+        except ValueError as exc:
+            raise GenerationInputError(str(exc), fixes=[{'scope': 'read_only', 'details': {
+                'who': 'human',
+                'action': (f'Read the script, then re-run with --consent {snapshot.code_consent_token} '
+                           '(consent to exactly these bytes; it is separate from the paid approval).'),
+            }}]) from exc
+        project = project.strip() if isinstance(project, str) else project
+        if not project:
+            from astrid.sdk.invocation import _runtime_selected_project
+
+            project = _runtime_selected_project(client)
+        if not project:
+            raise GenerationInputError(
+                "a script run publishes into a project; pass project",
+                fixes=[{'scope': 'read_only', 'details': {
+                    'who': 'agent', 'action': 'Re-run with --project <project> (see `astrid projects list`).'}}])
+        if not spec.approval_ref:
+            raise GenerationInputError(
+                f"{scripting.SCRIPT_CAPABILITY_ID} requires approved paid execution: pass approval_ref",
+                fixes=self._script_approval_fix(spec, project))
+        shown = getattr(getattr(client, "projects", None), "show", None)
+        if callable(shown):
+            # Paid admission and the Runtime task must name the same canonical project, never a slug.
+            resolved = shown(project)
+            if not resolved.ok:
+                raise GenerationInputError(
+                    f"project {project!r} could not be resolved: {getattr(resolved.error, 'message', resolved.error)}",
+                    fixes=[{'scope': 'read_only', 'details': {
+                        'who': 'agent', 'action': 'Re-run with an existing --project (see `astrid projects list`).'}}])
+            row = resolved.data
+            canonical = (row.get("project_id") or row.get("id")) if isinstance(row, Mapping) else None
+            if not isinstance(canonical, str) or not canonical:
+                raise GenerationInputError(f"project {project!r} lookup returned no canonical project id")
+            project = canonical
+        prepared_destination = None
+        if destination is not None:
+            prepared_destination = _prepare_destination(
+                destination, client=client, project=project, modality=spec.modality,
+                output_count=1, wait=wait)
+        try:
+            admit_paid_script_call(
+                approval_ref=spec.approval_ref, project_id=project, provider_binding=spec.provider_binding,
+                script_sha256=snapshot.script_sha256, provider=spec.provider, model=spec.model,
+                destination=spec.destination, vertex_project=spec.vertex_project, location=spec.location,
+                operation=spec.operation, estimated_cost_usd_micros=spec.estimated_cost_usd_micros,
+                max_calls=spec.max_calls, prompt=spec.prompt, params=spec.params,
+                placement=spec.placement, modality=spec.modality, consent=spec.consent)
+        except (HostError, ValueError) as exc:
+            raise GenerationInputError(str(exc), fixes=self._script_approval_fix(spec, project)) from exc
+
+        result = self._invoke(
+            scripting.SCRIPT_CAPABILITY_ID,
+            kind="executor",
+            **({'variant_context': prepared_destination.variant_context}
+               if prepared_destination is not None and prepared_destination.variant_context is not None
+               else {}),
+            client=client,
+            project_root=project_root,
+            extra_pack_roots=extra_pack_roots,
+            out=out,
+            project=project,
+            inputs={
+                # The immutable source travels with the admitted task; no client-local file exists.
+                "script_source": snapshot.source_bytes.decode("utf-8"),
+                "script_sha256": snapshot.script_sha256,
+                "provider": spec.provider,
+                "model": spec.model,
+                "vertex_project": spec.vertex_project,
+                "prompt": spec.prompt,
+                "params_json": json.dumps(dict(spec.params), sort_keys=True, separators=(',', ':')),
+                "max_calls": spec.max_calls,
+                "placement": spec.placement,
+                "location": spec.location,
+                "approval_ref": spec.approval_ref,
+                "consent": list(spec.consent),
+                "project": project,
+                "generation_intent": intent,
+            },
+            **({'wait': False} if not wait else {}),
+            **({'recovery_path': recovery_path} if recovery_path is not None else {}),
+        )
+        if not wait:
+            return _apply_destination(result, prepared_destination, client=client)
+        return _apply_destination(
+            _reconstruct_generation_result(result), prepared_destination,
+            client=client, task_id=result.kernel_task_id)
+
+    @staticmethod
+    def _script_approval_fix(spec: Any, project: str) -> builtins.list[dict[str, Any]]:
+        return [{'scope': 'read_only', 'details': {
+            'who': 'human',
+            'action': ('Have the operator approve this exact call as '
+                       f'{_PAID_APPROVAL_DOC} describes, binding project, provider_binding and '
+                       'request_sha256; Astrid never auto-approves a paid call.'),
+            'project': project, 'provider_binding': spec.provider_binding,
+            'request_sha256': spec.request_sha256, 'operator_doc': _PAID_APPROVAL_DOC,
+        }}]
+
     def _generate_on_target(self, **kwargs: Any) -> Any:
         """Run target generation and remove its controller job directories on exit."""
         import shutil
@@ -2458,6 +2666,9 @@ class GenerationFacade:
         placement = admitted.placement
         is_managed_target = placement.kind == 'local'
         is_remote_target = admitted.contribution is not None
+        # A sealed single-call worker runs one pinned image; prepare against the inventory that
+        # image can admit, never the host's ambient packs (see ``sealed_worker_pack_registry``).
+        worker_pack_registry = sealed_worker_pack_registry(admitted)
         if is_remote_target and not dry_run and _preview is None:
             raise GenerationInputError("remote generation requires an admitted preview")
         if admitted.runpod and not dry_run:
@@ -2587,7 +2798,8 @@ class GenerationFacade:
                             import tempfile
 
                             _job_dirs.append(trusted_temp_path(Path(tempfile.mkdtemp(prefix='astrid-job-'))))
-                            candidate = workflow_entries.attach_hooks(candidate, candidate_inputs, _job_dirs[-1])
+                            candidate = workflow_entries.attach_hooks(candidate, candidate_inputs, _job_dirs[-1],
+                                                                    registry=worker_pack_registry)
                         if _preview is not None:
                             remote_engine = _preview["target"]["engine"]
                         elif requested_engine is not None:
@@ -2680,7 +2892,7 @@ class GenerationFacade:
                                 build_options['publish_source'] = publish_source
                             built = timed_call('workflow build', workflow_entries.build_entry,
                                 candidate, build_inputs, job_dir, check_runtime=not dry_run and not is_remote_target,
-                                **build_options)
+                                registry=worker_pack_registry, **build_options)
                             transport = build_transport(built)
                             require_asset_placement(placement.kind, (transport.lineage or {}).values())
                             if transport.build_commitment is not None:
@@ -3097,7 +3309,7 @@ class GenerationFacade:
     @staticmethod
     def _resolve_managed_operation(*, execution: str, model: str | None, mode: str | None,
                                    modality: str, expect: str | None, registry: Any,
-                                   project_root: Any, extra_pack_roots: tuple[str, ...]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                                   project_root: Any, extra_pack_roots: tuple[str, ...]) -> tuple[dict[str, Any], builtins.list[dict[str, Any]]]:
         """Bind one explicitly selected managed operation: ``(operation, compatible operations)``.
 
         The selected backend's own declaration supplies its provider credential

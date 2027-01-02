@@ -45,6 +45,7 @@ def test_registry_lists_builtins_without_importing_third_party_modules(
         "codex",
         "local",
         "third-party",
+        "vertex",
         "wavespeed",
     ]
     assert module_name not in sys.modules
@@ -353,7 +354,7 @@ def test_builtin_and_legacy_positional_construction_have_local_only_placement():
     assert legacy.placement == expected
     assert legacy.init_kwargs == {"setting": 1}
     registry = GenerationBackendRegistry()
-    assert {d.backend_id for d in registry.descriptors()} == {"local", "cloud", "codex", "wavespeed"}
+    assert {d.backend_id for d in registry.descriptors()} == {"local", "cloud", "codex", "wavespeed", "vertex"}
     assert all(d.placement == expected for d in registry.descriptors())
 
 
@@ -367,6 +368,7 @@ def test_pack_descriptor_roundtrip_and_discovery_are_inert(tmp_path, monkeypatch
     import importlib
     import socket
     import subprocess
+    from astrid import pack_api
     from astrid.core.generation.backends.registry import descriptors_from_pack, discover_generation_backend_descriptors
     from astrid.core.generation.engine_contracts import PlacementDescriptor
     from astrid.core.pack import PackDefinition, load_pack_manifest
@@ -388,7 +390,9 @@ def test_pack_descriptor_roundtrip_and_discovery_are_inert(tmp_path, monkeypatch
     raw = descriptor.to_dict()
     pack_root = tmp_path / "probe"
     pack_root.mkdir()
-    manifest = {"schema_version": 2, "id": "probe", "name": "Probe", "version": "1.0.0",
+    manifest = {"schema_version": 3, "id": "probe", "name": "Probe", "version": "1.0.0",
+                "pack_api": "%d.%d" % pack_api.VERSION,
+                "documentation": {"kind": "none", "reason": "Inert discovery fixture."},
                 "extensions": {"generation": {"backends": [raw]}}}
     (pack_root / "pack.yaml").write_text(yaml.safe_dump(manifest))
     pack = load_pack_manifest(pack_root / "pack.yaml")
@@ -431,7 +435,7 @@ def test_fresh_registry_discovery_does_not_load_providers_recipes_or_runtime(tmp
         sys.meta_path.insert(0, RefuseSideEffects())
         from astrid.core.generation.backends.registry import GenerationBackendRegistry
         registry = GenerationBackendRegistry()
-        assert len(registry.descriptors()) == 4
+        assert len(registry.descriptors()) == 5
         for descriptor in registry.descriptors():
             assert descriptor.placement.resolve(None) == "local"
             assert descriptor.placement.engine is None

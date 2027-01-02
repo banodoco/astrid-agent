@@ -160,6 +160,59 @@ staging directory, verifies it against the digest the profile pins, publishes it
 with one atomic rename and commits the Volume. A file already there is left
 alone, so it is safe to re-run.
 
+## API-format prompts
+
+An imported graph is ComfyUI's **API format**: one object per node keyed by node
+id, each with its `class_type` and a flat `inputs` object. A dynamic combo — the
+`COMFY_DYNAMICCOMBO_V3` input a node declares with `options` — takes the chosen
+option's **key string**, never a nested object, and that option's own widgets are
+separate `inputs` entries whose names are **dotted under the controller**,
+exactly as the deployment's `/object_info` declares them. The engine flattens
+those dotted names out of `object_info` and rebuilds the nested value it hands
+the node from them (its `dynamic_paths`), so the nesting is never written by
+hand.
+
+`SaveVideo`'s `format` is one: it declares the options `auto`, `mp4`, `mkv` and
+`webm`, whose `codec` child (`auto`, `h264`, `av1`) nests an `encoding` child
+(`auto`, `re-encode`) with a `crf` under `re-encode`. Selecting `mp4` with codec
+`av1` and a custom CRF is:
+
+```json
+{
+  "3": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": ["2", 0],
+      "filename_prefix": "video/ComfyUI",
+      "format": "mp4",
+      "format.codec": "av1",
+      "format.codec.encoding": "re-encode",
+      "format.codec.encoding.crf": 24.0
+    }
+  }
+}
+```
+
+The value of `format` is that option's key, each `format.*` name is one of the
+child widgets that option declares, and `"format": "auto"` is the same shape —
+one declared key string, with the deeper `format.*` values left out. The node is
+called with
+`{"format": {"format": "mp4", "codec": {"codec": "av1", "encoding": {"encoding": "re-encode", "crf": 24.0}}}}`,
+which is where its own `format["format"]` and `codec["codec"]` reads find their
+values.
+
+Writing that nesting into the prompt instead of the dotted names is refused: a
+controller's value must be one of its declared option keys, so this is invalid —
+
+```json
+{"3": {"class_type": "SaveVideo", "inputs": {"format": {"format": "mp4", "codec": "av1"}}}}
+```
+
+— `value_not_in_enum`, because `format` is not one of `auto`, `mp4`, `mkv` or
+`webm`. The graph preflight under "What a submission checks" reads node classes
+and model files only, so check a new graph's dynamic-combo values against the
+deployment's `/object_info` yourself before submitting it.
+
 ## What a submission checks
 
 In this order, before anything is uploaded or spawned:
