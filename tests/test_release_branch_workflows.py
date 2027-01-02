@@ -31,10 +31,9 @@ def test_pull_requests_into_release_mains_run_only_the_cheap_ci_subset():
         else:
             assert "if" not in job, name
     group = wf["jobs"]["unit-shard"]["strategy"]["matrix"]["group"]
-    # A pull request runs four of thirty-two shards: the same eighth of the suite one
-    # 1/8 shard carried, on four runners; a push runs all thirty-two.
-    assert "'[1,2,3,4]'" in group and "pull_request" in group
-    assert "'[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]'" in group
+    # Compare the same complete partition on pull_request and push. No dispatch
+    # or partial PR result can supply the missing IDs for the landing verdict.
+    assert group == list(range(1, 33))
     # The shard command is a script invocation, not the old inline pytest line, so read the
     # parsed run value: yaml.safe_dump folds the longer line and would split "--splits 32".
     unit_runs = "\n".join(
@@ -42,6 +41,13 @@ def test_pull_requests_into_release_mains_run_only_the_cheap_ci_subset():
     )
     assert "--splits 32" in unit_runs
     assert "github.event.pull_request.number" in wf["concurrency"]["group"]
+
+
+def test_retention_has_a_baseline_on_every_release_tip():
+    triggers = load("windows-runtime-retention.yml")["on"]
+    assert "release/*/main" in triggers["push"]["branches"]
+    assert "paths" not in triggers["push"]
+    assert "runtime.lock.json" in triggers["pull_request"]["paths"]
 
 
 @pytest.mark.parametrize("checks", ["success", "failure", "cancelled", "skipped"])

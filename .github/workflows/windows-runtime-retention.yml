@@ -11,16 +11,9 @@ on:
       - "tests/core/generation/test_vibecomfy_runtime_root.py"
       - "runtime.lock.json"
       - ".github/workflows/windows-runtime-retention.yml"
+  # A later PR can touch a guarded path even when the exact base did not.
   push:
     branches: [main, "release/*/main"]
-    paths:
-      - "astrid/core/execution/generic_host.py"
-      - "astrid/core/generation/vibecomfy_runtime_root.py"
-      - "astrid/sdk/storage_ownership.py"
-      - "tests/core/execution/test_windows_runtime_retention.py"
-      - "tests/core/generation/test_vibecomfy_runtime_root.py"
-      - "runtime.lock.json"
-      - ".github/workflows/windows-runtime-retention.yml"
   workflow_dispatch:
 
 permissions:
