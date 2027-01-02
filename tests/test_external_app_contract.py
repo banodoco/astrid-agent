@@ -14,6 +14,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Test-owned v3 pack with an executor and an orchestrator; the editorial pack moved
+# out of the Agent (see SDK_SURFACE_PACK_ROOTS in tests/test_sdk_public_surface.py).
+_SURFACE_PACK_ROOT = ROOT / "tests" / "fixtures" / "sdk_surface_packs"
+
 # ---------------------------------------------------------------------------
 # External app script source -- must only use `import astrid` + stdlib.
 # This string is written to a temporary file outside the repo and executed
@@ -25,8 +29,8 @@ import sys
 
 import astrid  # public SDK boundary -- no `from astrid ...` allowed
 
-def _run() -> dict[str, object]:
-    inventory = astrid.discover()
+def _run(extra_pack_roots: list[str]) -> dict[str, object]:
+    inventory = astrid.discover(extra_pack_roots=extra_pack_roots)
 
     # Prove we got real executors and orchestrators
     executor_ids = [c.id for c in inventory.executors]
@@ -34,12 +38,12 @@ def _run() -> dict[str, object]:
     element_ids = [c.id for c in inventory.elements]
 
     # Resolve a known executor through the public SDK
-    cap = astrid.get_capability("editorial.arrange", kind="executor")
+    cap = astrid.get_capability("sdk_surface.arrange", kind="executor", extra_pack_roots=extra_pack_roots)
     return {
         "executor_count": len(executor_ids),
         "orchestrator_count": len(orchestrator_ids),
         "element_count": len(element_ids),
-        "has_arrange": "editorial.arrange" in executor_ids,
+        "has_arrange": "sdk_surface.arrange" in executor_ids,
         "arrange_id": cap.id,
         "arrange_capability_type": cap.capability_type,
         "packs": [p["id"] for p in inventory.packs if p.get("source_kind") == "source"],
@@ -47,7 +51,7 @@ def _run() -> dict[str, object]:
 
 
 if __name__ == "__main__":
-    result = _run()
+    result = _run(sys.argv[1:])
     json.dump(result, sys.stdout, sort_keys=True)
 """)
 
@@ -120,7 +124,7 @@ def test_external_app_runs_from_outside_repo() -> None:
         _ast_check_script(app_path)
 
         completed = subprocess.run(
-            [sys.executable, str(app_path)],
+            [sys.executable, str(app_path), str(_SURFACE_PACK_ROOT)],
             capture_output=True,
             text=True,
             cwd=str(tmp_path),
@@ -144,7 +148,7 @@ def test_external_app_runs_from_outside_repo() -> None:
         assert result["orchestrator_count"] > 0
         assert result["element_count"] > 0
         assert result["has_arrange"] is True
-        assert result["arrange_id"] == "editorial.arrange"
+        assert result["arrange_id"] == "sdk_surface.arrange"
         assert result["arrange_capability_type"] == "executor"
 
 

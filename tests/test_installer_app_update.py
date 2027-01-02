@@ -1691,12 +1691,15 @@ def test_local_verification_rejects_mismatched_transaction_binding(installed, mo
     env = installed
     backend = Backend(env.root, env.tmp_path / "install.log", env.tmp_path / "uv", managed_by="pinokio")
     version = env.old
+    # Runtime's own 128-bit hex form, the only instance id a diagnostic reports.
+    health_instance, different_instance = "a" * 32, "c" * 32
+    identity = {"release": version.release, "managed_by": version.managed_by}
     status = {
         "health": {
-            "status": "ok", "runtime_instance_id": "instance-local",
+            "status": "ok", "runtime_instance_id": health_instance, "identity": identity,
             "services": [{"name": "pack-host", "state": "running"}],
         },
-        "discovery": {"runtime_instance_id": "instance-local"},
+        "discovery": {"runtime_instance_id": health_instance},
         "support": {"pid_alive": True},
     }
     raw_health = dict(status["health"])
@@ -1706,17 +1709,22 @@ def test_local_verification_rejects_mismatched_transaction_binding(installed, mo
                         lambda _self, **_kwargs: raw_health)
     runtime = env.data / "runtime"
     runtime.mkdir(parents=True, exist_ok=True)
+    # Release identity matches everywhere: only the discovery's Runtime instance differs.
     write_json(runtime / "discovery.json", {
-        "active_realm": "realm", "runtime_instance_id": "different-instance",
+        "active_realm": "realm", "runtime_instance_id": different_instance, "identity": identity,
     })
     write_json(runtime / "instance.lock", {
-        "runtime_instance_id": "different-instance", "realm_id": "realm",
+        "runtime_instance_id": different_instance, "realm_id": "realm",
     })
     (runtime / "generic-host.ready.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr("urllib.request.build_opener", lambda *_args: SimpleNamespace(
         open=lambda *_a, **_k: pytest.fail("Local verification must not contact the hosted browser door")))
 
-    with pytest.raises(VerificationError, match="different Runtime|identity"):
+    # verify() retries the mismatch until the deadline, then reports the discovery's
+    # instance in its sanitized diagnostic.
+    with pytest.raises(VerificationError,
+                       match=f"did not become ready before the verification deadline.*"
+                             f"discovery runtime_instance_id: {different_instance}"):
         backend.verify(version, env.data, "realm", timeout=0.02, hosted=False)
 
 

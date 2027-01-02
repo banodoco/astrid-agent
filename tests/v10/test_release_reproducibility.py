@@ -48,7 +48,10 @@ def test_runtime_lock_covers_runpod_source_dependencies_without_source_distribut
         "psutil", "py-cpuinfo", "requests", "tomli", "tomlkit", "tqdm-loggable",
         "urllib3", "watchdog",
     } <= pins.keys()
-    assert not {"runpod", "runpod-lifecycle"} & pins.keys()
+    # The RunPod SDK is a hashed PyPI wheel pin (pyproject.toml); the
+    # lifecycle source is installed --no-deps and must not be in the lock.
+    assert "runpod" in pins
+    assert "runpod-lifecycle" not in pins
 
 
 def test_lock_validation_fails_closed_on_ranges_urls_and_missing_hashes(
