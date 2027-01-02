@@ -29,6 +29,10 @@ from .backends.comfy_target import ComfyTarget, ComfyTargetClient, validate_atta
 from .preflight import readiness_envelope
 from .targets import TargetRecord, TargetSelection
 
+from astrid.core.execution.process_group import (
+    LinuxIdentityScopeUnavailable as LinuxIdentityScopeUnavailable,
+)
+
 
 class LaunchVerificationError(ValueError):
     """Current facts cannot authorize this exact launch."""
@@ -210,6 +214,12 @@ class ProcLaunchObserver:
                     found.update(owned)
                     owners.append(before)
             except (FileNotFoundError, PermissionError):
+                continue
+            except LinuxIdentityScopeUnavailable:
+                # A live row whose namespace or ownership this host is denied
+                # cannot be attributed to this endpoint. Skipping it never
+                # proves the port unowned: the coverage check below still
+                # refuses when no attributed owner carries every inode.
                 continue
         if found != inodes or not owners:
             raise LaunchVerificationError("listener ownership is unknown")

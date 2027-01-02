@@ -25,5 +25,14 @@ LC=$("$PY" -c 'import json, sys; print(json.load(open(sys.argv[1]))["sources"]["
 fetch_at https://github.com/banodoco/runpod-lifecycle "$E/lifecycle" "$LC"
 VC=$(cd "$E" && "$PY" -c 'from astrid.core.generation.vibecomfy_dependency import VIBECOMFY_ENGINE_REVISION as r; print(r)')
 fetch_at https://github.com/banodoco/VibeComfy "$E/vibecomfy" "$VC"
+# Nested `venv.EnvBuilder(system_site_packages=True)` children (the live
+# compute/import fixtures in tests/core/generation) inherit the interpreter's own
+# base site-packages, never this checkout's venv. Publish both there so a real
+# child interpreter resolves this checkout and its dependencies, as CI's global
+# install does; otherwise those fixtures die with ModuleNotFoundError.
+BASE=$(uv python find 3.13)
+BASE_SITE=$("$BASE" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+VENV_SITE=$("$PY" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+printf '%s\n%s\n' "$CO" "$VENV_SITE" > "$BASE_SITE/astrid-worker-env.pth"
 dirname "$(command -v uv)" > "$E/uv-dir"
 printf 'python=%s\nruntime=%s\nvibecomfy=%s\nlifecycle=%s\n' "$("$PY" -c 'import sys; print(sys.version.split()[0])')" "$RT" "$VC" "$LC" | tee "$E/setup.txt"
