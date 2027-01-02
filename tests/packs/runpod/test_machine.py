@@ -2277,7 +2277,7 @@ def test_unverified_live_machine_still_refuses_pinned_reuse(machine_case):
 @pytest.mark.parametrize("mismatch", [False, True])
 def test_warm_gpu_id_uses_confirmed_display_and_refuses_mismatch(machine_case, monkeypatch, mismatch):
     from dataclasses import replace
-    from astrid.packs.runpod import worker_preparation
+    from astrid.packs.runpod import target_selection, worker_preparation
     c = machine_case
     c.prefs = replace(c.prefs, gpu_types=("NVIDIA GeForce RTX 5090",))
     c.owner.preferences = c.prefs
@@ -2285,29 +2285,50 @@ def test_warm_gpu_id_uses_confirmed_display_and_refuses_mismatch(machine_case, m
     old_observe = c.owner.observe_offer
     c.owner.observe_offer = lambda: replace(old_observe(), gpu_type="NVIDIA GeForce RTX 5090")
     c.grant = replace(c.grant, offer_digest=c.owner.observe_offer().digest(c.prefs))
-    confirmations = []
+    confirmations, refused = [], []
     def confirm(api_key, contract, *, timeout_seconds):
         assert contract.gpu_type == "NVIDIA GeForce RTX 5090"
         confirmations.append(contract)
-        if mismatch and len(confirmations) == 4:
+        if refused:
             raise worker_preparation.TargetObservationError("GPU mismatch", gate="GPU")
         return "RTX 5090", contract.datacenter_id
     monkeypatch.setattr(worker_preparation, "confirm_acquired_machine", confirm)
+    reads = []
+    settled = target_selection.read_exact_pod
+    monkeypatch.setattr(target_selection, "read_exact_pod",
+                        lambda key, pod_id: (reads.append(pod_id), settled(key, pod_id))[1])
     _claim_machine(c)
+    claim_confirmations = len(confirmations)
     first = c.job()
     run_on_machine(c.machine, first, destination=first.scratch / "outputs", cancelled=lambda: False,
                    sleep=lambda s: None)
+    # Plan 54 SP-7: the claim attests its provider facts, so a job on the unchanged
+    # claim reads the provider once — its own exact pod GET — and reuses those facts
+    # instead of confirming the machine again per job.
+    assert len(confirmations) == claim_confirmations
+    reads_before = len(reads)
     second = c.job(2)
     if mismatch:
+        # This pod reports another machine, so the claim's facts are void and the
+        # job asks the provider for the machine facts again — where the catalog
+        # confirmation compares the GPU this machine reports with the accepted one.
+        c.pods[0]["machineId"] = "another-machine"
+        refused.append(True)
         with pytest.raises(Exception, match="custody could not be verified"):
             run_on_machine(c.machine, second, destination=second.scratch / "outputs", cancelled=lambda: False,
                            sleep=lambda s: None)
+        # One exact pod GET found the changed identity, and the re-observation's
+        # refusal was never masked by a second confirmation attempt.
+        assert len(reads) - reads_before == 1
+        assert len(confirmations) - claim_confirmations == 1
         assert c.read()["state"] == "cleanup_complete"
         assert sum(" generate cpu-image " in line for line in c.pod.job_log) == 1
         assert c.deletes == ["pod-1"]
     else:
         run_on_machine(c.machine, second, destination=second.scratch / "outputs", cancelled=lambda: False,
                        sleep=lambda s: None)
+        assert len(reads) - reads_before == 1
+        assert len(confirmations) == claim_confirmations
         assert c.read()["lease"]["preparation"]["custody"]["gpu_type"] == "RTX 5090"
         assert c.creates == 1 and c.read()["lease"]["state"] == "idle"
 
