@@ -52,6 +52,129 @@ def _import_key(prefix: str, relative: str, *, unique_name: bool = False) -> str
     return key if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,255}", key) else f"import-{sha8}"
 
 
+_MEDIA_IMPORT_KINDS = frozenset({"image", "video", "audio"})
+"""The media kinds ``authoring_media._metadata`` probes and the Runtime decodes."""
+
+_CLONE_REFUSAL_CODES = frozenset({
+    "clone-unsupported",  # this host or volume has no filesystem clone call
+    "source-unreadable",  # the named source is not an accessible regular file
+    "source-changed",  # the identity the Agent sent is no longer the file's
+    "too-large",  # over the Runtime's per-object limit
+    "not_found",  # a Runtime older than the clone route
+    "not_ready",  # this Agent build's generated client has no clone operation
+})
+"""A definite clone refusal: the Runtime recorded nothing under the key."""
+
+_CLONE_LOST_CODES = frozenset({"transport_error", "transport_timeout"})
+"""The clone may have been applied; only its acknowledgement was lost."""
+
+
+def _file_identity(path: Path) -> dict[str, int]:
+    """The ``os.stat`` identity the clone route re-checks by ``fstat``."""
+    info = path.stat()
+    return {"dev": info.st_dev, "ino": info.st_ino, "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+
+
+def _clone_import_key(path: Path, identity: Mapping[str, int]) -> str:
+    """The default clone key: this file's identity and where it lives.
+
+    Nothing reads the file to build it, so re-importing one path replays one
+    generation, and two different files never share a key even when their names
+    collide — the path is what tells ``a/clip.mp4`` from ``b/clip.mp4``.
+    """
+    material = [str(identity[field]) for field in ("dev", "ino", "size", "mtime_ns")]
+    material.append(str(path))
+    return "clone-" + hashlib.sha256("\x00".join(material).encode("utf-8")).hexdigest()[:40]
+
+
+def clone_first_media_import(
+    client: Any, *, project: str, path: Path, identity: Mapping[str, int], media_type: str,
+    filename: str, dimensions: Mapping[str, Any], expected_digest: str | None, key: str,
+    stream: Any,
+) -> tuple[Any, str]:
+    """Import one local file the clone way first, and stream only on refusal.
+
+    Shared policy for ``RemoteMedia.import_media_file`` and timeline add.  The
+    Runtime is asked to clone the file the Agent observed (a ``source-changed``
+    refusal is what catches a file that moved under the path); a client or
+    Runtime without the route, or any typed refusal, streams instead, once.  A
+    lost acknowledgement never streams under this key: the import's state is
+    read back, else the clone is retried, because the Runtime may have cloned
+    already and a second write under one key is not safe.  Returns the Runtime
+    response and ``"cloned"`` or ``"streamed"``.
+
+    The route opens this path itself and refuses a relative one with a
+    ``validation_error`` before it clones anything, so the caller's path is
+    made absolute here — ``astrid media import ./shot.png`` is the documented
+    spelling.  An absolute path is passed through unchanged, so the file the
+    Runtime is told about, its ``os.stat`` identity and the key built from them
+    stay exactly what the caller named.
+    """
+    clone = getattr(client, "clone_project_media", None)
+    if clone is None:
+        # A client with no clone call cannot have cloned anything: nothing was
+        # written, so streaming under this key is unambiguous.
+        return stream(), "streamed"
+    path = Path(path).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+
+    def send() -> Any:
+        return clone(str(project), str(path), dict(identity), media_type, idempotency_key=key,
+                     filename=filename, expected_digest=expected_digest, **dict(dimensions))
+
+    try:
+        response = send()
+    except WorkspaceClientError as exc:
+        if exc.code in _CLONE_REFUSAL_CODES:
+            return stream(), "streamed"
+        if exc.code in _CLONE_LOST_CODES:
+            return _settle_lost_clone(client, send, project=project, key=key), "cloned"
+        raise
+    return response, "cloned"
+
+
+def _settle_lost_clone(client: Any, send: Any, *, project: str, key: str) -> Any:
+    """Read the import the lost acknowledgement named, else retry that clone.
+
+    ``GET media-imports/{key}`` is the durable record the Runtime wrote before
+    it answered, so a settled import is found without sending the file again.
+    """
+    read = getattr(client, "get_project_media_import", None)
+    if read is not None:
+        try:
+            state = read(str(project), key)
+        except WorkspaceClientError as exc:
+            if exc.code != "not_found":
+                raise
+        else:
+            envelope = _full_mapping(state) or {}
+            nested = envelope.get("data")
+            resource = nested if isinstance(nested, Mapping) else envelope
+            if resource.get("generation_id") and resource.get("variant_id"):
+                return state
+    return send()
+
+
+def _folder_import_skip_reason(relative: str) -> str | None:
+    """Why ``astrid media import`` skips a file inside a folder, or ``None``.
+
+    ``relative`` is the file's path inside the imported folder.  Hidden files
+    (any path component starting with ``.``) and files whose name carries no
+    media type are skipped, with a reason, and are counted *before* the first
+    import so a partial failure still reports exactly what was left out.
+    """
+    name = relative.rsplit("/", 1)[-1]
+    if any(part.startswith(".") for part in relative.split("/")):
+        return "hidden file"
+    media_type = mimetypes.guess_type(name)[0]
+    if media_type is None:
+        return "no media type"
+    if media_type.split("/", 1)[0] not in _MEDIA_IMPORT_KINDS:
+        return f"unsupported media type: {media_type}"
+    return None
+
+
 def _vibecomfy_invocation_preflight(
     client: WorkspaceClient,
     spec: Mapping[str, Any],
@@ -1882,6 +2005,107 @@ class RemoteMedia(_RemoteFamily):
             payload["thumbnail_diagnostics"] = [{"code": "thumbnail_extraction_failed", "message": thumbnail_error[:240]}]
         return DomainResult.success(payload, receipt=result.receipt, idempotency_key=result.idempotency_key)
 
+    def import_media_file(self, *, project: str, path: Path, realm="managed_local", idempotency_key=None):
+        """One placeable media import for a single file, by clone where possible.
+
+        A file the Runtime can decode as image, video or audio is sent to the
+        Runtime's ``media-imports/clones`` route first, carrying the file's
+        ``os.stat`` identity and the width, height and duration the Agent probed
+        — so a successful import moves no bytes through the socket and never
+        reads the whole file, unlike the streamed route.  A typed refusal (or a
+        client with no clone call) falls back to that ``media-imports`` stream
+        once.  Any other file keeps today's objects import and says it is not
+        placeable.  The result names the ``generation_id`` and ``variant_id`` it
+        may be placed by and says whether it was ``cloned`` or ``streamed``; the
+        default idempotency key comes from the file's identity and path, so
+        re-importing one path replays to the same generation.  ``path`` may be
+        relative (``./shot.png``), read from the working directory.
+        """
+        realm_error = self._managed_realm_error(realm, idempotency_key=idempotency_key)
+        if realm_error is not None:
+            return realm_error
+        if project is None:
+            return DomainResult.failure(ErrorObject("validation_error", "media import requires a project", {"field": "project"}), idempotency_key=idempotency_key or "")
+        path = Path(path).expanduser()
+        if not path.is_file():
+            return DomainResult.failure(ErrorObject("not_found", "media source is unavailable", {}), idempotency_key=idempotency_key or "")
+        from astrid.core.media import MediaProbeError
+        from astrid.sdk.authoring_media import _metadata, _probe_local_media, _staged_local_media
+
+        try:
+            # Probe, then stat: the clone route re-checks this identity itself.
+            probe = _probe_local_media(path)
+            identity = _file_identity(path)
+        except (MediaProbeError, OSError, ValueError) as exc:
+            return self._import_non_placeable(project=project, path=path, realm=realm,
+                                              idempotency_key=idempotency_key, reason=str(exc))
+        # Identity-and-path default key: the same file at the same path replays
+        # one generation, and nothing has to read the file to build it.
+        key = idempotency_key or _clone_import_key(path, identity)
+
+        def stream() -> Any:
+            """Today's sized ``media-imports`` stream, used only on a refusal."""
+            metadata = _metadata(path)
+            with _staged_local_media(path, metadata, ValueError(
+                "local media changed during import; retry after the file is saved"
+            )) as payload:
+                return self._client.import_project_media(
+                    str(project), payload, size=metadata["size"],
+                    media_type=metadata["media_type"], filename=metadata["filename"],
+                    expected_digest=metadata["digest"], idempotency_key=key,
+                    **{name: metadata[name] for name in ("width", "height", "duration_seconds") if name in metadata},
+                )
+
+        try:
+            response, transfer = clone_first_media_import(
+                self._client, project=project, path=path, identity=identity,
+                media_type=probe["media_type"], filename=probe["filename"],
+                dimensions={name: probe[name] for name in ("width", "height", "duration_seconds") if name in probe},
+                expected_digest=None, key=key, stream=stream,
+            )
+        except WorkspaceClientError as exc:
+            return DomainResult.failure(ErrorObject(exc.code, exc.message, exc.details), idempotency_key=key)
+        except ValueError as exc:
+            return DomainResult.failure(ErrorObject("validation_error", str(exc), {}), idempotency_key=key)
+        envelope = _full_mapping(response) or {}
+        nested = envelope.get("data")
+        resource = dict(nested) if isinstance(nested, Mapping) else dict(envelope)
+        digest = resource.get("asset_id") or resource.get("object_id") or resource.get("digest")
+        generation_id = resource.get("generation_id")
+        variant_id = resource.get("variant_id")
+        if resource.get("status") not in (None, "completed") or not generation_id or not variant_id:
+            return DomainResult.failure(ErrorObject(
+                "protocol_error",
+                "Runtime media import did not return one completed catalog variant",
+                {"project": str(project), "status": resource.get("status")},
+            ), idempotency_key=key)
+        payload = {
+            **resource,
+            "object_id": resource.get("object_id") or digest,
+            "digest": digest,
+            "filename": resource.get("filename") or probe["filename"],
+            "generation_id": generation_id,
+            "variant_id": variant_id,
+            "placeable": True,
+            "transfer": transfer,
+        }
+        receipt = envelope.get("receipt")
+        return DomainResult.success(
+            payload,
+            receipt=CommandReceipt.from_dict(receipt) if receipt else None,
+            idempotency_key=key,
+        )
+
+    def _import_non_placeable(self, *, project: str, path: Path, realm, idempotency_key, reason: str):
+        """Keep today's objects import for a file the Runtime cannot decode."""
+        fallback = self.import_file(project=project, path=path, realm=realm, idempotency_key=idempotency_key)
+        if not fallback.ok or not isinstance(fallback.data, Mapping):
+            return fallback
+        return DomainResult.success(
+            {**dict(fallback.data), "placeable": False, "reason": reason[:240]},
+            receipt=fallback.receipt, idempotency_key=fallback.idempotency_key,
+        )
+
     def import_stream(
         self, *, project: str, stream: Any, size: int, filename: str,
         media_type: str = "application/octet-stream", expected_digest: str | None = None,
@@ -1910,9 +2134,18 @@ class RemoteMedia(_RemoteFamily):
         self, *, project: str, directory: Path, realm="managed_local", idempotency_key=None,
         include: Sequence[str] | None = None, recursive: bool = True, dry_run: bool = False,
     ):
+        """Walk a folder and import each media file by its path inside it.
+
+        Every file is keyed by its path inside the folder, so ``a/clip.mp4``
+        and ``b/clip.mp4`` never collide.  Hidden files and files with no media
+        type are skipped with a reason and counted *before* the first import;
+        one result is returned per file, and a failing file is recorded without
+        stopping the walk.  Media files go through :meth:`import_media_file`.
+        """
         realm_error = self._managed_realm_error(realm, idempotency_key=idempotency_key)
         if realm_error is not None:
             return realm_error
+        directory = Path(directory)
         candidates = directory.rglob("*") if recursive else directory.iterdir()
         paths = sorted(path for path in candidates if path.is_file())
         if include is not None:
@@ -1932,24 +2165,41 @@ class RemoteMedia(_RemoteFamily):
                 idempotency_key or "import", path.relative_to(directory).as_posix(),
                 unique_name=name_counts[path.name] == 1,
             )
+        # Classify the whole folder before the first import, so the skipped
+        # files are counted even when a later file fails.
+        walk = [
+            (path.relative_to(directory).as_posix(), path) for path in paths
+        ]
+        skips = {relative: _folder_import_skip_reason(relative) for relative, _ in walk}
         if dry_run:
             return DomainResult.success(
                 [
-                    {
-                        "path": path.relative_to(directory).as_posix(),
-                        "idempotency_key": key_for(path),
-                        "dry_run": True,
-                    }
-                    for path in paths
+                    {"path": relative, "skipped": True, "reason": skips[relative]}
+                    if skips[relative] is not None
+                    else {"path": relative, "idempotency_key": key_for(path), "dry_run": True}
+                    for relative, path in walk
                 ],
                 idempotency_key=idempotency_key or "",
             )
-        items = []
-        for path in paths:
-            result = self.import_file(project=project, path=path, realm=realm, idempotency_key=key_for(path))
-            if not result.ok: return result
-            items.append(result.data)
-        return DomainResult.success(items, idempotency_key=idempotency_key or "")
+        rows: list[dict[str, Any]] = []
+        for relative, path in walk:
+            reason = skips[relative]
+            if reason is not None:
+                rows.append({"path": relative, "skipped": True, "reason": reason})
+                continue
+            result = self.import_media_file(
+                project=project, path=path, realm=realm, idempotency_key=key_for(path)
+            )
+            if result.ok and isinstance(result.data, Mapping):
+                rows.append({"path": relative, **result.data})
+                continue
+            error = result.error.as_dict() if result.error is not None else {
+                "code": "protocol_error",
+                "message": "media import failed without a typed error",
+                "details": {},
+            }
+            rows.append({"path": relative, "failed": True, "error": error})
+        return DomainResult.success(rows, idempotency_key=idempotency_key or "")
     def list(self, project, *, cursor=None, limit=50, kind=None, model=None, target=None, tag=None):
         filters = {
             name: value

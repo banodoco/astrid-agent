@@ -74,18 +74,61 @@ def _with_local_dimensions(verified, source, metadata=None):
     return verified
 
 
+def _pinned_selectors(transport, project, source):
+    """The ``{asset, generation_id, variant_id}`` pin for a ``variant:<id>`` handle or import result.
+
+    Plan 80 IP-1: a caller that already imported through
+    :meth:`RemoteMedia.import_media_file` may place its result directly, and a
+    ``variant:<id>`` handle names one existing catalog variant. Both resolve to
+    the same immutable pin the local-file and handle paths produce.
+    """
+    from astrid.sdk.pagination import paged_rows
+    from astrid.sdk.timeline_media_replacement import _SELECTION_KEYS
+
+    if isinstance(source, str) and source.startswith('variant:'):
+        variant_id = source[len('variant:'):]
+        generations = paged_rows(transport.list_generations, project)
+        if generations is None:
+            raise TimelineEditError('could not read the project media catalog')
+        for generation in generations:
+            variants = paged_rows(transport.list_variants, generation['generation_id'])
+            if variants is None:
+                raise TimelineEditError('could not read the project media catalog')
+            if any(variant.get('variant_id') == variant_id for variant in variants):
+                return {'asset': variant_id, 'generation_id': generation['generation_id'],
+                        'variant_id': variant_id}
+        raise TimelineEditError(f'unknown variant handle variant:{variant_id}; use an existing '
+                                'catalog variant, a timeline asset key, or a local file')
+    if isinstance(source, Mapping) and not _SELECTION_KEYS <= set(source):
+        variant_id = source.get('variant_id')
+        generation_id = source.get('generation_id')
+        if (isinstance(variant_id, str) and variant_id
+                and isinstance(generation_id, str) and generation_id):
+            return {'asset': variant_id, 'generation_id': generation_id, 'variant_id': variant_id}
+    return None
+
+
 def _selection(session, bundle, source):
     from astrid.core.media import MediaProbeError
     from astrid.sdk.authoring_media import _metadata, _staged_local_media
     from astrid.sdk.media_handles import resolve_media_handle
     from astrid.sdk.pagination import paged_rows
-    from astrid.sdk.timeline_media_replacement import _plain, _verified
+    from astrid.sdk.timeline_media_replacement import _SELECTION_KEYS, _plain, _verified
 
     transport, project = session.client._remote._transport, session.project_id
+    selectors = _pinned_selectors(transport, project, source)
+    if selectors is not None:
+        pin = _plain(transport.get_project_media_selection(project, selectors))
+        if not isinstance(pin, Mapping) or pin.get('variant_id') != selectors['variant_id']:
+            raise TimelineEditError('media selection changed its variant identity; retry the import')
+        return _verified(transport, project, pin)
     if isinstance(source, Mapping):
         return _verified(transport, project, source)
     path = Path(source).expanduser()
+    transfer = None
     if path.is_file():
+        from astrid.sdk.remote import _file_identity, clone_first_media_import
+
         try:
             metadata = _metadata(path)
         except (MediaProbeError, OSError, ValueError) as exc:
@@ -93,16 +136,29 @@ def _selection(session, bundle, source):
                                     'use a readable image, video, or audio file') from exc
         if metadata['media_type'].split('/')[0] not in ('image', 'video', 'audio'):
             raise TimelineEditError('media layers require an image, video, or audio file')
-        with _staged_local_media(path, metadata, TimelineEditError(
-            'local media changed during import; retry after the file is saved'
-        )) as payload:
-            imported = _plain(transport.import_project_media(
-                project, payload, size=metadata['size'],
-                media_type=metadata['media_type'], filename=metadata['filename'],
-                expected_digest=metadata['digest'],
-                idempotency_key='timeline-media-' + hashlib.sha256(request_bytes(metadata)).hexdigest(),
-                **{key: metadata[key] for key in ('width', 'height', 'duration_seconds') if key in metadata},
-            ))
+        # Timeline add keeps the digest: its cache and its idempotency key need
+        # it, so it names the exact file the clone route must find, and the
+        # stream it falls back to sends the same bytes under the same key.
+        import_key = 'timeline-media-' + hashlib.sha256(request_bytes(metadata)).hexdigest()
+        dimensions = {name: metadata[name] for name in ('width', 'height', 'duration_seconds') if name in metadata}
+
+        def stream():
+            with _staged_local_media(path, metadata, TimelineEditError(
+                'local media changed during import; retry after the file is saved'
+            )) as payload:
+                return transport.import_project_media(
+                    project, payload, size=metadata['size'],
+                    media_type=metadata['media_type'], filename=metadata['filename'],
+                    expected_digest=metadata['digest'], idempotency_key=import_key, **dimensions,
+                )
+
+        imported, transfer = clone_first_media_import(
+            transport, project=project, path=path, identity=_file_identity(path),
+            media_type=metadata['media_type'], filename=metadata['filename'],
+            dimensions=dimensions, expected_digest=metadata['digest'],
+            key=import_key, stream=stream,
+        )
+        imported = _plain(imported)
         selectors = {'asset': imported['variant_id'], 'generation_id': imported['generation_id'],
                      'variant_id': imported['variant_id']}
     else:
@@ -147,7 +203,8 @@ def _selection(session, bundle, source):
     pin = _plain(transport.get_project_media_selection(project, selectors))
     verified = _verified(transport, project, pin)
     if path.is_file():
-        verified = (verified[0], _with_local_dimensions(verified[1], path, metadata))
+        verified = (verified[0], {**_with_local_dimensions(verified[1], path, metadata),
+                                  'transfer': transfer})
     return verified
 
 
