@@ -27,7 +27,7 @@ OFFLINE_CPU_INTEGRATION_FILES = frozenset({
 })
 
 if KIND == "python":
-    SIMPLE = r"tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py(?:::[A-Za-z0-9_][A-Za-z0-9_]*(?:\[[A-Za-z0-9_.-]+\])?)*"
+    SIMPLE = r"tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py(?:::[A-Za-z0-9_][A-Za-z0-9_]*(?:\[[^\[\]\s]+\])?)*"
     # A whole line may be one pytest node id whose final parameter id holds any characters.
     NODE_ID = r"tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py(?:::[A-Za-z0-9_][A-Za-z0-9_]*)*::[A-Za-z0-9_][A-Za-z0-9_]*\[.+\]"
 else:
@@ -40,7 +40,11 @@ def _valid(selector, pattern):
             and not any(part in ('.', '..') for part in path.split('/')))
 
 def node_ids(value):
-    """Selectors one per line; a line of simple selectors may hold several, space-separated."""
+    """Selectors one per line; a line of simple selectors may hold several, space-separated.
+
+    A folded line of slash-bearing node ids still splits: a parameter id may hold
+    any character except brackets and whitespace.
+    """
     chosen = []
     for line in value.splitlines():
         line = line.strip()
@@ -212,6 +216,11 @@ class SelectorTests(unittest.TestCase):
         line = 'tests/test_a.py tests/b/test_c.py::test_d[raw0] tests/b/test_c.py::TestE::test_f'
         self.assertEqual(selectors(line), line.split())
         self.assertEqual(selectors(f'{line}\ntests/test_g.py::t[a b]'), [*line.split(), 'tests/test_g.py::t[a b]'])
+    def test_folded_trailer_splits_slash_parameter_ids(self):
+        # git interpret-trailers folds a multi-line Proof: value onto one line.
+        nodes = ['tests/a.py::t[image/t2i]', 'tests/a.py::t[audio/transcribe]']
+        self.assertEqual(selectors(' '.join(nodes)), nodes)
+        self.assertEqual(selectors('\n'.join(nodes)), nodes)
     def test_deselect_passed_as_list_arguments(self):
         self.assertEqual(deselections(''), [])
         drop = ['tests/a/test_g.py::test_generation_assets_use_recipe_lock_revisions', 'tests/a/test_g.py::test_x[a b; $(touch c)]']

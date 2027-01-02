@@ -95,6 +95,62 @@ def test_exact_node_marker_override_is_per_selector(tmp_path, monkeypatch, capfd
     assert ET.parse(reports / "proof-1.xml").find(".//testcase/failure") is not None
 
 
+FOLDED_NODES = [
+    "tests/a/test_folded.py::test_case[image/t2i]",
+    "tests/a/test_folded.py::test_case[audio/transcribe]",
+]
+
+
+def test_folded_trailer_splits_slash_parameter_ids(tmp_path, monkeypatch):
+    """A Proof: trailer git folded onto one line still yields one selector per id."""
+    wrapper = Path(__file__).resolve().parents[1] / ".github" / "focused-proof.py"
+    run = runpy.run_path(str(wrapper))["run"]
+    commands = []
+
+    def record_run(command, **kwargs):
+        if command[:3] == [sys.executable, "-m", "pytest"]:
+            commands.append(command)
+        return subprocess.run(command, **kwargs)
+
+    monkeypatch.setitem(
+        run.__globals__, "subprocess",
+        SimpleNamespace(
+            run=record_run,
+            # git interpret-trailers folds a multi-line trailer value onto one line.
+            check_output=lambda *args, **kwargs: f"Subject\n\nProof: {' '.join(FOLDED_NODES)}\n",
+        ),
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PROOF_SELECTORS", raising=False)
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("REPORT_DIR", "reports")
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\naddopts = --strict-markers -m 'not integration'\n"
+        "markers = integration: synthetic integration case\n", encoding="utf-8"
+    )
+    file = tmp_path / "tests" / "a" / "test_folded.py"
+    file.parent.mkdir(parents=True)
+    file.write_text(
+        "import pytest\n"
+        "@pytest.mark.parametrize('case', ['image/t2i', 'audio/transcribe', 'other'])\n"
+        "def test_case(case):\n"
+        "    assert case in ('image/t2i', 'audio/transcribe')\n",
+        encoding="utf-8",
+    )
+
+    assert run() == 0
+    assert commands == [
+        [sys.executable, "-m", "pytest", "-q", "-rA", "-m", "", node,
+         f"--junitxml=reports/proof-{index + 1}.xml"]
+        for index, node in enumerate(FOLDED_NODES)
+    ]
+    assert [
+        [case.attrib["name"] for case in ET.parse(f"reports/proof-{index + 1}.xml").findall(".//testcase")]
+        for index in range(len(FOLDED_NODES))
+    ] == [["test_case[image/t2i]"], ["test_case[audio/transcribe]"]]
+
+
 SLASH_SELECTOR = (
     "tests/integrations/test_runpod_dry_live_seam.py"
     "::test_runpod_dry_live_shipped_t2i[video/h3]"
