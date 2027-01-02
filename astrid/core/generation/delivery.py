@@ -38,7 +38,7 @@ def admitted_project(payload: Any, *, explicit: str | None = None, client: Any =
         return None
 
 
-def _sha256(value: Any) -> str:
+def _normalized_digest(value: Any) -> str:
     digest = str(value or '').removeprefix('sha256:').lower()
     if len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
         raise ValueError('generation output has no valid sha256 digest')
@@ -161,7 +161,7 @@ def _deliver(payload, rows, *, client, out, managed, project):
             if not opened.ok:
                 raise ValueError(opened.error.message)
             path = Path(opened.data['local_path'])
-            if _sha256(opened.data.get('content_identity')) != digest:
+            if _normalized_digest(opened.data.get('content_identity')) != digest:
                 raise ValueError(f'sha256 mismatch for Runtime object {reference}')
             if size is not None and opened.data.get('size_bytes') != size:
                 raise ValueError(f'byte count mismatch for Runtime object {reference}')
@@ -170,7 +170,7 @@ def _deliver(payload, rows, *, client, out, managed, project):
         sealed_outputs = None
         if payload.get('manifest_ref'):
             reference = payload['manifest_ref']
-            manifest_path = open_verified(reference, _sha256(reference), slot='manifest')
+            manifest_path = open_verified(reference, _normalized_digest(reference), slot='manifest')
             sealed = json.loads(manifest_path.read_bytes())
             sealed_outputs = sealed.get('outputs')
             if not isinstance(sealed_outputs, list):
@@ -185,13 +185,13 @@ def _deliver(payload, rows, *, client, out, managed, project):
         for index, row in enumerate(rows):
             reference = row.get('object_id') or row.get('digest')
             digest_value = row.get('digest') or row.get('sha256') or row.get('content_hash') or reference
-            digest = _sha256(digest_value) if digest_value else None
+            digest = _normalized_digest(digest_value) if digest_value else None
             size = row.get('size', row.get('bytes'))
             if managed:
-                digest = _sha256(digest_value)
+                digest = _normalized_digest(digest_value)
                 if sealed_outputs is not None and not any(
                     isinstance(item, Mapping)
-                    and _sha256(item.get('sha256') or item.get('digest') or item.get('content_hash') or item.get('object_id')) == digest
+                    and _normalized_digest(item.get('sha256') or item.get('digest') or item.get('content_hash') or item.get('object_id')) == digest
                     and item.get('bytes', item.get('size')) == size
                     for item in sealed_outputs
                 ):
