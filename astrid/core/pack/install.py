@@ -28,6 +28,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from astrid import pack_api, sdk
+from astrid.core.env_vars import ASTRID_PACKS_PATH
 from astrid.installer._pack_cleanup import remove_pack_tree
 from astrid.core.pack.canonical import validate_canonical_pack
 from astrid.core.pack.identity import _entry_path, pack_digest, read_pin, write_pin
@@ -834,7 +835,7 @@ def install_pack(*, source: str | Path, pack_id: str, revision: str | None = Non
         raise PackInstallError("invalid_origin", "Pack origin does not match its source kind.")
     if origin == "default" and (not _SHA.fullmatch(revision or "") or expected_digest is None):
         raise PackInstallError("invalid_pin", "Default packs require a full commit SHA and expected digest.")
-    raw_root = packs_root if packs_root is not None else os.environ.get("ASTRID_PACKS_PATH", str(Path.home() / "Astrid/packs"))
+    raw_root = packs_root if packs_root is not None else os.environ.get(ASTRID_PACKS_PATH, str(Path.home() / "Astrid/packs"))
     root = resolve_personal_packs_root(packs_root)
     if root is None or not Path(raw_root).expanduser().is_absolute():
         raise PackInstallError("unsafe_path", "No absolute packs root is configured.")
